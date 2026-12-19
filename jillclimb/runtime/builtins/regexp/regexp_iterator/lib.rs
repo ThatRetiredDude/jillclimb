@@ -8,71 +8,50 @@ use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{Match, MatchStack, RegExpAccess, native_exec};
-use jillclimb_regexp_history::{History, Tracking};
+use jillclimb_regexp_exec::{MatchStack, RegExpAccess, native_exec};
+use jillclimb_regexp_history::History;
 use jillclimb_regexp_index::advance;
 use jillclimb_regexp_instance::{LastIndex, PatternSource};
-use jillclimb_regexp_result::Captures;
+use jillclimb_regexp_result::{Captures, Found};
 use jillclimb_regexp_species::PendingMatcher;
-use jillclimb_value::{ObjectId, StringId, Value};
+use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-/// Effects of one native match. Keep the synchronous validation and
-/// measurements off the async stack while the host supplies storage.
+/// Stage the iterator update and history while capture measurement can suspend.
 struct NativeResult {
     regexp: ObjectId,
-    input: StringId,
     global: bool,
     unicode: bool,
     last: LastIndex,
     index: usize,
-    slots: usize,
-    units: usize,
     update: Option<usize>,
     history: Option<History>,
 }
 
 impl NativeResult {
-    async fn measure<'p, 'w, H>(
+    async fn measure<'h, 'p, 'w, H>(
         &mut self,
         host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        pattern: Pattern<'p>,
-        matched: Option<Match<'w>>,
-    ) -> Result<Option<Captures<'p, 'w>>, Fault<H::Error>>
+        track: bool,
+        matched: Option<Found<'h, 'p, 'w, H>>,
+    ) -> Result<Option<Captures<'h, 'p, 'w, H>>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let track = pattern.flags().global() || pattern.flags().sticky();
-        let Some(matched) = matched else {
+        let Some(mut matched) = matched else {
             self.update = track.then_some(0);
             return Ok(None);
         };
-        if self.last.writable || !track {
-            self.history = Tracking::receiver(heap, self.regexp, Value::String(self.input))?
-                .matched(host, budget, pattern.captures(), &matched)?;
+        if self.last.writable() || !track {
+            self.history = matched.history(host, self.regexp)?;
         }
-        let captures = pin!(Captures::measure(
-            host, budget, heap, self.input, pattern, matched
-        ))
-        .await?;
-        self.slots = self
-            .slots
-            .checked_add(captures.slots())
-            .ok_or(Fault::Overflow)?;
-        self.units = self
-            .units
-            .checked_add(captures.units())
-            .ok_or(Fault::Overflow)?;
+        let captures = pin!(matched.measure(host)).await?;
         self.update = track.then_some(captures.range().end);
         if self.global && captures.range().is_empty() {
             let current = self.update.unwrap_or(self.index);
-            self.update = Some(
-                advance(heap.string(self.input)?, current, self.unicode).ok_or(Fault::Overflow)?,
-            );
+            self.update =
+                Some(advance(captures.subject()?, current, self.unicode).ok_or(Fault::Overflow)?);
         }
         Ok(Some(captures))
     }
@@ -93,7 +72,7 @@ impl NativeResult {
             let value = Value::Number(jillclimb_binary::from_int64(
                 i64::try_from(end).map_err(|_| Fault::Overflow)?,
             ));
-            Some((self.regexp, self.last.key, value))
+            Some((self.regexp, self.last.key(), value))
         } else {
             None
         };
@@ -141,7 +120,7 @@ where
     let outcome = {
         let staged = pin!(PendingMatcher::new(host, budget, heap, receiver, false)).await?;
         match staged {
-            Ok(pending) => pending.commit(host, budget, &subject)?,
+            Ok(pending) => pending.commit(&subject)?,
             Err(reason) => Err(reason),
         }
     };
@@ -164,11 +143,10 @@ pub async fn yield_match<H>(
 where
     H: HeapHost,
 {
-    let mut kind = heap.kind(id)?;
-    let ObjectKind::RegExpStringIterator { global, done, .. } = &mut kind else {
+    let ObjectKind::RegExpStringIterator { global, done, .. } = heap.kind(id)? else {
         return Err(Fault::InvalidState);
     };
-    let finish = !*done && (matched.is_none() || !*global);
+    let finish = !done && (matched.is_none() || !global);
     pin!(heap.reserve(
         host,
         budget,
@@ -180,13 +158,7 @@ where
     let value = matched.map_or(Value::Undefined, Value::Object);
     let result =
         jillclimb_iterator_result::create(host, budget, &mut batch, value, matched.is_none())?;
-    if finish {
-        *done = true;
-        batch.commit_kind(host, budget, id, kind)?;
-    } else {
-        budget.check(host)?;
-        batch.commit();
-    }
+    batch.commit_regexp(host, budget, None, None, finish.then_some(id))?;
     Ok(BuiltinStep::Return(Value::Object(result)))
 }
 
@@ -224,29 +196,36 @@ where
         return Ok(TYPE_ERROR);
     };
     let original = PatternSource::original(heap, source, flags)?;
-    let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-    let pattern = match pin!(original.parse_original(host, &mut guard, slots.as_mut())).await {
-        Ok(pattern) => pattern,
-        Err(error) => return Err(error.widen()),
-    };
-    let mut stack = MatchStack::empty();
-    let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index)).await?;
+    let mut slots = None;
+    let prepared = pin!(original.reserve(host, budget, &mut slots)).await?;
+    let (pattern, guard) = pin!(prepared.parse_original(host))
+        .await
+        .map_err(Fault::widen)?;
+    let mut stack = MatchStack::new(host, guard)?;
+    let track = pattern.flags().global() || pattern.flags().sticky();
+    let matched = pin!(Found::search(
+        host,
+        &mut stack,
+        heap,
+        Value::String(input),
+        pattern,
+        index
+    ))
+    .await?;
     let mut result = NativeResult {
         regexp,
-        input,
         global,
         unicode,
         last,
         index,
-        slots: jillclimb_iterator_result::SLOTS,
-        units: jillclimb_iterator_result::UNITS,
         update: None,
         history: None,
     };
 
-    let captures = pin!(result.measure(host, &mut guard, heap, pattern, matched)).await?;
-    if result.update.is_some() && !result.last.writable {
-        drop((stack, slots, guard));
+    let captures = pin!(result.measure(host, track, matched)).await?;
+    if result.update.is_some() && !result.last.writable() {
+        drop(stack);
+        drop(slots);
         // With a non-global matcher, exec may have succeeded before
         // the iterator's own empty-match advancement throws.
         heap.batch()
@@ -254,14 +233,18 @@ where
         return Ok(TYPE_ERROR);
     }
     let missed = captures.is_none();
-    pin!(heap.reserve(host, &mut guard, result.slots, result.units)).await?;
-    let mut batch = heap.batch();
-    let value = if let Some(captures) = captures {
-        Value::Object(pin!(captures.write(host, &mut guard, &mut batch)).await?)
+    let extra = jillclimb_iterator_result::SLOTS;
+    let units = jillclimb_iterator_result::UNITS;
+    let (mut batch, value, guard) = if let Some(captures) = captures {
+        let (batch, object, guard) = pin!(captures.write(host, extra, units)).await?;
+        (batch, Value::Object(object), guard)
     } else {
-        Value::Undefined
+        let guard = stack.budget();
+        pin!(heap.reserve(host, guard, extra, units)).await?;
+        (heap.batch(), Value::Undefined, guard)
     };
-    let item = jillclimb_iterator_result::create(host, &mut guard, &mut batch, value, missed)?;
-    drop((stack, slots, guard));
+    let item = jillclimb_iterator_result::create(host, guard, &mut batch, value, missed)?;
+    drop(stack);
+    drop(slots);
     result.commit(host, budget, batch, item, (missed || !global).then_some(id))
 }

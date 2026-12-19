@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, OwnedBudget, Policy, Resource, Stop};
 use jillclimb_regexp_stack::{MatchFrame, MatchHost, MatchStack};
 
 const OLD: usize = 257;
@@ -17,11 +17,11 @@ const NEXT: usize = OLD + 1;
 struct Provider(Arc<Trace>);
 
 impl Provider {
-    fn check(&self, guard: &Reservation<'_>, released: usize, retained: usize) {
+    fn check(&self, stack: &mut MatchStack<'_, Frames>, released: usize, retained: usize) {
         let bytes = retained * size_of::<MatchFrame>();
         assert_eq!(self.0.last_drop.load(Relaxed), released);
-        assert_eq!(guard.storage_bytes(), Some(bytes));
-        assert_eq!(guard.used(Resource::MemoryBytes), bytes);
+        assert_eq!(stack.storage_bytes(), bytes);
+        assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
     }
 }
 
@@ -55,12 +55,18 @@ struct Frames {
 
 impl AsRef<[MatchFrame]> for Frames {
     fn as_ref(&self) -> &[MatchFrame] {
+        if self.checked && self.trace.pulse.load(Relaxed) == self.slots.len() {
+            self.trace.cancelled.store(true, Relaxed);
+        }
         &self.slots
     }
 }
 
 impl AsMut<[MatchFrame]> for Frames {
     fn as_mut(&mut self) -> &mut [MatchFrame] {
+        if self.trace.pulse.load(Relaxed) == self.slots.len() {
+            self.trace.cancelled.store(false, Relaxed);
+        }
         if self.checked && self.trace.short && self.slots.len() == NEXT {
             return &mut self.slots[..OLD];
         }
@@ -72,6 +78,11 @@ impl AsMut<[MatchFrame]> for Frames {
 impl Drop for Frames {
     fn drop(&mut self) {
         self.trace.last_drop.store(self.slots.len(), Relaxed);
+        assert_ne!(
+            self.slots.len(),
+            self.trace.unwind_on_drop,
+            "retired frames"
+        );
         if self.trace.cancel_on_drop == self.slots.len() {
             self.trace.cancelled.store(true, Relaxed);
         }
@@ -81,12 +92,14 @@ impl Drop for Frames {
 #[derive(Default)]
 struct Trace {
     short: bool,
+    pulse: AtomicUsize,
+    unwind_on_drop: usize,
     cancel_on_drop: usize,
     cancelled: AtomicBool,
     last_drop: AtomicUsize,
 }
 
-fn budget(policy: &Policy, copy_fuel: usize) -> Budget {
+fn budget(policy: &Policy, copy_fuel: usize) -> OwnedBudget {
     let mut limits = policy.clone();
     limits.set(
         Resource::MemoryBytes,
@@ -119,23 +132,23 @@ fn failure_before_swap() {
             }));
             let mut budget = budget(&policy, OLD - 1);
             {
-                let mut guard = budget
-                    .reserve_live(&signal, Resource::MemoryBytes, 0)
-                    .unwrap();
-                let mut stack = MatchStack::empty();
-                complete(stack.grow(&signal, &mut guard, OLD)).unwrap();
-                let result = complete(stack.grow(&signal, &mut guard, NEXT));
+                let mut stack = MatchStack::new(&signal, &mut budget).unwrap();
+                complete(stack.grow(&signal, OLD)).unwrap();
+                let result = complete(stack.grow(&signal, NEXT));
                 if short {
                     assert!(matches!(result, Err(Fault::Capacity)));
-                    assert_eq!(guard.used(Resource::Fuel), OLD + NEXT);
-                    assert_eq!(guard.poll(&signal), Err(Stop::Cancelled));
+                    assert_eq!(stack.budget().used(Resource::Fuel), OLD + NEXT);
+                    assert_eq!(stack.budget().poll(&signal), Err(Stop::Cancelled));
                 } else {
                     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-                    assert_eq!(guard.used(Resource::Fuel), OLD + NEXT + OLD - 1);
-                    assert_eq!(guard.poll(&signal), Err(Stop::Exhausted(Resource::Fuel)));
+                    assert_eq!(stack.budget().used(Resource::Fuel), OLD + NEXT + OLD - 1);
+                    assert_eq!(
+                        stack.budget().poll(&signal),
+                        Err(Stop::Exhausted(Resource::Fuel))
+                    );
                 }
                 assert!(signal.is_cancelled());
-                signal.check(&guard, NEXT, OLD);
+                signal.check(&mut stack, NEXT, OLD);
             }
             assert_eq!(signal.0.last_drop.load(Relaxed), OLD);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
@@ -155,23 +168,97 @@ fn cancellation_after_swap() {
             }));
             let mut budget = budget(&policy, OLD);
             {
-                let mut guard = budget
-                    .reserve_live(&signal, Resource::MemoryBytes, 0)
-                    .unwrap();
-                let mut stack = MatchStack::empty();
-                complete(stack.grow(&signal, &mut guard, OLD)).unwrap();
-                let result = complete(stack.grow(&signal, &mut guard, NEXT));
+                let mut stack = MatchStack::new(&signal, &mut budget).unwrap();
+                complete(stack.grow(&signal, OLD)).unwrap();
+                let result = complete(stack.grow(&signal, NEXT));
                 if cancel {
                     assert!(matches!(result, Err(Fault::Cancelled)));
                 } else {
                     result.unwrap();
-                    assert_eq!(stack.frames(&signal, &mut guard).unwrap().len(), NEXT);
+                    assert_eq!(stack.frames(&signal).unwrap().0.len(), NEXT);
                 }
                 assert_eq!(signal.is_cancelled(), cancel);
-                assert_eq!(guard.used(Resource::Fuel), OLD + NEXT + OLD);
-                signal.check(&guard, OLD, NEXT);
+                assert_eq!(stack.budget().used(Resource::Fuel), OLD + NEXT + OLD);
+                signal.check(&mut stack, OLD, NEXT);
             }
             assert_eq!(signal.0.last_drop.load(Relaxed), NEXT);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
+/// Exchanging two populated stacks carries each reservation with its buffer.
+#[test]
+fn growth_follows_the_original_payer() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let provider = Provider(Arc::new(Trace::default()));
+        let mut first = budget(&policy, OLD);
+        let mut second = budget(&policy, OLD);
+        let mut left = MatchStack::new(&provider, &mut first).unwrap();
+        let mut right = MatchStack::new(&provider, &mut second).unwrap();
+        complete(left.grow(&provider, OLD)).unwrap();
+        complete(right.grow(&provider, OLD)).unwrap();
+        std::mem::swap(&mut left, &mut right);
+        complete(left.grow(&provider, NEXT)).unwrap();
+        provider.check(&mut left, OLD, NEXT);
+        provider.check(&mut right, OLD, OLD);
+        drop((left, right));
+        assert_eq!(first.used(Resource::Fuel), OLD);
+        assert_eq!(second.used(Resource::Fuel), OLD + NEXT + OLD);
+        assert_eq!(first.used(Resource::MemoryBytes), 0);
+        assert_eq!(second.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Catching retirement leaves only the committed frames protected and usable.
+#[test]
+fn unwind_after_swap() {
+    let provider = Provider(Arc::new(Trace {
+        unwind_on_drop: OLD,
+        ..Trace::default()
+    }));
+    let mut budget = budget(&Policy::default(), OLD);
+    let mut stack = MatchStack::new(&provider, &mut budget).unwrap();
+    complete(stack.grow(&provider, OLD)).unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        complete(stack.grow(&provider, NEXT))
+    }));
+    failure.unwrap_err();
+    assert_eq!(stack.frames(&provider).unwrap().0.len(), NEXT);
+    provider.check(&mut stack, OLD, NEXT);
+    assert_eq!(stack.budget().used(Resource::Fuel), OLD + NEXT + OLD);
+    drop(stack);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// A mutable view could clear cancellation raised by its preceding read.
+#[test]
+fn stop_between_frame_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for retained in [true, false] {
+            let signal = Provider(Arc::new(Trace::default()));
+            let mut budget = budget(&policy, OLD);
+            {
+                let mut stack = MatchStack::new(&signal, &mut budget).unwrap();
+                complete(stack.grow(&signal, OLD)).unwrap();
+                if retained {
+                    signal.0.pulse.store(OLD, Relaxed);
+                    assert!(matches!(stack.frames(&signal), Err(Fault::Cancelled)));
+                    signal.check(&mut stack, 0, OLD);
+                    assert_eq!(stack.budget().used(Resource::Fuel), OLD);
+                } else {
+                    signal.0.pulse.store(NEXT, Relaxed);
+                    assert!(matches!(
+                        complete(stack.grow(&signal, NEXT)),
+                        Err(Fault::Cancelled)
+                    ));
+                    signal.check(&mut stack, NEXT, OLD);
+                    assert_eq!(stack.budget().used(Resource::Fuel), OLD + NEXT);
+                }
+                assert!(signal.is_cancelled());
+                signal.0.cancelled.store(false, Relaxed);
+                assert_eq!(stack.budget().poll(&signal), Err(Stop::Cancelled));
+            }
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
         }
     }

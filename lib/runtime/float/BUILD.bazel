@@ -9,6 +9,7 @@ shared_library(
         "//extensions/wasm/values:__pkg__",
         "//jillclimb/runtime/binary:__pkg__",
         "//jillclimb/runtime/builtins/math:__pkg__",
+        "//tests/suites/binary:__pkg__",
         "//willclimb/runtime/numeric:__subpackages__",
     ],
 )

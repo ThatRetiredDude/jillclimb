@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use willclimb_module::{Error, Limits, Module, parse_sized};
+use willclimb_module::{Error, Limits, Metadata, Module, ReadError, parse_sized};
 use willclimb_storage::Storage;
 
 pub use willclimb_module::Layout as CacheLayout;
@@ -45,14 +45,13 @@ impl fmt::Display for CacheError {
 
 impl core::error::Error for CacheError {}
 
-pub fn export_cache<H>(module: &Module<H>) -> CacheImage<'_>
-where
-    H: Storage,
-{
-    let view = module.view();
+/// Bind bytes and counts to one checked borrow. A later host read could
+/// hide part of the index while leaving the source unchanged.
+pub const fn export_cache<'a>(metadata: &Metadata<'a>) -> CacheImage<'a> {
+    let view = metadata.view();
     CacheImage {
         version: MODULE_VERSION,
-        layout: CacheLayout::from_view(&view),
+        layout: CacheLayout::from_view(view),
         bytes: view.bytes,
     }
 }
@@ -74,12 +73,7 @@ where
     if bytes.len() != cache.bytes.len() {
         return Err(CacheError::Source);
     }
-    if host
-        .limits()
-        .is_some_and(|limit| bytes.len() > limit.module_bytes)
-    {
-        return Err(CacheError::Module(Error::Disallowed));
-    }
+    willclimb_module::check_source(host, bytes).map_err(CacheError::Module)?;
     if !cache.layout.fits(bytes.len()) {
         return Err(CacheError::Layout);
     }
@@ -96,7 +90,13 @@ where
         }
     }
     let module = parse_sized(host, bytes, limits, &cache.layout).map_err(CacheError::Module)?;
-    if CacheLayout::from_view(&module.view()) != cache.layout {
+    let metadata = module.metadata_for(host).map_err(|cause| {
+        CacheError::Module(match cause {
+            ReadError::Cancelled => Error::Cancelled,
+            ReadError::Extent => Error::Capacity,
+        })
+    })?;
+    if CacheLayout::from_view(metadata.view()) != cache.layout {
         return Err(CacheError::Layout);
     }
     Ok(module)

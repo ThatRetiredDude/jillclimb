@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{Heap, Integrity, ObjectKind};
+use jillclimb_heap::{Heap, Integrity, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ObjectMethod};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, ParameterId, PropertyKey, Value};
 
@@ -155,15 +155,13 @@ fn mapping_requires_a_writable_argument() {
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
         ready(heap.reserve(&Local, &mut budget, 10, 3)).unwrap();
-        let [mapped, unmapped] = [true, false].map(|mapped| {
-            heap.create_object(&Local, &mut budget, ObjectKind::Arguments { mapped }, None)
-                .unwrap()
-        });
+        let [mapped, ordinary] = [ObjectKind::Arguments { mapped: true }, ObjectKind::Ordinary]
+            .map(|kind| heap.create_object(&Local, &mut budget, kind, None).unwrap());
         let index = heap.intern_index(&Local, &mut budget, 1).unwrap();
         let padded = heap.intern_str(&Local, &mut budget, "01").unwrap();
         let key = PropertyKey::String(index);
         let data = Descriptor::data(Value::Null);
-        for (owner, name) in [(mapped, padded), (unmapped, index)] {
+        for (owner, name) in [(mapped, padded), (ordinary, index)] {
             assert!(
                 heap.define(
                     &Local,
@@ -175,9 +173,13 @@ fn mapping_requires_a_writable_argument() {
                 .unwrap()
             );
         }
-        for (owner, name) in [(mapped, padded), (unmapped, index), (mapped, index)] {
+        for (owner, name) in [(mapped, padded), (ordinary, index), (mapped, index)] {
             assert!(matches!(
-                heap.map_parameter(&Local, &mut budget, owner, name, 1),
+                heap.parameter_map(owner, 1).and_then(|mut map| map.link(
+                    &Local,
+                    &mut budget,
+                    name
+                )),
                 Err(Fault::InvalidState)
             ));
         }
@@ -197,7 +199,11 @@ fn mapping_requires_a_writable_argument() {
                     .unwrap()
             );
             assert!(matches!(
-                heap.map_parameter(&Local, &mut budget, mapped, index, 1),
+                heap.parameter_map(mapped, 1).and_then(|mut map| map.link(
+                    &Local,
+                    &mut budget,
+                    index
+                )),
                 Err(Fault::InvalidState)
             ));
         }
@@ -206,17 +212,19 @@ fn mapping_requires_a_writable_argument() {
                 .unwrap()
         );
         assert!(matches!(
-            heap.map_parameter(&Local, &mut budget, mapped, index, 0),
+            heap.parameter_map(mapped, 0)
+                .and_then(|mut map| map.link(&Local, &mut budget, index)),
             Err(Fault::InvalidState)
         ));
-        let wrong_kind = ParameterId::new(unmapped.index()).unwrap();
+        let wrong_kind = ParameterId::new(ordinary.index()).unwrap();
         assert!(matches!(
             heap.parameter_site(wrong_kind),
             Err(Fault::InvalidState)
         ));
         assert_eq!(heap.parameter_count(), 0);
         let cell = heap
-            .map_parameter(&Local, &mut budget, mapped, index, 7)
+            .parameter_map(mapped, 7)
+            .and_then(|mut map| map.link(&Local, &mut budget, index))
             .unwrap();
         assert_eq!(heap.parameter_count(), 1);
         assert_eq!(heap.parameter(cell).unwrap(), Value::Null);
@@ -240,7 +248,7 @@ fn mapping_requires_a_writable_argument() {
     }
 }
 
-fn fixture(policy: &Policy) -> (Budget, Heap<Local>, ObjectId, [PropertyKey; 2]) {
+fn fixture(policy: &Policy) -> (OwnedBudget, OwnedHeap<Local>, ObjectId, [PropertyKey; 2]) {
     let mut heap = Heap::new();
     let mut budget = Budget::new(policy);
     ready(heap.reserve(&Local, &mut budget, 5, 0)).unwrap();
@@ -270,6 +278,14 @@ fn fixture(policy: &Policy) -> (Budget, Heap<Local>, ObjectId, [PropertyKey; 2])
 fn atomic_freeze() {
     let mut policy = Policy::permissive();
     let (mut budget, mut heap, object, _) = fixture(&policy);
+    assert!(matches!(
+        heap.batch()
+            .set_integrity(&Local, &mut budget, object, Integrity::Sealed),
+        Err(Fault::InvalidState)
+    ));
+    // The rejected seal also spent fuel. Measure the freeze on the
+    // same fresh prefix that every cutoff will replay.
+    let (mut budget, mut heap, object, _) = fixture(&policy);
     let start = budget.used(Resource::Fuel);
     heap.set_integrity(&Local, &mut budget, object, Integrity::Frozen)
         .unwrap();
@@ -294,10 +310,5 @@ fn atomic_freeze() {
             assert_eq!(property.configurable, failed);
             assert!(matches!(property.kind, Kind::Data { writable, .. } if writable == failed));
         }
-        assert!(matches!(
-            heap.batch()
-                .set_integrity(&Local, &mut inspection, object, Integrity::Sealed),
-            Err(Fault::InvalidState)
-        ));
     }
 }

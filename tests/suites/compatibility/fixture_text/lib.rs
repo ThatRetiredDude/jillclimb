@@ -12,7 +12,7 @@ use std::vec::IntoIter;
 use jillclimb::bytecode::{Instruction, ModuleEntry};
 use jillclimb::{
     Atom, Checkpoint, Resource, SnapshotFieldKind as Kind, SnapshotReader,
-    SnapshotStructure as Structure, SnapshotWriter,
+    SnapshotStructure as Structure, SnapshotStructureCallback as StructureCallback, SnapshotWriter,
 };
 use jillclimb_fixture_packed as packed;
 use jillclimb_sha256::Sha256;
@@ -101,15 +101,15 @@ impl Text {
 impl SnapshotWriter for Text {
     type Error = Infallible;
 
-    fn structure(&mut self, event: Structure) -> Result<(), Self::Error> {
-        assert!(self.pending.is_none());
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|codec, event| {
+        assert!(codec.pending.is_none());
         match event {
-            Structure::Begin(name) => self.events.push(Event::Begin(name)),
-            Structure::End => self.events.push(Event::End),
-            Structure::Field(name, kind) => self.pending = Some((name, kind)),
+            Structure::Begin(name) => codec.events.push(Event::Begin(name)),
+            Structure::End => codec.events.push(Event::End),
+            Structure::Field(name, kind) => codec.pending = Some((name, kind)),
         }
         Ok(())
-    }
+    });
 
     fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
         let (name, kind) = self.pending.take().expect("unnamed snapshot field");
@@ -139,8 +139,8 @@ impl Input {
 impl SnapshotReader for Input {
     type Error = Error;
 
-    fn structure(&mut self, event: Structure) -> Result<(), Error> {
-        let stream = self.events()?;
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|codec, event| {
+        let stream = codec.events()?;
         match (event, stream.as_slice().first()) {
             (Structure::Field(name, kind), Some(Event::Field(key, ty, _)))
                 if name == *key && kind == *ty =>
@@ -158,7 +158,7 @@ impl SnapshotReader for Input {
         }
         stream.next();
         Ok(())
-    }
+    });
 
     fn read(&mut self) -> Result<Option<Atom>, Error> {
         for event in self.events()? {

@@ -158,3 +158,21 @@ fn every_part_can_fail() {
         assert_eq!(count, stop);
     }
 }
+
+/// Each duration field uses its own singular name for every part and
+/// selects the matching long English measurement pattern.
+#[test]
+fn all_field_units() {
+    let options = formatter(System::Latn, Style::Long, None, None);
+    for unit in Unit::ALL {
+        let name = unit.plural().strip_suffix('s').unwrap();
+        let mut rendered = String::new();
+        parts::<()>(duration(&[(unit, 1.0)]), options, |_, value, field| {
+            assert_eq!(field, Some(name));
+            rendered.push_str(&text(value));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rendered, format!("1 {name}"));
+    }
+}

@@ -5,9 +5,9 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod};
-use jillclimb_iterable_entries::{Cursor, Entry, Mode, Progress};
+use jillclimb_iterable_entries::{Cursor, Entry, Progress, Source};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -15,7 +15,13 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Stage);
+pub struct Resume(PendingGetter<Stage>);
+
+impl Resume {
+    pub const fn owner(&self) -> PendingGetter<()> {
+        self.0.owner()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
@@ -53,17 +59,15 @@ impl Input {
             }
         };
         let CallStep::Complete(outcome) = step else {
-            return Ok(step.map_resume(|r| Resume(Stage::Key(self, r))));
+            return suspend(heap, step.map_resume(|r| Stage::Key(self, r)));
         };
         let BuiltinStep::Return(value) = outcome else {
             let step = self.cursor.close(host, budget, heap, outcome)?;
-            return Ok(follow(self.target, step));
+            return follow(heap, self.target, step);
         };
         pin!(self.insert(host, budget, heap, value)).await?;
-        Ok(follow(
-            self.target,
-            self.cursor.advance(host, budget, heap)?,
-        ))
+        let step = self.cursor.advance(host, budget, heap)?;
+        follow(heap, self.target, step)
     }
 
     async fn insert<H>(
@@ -160,23 +164,23 @@ where
     if call.new_target.is_some() || matches!(items, Value::Null | Value::Undefined) {
         return Ok(TYPE_ERROR);
     }
-    let (mode, proto) = if method == ObjectMethod::FromEntries {
+    let (source, proto) = if method == ObjectMethod::FromEntries {
         (
-            Mode::Entries,
+            Source::entries(heap, items)?,
             Some(heap.intrinsic(Intrinsic::ObjectPrototype)?),
         )
     } else if method == ObjectMethod::GroupBy {
-        let Some(mode) = Mode::group_by(heap, items, call.arg(1))? else {
+        let Some(source) = Source::group_by(heap, items, call.arg(1))? else {
             return Ok(TYPE_ERROR);
         };
-        (mode, None)
+        (source, None)
     } else {
         return Err(Fault::InvalidState);
     };
     pin!(heap.reserve(host, budget, 1, 0)).await?;
     let target = heap.create_object(host, budget, ObjectKind::Ordinary, proto)?;
-    let step = pin!(mode.open(host, budget, heap, items)).await?;
-    Ok(follow(target, step))
+    let step = pin!(source.open(host, budget, heap)).await?;
+    follow(heap, target, step)
 }
 
 pub async fn resume<H>(
@@ -184,15 +188,14 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    _call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let (input, key) = match resume.0 {
+    let (input, key) = match resume.0.enter(heap)? {
         Stage::Items(target, r) => match r.resume(host, budget, heap, result)? {
-            Progress::Step(step) => return Ok(follow(target, step)),
+            Progress::Step(step) => return follow(heap, target, step),
             Progress::Done => {
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
                     target,
@@ -213,9 +216,30 @@ where
     pin!(input.convert(host, budget, heap, key)).await
 }
 
-fn follow(
+fn follow<H>(
+    heap: &mut Heap<H>,
     target: ObjectId,
     step: CallStep<jillclimb_iterable_entries::Resume>,
-) -> CallStep<Resume> {
-    step.map_resume(|r| Resume(Stage::Items(target, r)))
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    suspend(heap, step.map_resume(|r| Stage::Items(target, r)))
+}
+
+/// Guest calls release the heap borrow. Keep the hidden target and every
+/// saved iterator or key-conversion handle together until reentry.
+fn suspend<H>(
+    heap: &mut Heap<H>,
+    step: CallStep<Stage>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let stage = match step {
+        CallStep::Complete(outcome) => return Ok(CallStep::Complete(outcome)),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    let pending = heap.suspend_getter(stage)?;
+    Ok(step.map_resume(|_| Resume(pending)))
 }

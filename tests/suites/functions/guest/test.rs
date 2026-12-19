@@ -5,7 +5,8 @@
 use std::thread;
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value,
+    ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -24,11 +25,11 @@ fn program(source: &str) -> Program<Vec<u8>> {
 
 fn count(program: &Program<Vec<u8>>, policy: &Policy, n: u16, success: bool) {
     let realm = Realm::new(&Local, policy);
-    let Value::Object(target) = run(realm.execute(program)).unwrap() else {
+    let Some(target) = run(realm.execute_object(program)).unwrap() else {
         panic!("expected f")
     };
-    let input = Value::Number(f64::from(n));
-    let result = run(realm.call(target, Value::Undefined, &[input]));
+    let input = ValueHandle::Number(f64::from(n));
+    let result = run(realm.call(target, ValueHandle::Undefined, &[input]));
     if success {
         assert_eq!(result.unwrap(), input);
     } else {
@@ -84,18 +85,18 @@ fn deep_unwind() {
         .spawn(|| {
             let realm = Realm::new(&Local, &Policy::permissive());
             let source = include_str!("cases/deep_unwind.js");
-            let Value::Object(target) = run(realm.execute(&program(source))).unwrap() else {
+            let Some(target) = run(realm.execute_object(&program(source))).unwrap() else {
                 panic!("expected g")
             };
-            let input = Value::Number(f64::from(DEPTH));
+            let input = ValueHandle::Number(f64::from(DEPTH));
             let Err(ExecutionError::Exception(thrown)) =
-                run(realm.call(target, Value::Undefined, &[input]))
+                run(realm.call(target, ValueHandle::Undefined, &[input]))
             else {
                 panic!("expected throw")
             };
             assert_eq!(
                 thrown,
-                run(realm.execute(&program(include_str!("cases/deep_unwind_2.js")))).unwrap()
+                run(realm.execute_value(&program(include_str!("cases/deep_unwind_2.js")))).unwrap()
             );
             assert_eq!(
                 run(realm.execute(&program(include_str!("cases/deep_unwind_3.js")))).unwrap(),

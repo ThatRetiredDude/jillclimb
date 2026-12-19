@@ -45,8 +45,7 @@ pub fn handles<H>(heap: &Heap<H>, method: Builtin, call: Call<'_>) -> Result<boo
 where
     H: HeapHost,
 {
-    if matches!(method, Builtin::Atomics(_))
-        || jillclimb_view_reflect::Target::select(heap, method, call)?.is_some()
+    if matches!(method, Builtin::Atomics(_)) || jillclimb_view_reflect::handles(heap, method, call)?
     {
         return Ok(true);
     }
@@ -63,8 +62,8 @@ where
     H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     let mut output = Err(Fault::InvalidState);
-    if let Some(target) = jillclimb_view_reflect::Target::select(state.heap, method, call)? {
-        invoke!(output, Reflect, target.begin(state, call));
+    if let Some(target) = jillclimb_view_reflect::Target::select(state, method, call)? {
+        invoke!(output, Reflect, target.begin());
         return output;
     }
     if let Builtin::Atomics(m) = method {
@@ -80,15 +79,11 @@ where
         return output;
     }
     if let Builtin::TypedArray(m) = method {
-        if jillclimb_typed_arguments::handles(m, call) {
-            invoke!(
-                output,
-                Arguments,
-                jillclimb_typed_arguments::begin(state, m, call)
-            );
+        if let Some(arguments) = jillclimb_typed_arguments::Arguments::select(m, call) {
+            invoke!(output, Arguments, arguments.begin(state));
             return output;
         }
-        if jillclimb_uint8_builtin::handles(m) {
+        if let Some(m) = jillclimb_uint8_builtin::Method::parse(m) {
             invoke!(
                 output,
                 Codec,
@@ -137,7 +132,6 @@ pub async fn resume<H>(
     agent: Option<&Agent<'_>>,
     state: &mut Views<'_, H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -145,20 +139,20 @@ where
 {
     let mut output = Err(Fault::InvalidState);
     match next {
-        Resume::Slice(next) => invoke!(output, Slice, next.resume(state, call, result)),
+        Resume::Slice(next) => invoke!(output, Slice, next.resume(state, result)),
         Resume::Visit(next) => invoke!(output, Visit, next.resume(state, result)),
-        Resume::Mutation(next) => invoke!(output, Mutation, next.resume(state, call, result)),
+        Resume::Mutation(next) => invoke!(output, Mutation, next.resume(state, result)),
         Resume::Reflect(next) => invoke!(
             output,
             Reflect,
-            jillclimb_view_reflect::resume(state, next, call, result)
+            jillclimb_view_reflect::resume(state, next, result)
         ),
         Resume::Atomics(next) => invoke!(
             output,
             Atomics,
             jillclimb_atomics_builtin::resume(state, agent, next, result)
         ),
-        Resume::Arguments(next) => invoke!(output, Arguments, next.resume(state, call, result)),
+        Resume::Arguments(next) => invoke!(output, Arguments, next.resume(state, result)),
         Resume::Codec(next) => invoke!(
             output,
             Codec,

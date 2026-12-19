@@ -9,7 +9,6 @@ host_test(
         "//jillclimb/runtime/builtins/array_await",
         "//jillclimb/runtime/builtins/array_from",
         "//jillclimb/runtime/builtins/array_from_async",
-        "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

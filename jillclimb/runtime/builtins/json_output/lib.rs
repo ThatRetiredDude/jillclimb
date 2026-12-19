@@ -1,28 +1,80 @@
 //! Immutable values and explicit delimiters for two-pass JSON rendering.
 #![no_std]
 
+use core::num::NonZeroUsize;
+use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep};
-use jillclimb_coerce::Text;
+use jillclimb_coerce::{InlinePrimitive, PrimitiveKey, Text};
 use jillclimb_heap::{Heap, HeapHost, Strings};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
-/// The captured replacer list, if present, occupies base..list.
+// ECMA-262 limits the indentation gap to ten UTF-16 units.
+const MAX_GAP: u8 = 10;
+
+/// A callable replacer and a captured key list are mutually exclusive.
+/// The key source starts as an array and ends as a scratch-buffer prefix.
+#[derive(Clone, Copy, Debug)]
+pub enum Replacer<K> {
+    Absent,
+    Function(ObjectId),
+    Keys(K),
+}
+
 #[derive(Clone, Copy)]
 pub struct Options {
-    pub base: usize,
-    pub list: Option<usize>,
-    pub replacer: Option<ObjectId>,
+    base: usize,
+    replacer: Replacer<usize>,
     pub gap: Gap,
+}
+
+impl Options {
+    pub const fn new(base: usize, replacer: Replacer<usize>, gap: Gap) -> Option<Self> {
+        if let Replacer::Keys(end) = replacer
+            && end < base
+        {
+            return None;
+        }
+        Some(Self {
+            base,
+            replacer,
+            gap,
+        })
+    }
+
+    pub const fn base(&self) -> usize {
+        self.base
+    }
+
+    pub const fn parts(&self) -> usize {
+        match self.replacer {
+            Replacer::Keys(end) => end,
+            Replacer::Absent | Replacer::Function(_) => self.base,
+        }
+    }
+
+    pub const fn list(&self) -> Option<Range<usize>> {
+        match self.replacer {
+            Replacer::Keys(end) => Some(self.base..end),
+            Replacer::Absent | Replacer::Function(_) => None,
+        }
+    }
+
+    pub const fn function(&self) -> Option<ObjectId> {
+        match self.replacer {
+            Replacer::Function(id) => Some(id),
+            Replacer::Absent | Replacer::Keys(_) => None,
+        }
+    }
 }
 
 /// The current property and format survive intervening guest evaluations.
 #[derive(Clone, Copy)]
 pub struct Walk {
     pub options: Options,
-    pub parent: Option<usize>,
+    pub parent: Option<FrameIndex>,
     pub member: Member,
 }
 
@@ -30,7 +82,7 @@ pub struct Walk {
 pub enum Member {
     Root(Value),
     Element(ObjectId, usize),
-    Property(ObjectId, Key),
+    Property(ObjectId, Key, Ordinal),
 }
 
 impl Member {
@@ -49,7 +101,7 @@ impl Member {
         let mut digits = [0; 20];
         let (target, units) = match self {
             Self::Root(value) => return Ok(CallStep::Complete(BuiltinStep::Return(value))),
-            Self::Property(id, Key::Name(name)) => {
+            Self::Property(id, Key::Name(name), _) => {
                 return jillclimb_proxy_trap::read_key(
                     host,
                     budget,
@@ -59,9 +111,9 @@ impl Member {
                     Value::Object(id),
                 );
             }
-            Self::Property(id, Key::Inline(value)) => {
-                text = Text::new(value)?.ok_or(Fault::InvalidState)?;
-                (id, text.inline().ok_or(Fault::InvalidState)?)
+            Self::Property(id, Key::Inline(value), _) => {
+                text = value.spell()?;
+                (id, text.units()?)
             }
             Self::Element(id, index) => (
                 id,
@@ -79,13 +131,15 @@ impl Member {
 #[derive(Clone, Copy, Default)]
 pub struct Gap {
     units: [u16; 10],
-    length: usize,
+    length: u8,
 }
 
 impl Gap {
     pub fn number<E>(number: f64) -> Result<Self, Fault<E>> {
-        let length = usize::try_from(jillclimb_binary::to_integer_saturating(number).clamp(0, 10))
-            .map_err(|_| Fault::Overflow)?;
+        let length = u8::try_from(
+            jillclimb_binary::to_integer_saturating(number).clamp(0, i64::from(MAX_GAP)),
+        )
+        .map_err(|_| Fault::Overflow)?;
         Ok(Self {
             units: [u16::from(b' '); 10],
             length,
@@ -94,7 +148,7 @@ impl Gap {
 
     pub fn text(input: &[u16]) -> Self {
         let mut units = [0; 10];
-        let length = input.len().min(units.len());
+        let length = u8::try_from(input.len()).unwrap_or(MAX_GAP).min(MAX_GAP);
         for (dest, source) in units.iter_mut().zip(input) {
             *dest = *source;
         }
@@ -102,7 +156,9 @@ impl Gap {
     }
 
     pub fn units<E>(&self) -> Result<&[u16], Fault<E>> {
-        self.units.get(..self.length).ok_or(Fault::InvalidState)
+        self.units
+            .get(..usize::from(self.length))
+            .ok_or(Fault::InvalidState)
     }
 }
 
@@ -128,10 +184,10 @@ impl ListedName {
     where
         H: HeapHost,
     {
-        let Some(text) = Text::new(value)? else {
+        let Some(key) = Key::new(host, budget, heap, value)? else {
             return Ok(None);
         };
-        let key = Key::converted(host, budget, heap, value, &text)?;
+        let text = key.text()?;
         let units = text.units(heap.strings()?)?;
         let mut bytes = [0; Text::INLINE_UNITS];
         if units.len() <= bytes.len() && units.iter().all(|&u| u != 0 && u <= u16::from(u8::MAX)) {
@@ -171,7 +227,7 @@ impl ListedName {
 #[derive(Clone, Copy)]
 pub enum Key {
     Name(StringId),
-    Inline(Value),
+    Inline(InlinePrimitive),
 }
 
 impl Key {
@@ -184,37 +240,22 @@ impl Key {
     where
         H: HeapHost,
     {
-        let Some(text) = Text::new(value)? else {
-            return Ok(None);
+        let inline = match PrimitiveKey::new(value)? {
+            PrimitiveKey::Stored(PropertyKey::String(id)) => return Ok(Some(Self::Name(id))),
+            PrimitiveKey::Stored(PropertyKey::Symbol(_)) => return Ok(None),
+            PrimitiveKey::Inline(value) => value,
         };
-        Ok(Some(Self::converted(host, budget, heap, value, &text)?))
+        let text = inline.spell()?;
+        Ok(Some(match heap.find(host, budget, text.units()?)? {
+            Some(id) => Self::Name(id),
+            None => Self::Inline(inline),
+        }))
     }
 
-    fn converted<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        value: Value,
-        text: &Text,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        if let Value::String(id) = value {
-            return Ok(Self::Name(id));
-        }
-        Ok(
-            match heap.find(host, budget, text.units(heap.strings()?)?)? {
-                Some(id) => Self::Name(id),
-                None => Self::Inline(value),
-            },
-        )
-    }
-
-    pub const fn primitive(self) -> Value {
+    fn text<E>(self) -> Result<Text, Fault<E>> {
         match self {
-            Self::Name(id) => Value::String(id),
-            Self::Inline(value) => value,
+            Self::Name(id) => Ok(Text::Stored(id)),
+            Self::Inline(value) => Ok(Text::Inline(value.spell()?)),
         }
     }
 
@@ -226,7 +267,7 @@ impl Key {
     where
         H: Host,
     {
-        let text = Text::new(self.primitive())?.ok_or(Fault::InvalidState)?;
+        let text = self.text()?;
         for unit in jillclimb_json::quoted(text.units(strings)?) {
             out.put(unit).await?;
         }
@@ -238,12 +279,17 @@ impl Key {
 pub enum Scalar {
     Null,
     Boolean(bool),
-    Number(f64),
+    Number(jillclimb_number::Finite),
     String(Key),
-    Raw(StringId),
+    Raw(jillclimb_heap::RawJsonId),
 }
 
 impl Scalar {
+    /// ECMA-262 `SerializeJSONProperty` maps nonfinite numbers to null.
+    pub fn number(value: f64) -> Self {
+        jillclimb_number::Finite::new(value).map_or(Self::Null, Self::Number)
+    }
+
     async fn write<H>(
         self,
         strings: Strings<'_>,
@@ -258,15 +304,13 @@ impl Scalar {
             Self::Boolean(true) => b"true",
             Self::Boolean(false) => b"false",
             Self::Number(number) => {
-                decimal = jillclimb_number::decimal(number).map_err(|_| Fault::InvalidState)?;
+                decimal = number.decimal().map_err(|_| Fault::InvalidState)?;
                 decimal.as_bytes()
             }
             Self::String(key) => return key.quote(strings, out).await,
             Self::Raw(id) => {
-                for &unit in strings.get(id).ok_or(Fault::InvalidState)? {
-                    out.put(unit).await?;
-                }
-                return Ok(());
+                let raw = pin!(id.resolve(strings, &mut *out)).await?;
+                return out.raw(&raw);
             }
         };
         for &byte in bytes {
@@ -280,7 +324,6 @@ impl Scalar {
 pub struct Part {
     pub depth: usize,
     pub key: Option<Key>,
-    pub comma: bool,
     pub content: Content,
 }
 
@@ -290,6 +333,7 @@ pub struct Output<'a, H> {
     budget: &'a mut Budget,
     units: Option<&'a mut [u16]>,
     written: usize,
+    after_value: bool,
 }
 
 impl<'a, H> Output<'a, H>
@@ -302,6 +346,7 @@ where
             budget,
             units,
             written: 0,
+            after_value: false,
         }
     }
 
@@ -313,6 +358,22 @@ where
         self.budget.charge_fuel(self.host, 1).await
     }
 
+    /// The primitive reader debits one step per unit before publication.
+    fn raw(&mut self, raw: &jillclimb_json::Raw<'_>) -> Result<(), Fault<H::Error>> {
+        let end = self
+            .written
+            .checked_add(raw.units().len())
+            .ok_or(Fault::Overflow)?;
+        if let Some(output) = &mut self.units {
+            output
+                .get_mut(self.written..end)
+                .ok_or(Fault::Capacity)?
+                .copy_from_slice(raw.units());
+        }
+        self.written = end;
+        Ok(())
+    }
+
     async fn put(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
         self.step().await?;
         if let Some(output) = &mut self.units {
@@ -320,6 +381,14 @@ where
         }
         self.written = self.written.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(())
+    }
+}
+
+impl<H: Host> jillclimb_json::Work for &mut Output<'_, H> {
+    type Error = Fault<H::Error>;
+
+    async fn unit(&mut self) -> Result<(), Self::Error> {
+        self.step().await
     }
 }
 
@@ -333,14 +402,18 @@ impl Part {
     where
         H: Host,
     {
-        if self.comma {
+        // Key rows do not emit text. A scalar or closing delimiter
+        // ends a value, even when its parent omitted earlier members.
+        let closes = matches!(self.content, Content::Close { .. });
+        if out.after_value && !closes {
             out.put(u16::from(b',')).await?;
         }
-        let separate = if let Content::Close { populated, .. } = self.content {
-            populated
+        let separate = if closes {
+            out.after_value
         } else {
             self.depth != 0
         };
+        out.after_value = !matches!(self.content, Content::Open(_));
         if separate && !gap.is_empty() {
             out.put(u16::from(b'\n')).await?;
             for _ in 0..self.depth {
@@ -362,9 +435,7 @@ impl Part {
                 out.put(u16::from(if frame.array() { b'[' } else { b'{' }))
                     .await
             }
-            Content::Close { array, .. } => {
-                out.put(u16::from(if array { b']' } else { b'}' })).await
-            }
+            Content::Close { array } => out.put(u16::from(if array { b']' } else { b'}' })).await,
         }
     }
 }
@@ -373,27 +444,124 @@ impl Part {
 pub enum Content {
     Scalar(Scalar),
     Open(Frame),
-    Close { array: bool, populated: bool },
+    Close { array: bool },
 }
+
+/// Output can open at index zero. Store the one-past index so optional
+/// indices occupy a single word in suspended walks.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameIndex(NonZeroUsize);
+
+impl FrameIndex {
+    pub fn new(index: usize) -> Option<Self> {
+        NonZeroUsize::MIN.checked_add(index).map(Self)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0.get().saturating_sub(1)
+    }
+}
+
+/// A completed child can release exactly the cursor that selected it.
+#[derive(Clone, Copy)]
+pub struct FrameCursor {
+    index: FrameIndex,
+    next: usize,
+}
+
+impl FrameCursor {
+    pub const fn index(self) -> FrameIndex {
+        self.index
+    }
+
+    pub fn admits(self, frame: &Frame) -> bool {
+        frame.consumed() == Some(self.next)
+    }
+}
+
+/// Advancing a name cursor produces a nonzero position. Keeping it with
+/// the key distinguishes two states of the same host-backed frame.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Ordinal(NonZeroUsize);
 
 #[derive(Clone, Copy)]
 pub struct Frame {
-    pub parent: Option<usize>,
+    pub parent: Option<FrameCursor>,
     pub object: ObjectId,
     pub cursor: Children,
-    pub populated: bool,
 }
 
 impl Frame {
+    pub fn at(&self, index: FrameIndex) -> Option<FrameCursor> {
+        Some(FrameCursor {
+            index,
+            next: self.consumed()?,
+        })
+    }
+
+    fn consumed(&self) -> Option<usize> {
+        match self.cursor {
+            Children::Indexed { next, .. } => Some(next),
+            Children::Captured(keys) => usize::try_from(keys.consumed()).ok(),
+        }
+    }
+
+    fn ordinal(&self) -> Option<Ordinal> {
+        if self.array() {
+            return None;
+        }
+        NonZeroUsize::new(self.consumed()?).map(Ordinal)
+    }
+
+    pub fn property(&self, key: Key) -> Option<Member> {
+        Some(Member::Property(self.object, key, self.ordinal()?))
+    }
+
+    pub fn admits(&self, member: Member) -> bool {
+        match member {
+            Member::Root(_) => false,
+            Member::Element(owner, index) => {
+                self.object == owner
+                    && matches!(self.cursor, Children::Indexed { source: Source::Elements, next, .. }
+                    if index.checked_add(1) == Some(next))
+            }
+            Member::Property(owner, _, position) => {
+                self.object == owner && self.ordinal() == Some(position)
+            }
+        }
+    }
+
     pub const fn array(&self) -> bool {
-        matches!(self.cursor, Children::Array { .. })
+        self.cursor.array()
+    }
+}
+
+impl Children {
+    const fn array(&self) -> bool {
+        matches!(
+            self,
+            Self::Indexed {
+                source: Source::Elements,
+                ..
+            }
+        )
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum Children {
-    None,
-    Array { next: usize, end: usize },
-    Names { next: usize, end: usize },
+    Indexed {
+        source: Source,
+        next: usize,
+        end: usize,
+    },
     Captured(jillclimb_key_list::Array),
+}
+
+/// Both bounded walks keep the same range. Grouping them leaves room
+/// for the heap identity on a captured array without enlarging paid records.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Elements,
+    Names,
 }

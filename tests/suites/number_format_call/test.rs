@@ -155,7 +155,7 @@ fn abrupt_completions() {
     ] {
         assert!(matches!(
             eval(source),
-            Err(ExecutionError::Exception(Value::Boolean(true)))
+            Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Boolean(true)
         ));
     }
 }

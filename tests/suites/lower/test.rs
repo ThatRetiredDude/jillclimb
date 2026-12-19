@@ -3,7 +3,9 @@
 
 use std::collections::TryReserveError;
 use std::future::pending;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
@@ -16,7 +18,8 @@ use jillclimb_syntax::{Id, Kind, Node, Span};
 struct Storage {
     pause: Option<Request>,
     later_frame_count: Option<usize>,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
+    retire: Option<Retire>,
 }
 
 impl Host for Storage {
@@ -84,6 +87,7 @@ impl LowerHost for Storage {
             slots: frames,
             later,
             first: true,
+            retire: self.retire.clone(),
         })
     }
 }
@@ -92,6 +96,7 @@ struct Frames {
     slots: Vec<LowerFrame>,
     later: usize,
     first: bool,
+    retire: Option<Retire>,
 }
 
 impl AsRef<[LowerFrame]> for Frames {
@@ -109,6 +114,22 @@ impl AsMut<[LowerFrame]> for Frames {
         }
         &mut self.slots
     }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        match &self.retire {
+            Some(Retire::Cancel(flag)) => flag.store(true, Relaxed),
+            Some(Retire::Unwind) => panic!("retiring lowering frames"),
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Retire {
+    Cancel(Arc<AtomicBool>),
+    Unwind,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -269,7 +290,7 @@ fn changed_frame_view() {
     }
 }
 
-/// Broken syntax links and spans must fail sizing. A mismatched `BigInt`
+/// Broken syntax links and spans must fail before emission. A mismatched `BigInt`
 /// token fails emission. Both release provisional storage before retry.
 #[test]
 fn malformed_postorder_tree() {
@@ -336,6 +357,54 @@ fn malformed_postorder_tree() {
         }
         assert_eq!(budget.used(Resource::MemoryBytes), program.byte_len());
     }
+}
+
+/// Subtree boundaries and root links are checked before the first host
+/// request, even when ordinary lowering would never read those fields.
+#[test]
+fn reject_disconnected_subtrees_before_allocating_frames() {
+    let host = Storage {
+        pause: Some(Request::Frames),
+        ..Storage::default()
+    };
+    let source = include_str!("cases/reject_disconnected_subtrees_before_allocating_frames.raw.js");
+    let mut nodes = Vec::new();
+    let a = append(&mut nodes, source, Kind::Number, "1", &[]);
+    let first = append(&mut nodes, source, Kind::ExpressionStatement, "", &[a]);
+    let b = append(&mut nodes, source, Kind::Number, "2", &[]);
+    let last = append(&mut nodes, source, Kind::ExpressionStatement, "", &[b]);
+    let root = append(&mut nodes, source, Kind::Script, "", &[first, last]);
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut reject = |edit: &dyn Fn(&mut [Node])| {
+        let mut changed = nodes.clone();
+        edit(&mut changed);
+        assert!(matches!(
+            poll(lower(
+                &host,
+                &mut budget,
+                source,
+                CompileOptions::default(),
+                &changed
+            )),
+            Poll::Ready(Err(Fault::InvalidState))
+        ));
+    };
+    reject(&|n| n[root].parent = Id::new(root));
+    reject(&|n| n[root].next = Id::new(first));
+    reject(&|n| n[root].subtree_start = n[last].subtree_start);
+    reject(&|n| n[last].subtree_start = n[first].subtree_start);
+    reject(&|n| n[b].subtree_start = u32::MAX);
+    reject(&|n| n[first].next = None);
+    assert!(
+        poll(lower(
+            &host,
+            &mut budget,
+            source,
+            CompileOptions::default(),
+            &nodes
+        ))
+        .is_pending()
+    );
 }
 
 /// A failed emission releases both allocations and keeps completed work charged.
@@ -405,8 +474,8 @@ fn bigint_pool() {
         panic!("missing wide integer")
     };
     assert_eq!(
-        program.limbs(wide).unwrap().collect::<Vec<_>>(),
-        [0x89ab_cdef, 0x0123_4567]
+        program.limbs(wide).unwrap(),
+        [0x89ab_cdef, 0x0123_4567].map(u32::to_le_bytes)
     );
     let Some(Constant::BigInt(zero)) = program.constant(ConstantId(2)) else {
         panic!("missing zero")
@@ -420,5 +489,86 @@ fn bigint_pool() {
             Poll::Ready(Err(Fault::Exhausted(Resource::CompileWork)))
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Raw trees cannot bypass the literal flag checks or request bytecode storage first.
+#[test]
+fn reject_invalid_regexp_flags() {
+    let host = Storage {
+        pause: Some(Request::Code),
+        ..Storage::default()
+    };
+    let mut budget = Budget::new(&Policy::default());
+    for source in [
+        include_str!("cases/reject_invalid_regexp_flags.raw.js"),
+        include_str!("cases/reject_invalid_regexp_flags_2.raw.js"),
+        include_str!("cases/reject_invalid_regexp_flags_3.raw.js"),
+        include_str!("cases/reject_invalid_regexp_flags_4.raw.js"),
+    ] {
+        let mut nodes = Vec::new();
+        let pattern = append(&mut nodes, source, Kind::RegExp, source, &[]);
+        let stmt = append(
+            &mut nodes,
+            source,
+            Kind::ExpressionStatement,
+            "",
+            &[pattern],
+        );
+        append(&mut nodes, source, Kind::Script, "", &[stmt]);
+        assert!(matches!(
+            poll(lower(
+                &host,
+                &mut budget,
+                source,
+                CompileOptions::default(),
+                &nodes
+            )),
+            Poll::Ready(Err(Fault::InvalidState))
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Host frame teardown cannot commit unreturned code or erase earlier work.
+#[test]
+fn retiring_frames() {
+    let source = include_str!("cases/empty.js");
+    let options = CompileOptions::default();
+    let nodes = [Node {
+        kind: Kind::Script,
+        ..Node::default()
+    }];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let Poll::Ready(Ok(first)) = poll(lower(&host, &mut budget, source, options, &nodes))
+        else {
+            panic!("first lowering failed")
+        };
+        let work = budget.used(Resource::VerifyWork);
+        host.retire = Some(Retire::Unwind);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                poll(lower(&host, &mut budget, source, options, &nodes))
+            }))
+            .is_err()
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), first.byte_len());
+        assert_eq!(budget.used(Resource::VerifyWork), work * 2);
+        host.retire = None;
+        let Poll::Ready(Ok(next)) = poll(lower(&host, &mut budget, source, options, &nodes)) else {
+            panic!("retry failed")
+        };
+        assert_eq!(first.source(), next.source());
+        host.retire = Some(Retire::Cancel(Arc::clone(&host.cancelled)));
+        assert!(matches!(
+            poll(lower(&host, &mut budget, source, options, &nodes)),
+            Poll::Ready(Err(Fault::Cancelled))
+        ));
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            first.byte_len() + next.byte_len()
+        );
     }
 }

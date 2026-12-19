@@ -136,16 +136,12 @@ where
         Ok(extent) => extent,
         Err(error) => return Err(error.widen()),
     };
-    let (mut storage, mut scratch) = pin!(extent.reserve(host, budget)).await?;
-    let view = storage.as_mut();
-    if let Err(stop) = scratch.poll(host) {
-        return Err(stop.fault());
-    }
-    let result = match extent.view(view) {
-        Ok(slots) => literals.parse(host, &mut scratch, slots, legacy_work),
+    let mut storage = pin!(extent.reserve(host, budget)).await?;
+    let result = match storage.view(host) {
+        Ok((slots, guard)) => literals.parse(host, guard, slots, legacy_work),
         Err(error) => Err(error),
     };
-    drop(storage);
+    let mut scratch = storage.release();
     // Latch a stop from the destructor without hiding an earlier bad view.
     if let Err(stop) = scratch.poll(host)
         && !matches!(result, Err(Fault::Capacity))

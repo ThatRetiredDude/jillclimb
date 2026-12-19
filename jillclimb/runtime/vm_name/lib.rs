@@ -57,7 +57,7 @@ pub enum Step {
 }
 
 impl Step {
-    fn mutation(step: CallStep<jillclimb_access_vm::Resume>) -> Self {
+    fn mutation(step: CallStep<jillclimb_access_vm::Resolved>) -> Self {
         Self::Access(step.map_resume(|next| Resume(Next::Mutation(next))))
     }
 
@@ -116,7 +116,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Name(Pending),
-    Mutation(jillclimb_access_vm::Resume),
+    Mutation(jillclimb_access_vm::Resolved),
 }
 
 #[derive(Clone, Copy, Debug)]

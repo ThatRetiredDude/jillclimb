@@ -55,3 +55,13 @@ host_test(
         "//tests/suites/snapshot_examples",
     ],
 )
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+    ],
+)

@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::HeapHost;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_temporal_object::Context;
@@ -34,9 +34,46 @@ pub enum Cast {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Resume {
-    Getter(Cast),
-    Primitive(Cast, jillclimb_primitive::Resume),
+pub struct Resume<T = ()>(Phase<T>);
+
+impl Resume {
+    /// Store the caller's next step beside the cast, rather than adding
+    /// another aligned state tag to each suspended guest frame.
+    pub const fn with<T>(self, state: T) -> Resume<T> {
+        match self.0 {
+            Phase::Getter(read, ()) => Resume(Phase::Getter(read, state)),
+            Phase::Primitive(cast, next, ()) => Resume(Phase::Primitive(cast, next, state)),
+        }
+    }
+}
+
+impl<T> Resume<T> {
+    pub fn split(self) -> (Resume, T) {
+        match self.0 {
+            Phase::Getter(read, state) => (Resume(Phase::Getter(read, ())), state),
+            Phase::Primitive(cast, next, state) => {
+                (Resume(Phase::Primitive(cast, next, ())), state)
+            }
+        }
+    }
+}
+
+impl Resume {
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Phase::Getter(next, ()) => next.enter(heap).map(|_| ()),
+            Phase::Primitive(_, next, ()) => next.check_heap(heap),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase<T> {
+    Getter(PendingGetter<Cast>, T),
+    Primitive(Cast, jillclimb_primitive::Resume, T),
 }
 
 pub async fn begin<H>(
@@ -65,7 +102,11 @@ where
     if let CallStep::Complete(BuiltinStep::Return(value)) = step {
         return pin!(convert(cx, cast, value)).await;
     }
-    Ok(step.map_resume(|()| Resume::Getter(cast)))
+    step.try_map_resume(|()| {
+        cx.heap
+            .suspend_getter(cast)
+            .map(|next| Resume(Phase::Getter(next, ())))
+    })
 }
 
 pub async fn resume<H>(
@@ -76,13 +117,15 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    next.check_heap(cx.heap)?;
+    cx.heap.check_payer(cx.budget)?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    match next {
-        Resume::Getter(cast) => pin!(convert(cx, cast, value)).await,
-        Resume::Primitive(cast, next) => {
+    match next.0 {
+        Phase::Getter(saved, ()) => pin!(convert(cx, saved.enter(cx.heap)?, value)).await,
+        Phase::Primitive(cast, next, ()) => {
             let step = pin!(jillclimb_primitive::resume(
                 cx.host,
                 cx.budget,
@@ -131,7 +174,7 @@ where
     H: HeapHost + BigIntHost,
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(step.map_resume(|next| Resume::Primitive(cast, next)));
+        return Ok(step.map_resume(|next| Resume(Phase::Primitive(cast, next, ()))));
     };
     let outcome = match (cast, value) {
         // Coercing an object to undefined cannot trigger an optional default.

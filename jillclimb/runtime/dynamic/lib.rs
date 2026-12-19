@@ -6,12 +6,12 @@ use core::fmt;
 use core::future::Future;
 use core::pin::pin;
 
-use jillclimb_bytecode::{CompileOptions, FunctionId, FunctionKind, Goal, ImageAccess, Program};
+use jillclimb_bytecode::{FunctionId, FunctionKind, ImageAccess, Program, ReservedProgram};
 use jillclimb_coerce::Text;
 use jillclimb_compile_permission::{StringCompilationHost, authorize};
 use jillclimb_heap::Strings;
-use jillclimb_lower::LowerAccess;
-use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost, Tree};
+use jillclimb_parsed::{Generated, LowerAccess, Parsed};
+use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost};
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
 use jillclimb_utf16::{SourceEncoding, SourceText};
 use jillclimb_value::Value;
@@ -37,8 +37,7 @@ impl<H> DynamicCompiler for H where
 {
 }
 
-/// A host-requested Script, eval or `CreateDynamicFunction`. The last
-/// constructor argument is the body. No arguments means an empty body.
+/// A host-requested Script or eval.
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     Script(&'a [u16]),
@@ -46,11 +45,6 @@ pub enum Source<'a> {
         units: &'a [u16],
         strict: bool,
         scope: EvalScope,
-    },
-    Function {
-        kind: Constructor,
-        strings: Strings<'a>,
-        args: &'a [Value],
     },
 }
 
@@ -70,12 +64,61 @@ impl Source<'_> {
 
     /// Eval may inherit a private environment. Only spellings enter
     /// the compiler and bytecode. Execution resolves the actual identities.
-    pub async fn compile_in<'b, H>(
+    pub fn compile_in<'b, H>(
         self,
         host: &H,
         budget: &'b mut Budget,
-        mut private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::CodeError>> + Send,
-    ) -> Compilation<'b, H::BytecodeBuffer, H::CodeError>
+        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::CodeError>> + Send,
+    ) -> impl Future<Output = Compilation<'b, H::BytecodeBuffer, H::CodeError>> + Send
+    where
+        H: DynamicCompiler,
+    {
+        let entry = match self {
+            Self::Script(_) => Entry::Script,
+            Self::Eval { .. } => Entry::Eval,
+        };
+        Input::Text(self).compile(host, budget, private, entry)
+    }
+}
+
+/// `CreateDynamicFunction` instantiates the generated declaration without
+/// executing it. Only the last constructor argument supplies the body.
+#[derive(Clone, Copy)]
+pub struct FunctionSource<'a> {
+    pub kind: Constructor,
+    pub strings: Strings<'a>,
+    pub args: &'a [Value],
+}
+
+impl FunctionSource<'_> {
+    const ENTRY: FunctionId = FunctionId(0);
+
+    pub fn compile<'b, H>(
+        self,
+        host: &H,
+        budget: &'b mut Budget,
+    ) -> impl Future<Output = Compilation<'b, H::BytecodeBuffer, H::CodeError, FunctionId>> + Send
+    where
+        H: DynamicCompiler,
+    {
+        Input::Function(self).compile(host, budget, |_, _| Ok(false), Self::ENTRY)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Text(Source<'a>),
+    Function(FunctionSource<'a>),
+}
+
+impl Input<'_> {
+    async fn compile<'b, H, T>(
+        self,
+        host: &H,
+        budget: &'b mut Budget,
+        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::CodeError>> + Send,
+        entry: T,
+    ) -> Compilation<'b, H::BytecodeBuffer, H::CodeError, T>
     where
         H: DynamicCompiler,
     {
@@ -87,31 +130,34 @@ impl Source<'_> {
             Err(fault) => return Err(fault.widen()),
         };
         let (mut buffer, mut memory) =
-            pin!(jillclimb_guest_source::reserve(host, budget, size.len)).await?;
+            match pin!(jillclimb_guest_source::reserve(host, budget, size.len)).await {
+                Ok(storage) => storage,
+                Err(fault) => return Err(fault),
+            };
         let source = match pin!(self.write(host, &mut memory, size, buffer.as_mut())).await {
             Ok(text) => text,
             Err(fault) => return Err(fault.widen()),
         };
-        let (strict, scope) = match self {
-            Self::Eval { strict, scope, .. } => (strict, scope),
-            Self::Script(_) | Self::Function { .. } => (false, EvalScope::Global),
+        let mode = match self {
+            Self::Text(Source::Eval { strict, scope, .. }) => Generated::Eval { strict, scope },
+            Self::Function(_) => Generated::Eval {
+                strict: false,
+                scope: EvalScope::Global,
+            },
+            Self::Text(Source::Script(_)) => Generated::Script,
         };
-        let before = memory.used(Resource::MemoryBytes);
-        let eval = matches!(self, Self::Eval { .. });
-        // Borrow the resolver exclusively across suspension. It only needs
-        // Send, and stays alive until compilation and its cleanup complete.
-        let private = &mut private;
-        let parsed = pin!(jillclimb_parser::parse_eval(
+        let eval = matches!(self, Self::Text(Source::Eval { .. }));
+        // The parser owns the resolver so its teardown precedes the final grant check.
+        let parsed = pin!(jillclimb_parsed::generated(
             host,
             &mut memory,
             source,
-            strict,
-            scope,
+            mode,
             move |budget, name| Ok(eval && private(budget, name)?)
         ))
         .await;
         let mut rejection = Rejection::Syntax(None);
-        let tree = match parsed {
+        let mut tree = match parsed {
             Ok(tree) => Some(tree),
             Err(ParseError::Grammar { cause, offset }) => {
                 rejection = self
@@ -124,7 +170,7 @@ impl Source<'_> {
             }
             Err(ParseError::Fault(error)) => return Err(error),
         };
-        let syntax = match self.syntax(size, &mut memory, before, tree.as_ref()) {
+        let syntax = match self.syntax(size, tree.as_mut()) {
             Ok(Some(syntax)) => syntax,
             Ok(None) => {
                 drop(tree);
@@ -140,39 +186,49 @@ impl Source<'_> {
             .compilation_depth_limit()
             .is_some_and(|limit| syntax.peak_frames > limit)
         {
-            // syntax reclaimed the tree's entire storage reservation.
+            // Parsing reclaimed the tree's entire storage reservation.
             // Rejection releases it and must still honor a revoked grant.
             drop(tree);
             drop(buffer);
             authorize(host, &mut memory).map_err(Fault::widen)?;
             return Ok(Err(Rejection::Depth));
         }
-        let code = pin!(jillclimb_lower::lower(
-            host,
-            &mut memory,
-            source,
-            syntax.options,
-            syntax.nodes
-        ))
-        .await?;
+        let code = match pin!(syntax.input.lower()).await {
+            Ok(code) => code,
+            Err(fault) => return Err(fault),
+        };
+        let tree_bytes = syntax.tree_bytes;
+        // Close the lowering loan, keeping its slots until the image is
+        // covered by the reservation in case their destructor unwinds.
+        let tree = tree.map(Parsed::detach);
         if let Err(fault) = memory.reclaim_storage(code.byte_len()) {
             return Err(fault.widen());
         }
-        let tree_bytes = syntax.tree_bytes;
         drop(tree);
         if let Err(fault) = memory.shrink(tree_bytes) {
             return Err(fault.widen());
         }
         drop(buffer);
-        let entry = match self.finish(host, &mut memory, size, &code) {
-            Ok(entry) => entry,
-            Err(fault) => return Err(fault.widen()),
-        };
-        Ok(Ok(Compiled {
-            code,
-            memory,
-            entry,
-        }))
+        self.publish(host, memory, size, code, entry)
+    }
+
+    // Finish lowering before taking space on the native stack for an
+    // owned image and its reservation. The budget remains borrowed.
+    fn publish<'b, H, T>(
+        self,
+        host: &H,
+        mut memory: Reservation<'b>,
+        size: Size,
+        code: Program<H::BytecodeBuffer>,
+        entry: T,
+    ) -> Compilation<'b, H::BytecodeBuffer, H::CodeError, T>
+    where
+        H: DynamicCompiler,
+    {
+        self.finish(host, &mut memory, size, &code)
+            .map_err(Fault::widen)?;
+        let image = code.with_reservation(memory).map_err(Fault::widen)?;
+        Ok(Ok(Compiled { image, entry }))
     }
 
     async fn measure(
@@ -216,46 +272,32 @@ impl Source<'_> {
         Ok(size.encoding.text(text))
     }
 
-    // Reclaim the parser's transferred charge before taking a fresh view.
     // Lower only the checked borrow, with the goal of the generated source.
-    fn syntax<'n>(
+    fn syntax<'n, H>(
         self,
         size: Size,
-        memory: &mut Reservation<'_>,
-        before: usize,
-        tree: Option<&'n Tree<impl AsRef<[Node]>>>,
-    ) -> Result<Option<Syntax<'n>>, Fault<Infallible>> {
+        tree: Option<&'n mut Parsed<'_, '_, H>>,
+    ) -> Result<Option<Syntax<'n, H>>, Fault<Infallible>>
+    where
+        H: ParseHost,
+    {
         let Some(tree) = tree else {
             return Ok(None);
         };
-        let tree_bytes = memory
-            .used(Resource::MemoryBytes)
-            .checked_sub(before)
-            .ok_or(Fault::InvalidState)?;
-        memory.reclaim_storage(tree_bytes)?;
-        if tree.storage_bytes() != tree_bytes {
-            return Err(Fault::Capacity);
-        }
-        let nodes = tree.nodes().ok_or(Fault::Capacity)?;
+        let tree_bytes = tree.storage_bytes();
+        let peak_frames = tree.peak_frames();
+        let input = tree.input()?;
+        let nodes = input.nodes();
         let root = nodes.last().ok_or(Fault::InvalidState)?;
-        if let Self::Function { kind, .. } = self
+        if let Self::Function(FunctionSource { kind, .. }) = self
             && !size.framed(nodes, root, kind)
         {
             return Ok(None);
         }
-        let options = if matches!(self, Self::Script(_)) {
-            CompileOptions::default()
-        } else {
-            CompileOptions {
-                goal: Goal::Eval,
-                strict: root.strict,
-            }
-        };
         Ok(Some(Syntax {
             tree_bytes,
-            peak_frames: tree.peak_frames(),
-            nodes,
-            options,
+            peak_frames,
+            input,
         }))
     }
 
@@ -267,27 +309,21 @@ impl Source<'_> {
         memory: &mut Reservation<'_>,
         size: Size,
         code: &Program<impl AsRef<[u8]>>,
-    ) -> Result<Entry, Fault<Infallible>> {
+    ) -> Result<(), Fault<Infallible>> {
         memory.shrink(size.len)?;
-        let entry = match self {
-            Self::Script(_) => Entry::Script,
-            Self::Eval { .. } => Entry::Eval,
-            Self::Function { kind, .. } => {
-                // Only the function is instantiated. Executing the surrounding
-                // declaration would incorrectly bind "anonymous" in the realm.
-                let id = FunctionId(0);
-                let function = code.function(id).ok_or(Fault::InvalidState)?;
-                if function.kind != kind.metadata().2
-                    || function.source_start != 0
-                    || usize::try_from(function.source_end).ok() != Some(size.len)
-                {
-                    return Err(Fault::InvalidState);
-                }
-                Entry::Function(id)
+        if let Self::Function(FunctionSource { kind, .. }) = self {
+            let function = code
+                .function(FunctionSource::ENTRY)
+                .ok_or(Fault::InvalidState)?;
+            if function.kind != kind.metadata().2
+                || function.source_start != 0
+                || usize::try_from(function.source_end).ok() != Some(size.len)
+            {
+                return Err(Fault::InvalidState);
             }
-        };
+        }
         authorize(host, memory)?;
-        Ok(entry)
+        Ok(())
     }
 
     // A Script or eval has one original guest string. The constructor
@@ -304,7 +340,7 @@ impl Source<'_> {
         H: Cancellation,
     {
         if let GrammarSyntax::EscapedKeyword { bytes } = cause
-            && matches!(self, Self::Script(_) | Self::Eval { .. })
+            && matches!(self, Self::Text(_))
         {
             // Escaped spellings of ASCII keywords consist of ASCII
             // characters. Only the prefix needs conversion to code units.
@@ -343,14 +379,14 @@ impl Source<'_> {
         };
         let mut parameters_end = 0;
         match self {
-            Self::Script(units) | Self::Eval { units, .. } => {
+            Self::Text(Source::Script(units) | Source::Eval { units, .. }) => {
                 pin!(writer.units(host, budget, units)).await?
             }
-            Self::Function {
+            Self::Function(FunctionSource {
                 kind,
                 strings,
                 args,
-            } => {
+            }) => {
                 writer.append(kind.metadata().0)?;
                 writer.append(b" anonymous(")?;
                 let (body, params) = if let Some((body, params)) = args.split_last() {
@@ -391,13 +427,12 @@ impl Source<'_> {
     }
 }
 
-pub struct Compiled<'b, B> {
-    pub code: Program<B>,
-    pub memory: Reservation<'b>,
-    pub entry: Entry,
+pub struct Compiled<'b, B, T = Entry> {
+    pub image: ReservedProgram<'b, B>,
+    pub entry: T,
 }
 
-type Compilation<'b, B, E> = Result<Result<Compiled<'b, B>, Rejection>, Fault<E>>;
+type Compilation<'b, B, E, T = Entry> = Result<Result<Compiled<'b, B, T>, Rejection>, Fault<E>>;
 
 /// A catchable rejection of guest source. Host, policy and cancellation
 /// failures leave compilation through the separate fault channel.
@@ -438,7 +473,6 @@ impl core::error::Error for Rejection {
 pub enum Entry {
     Script,
     Eval,
-    Function(FunctionId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -472,11 +506,10 @@ impl Constructor {
     }
 }
 
-struct Syntax<'a> {
+struct Syntax<'a, H> {
     tree_bytes: usize,
     peak_frames: usize,
-    nodes: &'a [Node],
-    options: CompileOptions,
+    input: jillclimb_parsed::Input<'a, H>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -537,7 +570,7 @@ impl Writer<'_> {
         for ch in char::decode_utf16(units.iter().copied()) {
             pin!(budget.fuel(host, 1)).await.map_err(Stop::fault)?;
             match ch {
-                Ok(scalar) if self.encoding.point(scalar) == u32::from(scalar) => {
+                Ok(scalar) if self.encoding.point(scalar).scalar().is_some() => {
                     self.append(scalar.encode_utf8(&mut [0; 4]).as_bytes())?;
                 }
                 Ok(scalar) => {

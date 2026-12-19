@@ -9,15 +9,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_environment::{Environments, EvaluationTarget};
+use jillclimb_heap::{FreshPromise, Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap, ScopeOwner};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_jobs::{Callbacks, Capture, Function, Job, Jobs, Reactions, Settlement};
+use jillclimb_jobs::{Callbacks, Capture, Function, Job, OwnedJobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
-use jillclimb_promise_objects::{
-    Capability, DisposalOutput, Functions, attach, capture, completed,
-};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_promise_objects::{Capability, DisposalOutput, Functions, attach, completed};
+use jillclimb_value::{CodeId, ObjectId, Value};
 
 #[derive(Default)]
 struct Store {
@@ -65,7 +64,7 @@ enum Mode {
     Cancel,
 }
 
-fn full_heap<H>(host: &H, budget: &mut Budget) -> Heap<H>
+fn full_heap<H>(host: &H, budget: &mut Budget) -> OwnedHeap<H>
 where
     H: HeapHost,
 {
@@ -81,7 +80,7 @@ where
     heap
 }
 
-fn callback_heap(budget: &mut Budget) -> Heap<Local> {
+fn callback_heap(budget: &mut Budget) -> OwnedHeap<Local> {
     let mut heap = full_heap(&Local, budget);
     ready(heap.reserve(&Local, budget, 16, 10)).unwrap();
     let prototype = heap
@@ -90,6 +89,109 @@ fn callback_heap(budget: &mut Budget) -> Heap<Local> {
     heap.install_intrinsic(Intrinsic::FunctionPrototype, prototype)
         .unwrap();
     heap
+}
+
+fn module(budget: &mut Budget, owner: ScopeOwner, id: ObjectId) -> EvaluationTarget {
+    let mut env = Environments::<Local>::new();
+    env.link_module_heap(budget, owner).unwrap();
+    ready(env.reserve(&Local, budget, 1)).unwrap();
+    let scope = env.nest_module(&Local, budget, 7).unwrap();
+    env.start_module(&Local, budget, scope, 7, id).unwrap();
+    env.evaluation_target(budget, scope, CodeId(7)).unwrap()
+}
+
+/// Equal object numbers on another payer cannot issue callbacks for this result.
+#[test]
+fn module_result_requires_its_payer() {
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = callback_heap(&mut budget);
+    let prototype = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
+    let promise = jillclimb_promise_objects::new_promise(&Local, &mut budget, &mut heap, prototype)
+        .unwrap()
+        .promise();
+    let owner = heap.scope_owner(&budget).unwrap();
+    let mut peer = Budget::new(&policy);
+    let other = callback_heap(&mut peer).scope_owner(&peer).unwrap();
+    let wrong = module(&mut peer, other, promise);
+    let before = heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(Capability::module(&Local, &mut budget, &mut heap, wrong)),
+        Err(Fault::InvalidState)
+    ));
+    let wrong = module(&mut peer, other, promise);
+    assert!(matches!(
+        ready(Capability::module(&Local, &mut peer, &mut heap, wrong)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), before);
+    let start = module(&mut budget, owner, promise);
+    let cap = ready(Capability::module(&Local, &mut budget, &mut heap, start)).unwrap();
+    assert_eq!(cap.promise, promise);
+    assert_ne!(cap.callbacks.resolve, cap.callbacks.reject);
+}
+
+/// An equal-numbered pending promise in a second heap is not the module result.
+#[test]
+fn module_result_requires_the_linked_heap() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let mut peer = callback_heap(&mut budget);
+    let mut promise = |h: &mut Heap<Local>| {
+        let proto = h.intrinsic(Intrinsic::PromisePrototype).unwrap();
+        jillclimb_promise_objects::new_promise(&Local, &mut budget, h, proto)
+            .unwrap()
+            .promise()
+    };
+    let id = promise(&mut heap);
+    assert_eq!(id, promise(&mut peer));
+    let mut env = Environments::<Local>::new();
+    env.link_module_heap(&budget, heap.scope_owner(&budget).unwrap())
+        .unwrap();
+    ready(env.reserve(&Local, &mut budget, 2)).unwrap();
+    let a = env.nest_module(&Local, &mut budget, 12).unwrap();
+    let b = env.nest_module(&Local, &mut budget, 23).unwrap();
+    env.start_module(&Local, &mut budget, b, 23, id).unwrap();
+    let code = CodeId(23);
+    let target = env.evaluation_target(&mut budget, b, code).unwrap();
+    let unrelated = Budget::new(&Policy::default());
+    peer.scope_owner(&budget).unwrap();
+    let origin = heap.current_results(&budget).unwrap();
+    assert_eq!(
+        target.check::<std::fmt::Error>(&budget, origin, a, code),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        target.check::<std::fmt::Error>(&budget, origin, b, CodeId(12)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        target.check::<std::fmt::Error>(&unrelated, origin, b, code),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        target.check::<std::fmt::Error>(&budget, origin, b, code),
+        Ok(())
+    );
+    assert_eq!(
+        target.check::<std::fmt::Error>(&budget, peer.current_results(&budget).unwrap(), b, code),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        env.link_module_heap(&budget, peer.scope_owner(&budget).unwrap()),
+        Err(Fault::InvalidState)
+    );
+    let before = peer.slot_count().unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        ready(Capability::module(&Local, &mut budget, &mut peer, target)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(peer.slot_count().unwrap(), before);
+    let retry = env.evaluation_target(&mut budget, b, code).unwrap();
+    let cap = ready(Capability::module(&Local, &mut budget, &mut heap, retry)).unwrap();
+    assert_eq!(cap.promise, id);
 }
 
 /// Reject an invalid handle before growing the heap. A successful
@@ -103,8 +205,10 @@ fn settlement() {
     let mut heap = full_heap(&host, &mut budget);
     let proto = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
     let before = heap.slot_count().unwrap();
+    let owner = heap.scope_owner(&budget).unwrap();
+    let start = module(&mut budget, owner, proto);
     assert!(matches!(
-        ready(Capability::module(&host, &mut budget, &mut heap, proto)),
+        ready(Capability::module(&host, &mut budget, &mut heap, start)),
         Err(Fault::InvalidState)
     ));
     let invalid = Value::Object(ObjectId::new(before));
@@ -119,8 +223,9 @@ fn settlement() {
         (Err(reason), Settlement::Rejected(reason)),
     ] {
         let id = ready(completed(&host, &mut budget, &mut heap, result)).unwrap();
+        let start = module(&mut budget, owner, id);
         assert!(matches!(
-            ready(Capability::module(&host, &mut budget, &mut heap, id)),
+            ready(Capability::module(&host, &mut budget, &mut heap, start)),
             Err(Fault::InvalidState)
         ));
         assert_eq!(heap.prototype(id).unwrap(), Some(proto));
@@ -189,7 +294,8 @@ fn growth() {
     }
 }
 
-/// Rejecting an unbranded source must roll back the staged handler.
+/// Rejecting the source or payer must roll back the staged handler.
+/// Projecting even one ready job would permanently stop the foreign payer.
 #[test]
 fn invalid_source_rolls_back_the_native_handler() {
     let mut budget = Budget::new(&Policy::default());
@@ -197,16 +303,15 @@ fn invalid_source_rolls_back_the_native_handler() {
     let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
     let original = heap.kind(source).unwrap();
     let ordinary = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
-    let mut jobs = Jobs::new();
+    let mut jobs = OwnedJobs::new();
     ready(jobs.reserve(&Local, &mut budget)).unwrap();
     let slots = heap.slot_count().unwrap();
-    for id in [ordinary, source] {
+    let mut limited = Policy::default();
+    limited.set(Resource::Jobs, jillclimb_policy::Limit::Finite(0));
+    let mut peer = Budget::new(&limited);
+    for (id, foreign) in [(ordinary, false), (source, true), (source, false)] {
         let mut batch = heap.batch();
         let mut functions = Functions::new(&Local, &mut budget, &mut batch).unwrap();
-        assert!(matches!(
-            functions.reaction(ObjectKind::Ordinary),
-            Err(Fault::InvalidState)
-        ));
         let outcome = Settlement::Fulfilled(Value::Null);
         let handler = functions.thunk(outcome).unwrap();
         let reactions = Reactions::Then {
@@ -217,8 +322,10 @@ fn invalid_source_rolls_back_the_native_handler() {
                 reject: handler,
             },
         };
-        let result = ready(attach(&Local, &mut budget, batch, &mut jobs, id, reactions));
-        if id == source {
+        let payer = if foreign { &mut peer } else { &mut budget };
+        let result = ready(attach(&Local, payer, batch, &mut jobs, id, reactions));
+        peer.check(&Local).unwrap();
+        if id == source && !foreign {
             result.unwrap();
             assert_eq!(
                 heap.kind(handler).unwrap(),
@@ -226,11 +333,14 @@ fn invalid_source_rolls_back_the_native_handler() {
             );
             assert_eq!(budget.used(Resource::Jobs), 1);
             let queued = jobs.peek().unwrap().unwrap();
-            assert_eq!(queued.context.realm, heap.realm());
-            assert_eq!(jobs.pop(&Local, &mut budget).unwrap(), Some(queued.job));
+            assert_eq!(queued.realm(), heap.realm());
+            heap.dispatch_job(&Local, &mut budget, &mut jobs, queued.dispatch().unwrap())
+                .unwrap();
             assert_eq!(
-                queued.job,
+                queued,
                 Job::Reaction {
+                    source: None,
+                    realm: heap.realm(),
                     promise: source,
                     reactions
                 }
@@ -260,22 +370,183 @@ fn capability_capture_checks_the_executor_owner() {
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
     let args = (Value::Object(yes), Value::Object(no));
-    for kind in [ObjectKind::Ordinary, original] {
-        heap.set_kind(other, kind).unwrap();
+    assert!(matches!(
+        heap.capture_executor(&Local, &mut budget, other, args.0, args.1),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        heap.replace_kind(&Local, &mut budget, other, original),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        heap.create_object(&Local, &mut budget, original, None),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(other).unwrap(), ObjectKind::Ordinary);
+    assert_eq!(heap.kind(executor).unwrap(), original);
+    // A different account cannot consume the one-shot argument capture.
+    let mut peer = Budget::new(&Policy::default());
+    assert!(matches!(
+        heap.capture_executor(&Local, &mut peer, executor, args.1, args.0),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(executor).unwrap(), original);
+    assert!(
+        heap.capture_executor(&Local, &mut budget, executor, args.0, args.1)
+            .unwrap()
+    );
+    for replacement in [original, ObjectKind::Ordinary] {
         assert!(matches!(
-            capture(&Local, &mut budget, &mut heap, other, args.0, args.1),
+            heap.replace_kind(&Local, &mut budget, executor, replacement),
             Err(Fault::InvalidState)
         ));
-        assert_eq!(heap.kind(other).unwrap(), kind);
-        assert_eq!(heap.kind(executor).unwrap(), original);
     }
-    heap.set_kind(other, ObjectKind::Ordinary).unwrap();
-    assert!(capture(&Local, &mut budget, &mut heap, executor, args.0, args.1).unwrap());
-    assert!(!capture(&Local, &mut budget, &mut heap, executor, args.1, args.0).unwrap());
+    assert!(
+        !heap
+            .capture_executor(&Local, &mut budget, executor, args.1, args.0)
+            .unwrap()
+    );
     assert!(matches!(heap.kind(executor).unwrap(),
         ObjectKind::PromiseFunction(Function::Executor { id, capture: Capture::Ready(pair) })
         if id == executor && pair.resolve == yes && pair.reject == no
     ));
+}
+
+/// Refusing a capture leaves the executor open and the account unchanged.
+#[test]
+fn cancelled_executor_capture_cannot_commit() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+    let id = heap.create_executor(&host, &mut budget, None).unwrap();
+    let before = heap.kind(id).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    let bytes = budget.used(Resource::MemoryBytes);
+    host.cancelled.store(true, Relaxed);
+    let callback = Value::Object(id);
+    assert!(matches!(
+        heap.capture_executor(&host, &mut budget, id, callback, callback),
+        Err(Fault::Cancelled)
+    ));
+    assert_eq!(heap.kind(id).unwrap(), before);
+    host.cancelled.store(false, Relaxed);
+    assert!(matches!(
+        heap.capture_executor(&host, &mut budget, id, callback, callback),
+        Err(Fault::Cancelled)
+    ));
+    assert_eq!(heap.kind(id).unwrap(), before);
+    // A fresh meter cannot replace the cancelled payer after the host resumes.
+    let mut peer = Budget::new(&Policy::default());
+    assert!(matches!(
+        heap.capture_executor(&host, &mut peer, id, callback, callback),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(id).unwrap(), before);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+}
+
+#[test]
+fn promise_claims_and_observations_keep_their_payer() {
+    for cancel in [false, true] {
+        let host = Store::default();
+        let policy = Policy::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+        let pending = heap
+            .create_promise(&host, &mut budget, FreshPromise::Pending, None)
+            .unwrap();
+        let rejected = heap
+            .create_promise(
+                &host,
+                &mut budget,
+                FreshPromise::Completed(Err(Value::Null)),
+                None,
+            )
+            .unwrap();
+        let pair = jillclimb_jobs::Promise::new(pending).1;
+        let before = heap.kind(pending).unwrap();
+        let untouched = heap.kind(rejected).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        let bytes = budget.used(Resource::MemoryBytes);
+        let mut peer = Budget::new(&policy);
+        // Neither transition can spend the owner's one-shot state on another account.
+        assert!(matches!(
+            heap.claim_promise(&host, &mut peer, pair),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            heap.observe_dependency(&host, &mut peer, rejected, |_| Ok(|| ())),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.kind(pending).unwrap(), before);
+        assert_eq!(heap.kind(rejected).unwrap(), untouched);
+        if cancel {
+            // Cancellation prevents both writes, including after the host resumes.
+            host.cancelled.store(true, Relaxed);
+            assert!(matches!(
+                heap.claim_promise(&host, &mut budget, pair),
+                Err(Fault::Cancelled)
+            ));
+            host.cancelled.store(false, Relaxed);
+            assert!(matches!(
+                heap.observe_dependency(&host, &mut budget, rejected, |_| Ok(|| ())),
+                Err(Fault::Cancelled)
+            ));
+            assert_eq!(heap.kind(pending).unwrap(), before);
+            assert_eq!(heap.kind(rejected).unwrap(), untouched);
+        } else {
+            // Peer refusal leaves both operations available to the original owner.
+            heap.claim_promise(&host, &mut budget, pair).unwrap();
+            assert_ne!(heap.kind(pending).unwrap(), before);
+            heap.observe_dependency(&host, &mut budget, rejected, |_| Ok(|| ()))
+                .unwrap();
+            assert!(matches!(heap.kind(rejected).unwrap(), ObjectKind::Promise(p) if p.handled()));
+        }
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// Returning success from a cancelled or invalidated graph preparation
+/// cannot hide a rejection or advance its module.
+#[test]
+fn stopped_observation_publishes_neither_record() {
+    for cancel in [false, true] {
+        let host = Store::default();
+        let policy = Policy::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let id = heap
+            .create_promise(
+                &host,
+                &mut budget,
+                FreshPromise::Completed(Err(Value::Null)),
+                None,
+            )
+            .unwrap();
+        let before = heap.kind(id).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        let bytes = budget.used(Resource::MemoryBytes);
+        let result = heap.observe_dependency(&host, &mut budget, id, |payer| {
+            if cancel {
+                host.cancelled.store(true, Relaxed);
+            } else {
+                payer.invalidate();
+            }
+            Ok(|| panic!("stopped publication"))
+        });
+        assert!(matches!(
+            (cancel, result),
+            (true, Err(Fault::Cancelled)) | (false, Err(Fault::InvalidState))
+        ));
+        assert_eq!(heap.kind(id).unwrap(), before);
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
 }
 
 /// A resolver pair must belong to the operation's result on the heap
@@ -318,7 +589,7 @@ fn disposal_cannot_take_guest_promise() {
         let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
         let before = heap.kind(cap.promise).unwrap();
         let original = heap.kind(source).unwrap();
-        let mut jobs = Jobs::new();
+        let mut jobs = OwnedJobs::new();
         let attached = if deferred {
             ready(jillclimb_promise_objects::await_disposal(
                 &Local,
@@ -353,7 +624,7 @@ fn disposal_cannot_take_guest_promise() {
 fn disposal_links() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = callback_heap(&mut budget);
-    let mut jobs = Jobs::new();
+    let mut jobs = OwnedJobs::new();
     let result = ready(DisposalOutput::new(&Local, &mut budget, &mut heap)).unwrap();
     let output = result.promise();
     let fresh = heap.kind(output).unwrap();
@@ -409,7 +680,7 @@ fn disposal_links() {
     let Some(Job::Reaction {
         reactions: Reactions::Dispose(owner),
         ..
-    }) = jobs.pop(&Local, &mut budget).unwrap()
+    }) = jobs.peek().unwrap()
     else {
         panic!("missing disposal");
     };
@@ -426,4 +697,183 @@ fn disposal_links() {
     assert!(owner.start(&mut result, &wrong).is_none());
     assert!(owner.start(&mut result, &right).is_some());
     assert!(owner.start(&mut result, &right).is_none());
+}
+
+/// Only retirement of the exact disposal job can claim its result.
+/// A generic dequeue would strand a queued promise without a delivery.
+#[test]
+fn disposal_dequeue_and_claim_are_one_edit() {
+    use jillclimb_jobs::{Dispatch, PromiseJob};
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let mut jobs = OwnedJobs::new();
+    let result = ready(DisposalOutput::new(&Local, &mut budget, &mut heap)).unwrap();
+    let source = ready(completed(&Local, &mut budget, &mut heap, Err(Value::Null))).unwrap();
+    result.check(&heap, &budget).unwrap();
+    ready(jillclimb_promise_objects::await_disposal(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        source,
+        result,
+    ))
+    .unwrap();
+    assert!(matches!(
+        result.check(&heap, &budget),
+        Err(Fault::InvalidState)
+    ));
+    let head = jobs.peek().unwrap().unwrap();
+    let Ok(PromiseJob::Reaction(job)) = head.into_promise() else {
+        panic!("missing disposal reaction");
+    };
+    let output = result.promise();
+    let before = heap.kind(output).unwrap();
+    let charged = budget.used(Resource::Jobs);
+    assert!(matches!(
+        heap.dispatch_job(&Local, &mut budget, &mut jobs, Dispatch::Reaction(job)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(output).unwrap(), before);
+    assert_eq!(jobs.peek().unwrap(), Some(head));
+    assert_eq!(budget.used(Resource::Jobs), charged);
+
+    let (promise, pair, value) = heap
+        .dispatch_disposal(&Local, &mut budget, &mut jobs, job)
+        .unwrap();
+    assert_eq!(heap.kind(output).unwrap(), ObjectKind::Promise(promise));
+    assert_eq!(value, Settlement::Rejected(Value::Null));
+    assert!(jobs.peek().unwrap().is_none());
+    assert!(matches!(
+        heap.dispatch_disposal(&Local, &mut budget, &mut jobs, job),
+        Err(Fault::InvalidState)
+    ));
+    ready(jillclimb_promise_objects::settle(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        promise,
+        pair,
+        value,
+    ))
+    .unwrap();
+    let ObjectKind::Promise(done) = heap.kind(output).unwrap() else {
+        panic!("missing disposal result");
+    };
+    assert_eq!(done.result(), Some(value));
+}
+
+/// Collection may place another pending promise at the old module result index.
+#[test]
+fn stale_module_result_cannot_claim_the_next_promise() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let proto = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
+    let [_, result, other] = [(); 3].map(|()| {
+        jillclimb_promise_objects::new_promise(&Local, &mut budget, &mut heap, proto)
+            .unwrap()
+            .promise()
+    });
+    let mut env = Environments::<Local>::new();
+    env.link_module_heap(&budget, heap.scope_owner(&budget).unwrap())
+        .unwrap();
+    ready(env.reserve(&Local, &mut budget, 1)).unwrap();
+    let scope = env.nest_module(&Local, &mut budget, 0).unwrap();
+    env.start_module(&Local, &mut budget, scope, 0, result)
+        .unwrap();
+    let stale = env
+        .evaluation_target(&mut budget, scope, CodeId(0))
+        .unwrap();
+    let lengths = [
+        heap.slot_count().unwrap() as usize,
+        env.gc_len().unwrap(),
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut slots = vec![GcSlot::default(); lengths.iter().sum()];
+    let mut gc = Gc::new(&mut slots, lengths, &|| false).unwrap();
+    gc.object(other).unwrap();
+    let objects = heap.gc_roots(&mut gc).unwrap();
+    let scopes = env.gc_roots(&mut gc).unwrap();
+    while let Some((kind, id)) = gc.pop().unwrap() {
+        match kind {
+            Space::Heap => objects.visit(id, &mut gc).unwrap(),
+            Space::Environment => scopes.visit(id, &mut gc).unwrap(),
+            Space::Program => {}
+            _ => unreachable!(),
+        }
+    }
+    gc.plan().unwrap();
+    scopes.compact(&mut gc, &mut budget).unwrap();
+    objects.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(gc.object(other).unwrap(), result);
+    let before = heap.slot_count().unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert_eq!(
+        ready(Capability::module(&Local, &mut budget, &mut heap, stale)).map(|cap| cap.promise),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(heap.slot_count().unwrap(), before);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    let fresh = env
+        .evaluation_target(&mut budget, scope, CodeId(0))
+        .unwrap();
+    let cap = ready(Capability::module(&Local, &mut budget, &mut heap, fresh)).unwrap();
+    assert_eq!(cap.promise, gc.object(result).unwrap());
+}
+
+/// A foreign payer must not be stopped by projecting another queue's reactions.
+#[test]
+fn settlement_checks_ownership_before_job_quota() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let mut jobs = OwnedJobs::new();
+    let result = ready(DisposalOutput::new(&Local, &mut budget, &mut heap)).unwrap();
+    let id = heap
+        .create_promise(&Local, &mut budget, FreshPromise::Pending, None)
+        .unwrap();
+    ready(jillclimb_promise_objects::await_disposal(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        id,
+        result,
+    ))
+    .unwrap();
+    let pair = jillclimb_jobs::Promise::new(id).1;
+    heap.claim_promise(&Local, &mut budget, pair).unwrap();
+    let ObjectKind::Promise(promise) = heap.kind(id).unwrap() else {
+        panic!("missing source")
+    };
+    let value = Settlement::Fulfilled(Value::Null);
+    let mut policy = Policy::default();
+    policy.set(Resource::Jobs, jillclimb_policy::Limit::Finite(0));
+    let mut peer = Budget::new(&policy);
+    let result = ready(jillclimb_promise_objects::settle(
+        &Local, &mut peer, &mut heap, &mut jobs, promise, pair, value,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    peer.check(&Local).unwrap();
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Promise(promise));
+    assert_eq!(jobs.ready(), 0);
+    ready(jillclimb_promise_objects::settle(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        promise,
+        pair,
+        value,
+    ))
+    .unwrap();
+    assert_eq!(jobs.ready(), 1);
+    assert_eq!(budget.used(Resource::Jobs), 1);
 }

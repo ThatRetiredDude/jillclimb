@@ -4,19 +4,19 @@
 
 use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{
     Intrinsic, NumberFormatMethod as Method, PluralRulesMethod, WellKnownSymbol,
 };
 use jillclimb_number_style::{PluralKind, PluralOptions};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_property::{Change, Descriptor, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     integers: BigInts<Local>,
 }
 
@@ -96,7 +96,7 @@ impl Realm {
                 &Local,
                 &mut self.budget,
                 &mut self.heap,
-                &self.integers,
+                &mut self.integers,
                 method,
                 call,
             ))
@@ -133,7 +133,7 @@ impl Realm {
                 &Local,
                 &mut self.budget,
                 &mut self.heap,
-                &self.integers,
+                &mut self.integers,
                 id(formatter),
                 call,
             ))
@@ -146,7 +146,7 @@ impl Realm {
             &Local,
             &mut self.budget,
             &mut self.heap,
-            &self.integers,
+            &mut self.integers,
             Method::SupportedLocalesOf,
             call,
         ))
@@ -155,7 +155,7 @@ impl Realm {
             &Local,
             &mut self.budget,
             &mut self.heap,
-            &self.integers,
+            &mut self.integers,
             PluralRulesMethod::SupportedLocalesOf,
             call,
         ))
@@ -216,7 +216,7 @@ fn invalid_formatter_dispatch() {
         &Local,
         &mut js.budget,
         &mut js.heap,
-        &js.integers,
+        &mut js.integers,
         call.receiver,
         call,
     ))
@@ -228,7 +228,7 @@ fn invalid_formatter_dispatch() {
             &Local,
             &mut js.budget,
             &mut js.heap,
-            &js.integers,
+            &mut js.integers,
             constructor,
             Call { new_target, ..call },
         ))
@@ -255,10 +255,7 @@ fn derived_prototype() {
         .intern_str(&Local, &mut js.budget, "prototype")
         .unwrap();
     let desc = Partial {
-        change: Change::Accessor {
-            get: Some(Some(getter)),
-            set: None,
-        },
+        change: Change::Getter(Some(getter)),
         ..Partial::default()
     };
     assert!(
@@ -274,16 +271,17 @@ fn derived_prototype() {
     );
     let invalid = js.text("bad_tag");
     for locales in [invalid, Value::Undefined] {
+        let mut supplied = [locales];
         let call = Call {
             receiver: Value::Undefined,
             new_target: Some(target),
-            args: &[locales],
+            args: &supplied,
         };
         let step = ready(jillclimb_number_format_call::begin(
             &Local,
             &mut js.budget,
             &mut js.heap,
-            &js.integers,
+            &mut js.integers,
             Method::Constructor,
             call,
         ))
@@ -297,17 +295,47 @@ fn derived_prototype() {
         else {
             panic!("{step:?}")
         };
+        // A recycled argument row cannot replace locales while the getter runs.
+        supplied[0] = if locales == invalid {
+            Value::Undefined
+        } else {
+            invalid
+        };
+        assert_ne!(supplied[0], locales);
         assert_eq!(callee, getter);
         assert_eq!(receiver, Value::Object(target));
+        // Even when the target ID is live, this getter cannot construct in a peer realm.
+        if locales == Value::Undefined {
+            let mut peer = Realm::new();
+            ready(peer.heap.reserve(&Local, &mut peer.budget, 1, 0)).unwrap();
+            assert_eq!(
+                target,
+                peer.heap
+                    .create_object(&Local, &mut peer.budget, kind, None)
+                    .unwrap()
+            );
+            let fuel = peer.budget.used(jillclimb_policy::Resource::Fuel);
+            let slots = peer.heap.slot_count().unwrap();
+            let mixed = ready(jillclimb_number_format_call::resume(
+                &Local,
+                &mut peer.budget,
+                &mut peer.heap,
+                &mut js.integers,
+                resume,
+                Ok(Value::Object(target)),
+            ));
+            assert!(matches!(mixed, Err(Fault::InvalidState)), "{mixed:?}");
+            assert_eq!(peer.budget.used(jillclimb_policy::Resource::Fuel), fuel);
+            assert_eq!(peer.heap.slot_count().unwrap(), slots);
+        }
         let mut finish = |reply| {
             complete(
                 ready(jillclimb_number_format_call::resume(
                     &Local,
                     &mut js.budget,
                     &mut js.heap,
-                    &js.integers,
+                    &mut js.integers,
                     resume,
-                    call,
                     reply,
                 ))
                 .unwrap(),
@@ -590,5 +618,176 @@ fn plural_reflection() {
     assert_eq!(js.get(categories, "length"), Value::Number(4.0));
     for (i, category) in ["one", "two", "few", "other"].into_iter().enumerate() {
         assert_eq!(js.get(categories, &i.to_string()), js.text(category));
+    }
+}
+
+/// An options getter may release the argument row, but legacy chaining
+/// must install the formatter only on the receiver that started the call.
+#[test]
+fn options_keep_the_chain_receiver() {
+    let mut js = Realm::new();
+    let proto = js.heap.intrinsic(Intrinsic::NumberFormatPrototype).unwrap();
+    let getter = js.heap.intrinsic(Intrinsic::NumberFormat).unwrap();
+    ready(js.heap.reserve(&Local, &mut js.budget, 5, 5)).unwrap();
+    let mut object = |parent| {
+        js.heap
+            .create_object(&Local, &mut js.budget, ObjectKind::Ordinary, parent)
+            .unwrap()
+    };
+    let original = Value::Object(object(Some(proto)));
+    let other = Value::Object(object(Some(proto)));
+    let options = object(None);
+    let key = js.heap.intern_str(&Local, &mut js.budget, "style").unwrap();
+    assert!(
+        js.heap
+            .define(
+                &Local,
+                &mut js.budget,
+                options,
+                PropertyKey::String(key),
+                Partial {
+                    change: Change::Getter(Some(getter)),
+                    ..Partial::default()
+                }
+            )
+            .unwrap()
+    );
+    let call = Call {
+        receiver: original,
+        new_target: None,
+        args: &[Value::Undefined, Value::Object(options)],
+    };
+    let step = ready(jillclimb_number_format_call::begin(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        &mut js.integers,
+        Method::Constructor,
+        call,
+    ))
+    .unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!("{step:?}")
+    };
+    let result = ready(jillclimb_number_format_call::resume(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        &mut js.integers,
+        resume,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    assert_eq!(complete(result), BuiltinStep::Return(original));
+    assert!(matches!(
+        js.call(Method::ResolvedOptions, original, &[]),
+        BuiltinStep::Return(Value::Object(_))
+    ));
+    assert_eq!(
+        js.call(Method::ResolvedOptions, other, &[]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}
+
+/// A locale getter or range conversion must return to the integer table
+/// whose receiver or first endpoint survived the call.
+#[test]
+fn retained_integers() {
+    let mut js = Realm::new();
+    let mut other = BigInts::new();
+    let original = ready(js.integers.intern_i128(&Local, &mut js.budget, 12)).unwrap();
+    assert_eq!(
+        original,
+        ready(other.intern_i128(&Local, &mut js.budget, 37)).unwrap()
+    );
+    let value = Value::BigInt(original);
+    let formatter = js.formatter(&[]);
+    let getter = js.heap.intrinsic(Intrinsic::NumberFormat).unwrap();
+    ready(js.heap.reserve(&Local, &mut js.budget, 3, 5)).unwrap();
+    let options = js
+        .heap
+        .create_object(&Local, &mut js.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = js.heap.intern_str(&Local, &mut js.budget, "style").unwrap();
+    assert!(
+        js.heap
+            .define(
+                &Local,
+                &mut js.budget,
+                options,
+                PropertyKey::String(key),
+                Partial {
+                    change: Change::Getter(Some(getter)),
+                    ..Partial::default()
+                }
+            )
+            .unwrap()
+    );
+    js.set(Value::Object(options), "valueOf", Value::Object(getter));
+    let locale = ready(jillclimb_number_format_call::locale(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        &mut js.integers,
+        value,
+        Call {
+            receiver: value,
+            new_target: None,
+            args: &[Value::Undefined, Value::Object(options)],
+        },
+    ))
+    .unwrap();
+    let range = ready(jillclimb_number_format_call::begin(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        &mut js.integers,
+        Method::FormatRange,
+        Call {
+            receiver: formatter,
+            new_target: None,
+            args: &[value, Value::Object(options)],
+        },
+    ))
+    .unwrap();
+    // A guest callback may grow the original table before returning.
+    ready(js.integers.intern_i128(&Local, &mut js.budget, i128::MAX)).unwrap();
+    for (step, reply, expected) in [
+        (locale, Value::Undefined, "12"),
+        (range, Value::Number(43.0), "12–43"),
+    ] {
+        let CallStep::Call { resume, .. } = step else {
+            panic!("{step:?}")
+        };
+        let fuel = js.budget.used(jillclimb_policy::Resource::Fuel);
+        let slots = js.heap.slot_count().unwrap();
+        let bytes = js.budget.used(jillclimb_policy::Resource::MemoryBytes);
+        for result in [Ok(reply), Err(Value::Null)] {
+            let mixed = ready(jillclimb_number_format_call::resume(
+                &Local,
+                &mut js.budget,
+                &mut js.heap,
+                &mut other,
+                resume,
+                result,
+            ));
+            assert!(matches!(mixed, Err(Fault::InvalidState)), "{mixed:?}");
+            assert_eq!(js.budget.used(jillclimb_policy::Resource::Fuel), fuel);
+            assert_eq!(js.heap.slot_count().unwrap(), slots);
+            assert_eq!(
+                js.budget.used(jillclimb_policy::Resource::MemoryBytes),
+                bytes
+            );
+        }
+        let result = ready(jillclimb_number_format_call::resume(
+            &Local,
+            &mut js.budget,
+            &mut js.heap,
+            &mut js.integers,
+            resume,
+            Ok(reply),
+        ))
+        .unwrap();
+        assert_eq!(output(complete(result)), js.text(expected));
     }
 }

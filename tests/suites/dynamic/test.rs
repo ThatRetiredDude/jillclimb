@@ -9,16 +9,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    CacheReader, CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm,
+    CacheReader, CompileError, CompileOptions, Goal, GrammarSyntax, LowerFrame, LowerHost, Realm,
     SyntaxCause, compile, export_cache, parse,
 };
 use jillclimb_bytecode::{
     CallKind, Cursor, FunctionId, ImageHost, Instruction, Register, Target, VerificationHost,
 };
-use jillclimb_dynamic::{Constructor, DynamicHost, Entry, EvalScope, Rejection, Source};
-use jillclimb_heap::Heap;
+use jillclimb_dynamic::{
+    Constructor, DynamicHost, Entry, EvalScope, FunctionSource, Rejection, Source,
+};
+use jillclimb_heap::{Heap, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_lower::{LowerFrame, LowerHost};
 use jillclimb_parser::{Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost, PatternSlot};
 use jillclimb_policy::{Budget, Cancellation, Capability, Fault, Limit, Policy, Resource, Stop};
 use jillclimb_value::{SymbolId, Value};
@@ -151,7 +152,7 @@ fn script(units: &[u16]) -> Source<'_> {
     }
 }
 
-fn arguments(strings: &[&str]) -> (Heap<Local>, Vec<Value>) {
+fn arguments(strings: &[&str]) -> (OwnedHeap<Local>, Vec<Value>) {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
     let mut args = Vec::new();
@@ -174,7 +175,7 @@ fn canonical_function_source() {
         include_str!("cases/canonical_function_source.raw.js"),
     ]);
     let host = Storage::default();
-    let source = Source::Function {
+    let source = FunctionSource {
         kind: Constructor::Normal,
         strings: heap.strings().unwrap(),
         args: &args,
@@ -182,13 +183,16 @@ fn canonical_function_source() {
     let mut budget = Budget::new(&Policy::default());
     let result = ready(source.compile(&host, &mut budget)).unwrap().unwrap();
     let expected = "function anonymous(x,π\n) {\n'use strict';return x+π\n}";
-    assert_eq!(result.code.source(), Some(expected));
-    assert_eq!(result.entry, Entry::Function(FunctionId(0)));
-    let meta = result.code.function(FunctionId(0)).unwrap();
+    assert_eq!(result.image.program().source(), Some(expected));
+    assert_eq!(result.entry, FunctionId(0));
+    let meta = result.image.program().function(FunctionId(0)).unwrap();
     assert_eq!(meta.length, 2);
     assert!(meta.strict);
-    assert!(!result.code.options().strict);
-    assert_eq!(result.memory.storage_bytes(), Some(result.code.byte_len()));
+    assert!(!result.image.program().options().strict);
+    assert_eq!(
+        result.image.budget().used(Resource::MemoryBytes),
+        result.image.program().byte_len()
+    );
     drop(result);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
@@ -205,7 +209,7 @@ fn constructor_rejects_symbols() {
         for (position, cost) in [(0, 1), (1, 3)] {
             let mut values = [args[0], args[1]];
             values[position] = Value::Symbol(SymbolId::new(0));
-            let source = Source::Function {
+            let source = FunctionSource {
                 kind: Constructor::Normal,
                 strings: heap.strings().unwrap(),
                 args: &values,
@@ -253,7 +257,7 @@ fn constructor_boundaries() {
         ("x", include_str!("cases/constructor_boundaries_10.raw.js")),
     ] {
         let (heap, args) = arguments(&[params, body]);
-        let source = Source::Function {
+        let source = FunctionSource {
             kind: Constructor::Normal,
             strings: heap.strings().unwrap(),
             args: &args,
@@ -294,7 +298,7 @@ fn eval_super_call() {
         let compiled = ready(source(EvalScope::DerivedConstructor).compile(&host, &mut budget))
             .unwrap()
             .unwrap();
-        let program = &compiled.code;
+        let program = compiled.image.program();
         let mut ops =
             (0..program.layout().instructions).map(|pc| program.instruction(Target(pc)).unwrap());
         let first = ops.find(|op| {
@@ -355,15 +359,24 @@ fn permission_and_source() {
             Ok(Err(Rejection::Syntax(_)))
         ));
         let source = [0x27, 0xdb80, 0xdc00, 0xd800, 0x27];
-        let encoded = ready(script(&source).compile(&host, &mut budget))
+        let encoded = ready(Source::Script(&source).compile(&host, &mut budget))
             .unwrap()
             .unwrap();
-        assert!(encoded.code.source().is_none());
-        assert!(encoded.code.source_units().unwrap().eq(source));
+        assert!(encoded.image.program().source().is_none());
+        assert!(encoded.image.program().source_units().unwrap().eq(source));
         // The UTF-8 cache cannot verify this image. Reject before
         // publishing even the header or exposing marker text as source.
         assert!(matches!(
-            export_cache(&encoded.code).next_record(),
+            export_cache(
+                &encoded
+                    .image
+                    .program()
+                    .borrowed()
+                    .unwrap()
+                    .into_top_level()
+                    .unwrap()
+            )
+            .next_record(),
             Err(Fault::Unsupported)
         ));
         drop(encoded);
@@ -373,8 +386,8 @@ fn permission_and_source() {
             .unwrap()
             .unwrap();
         assert_eq!(result.entry, Entry::Eval);
-        assert!(result.code.options().strict);
-        assert_eq!(result.code.source(), Some(text));
+        assert!(result.image.program().options().strict);
+        assert_eq!(result.image.program().source(), Some(text));
     }
 }
 
@@ -398,34 +411,10 @@ fn eval_goal_is_internal() {
         scope: EvalScope::Function,
     };
     let compiled = ready(source.compile(&host, &mut budget)).unwrap().unwrap();
-    let options = CompileOptions {
-        goal: Goal::Eval,
-        strict: true,
-    };
-    assert_eq!(compiled.code.options(), options);
-    let realm = Realm::new(&jillclimb_host::Local, &policy);
-    assert!(matches!(
-        ready(realm.execute(&compiled.code)),
-        Err(ExecutionError::Fault(Fault::InvalidState))
-    ));
-    assert!(matches!(
-        ready(jillclimb::compile(
-            &host,
-            include_str!("cases/eval_goal_is_internal_2.raw.js"),
-            options,
-            &policy
-        )),
-        Err(CompileError::Fault(Fault::InvalidState))
-    ));
-    assert!(matches!(
-        ready(jillclimb::parse(
-            &host,
-            include_str!("cases/eval_goal_is_internal_2.raw.js"),
-            options,
-            &policy
-        )),
-        Err(CompileError::Fault(Fault::InvalidState))
-    ));
+    let program = compiled.image.program();
+    assert_eq!(program.options().goal, jillclimb::bytecode::Goal::Eval);
+    assert!(program.options().strict);
+    assert!(program.borrowed().unwrap().into_top_level().is_none());
 }
 
 /// A second eval cannot reset the compilation allowance. All cumulative
@@ -554,9 +543,16 @@ fn host_script_goal() {
         let mut budget = Budget::new(&policy);
         let compiled = ready(script.compile(&host, &mut budget)).unwrap().unwrap();
         assert_eq!(compiled.entry, Entry::Script);
-        assert_eq!(compiled.code.options(), CompileOptions::default());
+        let program = compiled
+            .image
+            .program()
+            .borrowed()
+            .unwrap()
+            .into_top_level()
+            .unwrap();
+        assert_eq!(program.options(), CompileOptions::default());
         let realm = Realm::new(&jillclimb_host::Local, &policy);
-        ready(realm.execute(&compiled.code)).unwrap();
+        ready(realm.execute(&program)).unwrap();
         let check = ready(jillclimb::compile(
             &jillclimb_host::Local,
             include_str!("cases/host_script_goal_2.js"),
@@ -628,6 +624,55 @@ fn private_resolver_moves_exclusively() {
         assert_eq!(valid.entry, Entry::Eval);
         drop(valid);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// A resolver can revoke permission even when malformed input never calls it.
+#[test]
+fn resolver_retirement_precedes_eval_outcome() {
+    struct Revoke<'a>(&'a AtomicBool);
+
+    impl Drop for Revoke<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (text, valid) in [
+            (include_str!("cases/private_resolution.raw.js"), true),
+            (
+                include_str!("cases/incomplete_private_resolution.raw.js"),
+                false,
+            ),
+        ] {
+            let host = Storage::default();
+            let units: Vec<_> = text.encode_utf16().collect();
+            let source = Source::Eval {
+                units: &units,
+                scope: EvalScope::Method,
+                strict: true,
+            };
+            let mut budget = Budget::new(&policy);
+            let revoke = Revoke(&host.denied);
+            let result = ready(source.compile_in(&host, &mut budget, move |_, key| {
+                let _held = &revoke;
+                Ok(key == "#key")
+            }));
+            assert!(host.denied.load(Relaxed));
+            assert!(matches!(
+                result,
+                Err(Fault::MissingCapability(Capability::StringCompilation))
+            ));
+            drop(result);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            host.denied.store(false, Relaxed);
+            let retry =
+                ready(source.compile_in(&host, &mut budget, |_, key| Ok(key == "#key"))).unwrap();
+            assert_eq!(retry.is_ok(), valid);
+            drop(retry);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
     }
 }
 

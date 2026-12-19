@@ -1,0 +1,4 @@
+(module (memory 1) {}
+             (data $a (i32.add (i32.sub (i32.const 2) (i32.const 2)) (i32.const 0)) "a")
+             {} {} (data (i32.const -1) "b") (data (i32.const 0) "c")
+             (func (export "use") (memory.init $a (i32.const 0) (i32.const 0) (i32.const 1))))

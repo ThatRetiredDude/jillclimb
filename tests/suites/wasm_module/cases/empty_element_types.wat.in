@@ -1,0 +1,11 @@
+(module
+  (table 0 funcref)
+  (elem {first})
+  (elem {second})
+  (elem funcref)
+  (elem funcref)
+  (func
+    i32.const 0
+    i32.const 0
+    i32.const 0
+    table.init 0))

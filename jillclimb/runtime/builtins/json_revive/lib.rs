@@ -3,16 +3,20 @@
 
 #![no_std]
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind, Render, Strings};
-use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
-use jillclimb_json_output::Member;
-use jillclimb_json_work::{Children, Entry, JsonHost, Key, Visit, Work};
+use jillclimb_intrinsic::Intrinsic;
+use jillclimb_json_children::Child;
+use jillclimb_json_work::{
+    Children, Document, Edit, Entry, JsonHost, Key, Parent, Ticket, Visit, Work,
+};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_property::Descriptor;
+use jillclimb_proxy_trap::Reflect;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const SOURCE: &str = "source";
@@ -20,10 +24,7 @@ const SOURCE: &str = "source";
 /// No descriptor, guest borrow or native stack frame survives a call.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    base: usize,
-    frame: usize,
-    source: StringId,
-    reviver: ObjectId,
+    walk: Walk,
     after: After,
 }
 
@@ -32,85 +33,77 @@ impl Resume {
     where
         H: JsonHost,
     {
-        if let After::Children(next) = self.after {
+        if let After::Children(_, next) = self.after {
             next.abandon(budget, heap)?;
         }
         Ok(())
     }
+}
 
-    fn current<H>(&self, work: &Work<H>) -> Result<Visit, Fault<H::Error>>
+#[derive(Clone, Copy, Debug)]
+struct Walk {
+    document: Document,
+    source: StringId,
+    reviver: ObjectId,
+}
+
+impl Walk {
+    fn current<H>(&self, work: &Work<H>, frame: NonZeroUsize) -> Result<Visit, Fault<H::Error>>
     where
         H: JsonHost,
     {
-        let Entry::Visit(visit) = work.read(self.frame)? else {
+        let Entry::Visit(visit) = work.read(frame.get())? else {
             return Err(Fault::InvalidState);
         };
-        if self.frame <= self.base
+        self.validate(frame, visit)
+    }
+
+    fn validate<E>(&self, frame: NonZeroUsize, visit: Visit) -> Result<Visit, Fault<E>> {
+        if frame.get() < self.document.end()
             || visit
-                .parent
-                .is_some_and(|p| p <= self.base || p >= self.frame)
-            || visit
-                .original
-                .is_some_and(|p| p < self.base || p >= self.frame)
+                .parent()
+                .is_some_and(|p| p.frame().get() < self.document.end() || p.frame() >= frame)
+            || visit.original().is_some_and(|p| !self.document.contains(p))
         {
             return Err(Fault::InvalidState);
         }
         Ok(visit)
     }
-
-    async fn original_child<H>(
-        &self,
-        host: &H,
-        budget: &mut Budget,
-        work: &Work<H>,
-        parent: Option<usize>,
-        name: StringId,
-    ) -> Result<Option<usize>, Fault<H::Error>>
-    where
-        H: JsonHost,
-    {
-        let Some(parent) = parent else {
-            return Ok(None);
-        };
-        let Entry::Parsed(record) = work.read(parent)? else {
-            return Err(Fault::InvalidState);
-        };
-        let mut next = record.value.last;
-        let mut before = self.frame;
-        while let Some(relative) = next {
-            budget.charge_fuel(host, 1).await?;
-            let position = self
-                .base
-                .checked_add(relative.get())
-                .ok_or(Fault::Overflow)?;
-            if position <= parent || position >= before {
-                return Err(Fault::InvalidState);
-            }
-            let Entry::Parsed(record) = work.read(position)? else {
-                return Err(Fault::InvalidState);
-            };
-            if record.value.name == Some(name) {
-                return Ok(Some(position));
-            }
-            before = position;
-            next = record.value.previous;
-        }
-        Ok(None)
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum After {
-    Get,
-    Reviver,
-    Children(jillclimb_json_children::Resume),
-    Write,
+    Get(NonZeroUsize, Option<Property>),
+    Reviver(NonZeroUsize, Option<Property>),
+    Children(Ticket, jillclimb_json_children::Resume),
+    Write(NonZeroUsize, Property),
+}
+
+/// Only a non-root callback writes a property. Carry its destination
+/// across the guest call and any following proxy dispatch. A same-sized
+/// host scratch view may contain another visit at the same depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Property {
+    holder: ObjectId,
+    name: StringId,
+    parent: Parent,
+}
+
+impl Property {
+    fn of(visit: Visit) -> Option<Self> {
+        Some(Self {
+            holder: visit.holder(),
+            name: visit.name(),
+            parent: visit.parent()?,
+        })
+    }
 }
 
 enum Read {
-    Get,
-    Got(Value),
-    Next,
+    Get(Option<Parent>),
+    Got(Value, Option<Property>),
+    Enumerated(Ticket, Children),
+    Next(Property),
 }
 
 // This spelling is observable as context.source, including the original
@@ -149,51 +142,47 @@ pub fn capacity(longest_token: usize) -> Option<(usize, usize)> {
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &mut jillclimb_json_work::ParseHeap<jillclimb_heap::Batch<'_, H>>,
     work: &mut Work<H>,
-    base: usize,
+    document: Document,
     source: StringId,
     reviver: ObjectId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let Entry::Parsed(root) = work.read(base)? else {
-        return Err(Fault::InvalidState);
-    };
-    let (holder, name) = jillclimb_json_work::holder(host, budget, heap, root.value.initial)?;
-    let visit = Visit {
-        depth: 0,
-        holder,
-        name,
-        value: Value::Undefined,
-        original: Some(base),
-        parent: None,
-        children: Children::None,
-    };
-    let frame = pin!(work.push(host, budget, Entry::Visit(visit))).await?;
-    let state = Resume {
-        base,
-        frame,
+    let visit = work.root_visit(host, budget, heap, document)?;
+    let frame = pin!(work.push(host, budget, Edit::Visit(visit))).await?;
+    let frame = NonZeroUsize::new(frame).ok_or(Fault::InvalidState)?;
+    let walk = Walk {
+        document,
         source,
         reviver,
-        after: After::Reviver,
     };
-    pin!(advance(host, budget, heap, work, state, Read::Get)).await
+    pin!(advance(
+        host,
+        budget,
+        heap,
+        work,
+        walk,
+        frame,
+        Read::Get(None)
+    ))
+    .await
 }
 
 pub async fn resume<H>(
     host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    work: &mut Work<H>,
-    mut state: Resume,
+    guard: &mut jillclimb_json_work::Guard<'_, H>,
+    state: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let read = if let After::Children(next) = state.after {
+    let (budget, heap, work) = guard.split();
+    let Resume { walk, after } = state;
+    let (frame, read) = if let After::Children(ticket, next) = after {
         // A suspended enumeration owns a key frame. Forward throws and
         // cancellations to it before any operation that could fail.
         let step = pin!(jillclimb_json_children::resume(
@@ -202,15 +191,20 @@ where
         .await?;
         match step {
             jillclimb_json_children::Step::Ready(children) => {
-                let mut visit = state.current(work)?;
-                visit.children = children;
-                work.set(host, budget, state.frame, Entry::Visit(visit))?;
-                Read::Next
+                // A proxy enumeration parks before any names are appended.
+                // The sealed suffix ends at the record bound to this reply.
+                let frame = work
+                    .end()
+                    .checked_sub(1)
+                    .and_then(NonZeroUsize::new)
+                    .filter(|p| p.get() >= walk.document.end())
+                    .ok_or(Fault::InvalidState)?;
+                (frame, Read::Enumerated(ticket, children))
             }
             jillclimb_json_children::Step::Invoke(step) => {
                 return Ok(step.map_resume(|r| Resume {
-                    after: After::Children(r),
-                    ..state
+                    after: After::Children(ticket, r),
+                    walk,
                 }));
             }
         }
@@ -224,29 +218,38 @@ where
             }
         };
         heap.check_value(value)?;
-        if matches!(state.after, After::Get) {
-            Read::Got(value)
+        if let After::Get(frame, property) = after {
+            (frame, Read::Got(value, property))
         } else {
-            let visit = state.current(work)?;
-            let Some(parent) = visit.parent else {
+            let (frame, property) = match after {
+                After::Reviver(frame, property) => (frame, property),
+                After::Write(frame, property) => (frame, Some(property)),
+                After::Get(..) | After::Children(..) => return Err(Fault::InvalidState),
+            };
+            if Property::of(walk.current(work, frame)?) != property {
+                return Err(Fault::InvalidState);
+            }
+            let Some(property) = property else {
                 return Ok(CallStep::Complete(BuiltinStep::Return(value)));
             };
-            if matches!(state.after, After::Write) {
+            // The parent must still select this child before an escaped
+            // holder can be edited or a proxy dispatched.
+            property.parent.read(work, property.holder)?;
+            if matches!(after, After::Write(..)) {
                 if !matches!(value, Value::Boolean(_)) {
                     return Err(Fault::InvalidState);
                 }
-            } else if let Some(step) = pin!(write(host, budget, heap, visit, value)).await? {
+            } else if let Some(step) = pin!(write(host, budget, heap, property, value)).await? {
                 return Ok(step.map_resume(|()| Resume {
-                    after: After::Write,
-                    ..state
+                    after: After::Write(frame, property),
+                    walk,
                 }));
             }
-            work.truncate(budget, state.frame)?;
-            state.frame = parent;
-            Read::Next
+            work.truncate(budget, frame.get())?;
+            (property.parent.frame(), Read::Next(property))
         }
     };
-    pin!(advance(host, budget, heap, work, state, read)).await
+    pin!(advance(host, budget, heap, work, walk, frame, read)).await
 }
 
 /// Both internal methods may return false without throwing,
@@ -255,19 +258,19 @@ async fn write<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    visit: Visit,
+    property: Property,
     value: Value,
 ) -> Result<Option<CallStep<()>>, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let key = PropertyKey::String(visit.name);
-    if jillclimb_descriptor_value::requires_dispatch(heap.kind(visit.holder)?) {
+    let key = PropertyKey::String(property.name);
+    if jillclimb_descriptor_value::requires_dispatch(heap.kind(property.holder)?) {
         let step = if let Value::Undefined = value {
             jillclimb_proxy_trap::reflect(
                 heap,
-                ReflectMethod::DeleteProperty,
-                Arguments::Two([Value::Object(visit.holder), Value::String(visit.name)]),
+                property.holder,
+                Reflect::DeleteProperty(PropertyKey::String(property.name).into()),
                 (),
             )?
         } else {
@@ -275,7 +278,7 @@ where
                 host,
                 budget,
                 heap,
-                visit.holder,
+                property.holder,
                 key,
                 Descriptor::data(value).into(),
                 ()
@@ -285,15 +288,17 @@ where
         return Ok(Some(step));
     }
     if let Value::Undefined = value {
-        heap.delete(host, budget, visit.holder, key)?;
+        heap.delete(host, budget, property.holder, key)?;
     } else {
-        if heap.extensible(visit.holder)? && heap.own(host, budget, visit.holder, key)?.is_none() {
+        if heap.extensible(property.holder)?
+            && heap.own(host, budget, property.holder, key)?.is_none()
+        {
             pin!(heap.reserve(host, budget, 1, 0)).await?;
         }
         heap.define(
             host,
             budget,
-            visit.holder,
+            property.holder,
             key,
             Descriptor::data(value).into(),
         )?;
@@ -306,7 +311,8 @@ async fn advance<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
-    mut state: Resume,
+    walk: Walk,
+    mut frame: NonZeroUsize,
     mut read: Read,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -314,40 +320,64 @@ where
 {
     loop {
         budget.charge_fuel(host, 1).await?;
-        let mut visit = state.current(work)?;
+        let mut branch = None;
+        let mut visit = if let Read::Enumerated(ticket, children) = read {
+            let Entry::Enumerating(record) = work.read(frame.get())? else {
+                return Err(Fault::InvalidState);
+            };
+            let (visit, object) = record.finish(ticket)?;
+            branch = Some((object, children));
+            visit
+        } else if let Read::Next(property) = read {
+            let (visit, children) = property.parent.read(work, property.holder)?;
+            branch = Some((property.holder, children));
+            walk.validate(frame, visit)?
+        } else {
+            walk.current(work, frame)?
+        };
         let value = match read {
-            Read::Next => None,
-            Read::Got(value) => Some(value),
-            Read::Get => {
+            Read::Next(_) | Read::Enumerated(..) => None,
+            Read::Got(value, expected) => {
+                if Property::of(visit) != expected {
+                    return Err(Fault::InvalidState);
+                }
+                Some(value)
+            }
+            Read::Get(expected) => {
+                if visit.parent() != expected {
+                    return Err(Fault::InvalidState);
+                }
                 let step = jillclimb_proxy_trap::read_key(
                     host,
                     budget,
                     heap,
-                    visit.holder,
-                    PropertyKey::String(visit.name),
-                    Value::Object(visit.holder),
+                    visit.holder(),
+                    PropertyKey::String(visit.name()),
+                    Value::Object(visit.holder()),
                 )?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    state.after = After::Get;
-                    return Ok(step.map_resume(|()| state));
+                    return Ok(step.map_resume(|()| Resume {
+                        walk,
+                        after: After::Get(frame, Property::of(visit)),
+                    }));
                 };
                 Some(value)
             }
         };
+        let mut span = None;
         if let Some(value) = value {
-            visit.value = value;
-            if let Some(index) = visit.original {
-                let Entry::Parsed(original) = work.read(index)? else {
-                    return Err(Fault::InvalidState);
-                };
-                if !original.value.initial.same_value(value) {
-                    visit.original = None;
+            if let Some(index) = visit.original() {
+                let original = work.original(walk.document, index)?;
+                if !original.initial().same_value(value) {
+                    visit.forget_original();
+                } else if !matches!(value, Value::Object(_)) {
+                    span = Some(original.span());
                 }
             }
             if let Value::Object(object) = value {
                 // Revivers can replace a later member with a new
                 // container that was absent during parse preflight.
-                if visit.depth >= host.max_json_depth() {
+                if visit.depth() >= host.max_json_depth() {
                     return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
                 }
                 let step = pin!(jillclimb_json_children::begin(
@@ -355,68 +385,75 @@ where
                 ))
                 .await?;
                 match step {
-                    jillclimb_json_children::Step::Ready(children) => visit.children = children,
+                    jillclimb_json_children::Step::Ready(children) => {
+                        branch = Some((object, children))
+                    }
                     jillclimb_json_children::Step::Invoke(step) => {
-                        work.set(host, budget, state.frame, Entry::Visit(visit))?;
+                        let pending = work.enumerate(host, budget, frame.get(), visit, object);
+                        let ticket = match pending {
+                            Ok(ticket) => ticket,
+                            Err(error) => {
+                                if let CallStep::Call { resume, .. }
+                                | CallStep::Forward { resume, .. } = step
+                                {
+                                    resume.abandon(budget, heap)?;
+                                }
+                                return Err(error);
+                            }
+                        };
                         return Ok(step.map_resume(|r| Resume {
-                            after: After::Children(r),
-                            ..state
+                            after: After::Children(ticket, r),
+                            walk,
                         }));
                     }
                 }
             }
         }
-        let name = if let Value::Object(object) = visit.value {
-            match jillclimb_json_children::member(
-                host,
-                budget,
-                heap,
-                work,
-                object,
-                &mut visit.children,
-            )? {
-                Some(Member::Element(_, index)) => {
+        let (value, child) = if let Some((object, mut children)) = branch {
+            let child = jillclimb_json_children::member(host, budget, heap, work, &mut children)?;
+            let name = match child {
+                Some(Child::Element(index)) => {
                     Some(pin!(jillclimb_array_like::index_key(host, budget, heap, index)).await?)
                 }
-                Some(Member::Property(_, Key::Name(id))) => Some(id),
-                Some(Member::Root(_) | Member::Property(_, Key::Inline(_))) => {
-                    return Err(Fault::InvalidState);
-                }
+                Some(Child::Property(Key::Name(id))) => Some(id),
+                // Revivers never use a replacer list. Reject a mismatched
+                // record returned by host scratch storage.
+                Some(Child::Property(Key::Inline(_))) => return Err(Fault::InvalidState),
                 None => None,
-            }
+            };
+            (
+                Value::Object(object),
+                name.map(|name| (object, name, children)),
+            )
         } else {
-            None
+            // Read::Next requires an open container in host storage.
+            (value.ok_or(Fault::InvalidState)?, None)
         };
-        work.set(host, budget, state.frame, Entry::Visit(visit))?;
-        let Some(name) = name else {
-            let context = pin!(context(host, budget, heap, work, state.source, visit)).await?;
-            state.after = After::Reviver;
+        let Some((holder, name, children)) = child else {
+            work.set(host, budget, frame.get(), Edit::Visit(visit))?;
+            let context = pin!(context(host, budget, heap, walk.source, span)).await?;
             return Ok(CallStep::Call {
-                callee: state.reviver,
-                receiver: Value::Object(visit.holder),
+                callee: walk.reviver,
+                receiver: Value::Object(visit.holder()),
                 args: Arguments::Three([
-                    Value::String(visit.name),
-                    visit.value,
+                    Value::String(visit.name()),
+                    value,
                     Value::Object(context),
                 ]),
-                resume: state,
+                resume: Resume {
+                    walk,
+                    after: After::Reviver(frame, Property::of(visit)),
+                },
             });
         };
-        let Value::Object(holder) = visit.value else {
-            return Err(Fault::InvalidState);
-        };
-        let original = pin!(state.original_child(host, budget, work, visit.original, name)).await?;
-        let child = Visit {
-            depth: visit.depth.checked_add(1).ok_or(Fault::Overflow)?,
-            holder,
-            name,
-            value: Value::Undefined,
-            original,
-            parent: Some(state.frame),
-            children: Children::None,
-        };
-        state.frame = pin!(work.push(host, budget, Entry::Visit(child))).await?;
-        read = Read::Get;
+        let parent = work.park(host, budget, frame, visit, holder, children)?;
+        let original =
+            pin!(work.original_child(host, budget, walk.document, visit.original(), name)).await?;
+        let depth = visit.depth().checked_add(1).ok_or(Fault::Overflow)?;
+        let child = Visit::new(depth, holder, name, original, Some(parent));
+        let next = pin!(work.push(host, budget, Edit::Visit(child))).await?;
+        frame = NonZeroUsize::new(next).ok_or(Fault::InvalidState)?;
+        read = Read::Get(Some(parent));
     }
 }
 
@@ -426,23 +463,12 @@ async fn context<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    work: &Work<H>,
     source: StringId,
-    visit: Visit,
+    span: Option<Range<usize>>,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let span = if let Some(original) = visit.original
-        && !matches!(visit.value, Value::Object(_))
-    {
-        let Entry::Parsed(record) = work.read(original)? else {
-            return Err(Fault::InvalidState);
-        };
-        Some(record.span())
-    } else {
-        None
-    };
     let (slots, units) = if let Some(range) = &span {
         (
             4,

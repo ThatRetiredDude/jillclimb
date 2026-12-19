@@ -113,6 +113,73 @@ fn species_selection() {
     );
 }
 
+/// Reusing a slot cannot turn a stale constructor reply into a different object.
+#[test]
+fn collected_reply() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 5, 0)).unwrap();
+    let array = object(ready(array_create(&Local, &mut budget, &mut heap, 0, None)).unwrap());
+    let ctor = heap.intrinsic(Intrinsic::Object).unwrap();
+    let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    let key = constructor(&heap, &mut budget);
+    for (id, key) in [(array, key), (ctor, species)] {
+        let value = Descriptor::data(Value::Object(ctor));
+        assert!(
+            heap.define(&Local, &mut budget, id, key, value.into())
+                .unwrap()
+        );
+    }
+    let step = ready(begin(&Local, &mut budget, &mut heap, array, 4)).unwrap();
+    let CallStep::Forward {
+        resume: pending, ..
+    } = step
+    else {
+        panic!("expected custom constructor");
+    };
+    // Compaction can replace a valid returned object with another at
+    // the same index. Only a new call may accept the replacement.
+    let returned = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let live = object(ready(array_create(&Local, &mut budget, &mut heap, 37, None)).unwrap());
+    let count = heap.slot_count().unwrap();
+    let mut slots = vec![GcSlot::default(); count as usize];
+    let mut gc = Gc::new(&mut slots, [count as usize, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    let trace = heap.gc_roots(&mut gc).unwrap();
+    for index in 0..count {
+        if index != returned.index() {
+            gc.index(Space::Heap, index).unwrap();
+        }
+    }
+    while let Some((space, index)) = gc.pop().unwrap() {
+        assert!(space == Space::Heap);
+        trace.visit(index, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(
+        gc.index(Space::Heap, live.index()).unwrap(),
+        returned.index()
+    );
+    let reply = Ok(Value::Object(returned));
+    let spent = budget.used(Resource::Fuel);
+    let stale = ready(resume(&Local, &mut budget, &mut heap, pending, reply));
+    assert!(matches!(stale, Err(Fault::InvalidState)), "{stale:?}");
+    assert_eq!(budget.used(Resource::Fuel), spent);
+    let step = ready(begin(&Local, &mut budget, &mut heap, array, 4)).unwrap();
+    let CallStep::Forward {
+        resume: current, ..
+    } = step
+    else {
+        panic!("expected custom constructor after collection");
+    };
+    let step = ready(resume(&Local, &mut budget, &mut heap, current, reply)).unwrap();
+    assert_eq!(object(complete(step)), returned);
+}
+
 /// Only a direct foreign intrinsic constructor bypasses its species
 /// getter. An explicitly chosen foreign species still constructs there.
 #[test]
@@ -124,8 +191,8 @@ fn foreign_species() {
     let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
     let (slots, units) = jillclimb_bootstrap::additional_capacity().unwrap();
     ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
-    let mut batch = heap.batch();
-    jillclimb_bootstrap::populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
+    let batch =
+        jillclimb_bootstrap::populate(&Local, &mut budget, heap.batch(), NonZeroU32::MIN).unwrap();
     batch.commit();
     let array = object(ready(array_create(&Local, &mut budget, &mut heap, 0, None)).unwrap());
     let foreign = heap.intrinsic(Intrinsic::Array).unwrap();
@@ -211,6 +278,20 @@ fn resumption() {
         heap.define(&Local, &mut budget, owner, species, getter.into())
             .unwrap()
     );
+    // Identical local IDs and a shared payer cannot redirect either getter
+    // or the resulting constructor to a peer with a different species.
+    let mut peer = ready(heap.duplicate(&Local, &mut budget)).unwrap();
+    let other = peer.intrinsic(Intrinsic::Function).unwrap();
+    assert!(
+        peer.define(
+            &Local,
+            &mut budget,
+            owner,
+            species,
+            Descriptor::data(Value::Object(other)).into()
+        )
+        .unwrap()
+    );
     for (target, returns) in [(array, owner), (owner, ctor)] {
         let CallStep::Call {
             callee,
@@ -223,6 +304,16 @@ fn resumption() {
         };
         assert_eq!(callee, ctor);
         assert_eq!(receiver, Value::Object(target));
+        let spent = budget.used(Resource::Fuel);
+        let foreign = ready(resume(
+            &Local,
+            &mut budget,
+            &mut peer,
+            request,
+            Ok(Value::Object(returns)),
+        ));
+        assert!(matches!(foreign, Err(Fault::InvalidState)), "{foreign:?}");
+        assert_eq!(budget.used(Resource::Fuel), spent);
         let error = Value::Object(array);
         assert_eq!(
             complete(ready(resume(&Local, &mut budget, &mut heap, request, Err(error))).unwrap()),
@@ -250,6 +341,14 @@ fn resumption() {
     assert_eq!(callee, ctor);
     assert_eq!(new_target, Some(ctor));
     assert_eq!(args.as_ref(), [Value::Number(4_294_967_297.0)]);
+    let spent = budget.used(Resource::Fuel);
+    for reply in [Err(Value::Object(array)), Ok(Value::Object(owner))] {
+        assert!(matches!(
+            ready(resume(&Local, &mut budget, &mut peer, request, reply)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::Fuel), spent);
     assert_eq!(
         object(complete(
             ready(resume(
@@ -263,12 +362,33 @@ fn resumption() {
         )),
         owner
     );
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
+    // A foreign account cannot continue construction, even on a throw.
+    let mut foreign = Budget::new(&Policy::default());
     assert!(matches!(
         ready(resume(
             &Local,
-            &mut Budget::new(&policy),
+            &mut foreign,
+            &mut heap,
+            request,
+            Err(Value::Null)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(begin(&Local, &mut foreign, &mut heap, array, 1)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(foreign.used(Resource::Fuel), 0);
+    // A valid continuation must still honor its issuing account's limit.
+    let Limit::Finite(max) = budget.policy().limit(Resource::Fuel) else {
+        panic!("expected a bounded meter");
+    };
+    let remaining = max - budget.used(Resource::Fuel);
+    budget.charge(&Local, Resource::Fuel, remaining).unwrap();
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut budget,
             &mut heap,
             request,
             Err(Value::Null)
@@ -289,16 +409,12 @@ fn proxy_reads() {
     let handler = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
-    let kind = ObjectKind::Proxy {
-        kind: ProxyKind::Object,
-        slots: Some(ProxySlots { target, handler }),
-    };
-    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
-    let revoker = heap
-        .create_object(
+    let (proxy, revoker) = heap
+        .create_revocable_proxy(
             &Local,
             &mut budget,
-            ObjectKind::ProxyRevoker(Some(proxy)),
+            ProxyKind::Object,
+            ProxySlots { target, handler },
             None,
         )
         .unwrap();
@@ -354,15 +470,12 @@ fn revoked_bound_constructor() {
         ),
     ] {
         ready(heap.reserve(&Local, &mut budget, 8, 0)).unwrap();
-        let slots = Some(ProxySlots { target, handler });
-        let proxy = heap
-            .create_object(&Local, &mut budget, ObjectKind::Proxy { kind, slots }, None)
-            .unwrap();
-        let revoker = heap
-            .create_object(
+        let (proxy, revoker) = heap
+            .create_revocable_proxy(
                 &Local,
                 &mut budget,
-                ObjectKind::ProxyRevoker(Some(proxy)),
+                kind,
+                ProxySlots { target, handler },
                 None,
             )
             .unwrap();

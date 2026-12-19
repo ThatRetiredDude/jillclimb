@@ -3,15 +3,15 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "object_integrity",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = ["//jillclimb/runtime/builtins/object_builtin:__pkg__"],
     deps = [
         "//jillclimb/runtime/builtins/proxy_trap",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/descriptor_value",
         "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
-        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/key_list",
+        "//jillclimb/runtime/key_scope",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",

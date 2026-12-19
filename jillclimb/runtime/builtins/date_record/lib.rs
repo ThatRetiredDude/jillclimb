@@ -17,7 +17,9 @@ const VERSION: u8 = 5;
 /// The only valid locale extensions are retained, resolved keywords,
 /// in canonical order. Unsupported, duplicate and conflicting keys fail.
 pub fn valid_locale(units: &[u16], options: Options) -> bool {
-    let settings = options.settings();
+    let Some(settings) = options.constructor_request() else {
+        return false;
+    };
     let name = settings.language.name();
     let Some((base, tail)) = units.split_at_checked(name.len()) else {
         return false;

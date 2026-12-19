@@ -8,9 +8,9 @@ use jillclimb_number_data::{
     CurrencyPattern, LABEL_WIDTH, Label, Negative, Patterns, PercentPlacement, Placement, Symbols,
     Table,
 };
-use jillclimb_number_round::{Invalid, Magnitude, Rounded, WIDTH};
+use jillclimb_number_round::{Invalid, Magnitude, Rounded, Suffix, WIDTH};
 use jillclimb_number_style::{
-    CurrencyDisplay, CurrencySign, Notation, Options, PluralCategory, PluralKind, PluralLocale,
+    CurrencyDisplay, CurrencySign, Options, PluralCategory, PluralKind, PluralLocale,
     PluralSelector, Sign, Style, UnitDisplay,
 };
 use jillclimb_number_unit::{UNIT_WIDTH, Unit};
@@ -18,6 +18,7 @@ use jillclimb_numbering_system::System;
 use jillclimb_policy::Fault;
 
 pub use jillclimb_intl_part::{Part, Source};
+pub use jillclimb_number::Finite;
 
 /// No guest storage is borrowed. Both the sizing and emission passes use
 /// the same rounded magnitude and already resolved formatting options.
@@ -43,13 +44,13 @@ impl<'a> Localized<'a> {
             });
         }
         let negative = value.is_sign_negative();
-        if value.is_infinite() {
+        let Some(value) = Finite::new(value) else {
             return Ok(Self {
                 options,
                 negative,
                 amount: Amount::Infinity,
             });
-        }
+        };
         let mut digits = [0; 17];
         let (prefix, exponent) =
             jillclimb_number::significand(value, &mut digits).map_err(|_| Invalid)?;
@@ -60,14 +61,14 @@ impl<'a> Localized<'a> {
     /// Partition a finite Number's mathematical value, as required by
     /// `PartitionRelativeTimePattern`. Both zeros denote the same real.
     pub fn real(
-        value: f64,
+        value: Finite,
         options: Options,
         output: &'a mut [u8; WIDTH],
     ) -> Result<Self, Invalid> {
         let mut digits = [0; WIDTH];
         let prefix = jillclimb_number::exact(value, &mut digits).map_err(|_| Invalid)?;
         let magnitude = Magnitude::new(prefix.digits(), prefix.exponent(), prefix.sticky())?;
-        Self::decimal(magnitude, value < 0.0, options, output)
+        Self::decimal(magnitude, value.value() < 0.0, options, output)
     }
 
     /// Decimal strings keep precision beyond the first 17 digits.
@@ -249,9 +250,9 @@ impl<'a> Localized<'a> {
             Amount::Finite(n) => {
                 let mut units = [0; WIDTH * 2];
                 let numeral = Numeral::new(n, self.options, &mut units, || Ok(()))?;
-                self.finite(numeral, n.power, n.exponent, &mut emit)
+                self.finite(numeral, n.suffix(), &mut emit)
             }
-            Amount::Integer(n, numeral) => self.finite(numeral, n.power, n.exponent, &mut emit),
+            Amount::Integer(n, numeral) => self.finite(numeral, n.suffix(), &mut emit),
         }
     }
 
@@ -398,12 +399,11 @@ impl<'a> Localized<'a> {
     }
 
     const fn has_compact_scale(&self) -> bool {
-        matches!(self.options.notation, Notation::Compact(_))
-            && match self.amount {
-                Amount::Finite(n) => n.power != 0,
-                Amount::Integer(n, _) => n.power != 0,
-                Amount::Nan | Amount::Infinity => false,
-            }
+        match self.amount {
+            Amount::Finite(n) => matches!(n.suffix(), Suffix::Compact(_)),
+            Amount::Integer(n, _) => matches!(n.suffix(), Suffix::Compact(_)),
+            Amount::Nan | Amount::Infinity => false,
+        }
     }
 
     fn currency_pattern(&self) -> Option<&'static CurrencyPattern> {
@@ -500,8 +500,8 @@ impl<'a> Localized<'a> {
         let zero = match self.amount {
             Amount::Nan => true,
             Amount::Infinity => false,
-            Amount::Finite(n) => n.digits == b"0",
-            Amount::Integer(n, _) => n.digits == [u16::from(b'0')],
+            Amount::Finite(n) => n.digits() == b"0",
+            Amount::Integer(n, _) => n.digits() == [u16::from(b'0')],
         };
         match self.options.sign {
             Sign::Auto => self.negative,
@@ -526,8 +526,7 @@ impl<'a> Localized<'a> {
     fn finite<E>(
         &self,
         numeral: Numeral<'_>,
-        power: i32,
-        position: i32,
+        suffix: Suffix,
         visit: &mut impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         let table = Table::get(self.options.locale);
@@ -575,9 +574,9 @@ impl<'a> Localized<'a> {
             visit("fraction", Part::Digits(fraction))?;
         }
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
-        match self.options.notation {
-            Notation::Standard => {}
-            Notation::Scientific | Notation::Engineering => {
+        match suffix {
+            Suffix::Plain => {}
+            Suffix::Exponent(power) => {
                 let symbols = self.symbols();
                 emit("exponentSeparator", symbols.exponential)?;
                 if power < 0 {
@@ -593,18 +592,13 @@ impl<'a> Localized<'a> {
                     .ok_or(Fault::InvalidState)?;
                 emit("exponentInteger", text)?;
             }
-            Notation::Compact(_) => {
-                if power != 0 {
-                    let scale =
-                        jillclimb_number_round::compact_label(self.options, power, position)
-                            .ok_or(Fault::InvalidState)?;
-                    let category = if scale.varies() {
-                        self.label_category(table, true, None)?
-                    } else {
-                        PluralCategory::Other
-                    };
-                    label("compact", scale.label(category), &mut emit)?;
-                }
+            Suffix::Compact(scale) => {
+                let category = if scale.varies() {
+                    self.label_category(table, true, None)?
+                } else {
+                    PluralCategory::Other
+                };
+                label("compact", scale.label(category), &mut emit)?;
             }
         }
         Ok(())
@@ -715,16 +709,16 @@ impl<'a> Numeral<'a> {
     where
         D: Copy + TryInto<u8>,
     {
-        let places = number.exponent.checked_add(1).ok_or(Fault::Overflow)?;
+        let places = number.exponent().checked_add(1).ok_or(Fault::Overflow)?;
         let integer = places.max(i32::from(options.digits.integer()));
         let leading = usize::try_from(integer.checked_sub(places).ok_or(Fault::Overflow)?)
             .map_err(|_| Fault::InvalidState)?;
         let digits = usize::try_from(integer).map_err(|_| Fault::InvalidState)?;
         let width = digits
-            .checked_add(usize::from(number.fraction))
+            .checked_add(usize::from(number.fraction()))
             .ok_or(Fault::Overflow)?;
         if leading
-            .checked_add(number.digits.len())
+            .checked_add(number.digits().len())
             .ok_or(Fault::Overflow)?
             > width
         {
@@ -737,7 +731,7 @@ impl<'a> Numeral<'a> {
         for (i, dest) in (0..width).zip(units.chunks_exact_mut(stride)) {
             tick()?;
             let digit =
-                if let Some(&ascii) = i.checked_sub(leading).and_then(|j| number.digits.get(j)) {
+                if let Some(&ascii) = i.checked_sub(leading).and_then(|j| number.digits().get(j)) {
                     let byte: u8 = ascii.try_into().map_err(|_| Fault::InvalidState)?;
                     let value = byte.checked_sub(b'0').ok_or(Fault::InvalidState)?;
                     options.system.digit(value).ok_or(Fault::InvalidState)?
@@ -776,20 +770,24 @@ fn plural<D, E>(
 where
     D: Copy + Into<u16>,
 {
-    charge(usize::from(number.fraction).saturating_add(6))?;
+    charge(usize::from(number.fraction()).saturating_add(6))?;
     // In CLDR 49 the locales with compact-specific rules distinguish
     // unscaled values, thousands, and millions or larger powers.
     let compact = if rules.compact {
-        let power = number.exponent.clamp(0, 12).div_euclid(3).saturating_mul(3);
+        let power = number
+            .exponent()
+            .clamp(0, 12)
+            .div_euclid(3)
+            .saturating_mul(3);
         power.unsigned_abs()
     } else {
         0
     };
     Ok(rules.locale.select(
         rules.kind,
-        number.digits,
-        number.exponent,
-        number.fraction,
+        number.digits(),
+        number.exponent(),
+        number.fraction(),
         compact,
     ))
 }
@@ -802,14 +800,14 @@ fn same<D, E>(
 where
     D: Copy + Into<u16>,
 {
-    if left.exponent != right.exponent
-        || left.power != right.power
-        || left.fraction != right.fraction
-        || left.digits.len() != right.digits.len()
+    if left.exponent() != right.exponent()
+        || left.power() != right.power()
+        || left.fraction() != right.fraction()
+        || left.digits().len() != right.digits().len()
     {
         return Ok(false);
     }
-    for (&a, &b) in left.digits.iter().zip(right.digits) {
+    for (&a, &b) in left.digits().iter().zip(right.digits()) {
         tick()?;
         if a != b.into() {
             return Ok(false);
@@ -828,15 +826,18 @@ where
 {
     // A compact scale describes the rounded coefficient. Measurement
     // and currency names describe the expanded quantity.
-    let power = if mantissa { 0 } else { number.power };
-    let exponent = number.exponent.checked_add(power).ok_or(Fault::Overflow)?;
-    let places = i32::from(number.fraction)
+    let power = if mantissa { 0 } else { number.power() };
+    let exponent = number
+        .exponent()
+        .checked_add(power)
+        .ok_or(Fault::Overflow)?;
+    let places = i32::from(number.fraction())
         .checked_sub(power)
         .ok_or(Fault::Overflow)?;
     let fraction = u16::try_from(places.max(0)).map_err(|_| Fault::Overflow)?;
     Ok(locale.select(
         PluralKind::Cardinal,
-        number.digits,
+        number.digits(),
         exponent,
         fraction,
         u32::try_from(power).unwrap_or(0),
@@ -901,7 +902,7 @@ fn unit_label<'a>(
         let direct = complete.label(category);
         return Some((direct.before, direct.after));
     }
-    let (first, last) = unit.names()?;
+    let (first, last) = unit.names();
     let first = patterns(first)?.label(category);
     let last = patterns(last?)?.per;
     let split = last.before.len().checked_add(first.before.len())?;

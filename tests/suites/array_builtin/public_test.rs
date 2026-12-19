@@ -131,6 +131,13 @@ fn blocked_proxy_shrink() {
     check(include_str!("public_cases/blocked_proxy_shrink.js"));
 }
 
+/// Reusing the last index after a shrink must not turn the maximum length
+/// into an index, even if a second shrink leaves the length read-only.
+#[test]
+fn reuse_last_index() {
+    check(include_str!("public_cases/reuse_last_index.js"));
+}
+
 /// A copied sort reads inherited UTF-16 indices and invokes a getter on
 /// the original receiver. Later reads see its edits and materialize holes.
 #[test]
@@ -179,4 +186,58 @@ fn invalid_length_diagnostic() {
 #[test]
 fn length_failure_order() {
     check(include_str!("public_cases/length_failure_order.js"));
+}
+
+/// Editing and searching a newly populated array must fit on a small native stack.
+#[test]
+fn push_on_small_stack() {
+    on_small_stack(include_str!("public_cases/push_on_small_stack.js"));
+}
+
+/// Resume a native operation after an abrupt completion from guest code.
+#[test]
+fn thrown_length_on_small_stack() {
+    on_small_stack(include_str!("public_cases/thrown_length_on_small_stack.js"));
+}
+
+/// Resuming a removal must fit as well as an uninterrupted edit.
+#[test]
+fn pop_getter_on_small_stack() {
+    on_small_stack(include_str!("public_cases/pop_getter_on_small_stack.js"));
+}
+
+/// Both directions of an overlapping range edit must fit on the native stack.
+#[test]
+fn moves_on_small_stack() {
+    on_small_stack(include_str!("public_cases/moves_on_small_stack.js"));
+}
+
+/// Reentry through the length accessor must also leave room to fetch the element.
+#[test]
+fn pop_length_on_small_stack() {
+    on_small_stack(include_str!("public_cases/pop_length_on_small_stack.js"));
+}
+
+fn on_small_stack(source: &str) {
+    const STACK_BYTES: usize = 64 * 1024;
+    let image = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            for make_policy in [Policy::default, Policy::permissive] {
+                let policy = make_policy();
+                let realm = Realm::new(&Local, &policy);
+                let value = run(std::pin::pin!(realm.execute(&image))).unwrap();
+                assert_eq!(value, Value::Boolean(true));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

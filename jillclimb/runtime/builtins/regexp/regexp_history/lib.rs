@@ -71,7 +71,7 @@ impl Tracking {
                     size.checked_add(1).ok_or(Fault::Overflow)?,
                 )?;
                 Ok(Some(History::matched(subject, count, |n| {
-                    matched.capture(n)
+                    matched.capture(n).map_err(|_| Fault::InvalidState)
                 })?))
             }
         }
@@ -89,6 +89,7 @@ pub async fn get<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let history = heap.regexp_history()?;
     if field == Field::Input
@@ -126,10 +127,10 @@ where
                 Ok(size)
             })?
         }
-        Subject::Inline { bytes, len } => {
-            let units = bytes.map(u16::from);
+        Subject::Inline(subject) => {
+            let (units, len) = subject.units();
             let text = units
-                .get(history.span(field, usize::from(len))?)
+                .get(history.span(field, len)?)
                 .ok_or(Fault::InvalidState)?;
             if let Some(id) = heap.find(host, budget, text)? {
                 budget.check(host)?;
@@ -153,6 +154,7 @@ pub async fn set_input<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let input = Text::new(primitive)?.ok_or(Fault::InvalidState)?;
     if let Some(inline) = input.inline() {

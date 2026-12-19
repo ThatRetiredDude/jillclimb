@@ -18,6 +18,16 @@ impl Session {
         Repl::restore(checkpoint).map(Self)
     }
 
+    /// Use only when the host knows the checkpoint came from the owned-storage v35 writer.
+    pub fn restore_owned_v35(checkpoint: &[u8]) -> Result<Self, String> {
+        Repl::restore_owned_v35(checkpoint).map(Self)
+    }
+
+    /// Use only when the host knows the checkpoint came from the owned-storage v37 writer.
+    pub fn restore_owned_v37(checkpoint: &[u8]) -> Result<Self, String> {
+        Repl::restore_owned_v37(checkpoint).map(Self)
+    }
+
     pub fn save(&self) -> Result<Vec<u8>, String> {
         self.0.save()
     }

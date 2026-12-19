@@ -5,14 +5,38 @@ use core::cmp::Ordering;
 use core::ops::Range;
 
 use jillclimb_bytecode::{
-    Constant, ConstantId, FunctionId, Instruction, Program, Target, VerificationSlot,
+    Constant, ConstantId, FunctionId, Instruction, Program, Target, VerificationAccess,
+    VerificationSlot,
 };
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{ForInId, Heap, HeapHost};
-use jillclimb_policy::{Fault, Host};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
 use jillclimb_suspension::Saved;
 use jillclimb_value::Value;
+
+/// Scope depths and the private register index for this image. Nothing in
+/// the callback can change the rows or retarget them to different code.
+pub struct FrameLayout<'a, B> {
+    code: &'a Program<B>,
+    rows: &'a [VerificationSlot],
+}
+
+impl<B> FrameLayout<'_, B> {
+    pub const fn code(&self) -> &Program<B> {
+        self.code
+    }
+
+    pub fn parameters(&self, pc: Target, depth: u32) -> Option<bool> {
+        let slot = self.rows.get(usize::try_from(pc.0).ok()?)?;
+        (slot.depth() == Some(depth)).then_some(slot.has_parameters())
+    }
+}
+
+pub enum Registers<'a> {
+    Mark(&'a [Value]),
+    Rewrite(&'a mut [Value]),
+}
 
 struct Region<'a, B> {
     code: &'a Program<B>,
@@ -247,23 +271,32 @@ where
     Ok(Ordering::Equal)
 }
 
-/// Build each function's private index once, in the flow worklist.
-pub fn prepare<H, R, B>(
-    input: &mut Decoder<'_, H, R>,
+/// Only publish the flow worklist after every function's private index is
+/// complete. Reuse the same scratch allocation for both passes.
+pub fn with_layout<H, R, B>(
     code: &Program<B>,
-    layout: &mut [VerificationSlot],
-) -> Result<(), SnapshotError<H::Error, R::Error>>
+    host: &H,
+    budget: &mut Budget,
+    input: &mut Decoder<'_, H, R>,
+    check: impl FnOnce(
+        &mut Decoder<'_, H, R>,
+        FrameLayout<'_, B>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    + Send,
+) -> impl Future<Output = Result<(), SnapshotError<H::Error, R::Error>>>
 where
-    H: Host,
+    H: Host + VerificationAccess<VerificationError = <H as Host>::Error>,
     R: Reader,
-    B: AsRef<[u8]>,
+    B: AsRef<[u8]> + Sync,
 {
-    Region::new(code, None)?.prepare(input, layout)?;
-    for id in 0..code.sections().functions {
-        input.check()?;
-        Region::new(code, Some(FunctionId(id)))?.prepare(input, layout)?;
-    }
-    Ok(())
+    code.check_snapshot_frames(host, budget, input, move |input, rows| {
+        Region::new(code, None)?.prepare(input, rows)?;
+        for id in 0..code.sections().functions {
+            input.check()?;
+            Region::new(code, Some(FunctionId(id)))?.prepare(input, rows)?;
+        }
+        check(input, FrameLayout { code, rows })
+    })
 }
 
 /// Numeric values in the verified private suffix represent scope IDs.
@@ -271,7 +304,7 @@ where
 pub fn gc_registers<B>(
     code: &Program<B>,
     function: Option<FunctionId>,
-    registers: &mut [Value],
+    registers: Registers<'_>,
     gc: &mut jillclimb_gc::Gc<'_>,
 ) -> jillclimb_gc::Result
 where
@@ -287,7 +320,7 @@ where
         }
     }
     let first = usize::try_from(first).map_err(|_| Fault::Overflow)?;
-    for (i, value) in registers.iter_mut().enumerate() {
+    let mut visit = |i: usize, value: &mut Value| -> jillclimb_gc::Result {
         gc.check()?;
         if i >= first
             && let Value::Number(n) = value
@@ -296,6 +329,19 @@ where
             *n = f64::from(gc.index(jillclimb_gc::Space::Environment, id)?);
         } else {
             *value = gc.value(*value)?;
+        }
+        Ok(())
+    };
+    match registers {
+        Registers::Mark(values) => {
+            for (i, mut value) in values.iter().copied().enumerate() {
+                visit(i, &mut value)?;
+            }
+        }
+        Registers::Rewrite(values) => {
+            for (i, value) in values.iter_mut().enumerate() {
+                visit(i, value)?;
+            }
         }
     }
     Ok(())
@@ -306,9 +352,8 @@ where
 /// below every private producer. Unwritten registers start as undefined.
 pub fn public<'a, H, R, B, C>(
     input: &mut Decoder<'_, H, R>,
-    code: &Program<B>,
+    layout: &FrameLayout<'_, B>,
     function: Option<FunctionId>,
-    layout: &[VerificationSlot],
     heap: &Heap<H>,
     scopes: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     saved: &Saved<'a, C>,
@@ -319,8 +364,8 @@ where
     B: AsRef<[u8]>,
     C: Copy,
 {
-    let region = Region::new(code, function)?;
-    let rows = layout.get(region.indices()?).ok_or(Fault::Capacity)?;
+    let region = Region::new(layout.code, function)?;
+    let rows = layout.rows.get(region.indices()?).ok_or(Fault::Capacity)?;
     let count = region.count;
     if usize::try_from(count).ok() != Some(saved.registers.len()) {
         return Err(SnapshotError::Invalid);

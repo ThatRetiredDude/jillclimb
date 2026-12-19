@@ -23,6 +23,23 @@ fn realm_indices() {
     }
 }
 
+/// Realm creation and restore must agree on exactly one native method for each callable root.
+#[test]
+fn original_functions() {
+    for &method in Builtin::ALL {
+        if let Some(name) = method.original() {
+            let function = name.function().unwrap();
+            assert_eq!(function.name(), name);
+            assert_eq!(function.builtin(), method);
+        }
+    }
+    for &name in Intrinsic::ALL {
+        if let Some(function) = name.function() {
+            assert_eq!(function.builtin().original(), Some(name));
+        }
+    }
+}
+
 /// No method replaces another. Only an accessor pair can share a property key.
 #[test]
 fn method_identity() {

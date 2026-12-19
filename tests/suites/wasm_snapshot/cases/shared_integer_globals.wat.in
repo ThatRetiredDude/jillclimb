@@ -1,0 +1,18 @@
+(module
+        (import "" "n" (global $n i32))
+        (import "" "x" (global $x i32))
+        {padding}
+        (global $one i32 i32.const 1)
+        (global $both i32 global.get $n global.get $one i32.add global.get $x i32.add global.get $n i32.sub)
+        (global $g i32 (global.get $n) {additions} global.get $n i32.add)
+        (global $late i32 i32.const 1 {additions} global.get $n i32.add global.get $n i32.add)
+        (global $sum i32 i32.const 0 {additions} global.get $g i32.add global.get $n i32.add global.get $late i32.add)
+        (global $e externref (global.get $g) {additions} ref.i31 extern.convert_any)
+        (elem eqref (item (global.get $n) {additions} ref.i31))
+        (elem externref (item (global.get $g) {additions} global.get $g i32.add ref.i31 extern.convert_any))
+        (elem eqref (item i32.const 0 {additions} global.get $g i32.add ref.i31))
+        (elem externref (item i32.const 0 {additions} global.get $n i32.add ref.i31 extern.convert_any))
+        (elem eqref (item global.get $n {additions} global.get $late i32.add ref.i31))
+        (elem externref (item global.get $g {additions} global.get $n i32.add ref.i31 extern.convert_any))
+        (func (export "read") (result i32)
+            global.get $e any.convert_extern ref.cast (ref i31) i31.get_s))

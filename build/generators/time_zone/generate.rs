@@ -133,27 +133,35 @@ impl<'a> Sources<'a> {
             .map(|(index, &name)| (name, u16::try_from(index).unwrap()))
             .collect();
         let width = ordered.iter().map(|s| s.len()).max().unwrap();
-        let row = |name: &str| {
-            format!(
-                "Identity {{ name: {name:?}, token: {}, primary: None }}",
-                tokens[name]
-            )
-        };
+        let keys: Vec<_> = ordered
+            .iter()
+            .copied()
+            .filter(|name| primary.contains(name))
+            .collect();
+        // Each generated history and label identifies the source zone. Match
+        // complete rows by name so that even a permutation is rejected.
+        println!("#[macro_export]");
+        println!("macro_rules! zone_table {{ (");
+        for (token, name) in keys.iter().enumerate() {
+            println!("{name:?} => $z{token}:expr,");
+        }
+        println!(") => {{ [");
+        for token in 0..keys.len() {
+            println!("$z{token},");
+        }
+        println!("] }}; }}");
+        println!("const PRIMARY_COUNT: usize = {};", keys.len());
+        println!("const COUNT: usize = {};", ordered.len());
         println!(
-            "Tables {{ width:{width}, utc: Zone(&{}), identifiers:&[",
-            row("UTC")
+            "const TABLES: Tables = Tables {{ width:{width}, utc: Zone(Index::Z{}), identifiers:&[",
+            tokens["UTC"]
         );
         for name in ordered {
             let target = self.primary(name);
-            if name == target {
-                println!("{},", row(name));
-            } else {
-                println!(
-                    "Identity {{ name:{name:?}, token:{}, primary:Some(Zone(&{})) }},",
-                    tokens[name],
-                    row(target)
-                );
-            }
+            println!(
+                "Identity {{ name: {name:?}, zone: Zone(Index::Z{}), primary: Primary(Resolved::Z{}) }},",
+                tokens[name], tokens[target]
+            );
         }
         println!("], primary:&[");
         for name in primary {
@@ -168,7 +176,17 @@ impl<'a> Sources<'a> {
             }
             println!("]),");
         }
-        println!("] }}");
+        println!("] }};");
+        println!("zones! {{");
+        for index in 0..tokens.len() {
+            println!("Z{index} = {index},");
+        }
+        println!("}}");
+        println!("primaries! {{");
+        for (index, name) in keys.iter().enumerate() {
+            println!("Z{} = {index},", tokens[name]);
+        }
+        println!("}}");
     }
 }
 

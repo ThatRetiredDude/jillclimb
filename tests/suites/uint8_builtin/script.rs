@@ -80,3 +80,10 @@ fn intercepted_options() {
 fn rejected_traps() {
     check(include_str!("script_cases/rejected_traps.js"));
 }
+
+/// Re-entering both codecs with equal-length input must not substitute
+/// the nested spelling for the outer prefix, even after the view grows.
+#[test]
+fn nested_source() {
+    check(include_str!("script_cases/nested_source.js"));
+}

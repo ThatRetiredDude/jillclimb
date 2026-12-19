@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "regexp_stack_test",
@@ -6,6 +7,7 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_match",
         "//jillclimb/runtime/builtins/regexp/regexp_stack",
         "//jillclimb/runtime/policy",
     ],
@@ -16,6 +18,16 @@ host_test(
     size = "small",
     src = "growth.rs",
     deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_stack",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
+    name = "payer_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_match",
         "//jillclimb/runtime/builtins/regexp/regexp_stack",
         "//jillclimb/runtime/policy",
     ],

@@ -3,8 +3,7 @@
 
 use core::ops::ControlFlow;
 
-use jillclimb_await_pair::Handlers;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind};
+use jillclimb_heap::{AwaitHandlers, Heap, HeapHost, ObjectKind, ProxyKind};
 use jillclimb_jobs::RealmTarget;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, RealmId};
@@ -43,7 +42,7 @@ impl Chain {
                 Some(ObjectKind::Await { .. })
             )
         {
-            let pair = Handlers::active(heap, target)?;
+            let pair = AwaitHandlers::active(heap, target)?;
             if pair.source != promise {
                 return Err(Fault::InvalidState);
             }

@@ -9,8 +9,8 @@ use std::thread;
 
 use jillclimb::{
     CompileOptions, DynamicRequest, ErrorKind, ExecutionError, ExtensionHost, Fault, Goal, Host,
-    Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectId, Policy,
-    Pristine, Program, Realm, Resource, SnapshotError, Value, compile,
+    Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle,
+    Policy, Pristine, Program, Realm, Resource, SnapshotError, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -130,7 +130,7 @@ impl Fixture {
         }
     }
 
-    fn settle(&self, realm: &Realm<'_, Services>, id: ObjectId) -> Value {
+    fn settle(&self, realm: &Realm<'_, Services>, id: ObjectHandle) -> Value {
         let mut jobs = 0;
         while run(pin!(realm.run_next_job())).unwrap() {
             jobs += 1;
@@ -141,7 +141,7 @@ impl Fixture {
         match self.load {
             Load::Sync | Load::Await | Load::SharedAwait => {
                 assert_eq!(effects, Value::Number(1.0));
-                let value = settled.unwrap().unwrap();
+                let value = settled.unwrap().unwrap().raw();
                 assert!(matches!(value, Value::Object(_)));
                 value
             }
@@ -150,8 +150,8 @@ impl Fixture {
                 let Err(ExecutionError::Exception(reason)) = settled else {
                     panic!("missing throw")
                 };
-                assert_eq!(reason, Value::Number(17.0));
-                reason
+                assert_eq!(reason.raw(), Value::Number(17.0));
+                reason.raw()
             }
             Load::Rejected | Load::LinkError => {
                 assert_eq!(effects, Value::Number(0.0));
@@ -159,7 +159,7 @@ impl Fixture {
                     panic!("missing rejection")
                 };
                 assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Syntax));
-                reason
+                reason.raw()
             }
         }
     }
@@ -169,7 +169,7 @@ impl Fixture {
         host: &Services,
         realm: &Realm<'_, Services>,
         cached: bool,
-    ) -> (ObjectId, Option<Value>) {
+    ) -> (ObjectHandle, Option<Value>) {
         let id = object(realm, &self.start);
         if !cached {
             return (id, None);
@@ -254,8 +254,8 @@ fn program(goal: Goal, source: &str) -> Program<Vec<u8>> {
     run(pin!(compile(&Local, source, options, &Policy::default()))).unwrap()
 }
 
-fn object(realm: &Realm<'_, Services>, code: &Program<Vec<u8>>) -> ObjectId {
-    let Value::Object(id) = run(pin!(realm.execute(code))).unwrap() else {
+fn object(realm: &Realm<'_, Services>, code: &Program<Vec<u8>>) -> ObjectHandle {
+    let Some(id) = run(pin!(realm.execute_object(code))).unwrap() else {
         panic!("missing object")
     };
     id
@@ -335,7 +335,7 @@ fn inspection_after_restore() {
         let realm = Realm::new(&host, &policy);
         let roots = scripts
             .each_ref()
-            .map(|p| run(realm.execute_object(p)).unwrap().unwrap());
+            .map(|p| run(realm.execute_owned_object(p)).unwrap().unwrap());
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut image = Output::new(encoding);
             let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -349,9 +349,11 @@ fn inspection_after_restore() {
                 &mut image.input()
             )))
             .unwrap();
-            let [pending, success, rejected, ordinary] = roots
-                .each_ref()
-                .map(|root| restored.trusted_restored_object(root.id()).unwrap());
+            let [pending, success, rejected, ordinary] = roots.each_ref().map(|root| {
+                restored
+                    .restored_object(checkpoint.object(root.key()).unwrap())
+                    .unwrap()
+            });
             let check = || {
                 let mut after = Output::new(encoding);
                 let saved = restored.snapshot(&mut after).unwrap();
@@ -360,22 +362,26 @@ fn inspection_after_restore() {
                 saved
             };
             assert_eq!(
-                restored.promise_result(pending.get().unwrap()).unwrap(),
+                restored
+                    .promise_result(restored.object_handle(&pending).unwrap())
+                    .unwrap(),
                 None
             );
             check();
             assert_eq!(
-                restored.promise_result(success.get().unwrap()).unwrap(),
-                Some(Value::Number(9.0))
+                restored
+                    .promise_result(restored.object_handle(&success).unwrap())
+                    .unwrap(),
+                Some(ValueHandle::Number(9.0))
             );
             check();
             assert!(matches!(
-                restored.promise_result(rejected.get().unwrap()),
-                Err(ExecutionError::Exception(Value::Number(v))) if v.to_bits() == (-0.0_f64).to_bits()
+                restored.promise_result(restored.object_handle(&rejected).unwrap()),
+                Err(ExecutionError::Exception(v)) if v.raw().same_value(Value::Number(-0.0))
             ));
             check();
             assert!(matches!(
-                restored.promise_result(ordinary.get().unwrap()),
+                restored.promise_result(restored.object_handle(&ordinary).unwrap()),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
             let saved = check();
@@ -386,11 +392,13 @@ fn inspection_after_restore() {
                 &mut image.input()
             )))
             .unwrap();
-            let copied = again.trusted_restored_object(success.id()).unwrap();
+            let copied = again
+                .restored_object(saved.object(success.key()).unwrap())
+                .unwrap();
             for (r, success) in [(&restored, &success), (&again, &copied)] {
                 assert_eq!(
-                    r.promise_result(success.get().unwrap()).unwrap(),
-                    Some(Value::Number(9.0))
+                    r.promise_result(r.object_handle(success).unwrap()).unwrap(),
+                    Some(ValueHandle::Number(9.0))
                 );
                 assert!(r.pending_module(|_| ()).unwrap().is_some());
             }

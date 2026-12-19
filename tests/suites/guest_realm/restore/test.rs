@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use jillclimb::{
     Atom, Budget, Capability, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
-    ExtensionId, Fault, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, RealmSetup,
-    Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Timeout, Value,
-    compile,
+    ExtensionId, Fault, Host, HostBinding, HostDispatch, HostResult, Limit, Policy, Realm,
+    RealmSetup, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter,
+    Timeout, Value, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
@@ -32,6 +32,7 @@ static SETUP: RealmSetup = RealmSetup::new(
 #[derive(Default)]
 struct Services {
     grant: AtomicBool,
+    revoke_on_imports: AtomicBool,
     signals: AtomicU32,
     clock: jillclimb_host::ManualClock,
 }
@@ -85,20 +86,30 @@ impl jillclimb::ClockHost<TryReserveError> for Services {
     }
 }
 
-jillclimb_host::implement_storage!(Services; clock, realms, scripts);
+impl jillclimb::ImportHost for Services {
+    type Imports = jillclimb::NoImports;
+
+    fn imports(&self) -> &Self::Imports {
+        if self.revoke_on_imports.load(Relaxed) {
+            self.grant.store(false, Relaxed);
+        }
+        &jillclimb::NoImports
+    }
+}
+
+jillclimb_host::implement_storage!(Services; clock, realms, scripts, imports);
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        id: ExtensionId,
-        _: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, id, _) = request.into_parts();
         if id == CHILD {
             return Ok(Some(HostResult::CreateRealm(&SETUP)));
         }
         assert_eq!(id, SIGNAL);
-        self.signals.fetch_add(1, Relaxed);
-        Ok(Some(HostResult::Return(Value::Number(42.0))))
+        host.signals.fetch_add(1, Relaxed);
+        Ok(Some(HostResult::Return(jillclimb::Immediate::Number(42.0))))
     }
 }
 
@@ -136,6 +147,22 @@ fn eval(
     ))
     .unwrap();
     run(realm.execute(&program))
+}
+
+fn eval_owned_object<'r>(
+    realm: &'r Realm<'_, Services>,
+    source: &str,
+) -> jillclimb::OwnedObject<'r> {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    run(realm.execute_owned_object(&code))
+        .unwrap()
+        .expect("expected an object")
 }
 
 fn atoms(out: &Output) -> Vec<Atom> {
@@ -266,18 +293,20 @@ fn restored_proxy_collection_fuel() {
     let host = Services::default();
     let original = host.start(&policy);
     let setup = include_str!("cases/restored_proxy_collection_setup.js");
-    let proxy = original.retain(eval(&original, setup).unwrap()).unwrap();
+    let proxy = eval_owned_object(&original, setup);
     let mut out = Output::new(Encoding::Fixed);
     let saved = original.snapshot(&mut out).unwrap();
     let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
-    let copy = restored.claim(proxy.id()).unwrap();
+    let copy = restored
+        .restored_object(saved.object(proxy.key()).unwrap())
+        .unwrap();
     for (realm, handle) in [(&original, &proxy), (&restored, &copy)] {
-        let before = handle.get().unwrap();
+        let before = Value::Object(handle.get().unwrap());
         let churn = include_str!("cases/restored_proxy_collection_churn.js");
         let after = eval(realm, churn).unwrap();
         // Reclaiming the earlier object moves the proxy on both branches.
         assert_ne!(before, after);
-        assert_eq!(handle.get().unwrap(), after);
+        assert_eq!(Value::Object(handle.get().unwrap()), after);
         assert!(realm.has_ready_job().unwrap());
     }
     assert_eq!(
@@ -384,14 +413,17 @@ fn authority_at_admission_and_publication() {
     let policy = Policy::permissive();
     let host = Services::default();
     let realm = host.start(&policy);
-    let Value::Object(id) = eval(
-        &realm,
+    let code = run(compile(
+        &Local,
         include_str!("cases/authority_at_admission_and_publication.js"),
-    )
-    .unwrap() else {
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let Some(id) = run(realm.execute_object(&code)).unwrap() else {
         panic!("expected child service");
     };
-    let service = realm.retain(Value::Object(id)).unwrap();
+    let service = realm.retain_object(id).unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut out).unwrap();
     let other = Services::default();
@@ -411,6 +443,21 @@ fn authority_at_admission_and_publication() {
         ));
         assert!(!other.grant.load(Relaxed));
     }
+    // Sampling an unrelated grant can revoke the child after EOF.
+    other.grant.store(true, Relaxed);
+    other.revoke_on_imports.store(true, Relaxed);
+    assert!(matches!(
+        run(Realm::restore(
+            &other,
+            &policy,
+            &checkpoint,
+            &mut out.input()
+        )),
+        Err(SnapshotError::Fault(Fault::MissingCapability(
+            Capability::SecondaryRealms
+        )))
+    ));
+    other.revoke_on_imports.store(false, Relaxed);
     other.grant.store(true, Relaxed);
     let denied = run(Realm::restore(
         &other,
@@ -435,8 +482,12 @@ fn authority_at_admission_and_publication() {
         &mut out.input(),
     ))
     .unwrap();
-    let id = allowed.trusted_restored_object(service.id()).unwrap();
-    allowed.bind_function(&id, Some(SIGNAL)).unwrap();
+    let id = allowed
+        .restored_object(checkpoint.object(service.key()).unwrap())
+        .unwrap();
+    allowed
+        .bind_function(allowed.object_handle(&id).unwrap(), Some(SIGNAL))
+        .unwrap();
     assert_eq!(
         eval(
             &allowed,
@@ -819,14 +870,12 @@ fn reciprocal_realm_links() {
     let policy = Policy::default();
     let host = Services::default();
     let live = host.start(&policy);
-    let first = live.retain(eval(&live, setup).unwrap()).unwrap();
+    let first = eval_owned_object(&live, setup);
     assert_eq!(eval(&live, inspect).unwrap(), Value::Boolean(true));
 
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = live.snapshot(&mut out).unwrap();
-    let Value::Object(first) = first.get().unwrap() else {
-        panic!("expected the first realm's closure");
-    };
+    let first = first.get().unwrap();
     let mut fields = atoms(&out);
     let mut tables = Vec::new();
     let mut functions = Vec::new();
@@ -1013,17 +1062,22 @@ fn recheck_grant_after_function_resolution() {
     let policy = Policy::default();
     let host = Services::default();
     let live = host.start(&policy);
-    let key = jillclimb::HostFunctionKey(11);
-    run(live.install(
-        None,
-        "notify",
-        HostBinding::KeyedFunction {
-            arity: 0,
-            service: SIGNAL,
-            key,
-        },
-    ))
-    .unwrap();
+    let keys = [
+        jillclimb::HostFunctionKey(11),
+        jillclimb::HostFunctionKey(12),
+    ];
+    for (name, key) in ["notify", "other"].into_iter().zip(keys) {
+        run(live.install(
+            None,
+            name,
+            HostBinding::KeyedFunction {
+                arity: 0,
+                service: SIGNAL,
+                key,
+            },
+        ))
+        .unwrap();
+    }
     eval(
         &live,
         include_str!("cases/failed_eof_precedes_final_grant_check.js"),
@@ -1031,15 +1085,21 @@ fn recheck_grant_after_function_resolution() {
     .unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let saved = live.snapshot(&mut out).unwrap();
+    // If EOF itself withdraws the grant, no later keyed lookup may run.
+    let mut revoked = RevokeAtEnd {
+        reader: out.input(),
+        grant: &host.grant,
+        failure: None,
+    };
+    let mut lookups = 0;
     assert!(matches!(
         run(Realm::restore_with_functions(
             &host,
             &policy,
             &saved,
-            &mut out.input(),
-            |requested| {
-                assert_eq!(requested, key);
-                host.grant.store(false, Relaxed);
+            &mut revoked,
+            |_| {
+                lookups += 1;
                 Ok(Some(SIGNAL))
             }
         )),
@@ -1047,4 +1107,49 @@ fn recheck_grant_after_function_resolution() {
             Capability::SecondaryRealms
         )))
     ));
+    assert_eq!(lookups, 0);
+    host.grant.store(true, Relaxed);
+    assert!(matches!(
+        run(Realm::restore_with_functions(
+            &host,
+            &policy,
+            &saved,
+            &mut out.input(),
+            |requested| {
+                assert!(keys.contains(&requested));
+                lookups += 1;
+                // A second callback could hide the first withdrawal.
+                host.grant.store(lookups > 1, Relaxed);
+                Ok(Some(SIGNAL))
+            }
+        )),
+        Err(SnapshotError::Fault(Fault::MissingCapability(
+            Capability::SecondaryRealms
+        )))
+    ));
+    assert_eq!(lookups, 1);
+    host.grant.store(true, Relaxed);
+    let mut retried = Vec::new();
+    let retry = run(Realm::restore_with_functions(
+        &host,
+        &policy,
+        &saved,
+        &mut out.input(),
+        |requested| {
+            assert!(keys.contains(&requested));
+            assert!(!retried.contains(&requested));
+            retried.push(requested);
+            Ok(Some(SIGNAL))
+        },
+    ))
+    .unwrap();
+    assert_eq!(retried.len(), keys.len());
+    assert_eq!(
+        eval(
+            &retry,
+            include_str!("cases/failed_eof_precedes_final_grant_check_2.js")
+        )
+        .unwrap(),
+        Value::Boolean(true)
+    );
 }

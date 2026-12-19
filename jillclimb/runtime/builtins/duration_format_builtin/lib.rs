@@ -11,7 +11,7 @@ use jillclimb_duration::Duration;
 use jillclimb_duration_format::Part;
 use jillclimb_duration_options::Fields;
 use jillclimb_duration_style::Options;
-use jillclimb_heap::{HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intl_record::PartField;
 use jillclimb_intl_render::Output;
 use jillclimb_intrinsic::{Builtin, DurationFormatMethod, DurationMethod, Intrinsic};
@@ -23,10 +23,27 @@ use jillclimb_value::{ObjectId, StringId, Value};
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
 
+impl Resume {
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Next::Prototype(lookup, _) => lookup.check_heap(heap),
+            Next::Locales(_, _, reader) => reader.enter(heap).map(|_| ()),
+            Next::Read(_, reader) => reader.check_heap(heap),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype,
-    Locales(Purpose, jillclimb_locale_request::Resume),
+    Prototype(jillclimb_constructor_prototype::Lookup, Inputs),
+    Locales(
+        Purpose,
+        Value,
+        PendingGetter<jillclimb_locale_request::Resume>,
+    ),
     Read(Action, jillclimb_temporal_read::Resume),
 }
 
@@ -60,20 +77,45 @@ impl jillclimb_intl_render::Pattern for Pattern {
     }
 }
 
-enum Task {
-    Begin(Builtin),
+#[derive(Clone, Copy, Debug)]
+struct Inputs {
+    locales: Value,
+    options: Value,
+}
+
+impl Inputs {
+    fn new(call: Call<'_>) -> Self {
+        Self {
+            locales: call.arg(0),
+            options: call.arg(1),
+        }
+    }
+
+    const fn select(self, purpose: Purpose) -> Task<'static> {
+        Task::Locales(purpose, self.options, Selection::Begin(self.locales))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Begin(Value),
+    Resume(jillclimb_locale_request::Resume, Value),
+}
+
+enum Task<'a> {
+    Begin(Builtin, Call<'a>),
     Reply(Resume, Result<Value, Value>),
     Invoke(CallStep<Resume>),
-    Prototype(ObjectId),
-    Locales(Purpose, Option<(jillclimb_locale_request::Resume, Value)>),
-    Selected(Purpose, Option<StringId>),
+    Prototype(ObjectId, Inputs),
+    Locales(Purpose, Value, Selection),
+    Selected(Purpose, Value, Option<StringId>),
     Read(Action, Option<(jillclimb_temporal_read::Resume, Value)>),
     Construct(ObjectId, Options),
     Resolved(Options),
     Display(Pattern, Output),
 }
 
-impl Task {
+impl Task<'_> {
     fn begin<H>(
         &mut self,
         cx: &mut Context<'_, H>,
@@ -84,7 +126,7 @@ impl Task {
         H: HeapHost + BigIntHost,
     {
         if builtin == Builtin::DurationFormat(DurationFormatMethod::Constructor) {
-            *self = Self::Prototype(call.new_target.ok_or(ErrorKind::Type)?);
+            *self = Self::Prototype(call.new_target.ok_or(ErrorKind::Type)?, Inputs::new(call));
             return Ok(());
         }
         let Value::Object(id) = call.receiver else {
@@ -95,7 +137,7 @@ impl Task {
             if !matches!(kind, ObjectKind::Duration(_)) {
                 return Err(ErrorKind::Type.into());
             }
-            *self = Self::Locales(Purpose::LocaleString(id), None);
+            *self = Inputs::new(call).select(Purpose::LocaleString(id));
             return Ok(());
         }
         let ObjectKind::DurationFormat(options) = kind else {
@@ -123,13 +165,13 @@ impl Task {
     fn reply<H>(
         &mut self,
         cx: &mut Context<'_, H>,
-        call: Call<'_>,
         next: Resume,
         result: Result<Value, Value>,
     ) -> Result<(), Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
+        next.check_heap(cx.heap)?;
         let value = match result {
             Ok(value) => value,
             Err(thrown) => {
@@ -138,29 +180,26 @@ impl Task {
             }
         };
         *self = match next.0 {
-            Next::Prototype => {
-                let target = call.new_target.ok_or(Fault::InvalidState)?;
-                let id = jillclimb_constructor_prototype::finish(
-                    cx.host,
-                    cx.budget,
-                    cx.heap,
-                    target,
-                    value,
-                    Intrinsic::DurationFormatPrototype,
-                )?
-                .ok_or(ErrorKind::Type)?;
-                Self::Locales(Purpose::Construct(id), None)
+            Next::Prototype(lookup, inputs) => {
+                let id = lookup
+                    .finish(cx.host, cx.budget, cx.heap, value)?
+                    .ok_or(ErrorKind::Type)?;
+                inputs.select(Purpose::Construct(id))
             }
-            Next::Locales(purpose, reader) => Self::Locales(purpose, Some((reader, value))),
+            Next::Locales(purpose, options, reader) => Self::Locales(
+                purpose,
+                options,
+                Selection::Resume(reader.enter(cx.heap)?, value),
+            ),
             Next::Read(action, reader) => Self::Read(action, Some((reader, value))),
         };
         Ok(())
     }
 
-    fn prototype(&mut self, step: Step) {
+    fn prototype(&mut self, step: Step, inputs: Inputs) {
         match step {
-            Step::Ready(id) => *self = Self::Locales(Purpose::Construct(id), None),
-            Step::Invoke(step) => self.invoke(step, |()| Next::Prototype),
+            Step::Ready(id) => *self = inputs.select(Purpose::Construct(id)),
+            Step::Invoke(step) => self.invoke(step, |lookup| Next::Prototype(lookup, inputs)),
         }
     }
 
@@ -213,37 +252,35 @@ pub fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    drive(cx, call, Task::Begin(builtin))
+    drive(cx, Task::Begin(builtin, call))
 }
 
 pub fn resume<H>(
     cx: &mut Context<'_, H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> impl Future<Output = Result<CallStep<Resume>, Error<H::Error>>>
 where
     H: HeapHost + BigIntHost,
 {
-    drive(cx, call, Task::Reply(next, result))
+    drive(cx, Task::Reply(next, result))
 }
 
 // Finish each read phase before rendering. Its poll frames must not
 // remain on the native stack while numbers and records are emitted.
 async fn drive<H>(
     cx: &mut Context<'_, H>,
-    call: Call<'_>,
-    mut task: Task,
+    mut task: Task<'_>,
 ) -> Result<CallStep<Resume>, Error<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
     let result = loop {
         match task {
-            Task::Begin(builtin) => task.begin(cx, call, builtin),
-            Task::Reply(next, reply) => task.reply(cx, call, next, reply),
+            Task::Begin(builtin, call) => task.begin(cx, call, builtin),
+            Task::Reply(next, reply) => task.reply(cx, next, reply),
             Task::Invoke(step) => return Ok(step),
-            Task::Prototype(target) => {
+            Task::Prototype(target, inputs) => {
                 let step = pin!(jillclimb_constructor_prototype::begin(
                     cx.host,
                     cx.budget,
@@ -252,12 +289,14 @@ where
                     Intrinsic::DurationFormatPrototype
                 ))
                 .await?;
-                task.prototype(step);
+                task.prototype(step, inputs);
                 Ok(())
             }
-            Task::Locales(..) => pin!(locales(cx, call, &mut task)).await,
-            Task::Selected(purpose, locale) => {
-                pin!(options(cx, call.arg(1), &mut task, purpose, locale)).await
+            Task::Locales(purpose, value, selection) => {
+                pin!(locales(cx, purpose, value, selection, &mut task)).await
+            }
+            Task::Selected(purpose, value, locale) => {
+                pin!(options(cx, value, &mut task, purpose, locale)).await
             }
             Task::Read(..) => pin!(read(cx, &mut task)).await,
             Task::Construct(id, options) => {
@@ -280,39 +319,42 @@ where
 
 async fn locales<H>(
     cx: &mut Context<'_, H>,
-    call: Call<'_>,
-    task: &mut Task,
+    purpose: Purpose,
+    options: Value,
+    selection: Selection,
+    task: &mut Task<'_>,
 ) -> Result<(), Error<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    let Task::Locales(purpose, reply) = *task else {
-        return Err(Fault::InvalidState.into());
-    };
-    let step = if let Some((reader, value)) = reply {
-        pin!(jillclimb_locale_request::resume(
-            cx.host,
-            cx.budget,
-            cx.heap,
-            reader,
-            Ok(value)
-        ))
-        .await
-    } else {
-        pin!(jillclimb_locale_request::begin(
-            cx.host,
-            cx.budget,
-            cx.heap,
-            call.arg(0),
-            jillclimb_locale_request::Goal::Available(jillclimb_locale_list::Available::Number)
-        ))
-        .await
+    let step = match selection {
+        Selection::Resume(reader, value) => {
+            pin!(jillclimb_locale_request::resume(
+                cx.host,
+                cx.budget,
+                cx.heap,
+                reader,
+                Ok(value)
+            ))
+            .await
+        }
+        Selection::Begin(value) => {
+            pin!(jillclimb_locale_request::begin(
+                cx.host,
+                cx.budget,
+                cx.heap,
+                value,
+                jillclimb_locale_request::Goal::Available(jillclimb_locale_list::Available::Number)
+            ))
+            .await
+        }
     };
     match step? {
-        jillclimb_locale_request::Step::Ready(id) => *task = Task::Selected(purpose, id),
-        jillclimb_locale_request::Step::Invoke(step) => {
-            task.invoke(step, |next| Next::Locales(purpose, next))
-        }
+        jillclimb_locale_request::Step::Ready(id) => *task = Task::Selected(purpose, options, id),
+        jillclimb_locale_request::Step::Invoke(step) => task.invoke(
+            step.try_map_resume(|reader| cx.heap.suspend_getter(reader))?,
+            |next| Next::Locales(purpose, options, next),
+        ),
     }
     Ok(())
 }
@@ -320,7 +362,7 @@ where
 async fn options<H>(
     cx: &mut Context<'_, H>,
     value: Value,
-    task: &mut Task,
+    task: &mut Task<'_>,
     purpose: Purpose,
     locale: Option<StringId>,
 ) -> Result<(), Error<H::Error>>
@@ -348,7 +390,7 @@ where
     Ok(())
 }
 
-async fn read<H>(cx: &mut Context<'_, H>, task: &mut Task) -> Result<(), Error<H::Error>>
+async fn read<H>(cx: &mut Context<'_, H>, task: &mut Task<'_>) -> Result<(), Error<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {

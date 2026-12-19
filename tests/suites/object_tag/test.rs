@@ -6,7 +6,7 @@ use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_object_tag::{begin, resume};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, Fault, Policy, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{PropertyKey, Value};
 
@@ -24,8 +24,8 @@ fn primitive_identity() {
         .unwrap();
     heap.install_intrinsic(Intrinsic::NumberPrototype, proto)
         .unwrap();
-    let tag = heap.create_symbol(&Local, &mut budget, None).unwrap();
-    heap.install_symbol(WellKnownSymbol::ToStringTag, tag)
+    let tag = heap
+        .create_well_known(&Local, &mut budget, WellKnownSymbol::ToStringTag)
         .unwrap();
     let expected = heap
         .intern_str(&Local, &mut budget, "[object Number]")
@@ -46,10 +46,7 @@ fn primitive_identity() {
         )
         .unwrap();
     let desc = Partial {
-        change: Change::Accessor {
-            get: Some(Some(hook)),
-            set: None,
-        },
+        change: Change::Getter(Some(hook)),
         ..Partial::default()
     };
     assert!(
@@ -106,16 +103,12 @@ fn proxy_tag() {
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
     let target = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
-    let kind = ObjectKind::Proxy {
-        kind: ProxyKind::Object,
-        slots: Some(ProxySlots { target, handler }),
-    };
-    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
-    let revoker = heap
-        .create_object(
+    let (proxy, revoker) = heap
+        .create_revocable_proxy(
             &Local,
             &mut budget,
-            ObjectKind::ProxyRevoker(Some(proxy)),
+            ProxyKind::Object,
+            ProxySlots { target, handler },
             None,
         )
         .unwrap();
@@ -151,4 +144,64 @@ fn proxy_tag() {
         step,
         CallStep::Complete(BuiltinStep::Error(jillclimb_call::ErrorKind::Type))
     ));
+}
+
+/// Equal string slots paid by one budget cannot redirect a tag getter reply.
+#[test]
+fn getter_keeps_its_heap() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut make = |text: &str| {
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 8, 32)).unwrap();
+        let tag = heap.intern_str(&Local, &mut budget, text).unwrap();
+        let obj = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
+        let hook = heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+        let desc = Partial {
+            change: Change::Getter(Some(hook)),
+            ..Partial::default()
+        };
+        assert!(heap.define(&Local, &mut budget, obj, key, desc).unwrap());
+        let CallStep::Call { resume, .. } =
+            ready(begin(&Local, &mut budget, &mut heap, Value::Object(obj))).unwrap()
+        else {
+            panic!()
+        };
+        (heap, tag, resume)
+    };
+    let (mut first, tag, next) = make("Allowed");
+    let (mut other, alias, _) = make("Refused");
+    assert_eq!(tag, alias);
+    let fuel = budget.used(Resource::Fuel);
+    let slots = other.slot_count().unwrap();
+    let mut foreign = Budget::new(&Policy::default());
+    for reply in [Ok(Value::String(tag)), Err(Value::String(tag))] {
+        assert!(matches!(
+            ready(resume(&Local, &mut budget, &mut other, next, reply)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            ready(resume(&Local, &mut foreign, &mut first, next, reply)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(foreign.used(Resource::Fuel), 0);
+    assert_eq!(other.slot_count().unwrap(), slots);
+    let CallStep::Complete(BuiltinStep::Return(Value::String(got))) = ready(resume(
+        &Local,
+        &mut budget,
+        &mut first,
+        next,
+        Ok(Value::String(tag)),
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        first.string(got).unwrap(),
+        b"[object Allowed]".map(u16::from)
+    );
 }

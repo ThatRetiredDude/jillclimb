@@ -4,7 +4,7 @@
 use core::{fmt, slice};
 
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 /// Already evaluated guest arguments. Absence of a new target means [[Call]].
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +19,13 @@ impl Call<'_> {
     pub fn arg(self, index: usize) -> Value {
         self.args.get(index).copied().unwrap_or(Value::Undefined)
     }
+}
+
+/// Only entry accepts arguments. A reply continues exactly the operation
+/// saved by the built-in, without supplying a second argument window.
+pub enum Request<'a, R> {
+    Begin(Call<'a>),
+    Resume(R, Result<Value, Value>),
 }
 
 /// A built-in may suspend to call guest code. Save `resume` on the metered
@@ -48,7 +55,20 @@ impl<R: Copy> CallStep<R> {
     where
         T: Copy,
     {
-        match self {
+        let Ok(step) =
+            self.try_map_resume(|next| Ok::<T, core::convert::Infallible>(convert(next)));
+        step
+    }
+
+    /// Acquire the owning state only for a call, never on a completed path.
+    pub fn try_map_resume<T, E>(
+        self,
+        convert: impl FnOnce(R) -> Result<T, E>,
+    ) -> Result<CallStep<T>, E>
+    where
+        T: Copy,
+    {
+        Ok(match self {
             Self::Complete(outcome) => CallStep::Complete(outcome),
             Self::Call {
                 callee,
@@ -59,7 +79,7 @@ impl<R: Copy> CallStep<R> {
                 callee,
                 receiver,
                 args,
-                resume: convert(resume),
+                resume: convert(resume)?,
             },
             Self::Forward {
                 callee,
@@ -72,9 +92,9 @@ impl<R: Copy> CallStep<R> {
                 receiver,
                 new_target,
                 args,
-                resume: convert(resume),
+                resume: convert(resume)?,
             },
-        }
+        })
     }
 }
 
@@ -97,13 +117,25 @@ impl<R: Copy> WorkStep<R> {
     where
         T: Copy,
     {
-        match self {
-            Self::Run(step) => WorkStep::Run(step.map_resume(convert)),
+        let Ok(step) =
+            self.try_map_resume(|next| Ok::<T, core::convert::Infallible>(convert(next)));
+        step
+    }
+
+    pub fn try_map_resume<T, E>(
+        self,
+        convert: impl FnOnce(R) -> Result<T, E>,
+    ) -> Result<WorkStep<T>, E>
+    where
+        T: Copy,
+    {
+        Ok(match self {
+            Self::Run(step) => WorkStep::Run(step.try_map_resume(convert)?),
             Self::Prepare { slots, resume } => WorkStep::Prepare {
                 slots,
-                resume: convert(resume),
+                resume: convert(resume)?,
             },
-        }
+        })
     }
 }
 
@@ -120,6 +152,9 @@ pub enum Source {
     /// Perform `CreateListFromArrayLike` after validating the target.
     ArrayLike(ObjectId),
     Values(Arguments),
+    /// The internal query never enters a guest argument list or runs
+    /// `ToPropertyKey` on a key that the caller already converted.
+    Own(OwnQuery, ObjectId, PropertyKey),
 }
 
 /// Only a proxy invariant can require comparing a frozen data value.
@@ -136,9 +171,6 @@ pub enum Arguments {
     None,
     One(Value),
     Two([Value; 2]),
-    /// Private request on an already converted key. The query mode is
-    /// outside the value list so guest arguments cannot forge it.
-    Own(OwnQuery, [Value; 2]),
     Three([Value; 3]),
     Four([Value; 4]),
 }
@@ -148,7 +180,7 @@ impl AsRef<[Value]> for Arguments {
         match self {
             Self::None => &[],
             Self::One(value) => slice::from_ref(value),
-            Self::Two(values) | Self::Own(_, values) => values,
+            Self::Two(values) => values,
             Self::Three(values) => values,
             Self::Four(values) => values,
         }

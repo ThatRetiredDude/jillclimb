@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_temporal::{
-    Calendar, Date, DateTime, Disambiguation, Instant, NS_PER_DAY, Offset, OffsetMatch, Slots,
-    Temporal, Time, Zone,
+    Calendar, Date, DateTime, Disambiguation, Instant, MinuteOffset, NS_PER_DAY, Offset,
+    OffsetMatch, Slots, Temporal, Time, UtcOffset, Zone,
 };
 
 /// Clock fields and UTC epoch values have exact nanosecond precision.
@@ -21,6 +21,13 @@ fn time_and_instant() {
     }
     assert!(Time::from_nanoseconds(-1).is_none());
     assert!(Time::from_nanoseconds(NS_PER_DAY).is_none());
+    // A UTC epoch displacement balances even when the clock rolls backward.
+    assert_eq!(Time::at_nanoseconds(-1), last);
+    assert_eq!(Time::at_nanoseconds(NS_PER_DAY), Time::MIDNIGHT);
+    for ns in [i64::MIN, i64::MAX] {
+        let clock = Time::at_nanoseconds(ns);
+        assert_eq!(Time::new(clock.fields()), Some(clock));
+    }
     assert_eq!(Instant::new(-1).unwrap().milliseconds(), -1);
     let limit = i128::from(NS_PER_DAY) * 100_000_000;
     for ns in [i128::MIN, -limit - 1, limit + 1, i128::MAX] {
@@ -34,7 +41,7 @@ fn time_and_instant() {
             let local = zone.local(instant).unwrap();
             assert!(Temporal::new(Slots::PlainDateTime(local, Calendar::Iso)).is_some());
             assert_eq!(zone.instant(local), Some(instant));
-            let delta = zone.offset_at(instant);
+            let delta = zone.offset_at(instant).unwrap();
             let match_offset = OffsetMatch::Exact(delta);
             let compatible = Disambiguation::Compatible;
             assert_eq!(
@@ -139,12 +146,18 @@ fn identifiers() {
 #[test]
 fn explicit_offset_bounds() {
     let local = Zone::UTC.local(Instant::new(0).unwrap()).unwrap();
-    let resolve = |ns| Zone::UTC.resolve(local, Disambiguation::Reject, Offset::Use(ns));
+    let resolve = |ns| {
+        Zone::UTC.resolve(
+            local,
+            Disambiguation::Reject,
+            Offset::Use(UtcOffset::from_nanoseconds(ns)?),
+        )
+    };
     for valid in [-NS_PER_DAY + 1, NS_PER_DAY - 1] {
         assert_eq!(resolve(valid).unwrap().nanoseconds(), -i128::from(valid));
     }
     for invalid in [i64::MIN, -NS_PER_DAY, NS_PER_DAY, i64::MAX] {
-        assert_eq!(resolve(invalid), None);
+        assert_eq!(UtcOffset::from_nanoseconds(invalid), None);
     }
 }
 
@@ -172,7 +185,9 @@ fn resolve_new_york() {
         ny.resolve(
             fold,
             Disambiguation::Reject,
-            Offset::Reject(OffsetMatch::Exact(-18_000_000_000_000))
+            Offset::Reject(OffsetMatch::Exact(
+                UtcOffset::from_nanoseconds(-18_000_000_000_000).unwrap()
+            ))
         ),
         Some(late)
     );
@@ -203,9 +218,12 @@ fn historical_offsets() {
         time: Time::MIDNIGHT,
     };
     let instant = paris.instant(local).unwrap();
-    assert_eq!(paris.offset_at(instant), 561_000_000_000);
-    let rounded = OffsetMatch::Minutes(540_000_000_000);
-    let exact = OffsetMatch::Exact(540_000_000_000);
+    assert_eq!(
+        paris.offset_at(instant).unwrap().nanoseconds(),
+        561_000_000_000
+    );
+    let rounded = OffsetMatch::Minutes(MinuteOffset::new(9).unwrap());
+    let exact = OffsetMatch::Exact(rounded.offset());
     assert_eq!(
         paris.resolve(local, Disambiguation::Reject, Offset::Reject(rounded)),
         Some(instant)
@@ -223,4 +241,20 @@ fn historical_offsets() {
         apia.start_of_day(Date::new(2011, 12, 30).unwrap()),
         apia.start_of_day(Date::new(2011, 12, 31).unwrap())
     );
+}
+
+/// Clipped UTC values convert exactly across midnight and at both endpoints.
+#[test]
+fn clipped_date_instant() {
+    use jillclimb_date::Time as Clipped;
+    const LIMIT: i64 = Clipped::MAX_MILLIS;
+    const NS_PER_MS: i128 = 1_000_000;
+    for millis in [-LIMIT, -LIMIT + 1, -1, 0, 1, LIMIT - 1, LIMIT] {
+        let instant = Instant::from(Clipped::from_millis(millis).unwrap());
+        assert_eq!(instant.milliseconds(), millis);
+        assert_eq!(
+            instant,
+            Instant::new(i128::from(millis) * NS_PER_MS).unwrap()
+        );
+    }
 }

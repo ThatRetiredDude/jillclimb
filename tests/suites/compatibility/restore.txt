@@ -4,35 +4,44 @@
 # Indented keys: zero-based offset from fn or derived type, optionally :BRDA-outcome.
 # No ranges or wildcards. Each group of keys requires a reason after |.
 
-activation_site::generator_await 3d4775db026b2a09
-  7:1 13:1 17 | Wrong opcode/activation combination or register extent. A mismatched await, yield or return site fails Site validation (parked_owner:137–172).
-activation_site::sync_resume d80b1f9824b5704c
-  17 | Wrong opcode/activation combination or register extent. A mismatched await, yield or return site fails Site validation (parked_owner:137–172).
-activation_site::site 4dd6362d0bc5360f
-  12:0 12:2 12:4 13 17:1 21 23:0 23:2 24 34:1 35:1 36:1 37:1 41 43:0 44 48:1 52:0 53 60:1 61:1 65 | Wrong opcode/activation combination or register extent. A mismatched await, yield or return site fails Site validation (parked_owner:137–172).
+activation_site::generator_await c99816ccf789cc61
+  7:1 8:1 12 | An executing generator parks at a generator Await or a yield unwrapping a return request. A different site or request cannot resume it.
+activation_site::sync_resume a6f8fa55ce258cf7
+  11 | The generator must be parked at the instruction matching its start or yield state.
+activation_site::from_state 95378c88a33dfbd4
+  4 5 | Only a suspended generator owns a frame. Completed receivers have discarded theirs and executing receivers cannot be saved.
+activation_site::site ce6c93656f2322c3
+  13:0 14:0 16 | A non-constructing cursor must lie inside its own verified instruction range.
+  20:1 24 26:0 26:2 27 37:1 39:1 43 45:0 46 | Both callee identifiers or the module goal and base must match the retained body, which determines the register window.
+  50:1 54:0 55 65:1 66:1 70 | The suspended instruction must be an await or generator site with the corresponding async or sync role.
 
-activation_snapshot::read 1c08c05f9aad6e1a
-  19 53 55 | InvalidState from decoding a frame or checking the program's register layout rejects the realm.
-activation_snapshot::check_image 2451f871b7cf3518
-  32 | The closing ? propagates a failed private-register check instead of exposing the public window.
-activation_snapshot::read_context d9ec0310490349f4
-  12:1 20 53 62:1 63 73:1 77 | Every role must have a known tag and link to its own await handler, module scope or callee.
-  69 | Error propagation from module_result rejects a broken module promise chain.
-  91:0 92 | A replaced caller must identify a guest program, not another host adapter.
-activation_snapshot::module_result 875d055bb40f3d35
-  2:1 3 5:1 6 12:0 13:0 14:0 16 18:1 28 32:0 33:0 34:0 35:0 37 | The private body promise must be pending and forward exactly once to the matching evaluation promise through its own callbacks.
-activation_snapshot::function_scope a86a00345f944583
-  7:1 13 24:1 24:3 26:0 27:0 33 | The activation must refer to the same callee and outer environment, without a constructor target.
-activation_snapshot::check_scopes 77e0d97e4348ba0b
-  12:0 13 21:0 22 29:0 31:2 32:2 34 38:0 38:4 39 | The saved scope chain must match the activation base, variable environment and verified depth at the saved PC.
-activation_snapshot::check_values 13eba0131986105d
-  13:0 14 20:2 21 27:0 28 | Arguments predate the owner. Modules and draining generators have no argument window.
-  37 38:0 39 | The native array continuation must validate and identify the same output callbacks.
-  51:1 52 | A delegated yield must retain an iterator result object.
+activation_snapshot::read
+activation_snapshot::decode_frames
+activation_snapshot::read_frames 5474a92b6f48cab6
+  26 | Grouping rejects a foreign frame owner, duplicate identity, invalid row or interruption before exposing any register layout.
+  12 47 49 | Decoding the frame table or checking a grouped register layout returned InvalidState. Both paths report an invalid snapshot.
+activation_snapshot::check_image b562f65398e81885
+  29 | The closing ? propagates a failed private-register check instead of exposing the public window.
+activation_snapshot::read_context 85f4a64f43bafe61
+  55 65:1 66 73:1 77 | Every role must have a known tag and link to its own await handler, module scope or callee.
+  91:0 92 | An adapter can replace only a guest caller.
+  37:0 46 121:0 130 | The saved role must equal the one derived from the holder, continuation and register count.
+activation_snapshot::module_result 8f89312233566cfa
+  12:2 32:0 | Evaluation cannot split the body promise from its callbacks. The forwarding pair must follow both body callbacks.
+  3:1 4 6:1 7 13:0 14:0 16 18:1 28 33:0 34:0 35:0 37 | The pending body promise must forward exactly once without handlers to the matching evaluation promise through its own callback pair.
+activation_snapshot::function_scope 277ce754ccd80994
+  7:1 13 24:1 26:0 27:0 33 | A parked function must resolve to the same callee and outer scope. Non-arrow bindings cannot have a constructor target.
+activation_snapshot::check_scopes fb420b2d972d0c53
+  18:0 19 26:0 28:2 29:2 31 35:0 35:4 36 | The saved scope chain must match the activation base, variable environment and verified depth at the saved PC.
+activation_snapshot::admit_values 13ed85eb2ec1dd3a
+  19:0 20 | Each original argument predates its frame owner.
+  26:2 27 32:0 33 | A module body or native draining return has no arguments.
+  48:1 49 | A delegated synchronous yield stores the iterator result object in its declared source register.
 activation_snapshot::guest 5acc1de8200b6fb7
-  2:0 4 | Reused frame identity or a value, argument, callback or role inconsistent with the parked activation.
-activation_snapshot::context 2361358743119db3
-  12:0 21 | The role derived from the parked owner must match the recorded role.
+  2:0 4 | A BigInt value must refer to an existing integer.
+activation_snapshot::context
+activation_snapshot::claim 845db758181457be
+  13:0 15 | A private enumeration or argument token cannot be claimed from two register positions.
 
 arguments::new
 arguments::read 2badc728cc4b43b8
@@ -41,77 +50,100 @@ arguments::check_snapshot 887df61a10a5e2a8
   10:0 11 21:0 22:0 23:0 25:0 27 29:1 33 | Each heap parameter needs one binding in its own scope. The callee must be an older function in the same realm as the sole arguments object for that scope.
   82:0 82:2 83 | A saved alias requires a mapped Arguments instruction. The reverse declaration scan must resolve the original pending claim.
   41 | Propagation of a failed parameter check, not another binding order.
-async_record::read 9572b7bf65e271b8
-  15 37 | Unknown async generator state or unknown async object tag.
 
-await_pair::link 7ef8d7982f8fbdba
-  11:0 11:2 12 16:1 17 | An await pair must have ordered IDs, reciprocal peers, the same source, activation status and realm, and compatible reaction and output links.
-await_pair::active 9e385711b527f71f
-  4:1 6 10:2 11 | An await pair must have ordered IDs, reciprocal peers, the same source, activation status and realm, and compatible reaction and output links.
-await_pair::read 02a43da24e2f5f1a
-  4:1 12 14:0 15:0 16:0 17:0 18:0 27 32:0 33 36:0 38 | An await pair must have ordered IDs, reciprocal peers, the same source, activation status and realm, and compatible reaction and output links.
+async_record::read b0be2b86ec30a717
+  16 44 | Unknown async generator state or unknown async object tag.
 
-bigint_store::unique fb028d2dd7487f0d
+bigint_store/bigint_storage::last
+bigint_store/bigint_storage::read_snapshot 458f4b4d1b40c45e
+  24:0 25:0 26:2 27:2 29 | Every descriptor needs a limb. The reader rejects extra limbs in an empty store, more than MAX_LIMBS, or buckets for at most u32::BITS descriptors.
+  53:0 54 71:0 72 | Each magnitude must consume at least one limb and their lengths must sum to the declared total.
+  67 | Failure to encode a signed end offset aborts the restore.
+  98:0 99 | An interned integer cannot occupy two IDs.
+  10:3 13:0 13:2 14 | The spare-limb marker requires a GC writer, a nonempty table and a positive surplus.
+bigint_store/bigint_storage::read 3c633fe42d33a114
+  2:0 3:0 5 | A changed storage extent or address fails the host buffer check.
+bigint_store/bigint_storage::unique fb028d2dd7487f0d
   21 | Error return from the fallible width sort.
   50:1 51 | Every window of size two has a pair of IDs.
   53:0 54 | Equal adjacent values would duplicate an interned integer.
-bigint_store::rebuild b58672d5102c33a1
+bigint_store/bigint_storage::rebuild@2 b58672d5102c33a1
   6:0 7 | Duplicate values reject the store before any buckets are rebuilt.
-bigint_store::place 3e965ae03697e57c
+bigint_store/bigint_storage::index 1b512acbdac31c1c
+  2 3 24:0 25 | read_snapshot calls index only up to u32::BITS descriptors. These compact tables cannot have buckets. Larger saved indexes use View::rebuild.
+  19:1 22 | An occupied search result duplicates a saved magnitude and fails the uniqueness check.
+bigint_store/bigint_storage::full
+bigint_store/bigint_storage::place 3e965ae03697e57c
   26:1 | The bucket array holds at most half its capacity. The root can never become full.
-bigint_store::full
-bigint_store::get@1
-bigint_store::read_snapshot 92846127e57eb497
-  24:0 25:0 26:2 27:2 29 51:0 52 69:0 70 93 | Limb and descriptor counts must agree; no empty or duplicate magnitudes. The writer only indexes more than 32 values.
-  65 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-  92:0 | Two identical integers cannot occupy distinct interned slots.
-  10:3 13:0 13:2 14 | Only v36 and later encode spare limbs. That marker requires a nonempty table and a nonzero spare count.
 
-buffer_snapshot::validate 33938d4ec45c602b
-  15:0 15:2 16 27:0 28:0 29:0 31 33:1 34 37:0 38:0 39:0 41 43:1 46 49:0 50 56:0 57 69:0 70 72:1 73 77:0 78:2 80 83:0 85 88:0 89 | Buffer owners must match slot order. Waiter identities, realm, view lengths, offsets and shared flags must agree.
-
-buffers::read_snapshot@1 db22898247e2d340
-  15:0 16 121:1 123:0 124 131:1 137:1 138 144:1 147 152:0 152:2 153 159:1 161 168 213:0 214 | Out-of-range buffer count or a broken local prefix chain. Shape, base, monotone lengths and completion are mandatory.
-  87:0 | The receiving host cannot address the requested buffer shape.
-  88 89 | Host cannot address the saved buffer shape. The error path checks for cancellation before returning.
-  190 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-  58 62 | A failed charge for the old table aborts the restore.
-  171:0 172 | No writer before v32 issued a mirrored shared block.
+buffers::check_receiver 12d253f4b575f36a
+  7:0 12 | A table allocated on another account cannot belong to the receiving decoder.
+buffers::read_snapshot@1 cc312cb344dfd79b
+  15:0 16 | Every buffer ID must fit in u32.
+  58 62 66 71 | Failure to reprice an older slot layout aborts the restore.
+  96:0 97 98 | An unaddressable shape fails after a cancellation check.
+  147:1 157:1 214 | The decoder rejects unknown sharing tags and non-fixed shapes in fixed or prefix records.
+  149:0 150 184:0 184:2 185 268:0 269 | Prefix lengths cannot decrease or exceed the backing length and the last prefix must reach it.
+  163:1 168 174:1 179 190:1 195 | The prefix must link to a fixed base and its preceding prefix, and the base must still be fixed when updated.
+  217:0 218 | No writer before v32 issued a mirrored shared block.
+  238 | Truncation of this payload or the remaining headers aborts the restore.
   12:2 13 | No legacy table uses the capacity or serial flags.
-  20:0 21 81:0 81:2 82 | Explicit serials require more issued IDs than surviving buffers. Live serials are strictly increasing below the next ID.
+  20:0 21 90:0 90:2 91 | Explicit serials require more issued IDs than surviving buffers. Live serials are strictly increasing below the next ID.
   29:0 30 43:0 44:0 45:0 47 | Only nonempty buffer tables can retain excess capacity. It must be a power of two larger than the minimum and admit a u32 last slot.
+buffers::link f122a0190d0d5570
+  1:0 1:2 1:4 2 | Only unlinked restored storage with a positive count matching the heap may acquire an owner.
+buffers::snapshot_shape 9cacecb1cc48da19
+  4 | Validation inspects external shared blocks in escrow. Authorization installs Shared only after these checks.
+buffers::authorize_shared@2 4febee1c8c277b8f
+  31:0 32 34:0 41 | The host must return the original escrow token and waiter capacity.
+  44 45 46 | Failure to bind the requested shared shape or backing rejects the grant.
 buffers::read_snapshot@2
-buffers::snapshot_shape 2165daace2acbfed
-  4 | A local buffer shape needs a non-vacant local record, not a shared slot.
-buffers::authorize_shared@2 66396e3aa911c1e3
-  18:0 19 21:0 22 26 27 28 | The host did not supply the original token, compatible waiter capacity or a compatible shared block.
+buffers::read@2 52ce619332f09e0f
+  2:1 2:3 3 | A restored row must be occupied and belong to the receiving table at this buffer index.
+buffers::edit d76d902fb15d00a3
+  2:1 2:3 3 | A restored row must be occupied and belong to the receiving table at this buffer index.
+buffers::vacant 63e57c7dc21c4013
+  1:0 2 | Installing a restored buffer over an occupied slot fails.
+buffers::token_for aee73a1a6905ad94
+  1:0 2 | The shared block must be the exact block held in escrow.
 
-builtins/array_await::read 18ba59db34d0a21c
-  47:0 48:0 49:0 51 60:0 61:0 63 | The intrinsic target is a fresh array in the correct realm. Capability, iterator and method precede it (array_from_async:147–199).
-  42 | Propagation of a failed constructor check.
-builtins/array_await::read_point ff1268259faeddaa
-  24 | No writer parks a raw Reference error for an iterator close (tag 6). array_from:127,174,338,405 parks Type or Throw. Namespace define dispatches through descriptor_value:151 and proxy_trap:416; an uninitialized export becomes Throw(value), tag 5.
-  25 | The intrinsic target is a fresh array in the correct realm. Capability, iterator and method precede it (array_from_async:147–199).
-builtins/array_await::check be15abade326a3fd
-  14:0 15:0 16:0 17:0 18:0 20 23:0 24:0 24:2 26 35:0 36 45:0 46 48:0 48:2 49 60:0 60:2 61 73 | The Array.fromAsync continuation has an invalid owner, capability, iterator, mapper, target or boxed primitive.
-  64 68 69 71 | No writer parks a raw Reference error for an iterator close (tag 6). array_from:127,174,338,405 parks Type or Throw. Namespace define dispatches through descriptor_value:151 and proxy_trap:416; an uninitialized export becomes Throw(value), tag 5.
+builtins/array_await::origin
+builtins/array_await::admit
+builtins/array_await::read 9e14754ca44ecb30
+  37 | The constructor check failed.
+  42:0 43:0 44:0 46 55:0 56:0 58 | Array.fromAsync acquires the iterator and method after making the capability but before allocating the intrinsic array in the callee's realm.
+  64:0 65:0 66:0 67:0 68:0 70 | An await must name the original Array.fromAsync and its later promise and resolver pair. Only the holder of that pair can resume the frame.
+builtins/array_await::read_point ad95a08185eb454b
+  23 | No supported writer parks tag 6. Array.fromAsync closes on Type or Throw. Array writes dispatch namespace definitions through descriptor_value::request and proxy_trap::reflect. An uninitialized export throws a guest value (tag 5).
+  25 | Unknown await point tags fail decoding.
+builtins/array_await::check_links 452af75b42eb3e23
+  18:0 19:0 19:2 21 | Inputs predate the output promise and captured values predate the owner. Neither resolver can appear as a guest value.
+  30:0 31 43:0 43:2 44 | A copy needs a non-nullish source. The target and iterator cannot be the output promise, and the captured next must be callable.
+  49 49:0 49:1 50 53 54 | The close with a raw Reference error is unreachable. See array_await::read_point.
 builtins/array_await::check_source 9d471e7bf061e634
-  12:1 13 15:0 16 25:1 29:1 32 | The Array.fromAsync continuation has an invalid owner, capability, iterator, mapper, target or boxed primitive.
-  21 | A retained primitive wrapper needs an intercepted read or getter (object_receiver:112–136,161). String length and in-range indices are own data (heap:2415–2431; array_from:362–376), so the primitive is unchanged and returns at 275.
-  27 | An object would have passed same_value at 275. Null and undefined cannot be boxed as this source.
+  12:1 13 15:0 16 25:1 29:1 32 | A source other than the input must be a fresh wrapper whose primitive slot matches the input.
+  21 | An intercepted read or getter can retain a wrapper. String length and in-range indices are own data, so a string returns through same_value.
+  27 | An object input returns through same_value. Null and undefined cannot be boxed.
 
-builtins/array_from::parked db3616df6d02d2de
-  2:1 3 6:1 14:1 15 19 21:0 22 | Parked.resume at 492–529 builds only asynchronous phases from indexed or iterable inputs. Indexed awaits must be below length; projection to another state is invalid.
-builtins/array_from::resume@2 fdefdef53a7abfc9
-  3:0 4 | Parked.resume at 492–529 builds only asynchronous phases from indexed or iterable inputs. Indexed awaits must be below length; projection to another state is invalid.
-  15:0 17 | At the maximum index Array.fromAsync must close with a TypeError. Any other continuation at this index rejects the frame.
+builtins/array_from::parse 469d749ebebe0067
+  8:1 9:1 13 14 | The original mapper must be undefined or callable. Only a present mapper can reach an await of its result.
+builtins/array_from::new@3 6b772c4f7d97eea3
+  8:0 9 | An indexed copy awaits an item or its mapped value only while the cursor is below the captured length.
+  15:2 16 | At the maximum index Array.fromAsync can only close with a TypeError. Another continuation rejects the frame.
+builtins/array_from::resume@2 751bfa5f18fb3a60
+  7 12 | The original mapper must be undefined or callable. Only a present mapper can reach an await of its result.
+builtins/array_from::next@2 afb0e6fa52796d83
+  25 | The close with a raw Reference error is unreachable. See array_await::read_point.
+builtins/array_from::after_return
 
-builtins/array_from_async::parked 3dc54219f95edb21
-  1:1 6 | Resume::restore reconstructs only Stage::Factory with AsyncOutput::Returned. A missing factory or unreturned output cannot reach parked during restore.
-builtins/array_from_async::restore
+builtins/array_from_async::restore c9606f47250080d8
+  11:0 12 | The parked copy must hold the original output callbacks of the suspended frame.
 
 builtins/calendar::from_token 3907aab9a4237950
   3 | Only a known calendar token can be restored.
+
+builtins/civil_time::new@2 2a03183d73aad6cd
+  2:1 5 | A saved fixed UTC offset must have magnitude less than one day.
 
 builtins/collator_style::from_tag@1
 builtins/collator_style::from_tag@2 f26f596226137e32
@@ -119,8 +151,8 @@ builtins/collator_style::from_tag@2 f26f596226137e32
 builtins/collator_style::new 6f4a070aa6872a3d
   2:0 4 | Unknown collation usage or order unsupported by the selected locale.
 
-builtins/date_record::valid_locale 5dc475e68a506633
-  3:1 4 6:0 7 12:1 13 15:0 16 24:1 25 27:0 28 | Date locale suffix, format and zone versions must match. UTC has a dedicated tag.
+builtins/date_record::valid_locale 61ef50580ef97e82
+  1:1 2 5:1 6 8:0 9 14:1 15 17:0 18 26:1 27 29:0 30 | The date writer saves only constructor options. Locale base and extensions must match the stored language, calendar, hour cycle and numbering system.
 builtins/date_record::read 1d2daf6921649ea4
   7:0 8 16:0 17 21:0 22 26 | Date locale suffix, format and zone versions must match. UTC has a dedicated tag.
 builtins/date_record::word
@@ -132,29 +164,36 @@ builtins/display_style::from_token c561856ea8960d45
 
 builtins/duration_record::read cceed906489246c2
   11:0 12 16 24:0 25 | An explicit English locale is not canonical, or the sequence of unit styles cannot be rebuilt.
+
 builtins/duration_style::Style
 builtins/duration_style::UnitOptions
 builtins/duration_style::UnitStyle
 
-builtins/iterator_record::parked f757ecc10b0ebdb6
-  4 12 | The saved iterator resume is only for Next or Close. It cannot represent a synchronous stage or an unresolved method call (iterator_record:497–505).
-builtins/iterator_record::resume@2
+builtins/iterator_record::after_next
+builtins/iterator_record::after_return
 
-builtins/iterator_state::valid@1 74b7fe82c89c4341
-  7:0 8 12:1 21:0 22 28:0 28:2 29 39:0 40 46:1 | Iterator target, callback and method must predate the owner. A yielded cursor needs a callable next; the count, operation and window contents must agree.
-  18 | A running iterator helper is not a quiescent checkpoint state and fails validation.
+builtins/iterator_state::valid@1 ccccf3383505d7e5
+  7:0 8 12:1 21:0 22 28:0 29 39:0 40 46:1 | A captured iterator and its next method must predate their owner. A yielded cursor needs a callable next. Its callback must be earlier and callable.
+  18 | An executing or reading iterator cannot be snapshotted. The writer rejects both and the reader has no such tags.
 builtins/iterator_state::read@1
-builtins/iterator_state::read_fields 94c0d1ac67774917
-  11 23:0 24 | Iterator target, callback and method must predate the owner. A yielded cursor needs a callable next; the count, operation and window contents must agree.
-builtins/iterator_state::valid@2 24c72a8fcfb5cc00
-  2:0 2:2 2:6 3 | Drop/take counters must be nonnegative integers or positive infinity; NaN, fractional and negative counts fail.
-  27:1 28:1 | A yielded flatMap retains its inner iterator. The operation and yield flag must agree.
+builtins/iterator_state::read_fields 35aadfd2216627d8
+  11 | The helper state must be completed, suspended at start or yield, or buffered.
+builtins/iterator_state::parse@1 9917920834cfe731
+  1:0 1:2 1:6 2 | Negative (including -0), NaN and fractional iterator counts fail Position::parse.
+  6:3 | Take decrements a finite limit before yielding. Only infinity can remain at or above 2^53-1.
+  9:1 | Every yielded drop has already skipped its entire prefix.
+  24 | An invalid take or drop count or a yielded flatMap without an inner iterator fails decoding.
+  29:3 30:3 | A finite take or drop starts below 2^53. Infinity is the only larger legal limit.
+  31:1 32:1 33:1 39 | Unstarted map, filter and flatMap have zero calls and no inner iterator. An invalid limit also aborts the load.
+builtins/iterator_state::fields
+builtins/iterator_state::parse@2 d51a11f5c768297c
+  1:1 | An advanced map, filter or flatMap needs a positive counter at most 2^53, where adding one stops advancing it.
 builtins/iterator_state::read@2 32a656f50dce8614
-  16 | Iterator target, callback and method must predate the owner. A yielded cursor needs a callable next; the count, operation and window contents must agree.
-builtins/iterator_state::valid@3 5cd516f18c844695
-  9:1 10 12:0 12:2 13 | A retained window needs a nonempty prefix and the final item. The width and stored range are checked together.
+  16 | The iterator writer uses only the six defined operation tags.
+builtins/iterator_state::valid@2 5cd516f18c844695
+  9:1 10 12:0 12:2 13 | A sliding window retains a nonempty prefix plus its last item. A bad width or invalid private block fails the load.
 builtins/iterator_state::read@3 86ba486357017338
-  23 | Iterator target, callback and method must predate the owner. A yielded cursor needs a callable next; the count, operation and window contents must agree.
+  23 | Unknown buffer tags cannot represent a suspended window or chunk.
 builtins/iterator_state::read@4
 
 builtins/list_style::from_tag@1 d244656374fc90e4
@@ -178,46 +217,66 @@ builtins/number_record::read_digits 8fcc3ae07ab18fa7
 builtins/number_record::read_name 710183ad557377f1
   14:0 15 | Numbering system names contain only ASCII bytes.
 builtins/number_record::read_tag
+
 builtins/number_style::Range
 
-builtins/promise_elements::read_snapshot 68d1cdf29a3d19bf
-  13:0 13:2 14 22 26:0 27 40 | Element links must stay within their group, point backwards and terminate at the recorded last element.
+builtins/promise_elements::read_snapshot 0bd5bd4336acb760
+  13:0 13:2 14 26:0 26:2 27 | The callback precedes the group head, previous elements are earlier members of the group and the last member cannot predate the head.
+  22 40 | Unknown combinator and result tags fail decoding.
 
+builtins/regexp::missing
+builtins/regexp::uncached
+builtins/regexp::source
+builtins/regexp::flags@1
+builtins/regexp::parse@1
+builtins/regexp::publish
 builtins/regexp::new@1
 builtins/regexp::tick@2
 builtins/regexp::probe@2
 builtins/regexp::get 8bbfc21d8d1a1517
   1:1 2 | Only Lookup::insert creates prefix links; each target is an initialized lookup node, not a saved slot ID.
-builtins/regexp::insert da2ebe6ad881aa6d
-  42 | Each edge fixes another key bit. After usize::BITS edges the keys must match; a longer chain would require a corrupt scratch index.
-builtins/regexp::visit 270eb35ac0650886
-  6:1 8 | Named captures and backreferences carry IDs from the current parser. Each points to a Name, not a guest-selected slot.
+builtins/regexp::insert 69a64ecbdf475735
+  42 | Each edge fixes another key bit. After usize::BITS edges the keys must match.
+builtins/regexp::visit f286c80381e82645
+  6:1 8 | Each named capture or backreference points to a Name allocated by this parser.
 builtins/regexp::account@1
-builtins/regexp::read 14fc79e7a040fc56
+builtins/regexp::read 5fd635ebfb7cb9fa
   1:1 2 | Legacy accounting rewrites earlier named capture slots into prefixes before referencing them.
 builtins/regexp::account@2
 builtins/regexp::deduct
 builtins/regexp::verify_encoded
 
-builtins/regexp/regexp_record::valid 002293f600608684
-  12:1 13 15:0 16 24:0 24:2 25 | The inline subject must fit and contain ASCII; every capture span is ordered within the original subject.
-builtins/regexp/regexp_record::read@1 784056d785df341b
-  20:0 21 26 | The inline subject must fit and contain ASCII; every capture span is ordered within the original subject.
+builtins/regexp/regexp_record::valid 12540ec25a637528
+  15:0 16 | All capture spans must end within the subject.
+builtins/regexp/regexp_record::read@1 a7fccaf0c444f1d5
+  20:0 21 26 | An inline subject must contain ASCII. An unknown subject tag fails decoding.
 builtins/regexp/regexp_record::read@2
 builtins/regexp/regexp_record::Span
 builtins/regexp/regexp_record::validate_snapshot
 
-builtins/regexp/regexp_snapshot::key
-builtins/regexp/regexp_snapshot::check 4b182f326a3f75ab
-  21 22 23 24 25 | Pattern syntax, flag validation, storage or polling failed before publication.
+builtins/regexp/regexp_snapshot::check cc50f3d95fd50031
+  18 19 20 21 22 | A parser, storage or polling error aborts the load before the syntax bit can be published.
 
 builtins/relative_record::read c5b60320dbdc8365
   13:0 14 | An explicitly named English locale is not canonical; the unmarked form already means English.
 
 builtins/segment::new
 builtins/segment::from_slots
-builtins/segment::at_boundary 04e852c122beecf2
-  7:0 8 11:0 12 | Saved UTF-16 positions must be segment boundaries within the input. A replay that ends before the target is invalid.
+builtins/segment::at_boundary 5f3beb5cb726a1f2
+  6:0 7 10:0 11 | Saved UTF-16 positions must be segment boundaries within the input. Replay cannot end before that position.
+
+builtins/string_index::extend
+builtins/string_index::suffix
+builtins/string_index::link 06d4f7f50afa9801
+  1:1 8 | Only a trie split with an earlier trie parent has a forward edge to publish. Any other pairing fails validation.
+builtins/string_index::new
+builtins/string_index::needs_ranks@1
+builtins/string_index::reserve_comparison
+builtins/string_index::rebuild 85c7e6dfae019ccf
+  19:1 20 | A full hash and length match still requires comparing the spelling. Equal strings must share one interned slot.
+builtins/string_index::fingerprint
+builtins/string_index::declared_units 5b15dbe019845c64
+  2:0 3 | A successful restore iterates a validated spelling. Unequal size hints from a host iterator must fail before searching.
 
 builtins/temporal::from_token
 
@@ -230,18 +289,51 @@ builtins/temporal_record::calendar
 builtins/temporal_record::zone 6dae9d8419ebf83e
   11:0 12 18 | The saved time zone version must match the supported Temporal data.
 
-builtins/time_zone::from_token d79c741c166948e5
+builtins/time_zone::from_token bc26c595fa140b93
   1:0 2 | Time zone token version does not match the supported data.
 
 builtins/typed_array::read_snapshot@1 051851f72a04084e
-  13 18 | Misaligned view or an offset outside the representable byte range (typed_array:247–268, 378–405).
+  13 18 | The buffer kind must be known. Immutable and protected buffers cannot have a resizable maximum.
 builtins/typed_array::read_snapshot@2 26573aad681fc12f
-  10:0 11:0 15 | Misaligned view or an offset outside the representable byte range (typed_array:247–268, 378–405).
+  10:0 11:0 15 | The offset and fixed end must be multiples of the element size.
 builtins/typed_array::valid_for@1
 builtins/typed_array::read_snapshot@3 70f0d8210661819f
-  13:0 13:2 13:4 15 | Misaligned view or an offset outside the representable byte range (typed_array:247–268, 378–405).
+  13:0 13:2 13:4 15 | A view cannot end before its offset or exceed the supported byte length.
 builtins/typed_array::valid_for@2 4d8592a1725f8612
   1:2 2 | A fixed-length buffer cannot have a length-tracking view.
+
+bytecode::read
+bytecode::require_table
+bytecode::read_snapshot
+bytecode::read_saved
+bytecode::read_body 24bce1944c7fcd9a
+  44 51:0 55 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
+  46 | A verifier error prevents admitting the saved image.
+bytecode::migrate_adapter 87f7a17ebbf5345d
+  11 16 | The matches! success arm rejects earlier installers with the private loops and unknown handler positions.
+bytecode::migrate_sequence_handlers ef5ce94f4768bba8
+  17:0 18:0 19:0 20:0 21 21:0 26 | Incompatible compilation options, encoding, layout or constant pool reject the saved installer.
+  40:1 45 47:1 49 53:0 54:0 54:3 55:0 61:0 63 | A different property key or throw handler at either historical site fails migration.
+  66:2 67 | Both original and migrated operations restore. Any other instruction rejects the image.
+bytecode::snapshot_depth e61c1c5002747085
+  0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 | Standalone host query for one PC. Realm restore groups parked frames by image and calls check_snapshot_frames directly.
+bytecode::check_snapshot_frames 0e52c17653c53648
+  24:1 30 35:1 37 | The host changed its bytecode or scratch view. A capacity failure prevents publication and takes precedence over cleanup errors.
+bytecode::initialize 8a84eded5a3c51a5
+  8:1 9 11:1 12 | A short host view or source extent outside the checked layout refuses image construction.
+bytecode::complete 99379139643a42aa
+  2:0 3:0 4:0 5:0 6:0 7:0 9 | Every section must reach its declared length with no pending operands. An incomplete builder cannot publish an image.
+bytecode::cache
+bytecode::assemble
+bytecode::new@2
+bytecode::link
+bytecode::totals
+bytecode::migrate_classes 895f59613d6678ec
+  18:0 19 | An empty or overlapping function region fails the migration before verification.
+  50 | A yield after a private declaration in legacy generator bytecode fails with LegacyClassScope.
+  57 | The constant lookup and rewrite both run. The unmatched arm would need a missing or non-undefined constant after synthetic_constructor recognizes the body. Both legacy class emitters end with a load of undefined.
+bytecode::synthetic_constructor 12bb24d1b04836cb
+  4:1 5 7:1 8 10:0 11 | The legacy lower_class and lower_function emitters end every base constructor with LoadConstant followed by Return from the same register. An explicit constructor can differ in the preceding body instructions.
 
 bytecode/cache::from 62e7ce855228de7e
   0 1 2 | Cache error conversion or diagnostic formatting; neither runs on a successful cache import.
@@ -255,55 +347,33 @@ bytecode/cache::next_record 8ff78b5025ddfba1
   0 1 4 4:0 4:1 5 6 7 7:0 7:1 8 9 9:0 9:1 10 11 12 12:0 12:1 13 14 15 16 17 17:0 17:1 19 20 21 23 23:0 23:1 25 26 27 29 29:0 29:1 31 32 33 35 35:0 35:1 37 38 39 42 44 45 | export_cache and its record iterator are writer operations. Import uses records decoded from the frozen input.
 bytecode/cache::next
 bytecode/cache::record
-bytecode/cache::header 9634e08ad7ec4c52
-  7:0 8 16:1 17 20:0 21 23:0 24 | Only script and module caches with a header matching the requested options and source length can load.
+bytecode/cache::header 00ba5d4c15843adc
+  13:1 14 17:0 18 20:0 21 | Only script and module caches with a header matching the requested options and source length can load.
 bytecode/cache::compare_source 2907031769e4d2db
   7:1 8 10:0 11 18:0 19 | Each source record must supply a nonempty chunk matching the requested source.
-bytecode/cache::body 026ad5fe42940a86
+bytecode/cache::body 1f3e0a194bde558b
   8:1 9 14:1 15 20:1 21 29:1 30 35:1 36 43:0 44 | Out-of-order, empty or trailing typed records. The cache import contract requires exactly the declared sections.
-bytecode/cache::export_cache 9f2bbf0cc6c2171d
+bytecode/cache::export_cache 0401fb357e36a122
   0 1 2 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 | export_cache and its record iterator are writer operations. Import uses records decoded from the frozen input.
 bytecode/cache::import_cache
 bytecode/cache::import_with_budget
 
-bytecode/image_snapshot::read fdf93d1e101b082a
-  19 38:0 39 41:0 42 | Invalid section layout, insufficient work or a partial instruction. A packed image has whole instructions.
-bytecode/image_snapshot::read_payload 64383f0a5381a622
-  38:1 39 | Invalid section layout, insufficient work or a partial instruction. A packed image has whole instructions.
-  24:1 25 | The image layout reserves an integral number of fixed-width function records.
-bytecode/image_snapshot::verifier a784c9c0ebf97d28
-  20 | Propagation of a failed charge for already live memory, not a successful verification.
-bytecode/image_snapshot::check_source 84c4154e0a4240be
-  16:1 16:3 17 | Only a split UTF-8 scalar before the last chunk is recoverable. A bad byte or a truncated final scalar is an encoding error.
-
-bytecode::new@2
-bytecode::link
-bytecode::totals
-bytecode::read_snapshot
-bytecode::read_saved 4e85a0dcdf49588e
-  41 47:0 51 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
-  43 | Propagation of verification failure, not a verified program.
-bytecode::migrate_adapter a8ad9ad2149e75ca
-  11 16 | The matches! success arm rejects earlier installers with the private loops and unknown handler positions.
-bytecode::migrate_sequence_handlers 22896455b68c78e4
-  17:0 18:0 19:0 20:0 21 21:0 26 | Incompatible compilation options, encoding, layout or constant pool reject the saved installer.
-  40:1 45 47:1 49 53:0 54:0 54:3 55:0 61:0 63 | A different property key or throw handler at either historical site fails migration.
-  66:2 67 | Both original and migrated operations restore. Any other instruction rejects the image.
-bytecode::migrate_classes@1
-bytecode::migrate_classes@2 579b8fac2b29930a
-  18:0 19 | An empty or overlapping function region fails the migration before verification.
-  50 | A yield after a private declaration in legacy generator bytecode fails with LegacyClassScope.
-  57 | The constant lookup and rewrite both run. The unmatched arm would need a missing or non-undefined constant after synthetic_constructor recognizes the body. Both legacy class emitters end with a load of undefined.
-bytecode::synthetic_constructor 12bb24d1b04836cb
-  4:1 5 7:1 8 10:0 11 | The legacy lower_class and lower_function emitters end every base constructor with LoadConstant followed by Return from the same register. An explicit constructor can differ in the preceding body instructions.
-bytecode::snapshot_depth 7d27a66669607ed3
-  0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 | Standalone host query for one PC. Realm restore groups parked frames by image and calls check_snapshot_frames directly.
-bytecode::check_snapshot_frames 19e38571d12404b9
-  23:1 29 34:1 36 | The host changed its bytecode or scratch view. A capacity failure prevents publication and takes precedence over cleanup errors.
 bytecode/flow::depth 22093a8b0b289bd8
   1:0 2 | A suspended PC must be reachable. Unvisited instructions have no verified scope depth and cannot own a parked frame.
 
-bytecode/module_rows::link@1 8d763ade2ea3f182
+bytecode/image_snapshot::read 4b764807c8a24982
+  19 38:0 39 41:0 42 | Unknown goals, inconsistent image layouts and insufficient saved work reject the packed program.
+bytecode/image_snapshot::read_payload 5f24ecbbfe2572f7
+  26:1 27 | The image layout reserves an integral number of fixed-width function records.
+  40:1 41 | Invalid section layout, insufficient work or a partial instruction. A packed image has whole instructions.
+bytecode/image_snapshot::verifier
+bytecode/image_snapshot::check_source 84c4154e0a4240be
+  16:1 16:3 17 | Only a split UTF-8 scalar before the last chunk is recoverable. A bad byte or a truncated final scalar is an encoding error.
+
+bytecode/image_storage::prepare 4679b73d4b15a997
+  14:0 15 | A host read view different from the checked mutable extent fails before accepting the image.
+
+bytecode/module_rows::link@1 4a846611b25918b2
   34:1 34:3 35 | Only two var bindings may have the same key in one scope. Any other duplicate rejects the module.
 bytecode/module_rows::record_first
 bytecode/module_rows::legacy_export
@@ -324,10 +394,10 @@ bytecode/pattern_verify::parse f430b28361879716
 bytecode/pattern_verify::visit
 bytecode/pattern_verify::read 7a8d9af36cb5519f
   6:1 7 | Pattern operands must be string constants; the instruction payload must be complete.
-bytecode/pattern_verify::check c98a6d526e905eb9
+bytecode/pattern_verify::check b31f48f141e4fd79
   11:1 14:1 | Pattern operands must be string constants; the instruction payload must be complete.
-  12 15 20 25 29 34 36 | Pattern parse, verification storage/view or polling failed. This propagates a failure, not a verified image.
-  24:0 33:0 34:0 34:1 | Literal parse failure, interrupted scratch operation or bad host view. No image is published.
+  12 15 20 25 30 32 | A pattern error, invalid scratch view or failed poll prevents verification.
+  29:0 30:0 30:1 | Literal parse failure, interrupted scratch operation or bad host view. No image is published.
 
 bytecode/records::is_class_initializer 0a1e87b4456191be
   2:1 | During restore only the StaticInitializer instruction checks this classification. A body other than a field initializer or synthetic static block rejects the program.
@@ -344,62 +414,120 @@ bytecode/sections::source_encoding adf7d1853443bbd5
 bytecode/sections::function@1 330d60eac5deacde
   1:2 3 | The implicit base constructor tag first appeared in v24. Earlier versions must reject it.
 bytecode/sections::instruction@1
+bytecode/sections::top_level 46f4d21e89c35740
+  4 | Only scripts and modules are admitted by the cache and top-level entry points. Nested eval images are retained without promoting them.
 
-collection::read_snapshot@1 1117d89e6e321a6c
-  13:0 13:2 14 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
-  22 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-collection::read_record 2c274aa445ee1d30
-  26:0 26:2 27 32:0 34:0 36 46:0 47 60 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
-collection::validate 3af564f0e8d8c42b
-  30 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
+collection::gc_len 8e8e908f585b2605
+  1:2 2 | A nonempty collection without issued rows cannot publish its extent. Such a store fails validation.
+collection::placement 9c53f380fa73a2c2
+  8:0 9 | Restoring issues fresh rows and appends in order. Only a live rollback can rewind the boundary.
+  13:0 14 | An unexpected row number in a spare slot prevents installation.
+collection::read cec9bc0c0711ee00
+  1:0 2 | A row not issued for this store and position fails the ownership check.
+collection::write a7e181401fa303dc
+  5:0 6 | A row not issued for this store and position fails the ownership check.
+collection::link@1
+collection::matches_heap f70ed0e61e3a44d8
+  2:1 | A heap without collection owners cannot have used table rows.
+  3 | Restore checks matches_heap only for an empty heap. Populated restored heaps call link_heap to acquire their first owner.
+collection::link_heap 796a1da036476f1f
+  1:0 1:2 2 | The heap can link a populated standalone table only once.
+collection::read_snapshot@1 03ba11bd511bbbf9
+  13:0 13:2 14 | Used slots must fit in capacity and capacity must fit in u32.
+  22 | Failure to reserve the declared live storage aborts the restore.
+collection::read_record 003e7a7fd3383b37
+  27:0 27:2 28 | Cleared rows can only precede live entries in strong tables.
+  33:0 35:0 37 | Negative zero is not canonical. Weak keys must be objects or symbols.
+  46:1 47 | An occupied key would duplicate an earlier entry.
+  54 | Unknown collection record tags are invalid.
+collection::validate 071bd7a8bae914c8
+  30 | The used prefix cannot contain an empty slot.
 collection::snapshot_owner
-collection::snapshot_iterator_owner afb78201f4a00304
-  5:0 5:4 6 12 14:0 15 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
+collection::snapshot_iterator_owner 6be7ee4f845539d0
+  5:0 6 | Weak tables cannot be iterated and Set keys use values mode.
+  12 14:0 15 | An advanced cursor must name an item or cleared row owned by its table.
+collection::snapshot_slot b0afd7766af658e1
+  3 4 | A missing or misplaced collection slot propagates an invalid snapshot or host fault.
+collection::search_entry 5912f1e565ebf19d
+  12:2 13 | read_record rejects weak primitive keys other than symbols before the search.
+  16 17 18 19 20 21 22 | read_record requires a vacant entry. A duplicate key would abort the restore.
 collection::read_snapshot@2
+collection::can_iterate b5e01ce567e09986
+  4 | Weak collections cannot issue cursors.
 collection::read_snapshot@3 b68acf85cbba7065
-  13 21 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
+  13 21 | Unknown iteration modes and cursor tags fail decoding.
 collection::path
 
-constructors::is_constructor_with 2d6d53467a00aaaa
-  14:0 15 15:0 15:1 16 17 18 | Restore calls constructor_target first. Every bound receiver caches its older target’s unbound base. Only live callers walk bound targets here.
+constructors::is_constructor_with 7f3450df20b6d752
+  15 16 16:0 16:1 17 18 19 | Restore calls constructor_target first. Every bound receiver caches its older target’s unbound base. Only live callers walk bound targets here.
+
+cursor::generator 5c5781b833412bd0
+  3 | A parked synchronous generator has no active caller. The live Generator variant only exists during execution.
 
 disposal::read@1 baa3441cf8ad15d1
   19 | Unknown disposal or disposable stack tag.
-disposal::read@2 b0355aa70afd8b85
-  25 | Unknown disposal or disposable stack tag.
+disposal::read@2 46d2e7f26fa1b27e
+  30 | Unknown disposal or disposable stack tag.
 
+environment::check_payer@1 f189aa79559faf15
+  1:0 2 | The environment reader populates fresh storage. The module heap link is installed after these scopes have been restored.
+environment::admit_module_heap 21592986a9c0010c
+  3:0 4 | All restored scopes link to one heap. A foreign owner aborts the load.
+environment::claim defee9ffee02c02d
+  20:1 21 40:0 40:2 41 | Each module has a fresh scope for its own program. An existing promise or evaluation fails the claim.
+environment::binding_at 5db14e0ebf389b55
+  1:1 9 | Module indices must refer to module scopes.
+environment::search e91118fd7400e472
+  43 | The reader inserts unique u32 keys. After 32 bits a descent must reach a match or a vacant child.
 environment::check_realm_scopes
+environment::declarations_through 2d5550e742ee9d7b
+  14 | A with scope cannot own a declaration.
 environment::owns_export
-environment::check_parameters 5a854aea7b5ce48b
-  13:0 14 | arguments::check_snapshot compares both counts and returns before scanning the environment if neither store has parameter cells.
+environment::next_after 59d0fcf7685f3fa8
+  3:0 4 | Restored scopes and bindings fit the capacity checked by read_capacity.
+environment::position_in 99991c3854bc3eee
+  2:0 3 | An index beyond the current scope or declaration extent is invalid.
+environment::check_parameters 1725397542ddf229
+  13:0 14 | The arguments reader skips this scan when both parameter counts are zero.
+environment::require_live cfc5c96d8916eac9
+  1:0 2 | Restoration uses a fresh lexical arena. Only an interrupted collection retires live records.
 environment::read_snapshot a400566620717da8
   0 1 2 3 4 5 6 7 8 9 10 11 12 13 15 16 17 18 19 20 24 | Standalone environment entry points. Realm restoration calls read_scopes with the full link checks instead.
 environment::read_mapped_snapshot ddbbf73cf0f8af6d
   0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 20 21 22 23 27 28 30 31 32 33 34 35 36 37 39 | Standalone environment entry points. Realm restoration calls read_scopes with the full link checks instead.
 environment::read_linked_snapshot
-environment::read_scopes 158d218e8e393662
-  56 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+environment::read_scopes b79c03db2ee772bd
+  56 | The closing ? propagates failure to decode or validate the scope.
 environment::read_capacity 993cdc9ac89552d5
   11:0 12 | The scope count cannot exceed the saved capacity.
 environment::read_header a3edd2f6124902e1
   19:0 19:2 20 28:0 29 | A child global cannot use the primary realm or set the flag. A with scope cannot own a binding record.
-environment::read_scope
-environment::check_module 6de1def1bafb98be
-  12:0 13:0 17 25:0 26 | Module scopes have a global parent, strictly increasing program IDs and unique evaluation promises.
+environment::read_scope 4c25965f9cecc8a7
+  24:0 24:2 25 | Module scopes must have a global parent and strictly increasing program IDs.
 environment::read_binding
 environment::read_declaration 65f1033ff69a0ff7
   30:0 31 41 | The declaration tag must be known and only an export scope can own an export.
-environment::read_parameter 1663af3d75f7ec25
-  12:1 17 26:0 27 | Parameter IDs can arrive out of order but must be unique within a function scope with a callee.
-environment::private_with 48fe10cbba1f89c6
-  10:0 11:0 12 12:0 17 23:0 24 31:0 32 | Private names belong to class/lexical scopes and cannot repeat. A duplicate returns None, which cannot reconstruct a new private binding.
-environment::restore
+environment::read_parameter 381738d3c5993d24
+  12:1 13 | Only a function scope can own a parameter. Reordered parameter IDs must still be unique.
+  28:0 30 | Reordered parameter IDs must still be unique.
+environment::private_with 82da6f22c35d32de
+  10:0 11:0 12 12:0 17 25:0 26 33:0 34 | Private names require a class or lexical scope. Restoration rejects duplicates instead of inserting another binding.
+environment::restore ecff19f517f69c0d
+  33:1 35 | The inserted declaration must be a binding before it can acquire a shared cell.
 environment::inserted 20fe4578960eef3f
   6 8 | Each binding must insert a fresh entry. A duplicate or an insertion error aborts restoration.
-environment::read@1 50bf01ee36ae1e83
-  20:0 21 | The saved new.target must be a constructor.
-environment::read@2 30ec0eefc7f0150e
-  15:1 34 | A catch scope must have a clear flag. Unknown scope tags are invalid.
+environment::read@1 7e6ef08e0b16880c
+  27:0 28 | A saved new.target must name a constructor.
+environment::plain_callee 0ac43cad3a11d452
+  9 | The activation reader checks suspended calls. Constructors cannot suspend as async functions or generators.
+environment::shared@1 977e250e0e52ab7a
+  2:0 3 | A restored binding has no in-progress argument mapping to hide.
+environment::check_slot a875bbec51a53a75
+  5 7:0 8 | Each published scope or binding must occupy its numbered slot.
+environment::read@2 15b6e9b97e2fe997
+  15:1 34 | A catch scope requires a clear flag. Unknown scope tags fail decoding.
+environment::link@2 b3a13de5a52eb667
+  11 | Only fresh mutable bindings map to parameters. A fresh mutable or immutable binding may become an export.
 
 for_in::replay 6bee7ff0de5f6be0
   2:1 3:1 3:3 8:1 11 | Consumed nodes precede the pending queue. Pending and visited keys require a live object, the same owner and list, and the right slot order.
@@ -408,151 +536,183 @@ for_in::insert
 for_in::owner
 
 function_realm::job@1
-function_realm::job@2 ef009b8d9628d394
-  18:1 20 | check_capture uses the heap index for ordinary callbacks. Internal await handlers resolve on the first step; no handler returns before the loop.
-function_realm::step 6e6b5879222e1d36
+function_realm::step eaa6373f729a6b3e
+  7:1 8 18 19 20 20:0 20:1 21 22 22:0 22:1 23 23:0 23:1 23:2 23:3 24 25 26 27 27:0 27:1 28 30 32 35 35:0 35:1 36 37 39 40 | Only an await handler enters step during restore. job_snapshot::lookup_realm uses indexed_job_realm for ordinary handlers.
   14:0 15 | A reaction's internal handler must belong to the issuing promise.
-  7:1 8 18 19 20 20:0 20:1 21 22 22:0 22:1 23 23:0 23:1 23:2 23:3 24 25 26 27 27:0 27:1 28 30 32 35 35:0 35:1 36 37 39 40 | Only a direct await handler enters step during restore. job_snapshot::check_capture resolves all other callbacks via heap::indexed_job_realm; walking their chains here is execution-only.
+function_realm::job@2 ef009b8d9628d394
+  18:1 20 | job_snapshot::lookup_realm indexes ordinary handlers. A direct owner returns before the loop and an await handler resolves on the first step.
 
+heap::identify feedc5c97c18bbf4
+  1:0 2 | Restore identifies the newly staged heap only once. An already identified heap cannot acquire a second owner.
+heap::check_funding 0ca4a0bd5d1518b5
+  1:1 3 | Stage funds the fresh heap before decoding any slot. A realm always has intrinsic slots.
+heap::require_published 27b75a186a8f7e3e
+  1:0 2 | Decoding creates a fresh heap outside every append batch.
 heap::member_functions d9a6eebe7eb63ad1
   6:1 13 15:1 22 32:0 33:0 34:0 35:0 36:0 38 | Class and initializer kinds, home, environment, code identity and declaration order must agree.
-heap::prepare_field 7755f2859f45873c
+heap::prepare_field 18a21222d0ecbe61
   5:0 6 | Class and initializer kinds, home, environment, code identity and declaration order must agree.
-heap::check_fields acc7a208f1eb275e
-  17 19 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-heap::await_realm 54f2e3be76075af2
-  2:0 3 | The handler has to be an await object.
-heap::original_pair 2b34a0d2b79037ab
-  5:1 7 9:0 10:0 11:0 12:0 14:0 15:0 17 | Callbacks must be the original resolve/reject pair in order and in the same realm as their promise.
-heap::reserve_result 20508c674b2a105e
-  6:1 7 9:0 10 | Only an open, pending promise with the expected pair can supply a result.
-heap::check_descriptor 1564504ea35e74e5
-  5:0 6 | An accessor must have a callable getter/setter where present.
-heap::check_value
-heap::parameter_site a98ee1e42dce6ef7
-  1:1 2 4:1 5 | The cell and its argument property must both exist with the expected slot types.
-heap::pending_parameter
-heap::record 0f2dd5196b7d3133
-  21:1 22 36:1 37 | Only parameter cells can hold aliases. Every index edge points to a previously inserted cell with an alias.
-  40:2 41 | All calls must agree on a name's last formal position. Earlier duplicate declarations can differ only after that position is checked.
-  58 | At each edge one more of the 96 key bits agrees. After 96 edges a node must have the same key or the edge must be empty.
-heap::find_restored
 heap::restored_ordinal a82f78d7c55b78a4
   17:1 18 | Only a preceding class field can own a node in the constructor index.
   35 | Each edge fixes another bit of the constructor ID. After 32 edges, the key matches or a link is vacant.
+heap::check_fields acc7a208f1eb275e
+  17 19 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+heap::link_programs f7a06b9758c463a4
+  11:1 18 | Stage creates the heap without a registry. Restore links it once, after reading the program table.
+heap::check_programs 9ee9ebb8acf0f716
+  4:0 5 | A registry different from the one linked to this heap aborts the restore.
+heap::scope_owner c05525c1a4816145
+  5:0 5:2 5:3 6 | Restoring module scopes first checks the program registry against the heap. An unbound heap fails check_programs before scope_owner can inspect its slot count.
+heap::check_module_heap a4729e8de12d475c
+  1:0 2 | Restored modules must identify the same heap that supplied their scopes.
+heap::link_import_meta 6aec8613e52de2a2
+  15:0 16 26:0 27 30:0 31:0 32:0 35 | A changed registry, overlapping metadata or a nonordinary, nonprimary or unchecked metadata object aborts the link.
+heap::check_collections 1d4ccd3f518721aa
+  6 9:0 10 7 | Restore calls this check only for an empty heap owner set. Restored owners take the link_heap path. A table ownership mismatch aborts the link.
+heap::link_restored_collections fc61941c0e0e37ed
+  19:1 23 34 | The decoder requires each collection to match its owner. A failed table link or an already linked heap prevents publication.
+heap::link_restored_buffers dae352a4624c6b4b
+  9:0 10 12:1 13 18:0 22 26:2 | Restore requires a fresh, unlinked heap funded by the receiver. Validation requires a heap owner for every buffer, so a zero owner count implies zero buffers.
 heap::constructor_target 8448ad966eaea64f
   5:1 6 | Every restored bound target stores its receiver and constructor base in the immediately following slot.
-heap::prepare_joint_item d5787c22e028b54f
+heap::prepare_joint_item ead5af873f33a645
   5:1 6 13:0 14:0 17:0 18:2 20:0 21:0 22:2 23:0 25 35:2 35:4 36 | Zip and concat captures must predate their owner. Padding, done state, method callability and keys must match its mode.
-  51:0 53 | A keyed zip captures each own key once. A repeated key rejects the record.
-heap::link_string dd10e108a7b03c22
-  5:1 6 | A string split must have a string slot for its parent.
-heap::index_ranges b30895f844522780
+  52:0 54 | A keyed zip captures each own key once. A repeated key rejects the record.
+  58:1 61 | read_slots creates zip state before reading its entries. An item needing a live-count update under another owner fails validation.
+heap::await_realm 54f2e3be76075af2
+  2:0 3 | The handler has to be an await object.
+heap::await_output ccee407b7c7a7c92
+  4:0 5 | Decoding creates a fresh heap outside every append batch.
+heap::await_callbacks 2cdcc9ee61e698ba
+  4:0 5 | Decoding creates a fresh heap outside every append batch.
+heap::parked_callbacks 1d8c80819a589f05
+  4:0 5 | Decoding creates a fresh heap outside every append batch.
+heap::original_pair f2465fd4a8e25b39
+  5:0 6:0 8:0 10 | The reject handler follows its matching resolve handler in the same realm.
+heap::original_resolver 1011783b852b9639
+  5:1 7 9:0 10:0 11:0 13 | The original resolve handler must follow its promise and carry the initial resolver and realm.
+heap::reserve_result bd0cfc0ea010459b
+  6:1 7 9:0 10 | Only an open, pending promise with the expected pair can supply a result.
+heap::resource_link b54849b56cc6fc6b
+  24:0 26 | A disposable registration with a noncallable method fails before linking.
+heap::restore_jobs
+heap::restore_requests@1 cbcb8febe35b0173
+  6:0 6:3 7 9:1 13 15:0 16 | Only an executing or draining generator in the expected state with an empty request queue can receive the saved queue.
+heap::claim_parked_token
+heap::check_descriptor 1564504ea35e74e5
+  5:0 6 | An accessor must have a callable getter/setter where present.
+heap::check_value
+heap::export_cell c3c4b37fbf1af8fa
+  1:1 2 | An export ID must identify an export cell.
+heap::parameter_site b84e7a3b1b00ae10
+  1:1 2 5:1 6 | The cell and its argument property must both exist with the expected slot types.
+heap::pending_parameter
+heap::edit_property 749e3ec233573acf
+  8:1 9 12:0 13 27:1 37 39:0 40 | An attached parameter must replace the expected writable data property with the same key and value.
+  19 20 21 21:0 21:1 22 23 24 | Restore attaches arguments to writable properties. Only live deletion requests PropertyEdit::Delete.
+heap::read_snapshot 22e9249fbe99d332
+  0 1 2 3 4 5 6 8 9 10 11 12 14 | Realm restore calls Heap::stage_snapshot with program validation. This standalone entry point passes no code links.
+heap::stage_snapshot
+heap::stage@1 1a453256c5819c9e
+  18:1 18:2 18:3 20 21:1 25 26:1 31 | Empty realms omit the heap. Each published heap must contain both intrinsic slots and string units.
+  42 43 45 | The read_slots error mapper only runs when the staged heap fails validation or the host interrupts it.
+  47 | Error return from staging the slot table.
+heap::read_units
+heap::read_slots 8b3bf5f6af7e4e87
+  15 60:0 61 124 185:0 186:0 191 307:0 308 | Invalid slot owner, forward object reference, out-of-order global or template link, or string extent mismatching the saved header.
+  29:0 30 | An export requires an earlier module owner.
+  69:1 70 | A bound receiver must immediately follow a bound function. The slot sequence already checked this owner.
+  93:0 94 107:0 108 184:0 | Only the standalone heap reader omits the external code links. A realm always supplies them.
+  112 113 | A vacant root can occur in an unfinished standalone heap. Realm validation requires every intrinsic and well-known symbol.
+  118:0 119:0 | Restored realms have external code links and strictly increasing global scopes.
+  147:0 147:2 148 | A string view spans at least two previously stored UTF-16 units. Single units have permanent IDs.
+  158:0 159:0 160:0 161:0 163 168:0 170 | A span extends the saved frontier by a noncontiguous range of at least two units. A contiguous string, an append or a view has its own canonical tag.
+  165:1 166:1 | Guest slices follow the strings held by the intrinsic and symbol tables. The preceding string remains unindexed until the entire slot table is read.
+  225:2 226 | A legacy adopt entry after a secondary realm lacks its registration realm. Refuse to infer it from the stack or callback.
+  231:2 232 236:0 237:0 239 | A registration must extend its original stack head. A synchronous stack accepts only direct calls.
+heap::restore_intrinsic 8073fab3144ac26c
+  13:1 | Bootstrap reserves the root table before creating any of its builtin objects.
+  17:0 18 | Each original method has one identity per realm. Duplicate originals reject a compact root table.
+heap::index_job_realms@1 efbb2cec26eb73b3
+  18:0 19 | A bound function or live proxy must have been created after its target.
+heap::indexed_job_realm@1 68c35743b3915bd3
+  20 | Only an object with an indexed job realm can resolve this lookup.
+heap::check_prototypes 646f79061a5d9b68
+  16:0 17 32 | An incorrect slot index, prototype cycle or unexpected link state rejects the heap.
+heap::push_restored 3e3ee2876f760f28
+  56:1 57 59:0 60 | Buffer owners must arrive in slot order in a fresh unlinked heap.
+heap::link_string 1c7ef8e50af61469
+  5:1 11 13:0 14 | A string split requires the original string in its recorded parent slot.
+heap::index_ranges a1aa9a46c9092fbf
   41:1 50 | Rebuilding the string index returns no index only for a duplicate interned spelling.
   48 | Propagation of a failed string index rebuild.
 heap::check_spellings 8ef53461ab5cd385
   13:1 14 16:1 17 31:0 32 | The host must provide exactly six units per indexed string. A partial or unused scratch key rejects the restore.
   62:0 63 99:0 100 | Two empty strings, or two equal-length ranges with identical endpoint ranks, would be duplicate interned spellings.
   93 | Error return from the fallible rank sort.
-heap::check_segment_iterators 8fa270b229f4136a
-  27 | Propagation of a failed iterator validation.
-heap::read@1 9fcf1fed23f03947
-  2:1 3 7:1 8 10:1 11 13:1 18 | A segment iterator must link through a Segments object to its original Segmenter.
-heap::hash_boundaries bb94814514b8dec2
-  21:1 22 32:1 33 | The boundary sort links only pending string slots and cannot change their kinds.
-  27 | Error return from the fallible boundary sort.
-  39:0 40 | No successful snapshot leaves a physical gap unclaimed by a string.
-heap::new@4 7af549caac5b5415
-  15:0 15:2 16 | Rank scratch must split into three arrays with one two-unit word per UTF-16 unit.
-heap::pair fc886bf1988e9e2c
-  12:0 12:2 12:4 13 | Candidate ranges are nonempty, sorted by length and contained in the physical span chosen for ranking.
-heap::restore_intrinsic 8073fab3144ac26c
-  13:1 | Bootstrap reserves the root table before creating any of its builtin objects.
-  17:0 18 | Each original method has one identity per realm. Duplicate originals reject a compact root table.
-heap::new@3
-heap::double 171ac0a5b928bab9
-  33 | Error return from the fallible suffix sort.
-heap::rank_word
-heap::rank_value
-heap::read_snapshot 6ee509559107a541
-  0 1 2 3 4 5 6 8 9 10 11 12 14 | Standalone heap reader without code links. Realm restore supplies the program link callback (vm:2091).
-heap::stage_snapshot
-heap::stage@1 4c87e490f0e6f7d6
-  18:1 22 23:1 28 | Empty realms omit the heap. Each published heap must contain both intrinsic slots and string units.
-  39 40 42 | The read_slots error mapper only runs when the staged heap fails validation or the host interrupts it.
-  44 | Error return from staging the slot table.
-heap::read_units
-heap::read_slots fbc331126fcc27ac
-  15 28:0 28:2 29 56:0 57 106:2 107 158:0 159:0 164 248:0 249 | Invalid slot owner, forward object reference, out-of-order global or template link, or string extent mismatching the saved header.
-  88:0 89 98:0 99 106:0 157:0 | Only the standalone heap reader omits the external code links. A realm always supplies them.
-  65:1 66 | A bound receiver must immediately follow a bound function. The slot sequence already checked this owner.
-  120:0 120:2 121 | A string view spans at least two previously stored UTF-16 units. Single units have permanent IDs.
-  192:2 193 | A legacy adopt entry after a secondary realm lacks its registration realm. Refuse to infer it from the stack or callback.
-  131:0 132:0 133:0 134:0 136 141:0 143 | A span extends the saved frontier by a noncontiguous range of at least two units. A contiguous string, an append or a view has its own canonical tag.
-  138:1 139:1 | Guest slices follow the strings held by the intrinsic and symbol tables. The preceding string remains unindexed until the entire slot table is read.
-heap::claim_parked_token
-heap::index_job_realms 160b9b2ec6323ff9
-  18:0 19 | A bound function or live proxy must have been created after its target.
-heap::indexed_job_realm 52cccafd5b07aaeb
-  5 | All prototype walks have completed before the ready queue resolves callbacks.
-heap::check_prototypes a172633d1d07afe7
-  19 | Only the later job index pass can mark an object Revoked.
-  21 | Revisiting an object on the active prototype walk would form a cycle.
-heap::push_restored
-heap::read_string ff0cbe2c17b395d7
-  14:0 14:2 15 28:0 29 | String storage grows monotonically within the saved buffer. Single units have permanent IDs and no heap slot.
-  19:1 20 22:0 22:2 22:4 23 | An append extends the latest pending nonempty prefix at the current boundary by at least one unit.
-heap::check_slots 643cdff13b7b9199
-  30:0 31 34:0 38 43:0 44 | The RegExp head and tail must be adjacent, with the correct realm constructor and valid capture spans.
-  64:2 65 70:2 71 | The for-in visited list must follow pending keys and exist for an active object.
-  105 | A published slot cannot be empty or pending.
-heap::read_parameter 0d6a7066658c1af5
-  7:1 8 10:0 11:0 12:0 13:0 15 19:0 19:2 20 22:0 23 27:1 36 38:0 39 | Mapped cells form consecutive groups with the same scope and a distinct indexed argument property per cell. Attached cells must match the writable property value.
+heap::read_string af15c3c069689358
+  14:0 14:2 15 27:0 28 | String storage grows monotonically within the saved buffer. Single units have permanent IDs and no heap slot.
+  18:1 | An append requires the immediately preceding pending prefix.
+  19 21:0 21:2 21:4 22 | An append extends the latest pending nonempty prefix at the current boundary by at least one unit.
+heap::check_slots bfb2752d9f6c1105
+  25:1 27 33:1 37 | check_intrinsics requires the legacy root and all three extra originals even in a compact table.
+  51:0 64:0 | RegExp history requires the constructor of its realm and a matching head before the tail.
+  52 55:0 59 65 | The RegExp head and tail must be adjacent, with the correct realm constructor and valid capture spans.
+  85:2 86 91:2 92 | The for-in visited list must follow pending keys and exist for an active object.
+  128 | A published slot cannot be empty or pending.
+heap::read_parameter 23a90689c40f156f
+  7:1 8 10:0 12:0 13:0 15 19:0 19:2 20 22:0 23 | Mapped cells form consecutive groups with the same scope and a distinct indexed argument property per cell. Attached cells must match the writable property value.
+  11:0 33 | A parameter must claim its own property once. A prior mapping or failed attachment invalidates the table.
 heap::check_namespace_owners
-heap::note da1f885dc6c17ca1
-  8:0 8:2 8:4 9 | Namespace objects are non-extensible, belong to the primary realm and have a null prototype. Any other shape rejects the image.
-heap::read_namespace 7fbc631f0b7f589a
-  10:1 11 21:0 22 | A namespace is unique per program with sorted exports, canonical shape and adjacent toStringTag.
-heap::check_namespace_tag 4c726d202aa6486c
-  2:0 3 5:1 23 25:0 26:0 27:0 28:0 30 | The adjacent immutable Symbol.toStringTag property must belong to this namespace and hold its canonical tag.
-heap::read_cell ebd49f75c25a4abe
-  7:0 9 12:0 13 19:1 21 | The target and any unregister token must be weakly held values, and the owner must be a finalization registry.
-heap::read_private 44298a73df719551
+heap::note ad6a2eeedcede5a1
+  8:0 9:0 10:0 12 | Namespace objects are non-extensible, belong to the primary realm and have a null prototype. Any other shape rejects the image.
+heap::read_namespace 72484c50130cf5a2
+  12:1 30:0 30:2 31 | The namespace must retain its kind and cell head while its next export is linked.
+  13 23:0 24 | A namespace is unique per program with sorted exports, canonical shape and adjacent toStringTag.
+heap::check_namespace_tag d33a5ebfb486307c
+  2:0 3 5:1 22 24:0 25:0 26:0 27:0 29 | The adjacent immutable Symbol.toStringTag property must belong to this namespace and hold its canonical tag.
+heap::read_cell 9e86a4acc4ba78ff
+  7:0 9 14:0 15 24 | The target and any unregister token must be weakly held values, and the owner must be a finalization registry.
+  23:0 | Only a finalization registry can own this cell.
+heap::read_private 49fdf2b9e57ad843
   31:1 32 | An owner's previous private member points to an earlier private slot.
-heap::check_method 085fa9deffc2b82d
-  7:0 8 16:0 17 | Duplicate or mismatched private names, accessors, origins or incomplete brand group. Self-stamping is explicitly allowed.
-heap::check_brand_group f8a7ad4b80299fe5
-  22:0 23:0 23:3 25 31:0 32 | A brand group must be nonempty and each instance member must match the owner and index.
+heap::check_method 960e031bf775c2cc
+  13:0 14 | Duplicate or mismatched private names, accessors, origins or incomplete brand group. Self-stamping is explicitly allowed.
+heap::check_brand_group b9766840a1cdb8c0
   15:1 16 | The private definition chain can only refer to earlier private slots.
-heap::read_for_in_key 9d2af23d42ed39d0
-  11:1 12 37:1 38 | A saved cursor must own its key list and the pending tail must point to another key.
-  29 | Propagation of a failed uniqueness check. Duplicate names reject the cursor.
-heap::insert
-heap::insert_at eaec36a135dbaf7a
-  41:1 46 | A non-private claim can link only to a for-in key, namespace owner, template or registered symbol.
-  31:1 32:1 37 | Only a matching private definition may stamp its own class, and only once.
-  48:0 49 | For-in keys, namespace owners, template sites and registered symbols must be unique in their respective indexes.
-  64 | After 96 edges all key bits agree, so equality must already have resolved the insertion.
-  36 | A successful self-stamp returns inside the conditional. Falling through rejects a duplicate private name.
-heap::check_templates ab4fd845b1eac5cb
-  14:1 21 23:0 23:2 24 28:1 33 36:1 38 40:0 40:2 41 45:0 46:0 47:0 48:0 49:0 50:0 51:0 52:0 53:0 55 65 67:1 70 83:0 83:2 84 | Template arrays and descriptor flags are fixed, frozen, ordered and checked against their code site.
+  22:0 23:0 23:3 25 31:0 32 | A brand group must be nonempty and each instance member must match the owner and index.
+heap::read_for_in_key 8d2808c195b6653a
+  11:1 38:1 | A for-in key needs its original owner and an earlier key for each previous link.
+  12 39 | A saved cursor must own its key list and the pending tail must point to another key.
+  30 | Propagation of a failed uniqueness check. Duplicate names reject the cursor.
+heap::check_templates cda9e2a86353bfa2
+  14:1 21 23:0 23:2 24 28:1 33 36:1 38 40:0 40:2 41 45:0 46:0 47:0 55 65 67:1 70 83:0 83:2 84 | Template arrays and descriptor flags are fixed, frozen, ordered and checked against their code site.
+  48:0 49:0 50:0 51:0 52:0 53:0 | Cooked and raw arrays must have the expected prototype and immutable template shape.
   81 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-heap::template_data b1971b157aa0b018
-  12:1 13 16:1 17 25:1 34 36:0 36:2 36:4 37 | Template entries must be string-keyed data properties with the required value and enumerability, never mapped parameters.
+heap::template_data 4acdbcea54881ff2
+  12:1 13 16:1 17 34 37 | Template entries must be string-keyed data properties with the required value and enumerability, never mapped parameters.
+  25:1 36:0 36:2 | A template entry requires its own fixed descriptor, the expected value and enumerability for its position.
 heap::check_realm
 heap::check_realm_with 5695a07dcee21ccd
   12:0 13 | Realm roots, intrinsic kinds and well-known symbol descriptions must match bootstrap identities.
-heap::check_intrinsics 90435ae9d859a9f2
-  14:1 18:1 20:1 22:1 27:0 28 36:0 37 | Realm roots, intrinsic kinds and well-known symbol descriptions must match bootstrap identities.
-heap::check_root 94718f539fce3a8b
-  19:0 21 | A root cannot repeat an earlier ID, including the last entry of a compact root table.
-heap::check_root_value 369e8fc43b582787
-  9:0 10 13:0 18 22:2 23 28:1 29 32:0 33 | Intrinsic kinds and realms, the null Object.prototype parent and well-known symbol descriptions must match the realm roots.
-heap::check_object 6ef11d271ad9607c
-  42:0 42:2 43 50:0 50:2 51 59:0 64 77:0 77:2 77:4 78 107:0 108 119:0 120 153:0 154 195:0 196:2 198 217 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
-  63 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-  130 132 134 | A string iterator cannot sit between the two code units of a surrogate pair. Only the invalid match arm is missing; the pair expression runs on the preceding line.
-heap::host_method_links 717b6423f14b1446
+heap::check_intrinsics 8d081f9607fe4ee0
+  14:1 18:1 20:1 27:0 28 | Realm roots, intrinsic kinds and well-known symbol descriptions must match bootstrap identities.
+  22:1 | Each function root must identify its original builtin.
+heap::check_root 04313e6e8eee7058
+  12:0 13 16:0 17 21:2 22 30:1 31 34:0 35 38:0 38:3 39 | An intrinsic must belong to its realm. RegExp and Object.prototype require their bootstrap shape. Symbol rows must match the issued name and description.
+heap::check_object d950b2f7c0b997d8
+  40:0 40:2 41 46:0 46:2 47 55:0 60 106:0 107 118:0 119 145:0 146 187:0 188:2 190 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
+  73:0 74:0 75:0 77 | A proxy has no ordinary own property list or parent and keeps its extensible ordinary slot.
+  59 | Propagating a failed iterator callback or window check aborts object validation.
+heap::of@1 c200985e97be1b4b
+  7:0 8 | Restore resolves a bound receiver's unbound base before checking whether that target is a constructor.
+heap::check_function d731d40bf150a560
+  1:0 2 | A host method or function outside its issuing heap fails the slot check.
+heap::drop@2 d95758fb39daa946
+  2 2:0 2:1 3 4 5 6 7 | Committing the restored grants clears their rollback extent. Only an interrupted restore visits this prefix.
+heap::restore_functions def40958ccc2b76f
+  33:0 34:0 36 | The grant must address an unbound keyed slot validated on this restore.
+heap::host_method_links 035844f2c8bef05a
   6:0 6:2 7 | Both identities must exist before the method. See damaged_host_methods.
   10 | LLVM maps this line to an early return. All three restored methods reach kind_compact on the next line, covering keyed and unkeyed grants.
 heap::proxy_links ef6bc89660950a88
@@ -561,48 +721,141 @@ heap::revoker_link 095241b00ba19ae7
   2:1 3 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
 heap::check_iterator_links 647245c2d59c63e4
   7:0 8 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
-heap::check_window_block e0642d61474c230c
-  11:1 13:1 14 16:2 17 22:0 23 27 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
-heap::check_joint_iterator 9ec98995a1715c65
-  14:0 15 26:0 27 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
-heap::check_locale 5b62118099e7c4ac
-  11 12 13 14 | Language tag parsing failed or was interrupted.
-heap::check_home 8cf53b99bef2d97e
-  16:0 16:2 17 20:1 22:1 23 28:1 37:1 42 | A later home must be an ordinary object referenced by the constructor’s immutable prototype property.
+heap::check_window_block 6e82ebaf9dee51fc
+  11:1 13:1 14 16:2 17 27 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
+  22:0 23 | Each argument link steps backward. A forward or self link invalidates the window.
+heap::check_joint_iterator 838aa7709566d759
+  13:0 14 18 18:0 22 | An active concat needs a callable next method. A yielded zip must retain at least one live iterator.
+heap::check_segment_iterators b9f34165b1ef4f33
+  7:0 8 63:1 64 | A fresh heap has no append batch. Replay consumes each staged SegmentLink once.
+  31:0 32 | check_slots calls this pass only after finding a segment iterator. read_slots installed its SegmentLink, so the sorted list cannot be empty.
+  30 | Propagation of a failed iterator validation.
+heap::check_locale cbc238e029828bfe
+  10:0 11 | Noncanonical locale text invalidates the saved object.
+heap::check_home 63434738f69cca46
+  16:0 16:2 17 20:1 22:1 23 33 | A later home must be an ordinary object referenced by the constructor’s immutable prototype property.
+  28:1 | A later home must be the object held in the constructor's immutable prototype property.
 heap::check_unmapped 6fd31a00df6c511f
   10:1 10:3 | Missing mandatory nonconfigurable property or wrong descriptor or home. A scan with no matching property returns Invalid.
-heap::check_permanent 941e961819eae6c9
-  11:1 13:1 14 18:1 23:1 29 | A missing permanent property or a descriptor that does not match its required kind fails the check.
-heap::check_intl_fallback 37abee2f46a0d88e
-  8:0 9 11:0 12 14:1 15 18:0 24 | Bound Intl and fallback links must be reciprocal. A raw JSON wrapper has a fixed prototype, shape and key.
+heap::check_permanent d3e91ebd434869db
+  11:1 13:1 14 23:1 29 | A missing permanent property or a descriptor that does not match its required kind fails the check.
+  18:1 | The named permanent property must have its own nonconfigurable, nonenumerable descriptor.
+heap::check_intl_fallback 19ff8f282340899d
+  8:0 9 11:0 12 15 18:0 24 | Bound Intl and fallback links must be reciprocal. A raw JSON wrapper has a fixed prototype, shape and key.
+  14:1 | The fallback must refer to its issued symbol and description.
 heap::check_bound 2d8e8c0239051e54
   2:0 4 | Bound Intl and fallback links must be reciprocal. A raw JSON wrapper has a fixed prototype, shape and key.
 heap::check_formatter d3c81c97426e283b
   1:1 5 7:0 8 | Bound Intl and fallback links must be reciprocal. A raw JSON wrapper has a fixed prototype, shape and key.
-heap::check_raw_json e49997e541fa3e32
-  8:1 24 26:0 27:0 28:0 30 | A raw JSON wrapper must be nonextensible with a null prototype and the required rawJSON data property.
-  40 41 42 43 44 | Invalid JSON, interruption or resource exhaustion aborts parsing.
-heap::claim_pattern
-heap::validation 00616f53e0f28d58
-  1:1 2 | Only heap-backed strings reach the shared validation cache. A different slot type is invalid.
-heap::check_property bdb95a6e2416a866
-  15:0 17 20:0 20:4 22 26:0 26:2 27 36:0 37 | Reserved or duplicate own property, live index outside array length or shadowed string index.
+heap::check_raw_json 3741c69f13271e7e
+  8:1 24 28:0 30 | A raw JSON wrapper must be nonextensible with a null prototype and the required rawJSON data property.
+  26:0 27:0 | A raw JSON wrapper is nonextensible and has no prototype.
+  43 44 45 46 47 | Invalid JSON, interruption or resource exhaustion aborts parsing.
+heap::restored_pattern 7375e48cc73d65a0
+  17:1 24 | A restored RegExp pattern with a heap string ID must resolve to an indexed string.
+heap::spelling_edit d5abbfa6ada2d67f
+  14:1 15 25:1 32 34:0 35 | Spelling validation requires the same indexed string and extent across the read and write views.
+heap::check_property 55f8958f9f817ccc
+  15:0 17 20:0 21:2 23 27:0 27:2 28 37:0 38 | Reserved or duplicate own property, live index outside array length or shadowed string index.
+heap::link@1 a6ba2ae7f87dc35e
+  10:0 10:2 | Relinking an await requires the original source and reject handler.
+  11 | An await pair must have ordered IDs, reciprocal peers, the same source, activation status and realm, and compatible reaction and output links.
+heap::active@1 f04cea499ab835c5
+  4:1 12:0 | An active handler must identify the fulfill or matching reject side of its await pair.
+  5 13 | An await pair must have ordered IDs, reciprocal peers, the same source, activation status and realm, and compatible reaction and output links.
+heap::slots@2 032e78ea9420ac4d
+  19:0 20:0 21:0 22:0 24 | Both selected handlers must have the expected kind and realm.
+heap::read@1 d74e9a3d3943dcad
+  4:1 10 12:0 13:0 14:0 15:0 16:0 23 28:0 29 32:0 34 | Await requires an earlier source, paired handlers with matching order, realm and link state, and any output callbacks must predate the pair and belong to its realm.
+heap::index_job_realms@2
+heap::restore_requests@2
+heap::update_promise 76d56dcbf793028e
+  9:1 10 | A promise update must target the original promise slot.
+heap::check_index 70bded1c07ce12bb
+  21:0 22 24:0 25:0 26:0 27:0 28:0 30:0 32:2 38:0 40 | Decoding assigns each record its slot. Borrowing a displaced record fails its saved position check.
+  29:0 | During reconstruction each pending string records the slot where the reader placed it.
+  32:0 | Restore places every disposable or finalization registration in the receiving heap. A displaced registration cannot be restored.
+heap::record 428bd8422cd7d358
+  21:1 37:1 | The ordered parameter index contains only parameter cells and nodes already attached to those cells.
+  22 38 | Only parameter cells can hold aliases. Every index edge points to a previously inserted cell with an alias.
+  43:2 44 | All calls must agree on a name's last formal position. Earlier duplicate declarations can differ only after that position is checked.
+  61 | At each edge one more of the 96 key bits agrees. After 96 edges a node must have the same key or the edge must be empty.
+heap::entry_in 0d8b08cdbaff6575
+  2:1 3:1 | Decoding stores the destination index in each pending string and keeps it when rebuilding the index. A string at the wrong position cannot supply a saved extent.
+heap::get_in 297ca9fe06b95076
+  4:1 7 | A borrowed string needs the indexed or pending row for its saved extent.
+heap::find_restored
 heap::find_snapshot
-heap::read@2 d8920fab83340d53
+heap::resolve@3 d2cd8edfc371e8a4
+  1:0 2 | A cursor from another heap fails its issuer check.
+heap::read@4 7fea89e53a4caa7d
+  2:1 3 10:1 11 13:1 14 16:1 21 | A segment iterator must link through a Segments object to its original Segmenter.
+  5:0 6 | A segment boundary must resolve at its original object index.
+heap::new@10
+heap::hash_boundaries bb94814514b8dec2
+  21:1 22 32:1 33 | The boundary sort links only pending string slots and cannot change their kinds.
+  27 | Error return from the fallible boundary sort.
+  39:0 40 | No successful snapshot leaves a physical gap unclaimed by a string.
+heap::new@11 7af549caac5b5415
+  15:0 15:2 16 | Rank scratch must split into three arrays with one two-unit word per UTF-16 unit.
+heap::pair fc886bf1988e9e2c
+  12:0 12:2 12:4 13 | Candidate ranges are nonempty, sorted by length and contained in the physical span chosen for ranking.
+heap::double 171ac0a5b928bab9
+  33 | Error return from the fallible suffix sort.
+heap::insert@2
+heap::insert_at 93d3bab4b202da08
+  41:1 46 | A non-private claim can link only to a for-in key, namespace owner, template or registered symbol.
+  31:1 32:1 37 | Only a matching private definition may stamp its own class, and only once.
+  48:0 49 | For-in keys, namespace owners, template sites and registered symbols must be unique in their respective indexes.
+  64 | After 96 edges all key bits agree, so equality must already have resolved the insertion.
+  36 | A successful self-stamp returns inside the conditional. Falling through rejects a duplicate private name.
+heap::check@10 f03aa733196f38c5
+  2:0 3 | Restore places every mapped parameter cell in the receiving heap. An equal slot number in a fork cannot authorize a substituted argument or closure cell.
+heap::check@9 24c558826227fb32
+  1:0 1:2 2 | A parked row must match both its physical index and its owning arena. Moving it or lending it across heaps fails validation.
+heap::claim_original c95e63032a63d2e6
+  1:0 2:0 3:0 5:2 7 | An original must be unclaimed and in its own realm. Intl must keep its own role and Object.prototype must have no parent.
+heap::check_history 9c4b4e302fb75704
+  7 7:0 10:0 11:0 12:0 13:0 15 | RegExp history requires its issuing realm and constructor, followed by the head and tail in sequence.
+heap::cell_head a3823f0273a89f6e
+  12 | The owner of a restored cell chain must permit a cell head.
+heap::prepend_cell bdf0153474d65b6e
+  2:0 3 5:1 6 | Import metadata and objects without a cell head cannot acquire a restored cell.
+heap::at@2 7df536b52f031380
+  1:1 | Decoding assigns each property its actual slot. A different position fails the heap index check.
+heap::read@5 d8920fab83340d53
   12:0 12:2 12:4 14 | Heap slot/capacity counts cannot exceed the reserved domain.
+heap::parameter@2 114a458ef486526a
+  2 | read_parameter rejects a property that already has a mapping.
+heap::fixed_object ebc3c6dd21ef656d
+  1:1 13 | A forward constructor home requires a fixed, nonenumerable object-valued prototype.
+heap::at@4 2c1431e391e77f87
+  1:0 2 | An export cell must occupy its original slot.
+heap::read@6 fffe872b39e42e2a
+  1:0 2 | A parameter cell must occupy its original slot.
 heap::check_bigint
+heap::rank_word
+heap::rank_value
+heap::intrinsic_id 97fbbd346d552945
+  13 | Every restored realm must resolve each original from its regular or compact root table.
 heap::predates
+heap::point_suffix dde84188b0f37d7f
+  2 4 6 | A string iterator cannot resume between paired surrogate code units.
+heap::canonical_locale 4576e941dcbc8f59
+  6 7 8 | Interruption, overflow or capacity failure aborts locale validation.
+heap::validate_buffer_links 8bb5db4d37eb3692
+  15:0 15:2 16 27:0 28:0 29:0 31 33:1 34 37:0 38:0 39:0 41 43:1 46 49:0 50 56:0 57 69:0 70 72:1 73 77:0 78:2 80 83:0 85 88:0 89 | Buffer owners must match slot order. Waiter identities, realm, view lengths, offsets and shared flags must agree.
 
 heap_fields::read
-heap_fields::read_member c665d0b01247d5c9
-  25 | The member and property kind tags have a fixed set of legal encodings.
+heap_fields::read_member db3b0b1e88b9093f
+  27 | The member and property kind tags have a fixed set of legal encodings.
 heap_fields::read_descriptor b4bbafa35f4145cf
   21 | The member and property kind tags have a fixed set of legal encodings.
 heap_fields::read_index
 
 heap_record::read@1 3d8800e4c14583c5
   21:1 93 | Unknown tag or compact-root marker before v34.
-  53:1 | Tag 109 denotes a compacted string span. No writer before v36 produced that tag.
+  53:1 | Tag 109 denotes a compacted string span. Writers before garbage collection, including the v36 ownership format, did not produce that tag.
 heap_record::read_export
 heap_record::read_namespace
 heap_record::read_object
@@ -611,25 +864,26 @@ heap_record::read_private
 heap_record::read_for_in_key 219be4ce0a172fe2
   14 | A for-in key can only be consumed, pending or visited.
 heap_record::read_argument
+heap_record::new b4df777978543828
+  6:0 6:2 6:4 8 | A registration follows its owner and any previous registration on that owner's chain.
 heap_record::read@2
 heap_record::read@3
 heap_record::read@4
 heap_record::read_scope
-heap_record::read_collator 8c0064aad5e86e48
+heap_record::read_collator 597397f9e88699f2
   15:0 16 | The writer uses the implicit default for English, never an explicit English locale.
-heap_record::read_kind bb46ab74747a91ce
-  12:1 | A keyed function from a writer before v37 is invalid. See damaged_function_key_version.
-  20:1 | A host method from a writer before v37 is invalid. See damaged_host_methods.
-  94:0 95 280 | English uses the implicit list locale. Unknown object tags fail decoding.
+heap_record::read_kind 30befcb60fb3d39c
+  14:1 | A writer without keyed bindings cannot grant a service. See damaged_function_key_version and damaged_v37_writer.
+  19:1 | A writer without native bindings cannot grant a host method. See damaged_host_methods and damaged_v37_writer.
+  92:0 93 270 | English uses the implicit list locale. Unknown object tags fail decoding.
 heap_record::read_host_method
 heap_record::read_as
 heap_record::read_pair
 heap_record::read_builtin
-heap_record::read_date 7a9b22b7ef7a061d
-  9:2 10 | Every non-NaN time must round-trip through Time::clip with identical bits.
-heap_record::read_proxy 1bfe71bd856472ea
+heap_record::read_date
+heap_record::read_proxy fc6a6e31618a06b4
   12 | Unknown proxy kinds are invalid.
-heap_record::read_array_iterator bf286204448467ff
+heap_record::read_array_iterator 1924983ff48263c1
   9:0 10 16 | The index must fit a safe integer and the iteration mode must be known.
 heap_record::read_regexp_iterator
 heap_record::read_function
@@ -640,66 +894,67 @@ heap_record::generator_tag 4e684d5e4ed7ebd3
   0 1 2 3 4 5 7 | Writer-side token/tag conversion, not called by the decoder.
 heap_record::generator_state b59a605ce22a2eb3
   5 | Only suspended or completed generator states have valid tags.
-heap_record::read_joint 77bb548af19ab10a
+heap_record::read_joint 2dd6180b3e308a87
   14:0 15 33 41 | An active iterator index must be below the count and the iterator kind and zip mode must be known.
 heap_record::read_key
 
-heap_sequence::read de1f4e9f0736b4cc
-  23:0 24 65:0 67:0 69 106:0 | Duration tails, bound arguments and joint items must immediately follow their owner in the declared numbers.
-  49:1 54:0 55 59:0 60 98:0 99 106:2 107 | A realm starts with a complete root table. Only the last pre-v30 intrinsic slot can carry the compact roots, before the primary table's symbols.
+heap_sequence::at 0cb46bb5034a199a
+  1:1 | A realm starts in the slot immediately after its global link.
+heap_sequence::resolve 9fd0066fd43db36b
+  6:0 6:2 7 11:0 12 17:0 17:2 18 | Each global link belongs to the receiving heap and precedes its realm. Global scopes agree at the newest link and increase strictly across older realms.
+heap_sequence::read 8ac50b7e20aff17e
+  24:0 25 66:0 68:0 70 107:0 | Duration tails, bound arguments and joint items must immediately follow their owner in the declared numbers.
+  50:1 55:0 56 60:0 61 99:0 100 107:2 108 | A realm starts with a complete root table. Only the last pre-v30 intrinsic slot can carry the compact roots, before the primary table's symbols.
+
+host_roots::new@3
+host_roots::restore_legacy
+host_roots::restore 7470611bfdc0b5cc
+  13:0 14 52:0 52:2 53 | Live roots fit the allocation. Their IDs strictly increase below the next unused ID.
+  43:0 44 60:2 61 | New host storage cannot replace an issued handle with a restored row.
+host_roots::lend 9e3475da7d8cdc3a
+  2:0 3 | The host must supply the requested capacity before the root table can be restored.
+host_roots::storage
+
+heap_storage::bind 3984ed25cf8e74c2
+  9:0 10 | A host view whose length changed after admission cannot restore the heap.
+index_sort::linked
+index_sort::merge
 
 intrinsic::from_id 866c2e5329ff0197
   3 | Unknown built-in ID.
 
-builtins/string_index::link 06d4f7f50afa9801
-  1:1 8 | Only a trie split with an earlier trie parent has a forward edge to publish. Any other pairing fails validation.
-builtins/string_index::new
-builtins/string_index::needs_ranks@1
-builtins/string_index::reserve_comparison
-builtins/string_index::rebuild 107ef9109e159d40
-  19:1 20 | A full hash and length match still requires comparing the spelling. Equal strings must share one interned slot.
-builtins/string_index::extend
-builtins/string_index::suffix
-builtins/string_index::fingerprint
-index_sort::linked
-index_sort::merge
-host_roots::restore_legacy
-host_roots::restore 590f770239cab44c
-  13:0 14 37:0 37:2 38 41:0 42 | Live roots fit the allocation. Their IDs strictly increase below the next unused ID and every root carries at least one claim.
-host_roots::live@1 f1d2b8e0c4134f4f
-  2:0 3 | The host must supply the requested capacity before the root table can be restored.
-
-job_snapshot::visit be449f73865074ac
-  14:0 15 29:0 35 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
-job_snapshot::pair 72c7edc1bb041da4
-  10:0 11:0 12:0 12:3 14 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
-job_snapshot::read e73e36582f651b6a
-  12:0 13 41 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
-  21:3 26:0 27 | Only v33 and later can prefix a job with a source. The resolved script or module must match its ID.
-  44 | Import jobs retain their own referrer, never a job source prefix.
-job_snapshot::read_snapshot 58668b019a56c223
-  46:0 47 111:0 113 | Every idle promise must have valid links once its reactions and imports have been read.
-  62:0 63 68:0 69 78:0 79 87:0 88 | Invalid resolver, promise element, finally constructor or executor identity.
-  99 102:0 102:2 103 | All await handlers and promise element pairs must be linked exactly once.
-job_snapshot::read_dormant 2d6c732db7368100
-  27:1 30 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
-job_snapshot::read_requests 15d06a5c08f7e6ea
-  17:0 17:2 18 28 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
-job_snapshot::read_ready 1152bdca981c8113
-  18:0 18:2 20 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
-job_snapshot::read_import_reaction 8f4d241c0c2b907e
-  14:0 15 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
+job_snapshot::visit b50bfdae8d0c0108
+  13:0 14 | Each allSettled primary has its own reject handler before the next primary.
+  33:0 39 | Every element in the chain must belong to this head. An all group stores only fulfillments, an any group only rejections.
+job_snapshot::pair bfb0668f0d846dd4
+  1:0 2 | A reject element must pair with the outstanding allSettled primary.
+job_snapshot::read 0ba33a9113960594
+  12:0 13 | The primary realm has no prefix.
+  21:3 26:0 27 | Only v33 and later encode a source prefix. It must resolve to the indicated program.
+  42 | Only known job tags with legal realm and source prefixes decode.
+job_snapshot::read_snapshot 965581cf42ef314c
+  44:0 45 52 118 | Every promise must own its slot and pass the idle check after import and disposal reactions are linked.
+  51:0 116:0 | A linked promise must pass the idle check against the recorded fuel charge.
+  67:0 68 73:0 74 83:0 84 92:0 93 | An unissued resolver, displaced element or executor, or non-constructor finally target fails validation.
+  104 107:0 107:2 108 | All await handlers and promise element pairs must be linked exactly once.
+job_snapshot::read_dormant 787db66e99634cab
+  27:1 30 | Only ordinary, disposal and primary-realm import reactions may appear on a dormant list.
+job_snapshot::read_requests d115857550b7b184
+  18:0 18:2 19 | A request result is fresh, following its argument and the preceding request.
+job_snapshot::read_ready c5a9788ff8e39f8a
+  17:0 19 | Imports and their evaluation reactions require a primary-realm promise.
+job_snapshot::read_import_reaction 11c19737ff0c28e2
+  14:0 15 | The result of a dynamic import must belong to the primary realm.
 job_snapshot::read_namespace 0d82a655891bd2af
   9 9:0 12:0 14 | The operand must identify a module namespace in the primary realm.
-job_snapshot::check_capture 599c85fa069669e8
-  20:0 21 | The callback's capture realm must match the resolved handler realm.
-job_snapshot::read_reactions 5245d757e5ffb6a3
-  13:1 26 | Before v35 only tags 0 and 1 encode these reactions. A disposal tag in an older stream or an unknown tag fails the read.
-  15:1 18 | The disposal result must identify a promise before its source can be linked.
+job_snapshot::lookup_realm
+job_snapshot::read_reactions 2d04f65dd266c611
+  14:1 23 | Only disposal-aware writers emit the disposal tag. All other unknown reaction tags fail decoding.
+  31:1 32 | An await reaction without a capability requires both handler IDs.
 job_snapshot::read_callable
 job_snapshot::require_callable
-job_snapshot::source e1f32d925f2e273e
-  4:1 5 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
+job_snapshot::source e652e042a9241599
+  4:1 5 7:0 8 | A job must name the slot of its own promise.
 job_snapshot::element 326c2e7c1e716aea
   4:1 6:1 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
   9 10 | The promise element must exist and point back to its own ID; the only fallthrough is Invalid.
@@ -707,80 +962,150 @@ job_snapshot::check_value dc0fd95f9f8569c0
   10:0 12 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
 
 jobs::check_snapshot
-jobs::read_snapshot@1 1258351e256feee4
-  23:0 23:2 24 56:0 56:2 57 | Queue lengths must reconcile. Promise owner and resolution round must agree, and a promise cannot fulfill itself (jobs:199–285, 813).
+jobs::read_snapshot@1 be3edbff20031ec4
+  23:0 23:2 24 | The queue must fit its saved capacity. The number of ready jobs and generator requests must match the recorded charge after subtracting timers.
+  65:0 65:2 66 | The number of ready jobs and generator requests must match the charge after subtracting timers.
+jobs::link_disposal
+jobs::reactions@1 6b2e21a70e3cc6c3
+  3 | Relinking and checking a dormant module continuation require an unsettled promise. A settled promise has no list. Preparing disposal has no wire tag and cannot be restored.
+jobs::handled 52a9e9dd97e10a76
+  2 | Preparing disposal has no wire tag. Saving before its handler is published is Busy.
 jobs::reserve_result 4a96c259820cd0b2
   1:1 5 7:0 7:2 7:4 7:6 8 | An exclusive result promise must be pending, open, in the original round and free of reactions.
 jobs::read_snapshot@2 eb878a7fd7f9da9c
-  17:1 17:3 19:0 20 | Only v35 and later encode a disposal result. Its resolver must be in round zero and its source must be a different promise.
+  17:1 17:3 19:0 20 | Only writers with disposal records can encode a disposal result. Its resolver must be in round zero and its source must be a different promise.
   13:1 14:1 15:1 16:1 26:0 27 38:1 53 | The promise tag must be known and agree with its resolver round. No promise may fulfill itself.
-jobs::link_disposal
+jobs::valid_idle c28ac1032587585a
+  3:0 4 | Every completed adoption popped a funded job. Only one round can still be queued. An older round count exceeding those charges cannot be restored.
+  6:1 17 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published. Preparing disposal has no wire tag and cannot be restored.
 jobs::unlinked_reaction
-jobs::valid_idle 06181fc718f2eefa
-  3:0 4 6:1 17 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published.
+jobs::reactions@2 9997b856d49ad939
+  2 | Preparing disposal has no wire tag. Saving before its handler is published is Busy.
 jobs::from_millis 0cf378d50ce3a990
   10 | Conversion to a nonzero biased timestamp cannot fail for a valid time or the beyond-clock marker. i64::MIN would already fail time validation.
 jobs::read_snapshot@3 2595f41745b254cf
-  20 33 | Queue lengths must reconcile. Promise owner and resolution round must agree, and a promise cannot fulfill itself (jobs:199–285, 813).
-jobs::issued 39c9e45cde902524
-  1:1 3:1 | The resolver must belong to this promise and cannot come from a future round.
+  20 33 | Unknown executor capture and promise function tags reject the record.
+jobs::issued 9bb0bfaa0b4dac30
+  1:1 3:1 | An issued resolver belongs to its promise and cannot be from a future round.
 jobs::read_snapshot@4
 jobs::new@3 6e438110ae488b4b
-  3:0 4:0 5:0 6:0 7 7:0 18 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published.
-jobs::read_requests 8781cb972b813be2
-  11:0 11:2 12 | A request group is nonempty and consumes no more than the remaining declared request count.
-  17:0 18 | A request, reaction or thenable needs a reserved job slot. Exhausting the table rejects the snapshot.
-  27 | Request counts, queue capacity, owner identity, handled bit and result availability must agree before jobs can be restored.
-  46 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+  3:0 4:0 5:0 6:0 7 7:0 18 | The import result, first-round module evaluation and namespace are distinct. An evaluation may be open, fulfilled with undefined or rejected.
+jobs::reaction_source 1f14836d7535fc03
+  5 | Only ordinary or import reactions can enter a dormant list.
+jobs::from_job 4b1f1b90ee808c85
+  4:1 5:1 12 | Restored heads are ordinary or import reactions of the recorded promise. The activation reader requires its forwarding reaction to belong to the module body.
+jobs::count@2 6f0479d73c6104e0
+  3 | The activation reader checks the count before consuming the forwarding head. Only the writer advances through the remaining links.
+jobs::read_snapshot@5 86cca1f0328c27ac
+  0 1 2 | Records enumerates live dormant jobs for job_snapshot::write_snapshot. The activation reader uses Records::read.
+jobs::advance 9e96e880ab84dcb4
+  10:1 11 | The forwarding head and its ticket were installed together while relinking.
+  6:0 7 16 17 17:0 17:1 18 20 20:0 20:1 21 23 | The activation reader checks the count before reading the one dormant head. The writer alone enumerates this list to the end.
+jobs::new@5
+jobs::forwarded
+jobs::resolve 3f623e9779191655
+  1:0 2 | The callback realm must match its saved capture when revocation has not erased the target.
+jobs::bind 7949def67167ac4e
+  5:1 7 | A realm without a heap has no job section. Otherwise check_realm requires interned iterator keys, so the staged heap already has a payer.
+  8:0 8:2 9 | The provisional queue binds once to the freshly decoded heap.
+jobs::relink 99c3f4d5a8a57b73
+  8:0 9 28:1 56:1 | Only restored jobs, requests and await handlers can require relinking. Each needs a slot, so a successful realm restore has already bound a nonempty arena here.
+  12:0 13 40:1 42 51:1 53 68:0 69 | Relinking is limited to a bound restore, an incomplete phase or missing reactions, and exactly the change authorized by the wire record.
+  62:0 63 | A linked promise must own the dormant head in the bound job arena.
+jobs::open_result
+jobs::read_requests 1b2f3e13a2d30c6b
+  11:0 11:2 12 17:0 18 27 | A nonempty request queue fits the job charge and the free slots. Each completion is next, return or throw.
+  48 | The closing ? propagates failure to link a request.
+jobs::dormant_reaction
 jobs::reaction
-jobs::import_reaction
-jobs::attach@2 a84db2ca4e0c2b92
-  6:0 8:0 10 | A reaction needs a handled source and a realm exactly when the source has settled.
-  7:0 | A request, reaction or thenable needs a reserved job slot. Exhausting the table rejects the snapshot.
-  24 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-jobs::thenable ab0ff3d05428181d
-  7:0 8 | A resolver cannot enqueue assimilation of its own promise.
+jobs::import_reaction b312e353849073a0
+  7:0 8 | Ready import reactions in the stream always carry the primary realm.
+  22 | The closing ? propagates failure to attach the import reaction.
+jobs::attach@2 7dbf71a0a2f286c0
+  6:0 6:2 6:4 7 | Each reaction needs a free slot and a handled promise, settled exactly when the reaction is ready.
+jobs::thenable 90680ec3f8c527f1
+  19:0 20 | A promise cannot assimilate itself.
 jobs::import@2
 jobs::imported@2
-jobs::queued f067e3ee033b0010
-  9:0 10 | A request, reaction or thenable needs a reserved job slot. Exhausting the table rejects the snapshot.
+jobs::queued@1 7deb07fbb5c0ea5b
+  9:0 10 | Publishing a queued job requires a free arena slot.
+jobs::callbacks
+jobs::into_callbacks
+jobs::owner
+jobs::into_owned
+jobs::check@1 5db97fdbcce57796
+  4:0 5 | Only the heap bound to the restored arena may publish its links.
+jobs::list 02555c39adceef63
+  6:1 7 | Reconstruction keeps every request list in the same arena and initial slot layout.
+jobs::count@3 590e780119bc4389
+  2 | Before installing the reconstructed FIFO, the heap verifies that the decoded generator still has its empty placeholder.
+jobs::check@2 29a1a2e822afecd7
+  1:0 2 | Every restored queue row must retain its freshly assigned position.
+jobs::next@1 4d0ffcd90c13c71c
+  2 | Restore scans ready jobs by slot. Its only traversal of a dormant list reads the sole forwarding head of a suspended module.
+jobs::registered_head f9cc4321bd2cc1e6
+  1:1 2 | A dormant chain must start with the head marker.
+jobs::dormant_head
+jobs::register 11332b4f4bd37831
+  22:0 23 | Subsequent reactions in the restored list must belong to the same promise as its first reaction.
+  34 | The closing ? propagates failure to append the reaction.
+  36:1 39 | Appending on the same exclusive slice preserves the marker on the checked head.
 
 migration::from
 
-module_jobs::check_links 50ec6a36017e5ec1
-  30:1 33 37:0 38 | The queued continuation needs a namespace with the matching module evaluation.
+module_jobs::check_links 2389de36668e0f1a
+  30:1 33 | Imported jobs and import reactions require a module namespace object.
+  37:0 38 | The namespace cycle must have the queued evaluation, or none for a completed import.
 
-module_state::read_snapshot 0f470b46813cefb7
-  15:0 16 54 56:0 57 93:0 94 118:0 119 122 | The table must contain ordered owners and valid stage tags. Every started node is visited once, and each private dependency needs a discovery edge.
-  24 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-module_state::validate 9d4db58f283b9ac9
-  24:0 25:0 26:2 28 41:1 48 50:0 50:2 51 60:0 61 72:0 73 80 85 88:1 93:1 99:1 101:1 103 107:1 108:1 114 120:3 137 139:0 140 143:0 144 | Cycle roots and request rows must agree with visit order and verified bytecode. The stage must match the evaluation promise and any recorded completion.
-  86 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+module_state::order dcb884158b033f0e
+  4:0 4:2 5 | Visit order assigns each existing module one position. Neither repeat visits nor positions beyond the occupied table are valid.
+module_state::key 7a1849b514d45fa5
+  2 | Only occupied module and dependency rows have keys in a restored graph.
+module_state::read_snapshot cab883a18feeef5d
+  24:0 25 | The saved capacity must hold every occupied module row.
+  66 68:0 69 | Each module tag must describe a known stage. Module codes strictly increase in the saved table.
+  106:0 107 | Only started modules can enter the visit order and each can appear just once.
+  135:0 136 139 | Every private dependency must have an importer. Only occupied rows are saved.
+  33 | The closing ? propagates refusal of the module table storage charge.
+module_state::validate ab08422bea1554ca
+  24:0 25:0 26:2 28 | The component root must own its cycle and close after its members. An unvisited module must be its own root.
+  41:1 48 50:0 50:2 51 80 | Each request must have exactly its own edge in declaration order. Extra or missing edges reject the graph.
+  60:0 61 72:0 73 | A waiting, running or completed importer needs an ordered dependency. A different component must finish before its importer.
+  85 86 | A failed top-level await scan rejects the program.
+  88:1 93:1 | An unstarted module has no evaluation promise. A synchronous failure must have a valid reason. Inconsistent stages reject the graph at the end of the loop.
+  99:1 101:1 103 | A waiting module requires both a waiting child and a claimable evaluation promise. The final consistency check rejects either failure.
+  107:1 115 108:1 109:1 | A running module must have an evaluation promise and top-level await, with no blocking child. A false result fails the final consistency check.
+  121:3 | A completed evaluation promise requires top-level await or an asynchronous dependency. Otherwise the final consistency check rejects the module.
+  138 140:0 141 144:0 145 | The shared outcome must agree with the saved stage and error. A mismatched outcome or inconsistent stage rejects the realm.
 
-modules::check_meta 345b93ed490bf61f
-  23:0 24:0 26:0 31 | Each import.meta is an ordinary object after the realm roots. The namespace must identify the loaded module.
-  26 | Only a non-matching import.meta object would take the invalid arm of this matches! expression.
-modules::check_loads 8d9bf0b2432a326f
-  18:1 | Each import.meta is an ordinary object after the realm roots. The namespace must identify the loaded module.
+modules::check_loads 169a024d8cc11519
+  18:1 | A load may return only the namespace of its own program.
 modules::check_evaluation 7a173d48c490196e
   21 | A cached module with imports cannot restore without its dependency grants.
-  34 35 | Failure to read the verified program or inspect top-level await aborts the evaluation check.
+  34 35 | Failure to inspect the verified program for top-level await aborts the evaluation check.
 
 namespace::precedes
 
 parked_owner::new
-parked_owner::claim e88c20ca84980de5
-  2 | Missing/duplicate frame owner, illegal role, register count, missing pending request or saved callback inconsistent with its holder.
+parked_owner::claim c54b9a9da8665c8a
+  2 | An unlinked await handler cannot own a parked frame.
 parked_owner::complete 23cca0c9b64ae7a9
-  1:1 | Missing/duplicate frame owner, illegal role, register count, missing pending request or saved callback inconsistent with its holder.
-parked_owner::derive 7e9ef3b5d3f320d0
-  14:1 17:0 17:2 18 21:0 23 25:0 26 32:1 33 35:0 36 46:1 47:1 48 50:0 51:0 52:0 53:2 55 58:1 59:1 60:1 79:1 81 87:0 88 91:1 | Missing/duplicate frame owner, illegal role, register count, missing pending request or saved callback inconsistent with its holder.
-  20:1 | The Guest arm already returned from this pattern. The only other Activation variant is Native (vm_call:48–51).
-  61 74 75 109 110 | The saved async owner and activation site must agree. Mismatches fall through to Fault::InvalidState.
+  1:1 | Each parked frame accounts for exactly one holder and one operation.
+parked_owner::derive b46109e041cb8023
+  16:0 17 19:0 20 | Only the writer derives these native roles. The reader stages Array.fromAsync separately and has no disposal tag.
+  23:1 25 27:0 28 | A native return requires a draining async generator with a return request at the front of its queue.
+  41:1 45 47:0 47:4 48 | A callee predates its result. The result and awaiting holder share the function realm or the primary module realm.
+  51:1 52:1 53 66 67 | An async function or module parks without a caller at a non-generator Await on a linked handler.
+  70:1 71:1 72:1 73:1 74:1 77 78 | A sync generator is its own holder and must be suspended at its corresponding start or yield instruction.
+  80:1 81 84:1 86 92:0 93 106 107 | The remaining guest role must be an async generator. An await requires an executing queue. A start or yield requires the generator itself as holder and a matching suspension site.
 parked_owner::generator
 parked_owner::origin
-parked_owner::returning fdb7826fb7342071
-  12:0 12:2 13 | Missing/duplicate frame owner, illegal role, register count, missing pending request or saved callback inconsistent with its holder.
+parked_owner::native_owner 370b74637a693f65
+  11:0 11:2 11:4 12 | A native continuation has zero guest registers and a linked await handler in the same realm with the same output.
+parked_owner::awaits 73ffa687eadca666
+  3:1 | The linked fulfill handler must name the same output callbacks as its continuation.
+parked_owner::returning e21f58a239a1dde9
+  12:0 12:2 13 | The generator and its front request callbacks must predate the handler created for that request.
 
 parked_registers::new
 parked_registers::indices
@@ -789,78 +1114,133 @@ parked_registers::key
 parked_registers::name f2967402dbcb2bd7
   1:1 2 | ResolveName operands must refer to a verified string constant.
 parked_registers::compare
-parked_registers::prepare@1
+parked_registers::prepare
 parked_registers::check b744ff3bc3366795
   16:1 32 | An initialized private slot without a matching producer in its own function is invalid.
 parked_registers::kind
 parked_registers::compare_names
-parked_registers::prepare@2
-parked_registers::public 046a3a2e3f56d529
-  18:0 19 37:1 38 56 | Register count must match the verified body. Only valid scope indices, names, bases and tokens can occupy initialized private registers.
-  52 | A failed heap lookup other than a non-enumerator token aborts restoration.
+parked_registers::with_layout
+parked_registers::public bfbe2fa3347ad52d
+  17:0 18 36:1 37 55 | Register count must match the verified body. Only valid scope indices, names, bases and tokens can occupy initialized private registers.
+  51 | A failed heap lookup other than a non-enumerator token aborts restoration.
 
-private_element::check_functions 5f958a9debaae27e
-  5 10 | An accessor must supply at least one function. check_method requires an earlier closure (heap:4352–4374). Fields do not use this method check.
+object_kind::place_host 49d98c02379e1e10
+  1:1 | Restore stamps only host functions and methods. Duplication can call this helper on an ordinary object.
+object_kind::check_place 8d4d0f153b71a5e6
+  2:1 | A host binding without a matching heap owner fails slot validation.
 
+policy::check@2 fb9264bb8b767113
+  4:0 5 | A request that already observed cancellation cannot complete a restore.
+policy::check@3 b3af1e36136031c8
+  1:1 4 | A missing or foreign account fails receiver validation. Matching counters alone cannot authorize a restore.
+policy::keep@2 75217d675ab3a4a0
+  1:0 2 | Failure to release a reservation latches a stop and prevents admission.
+policy::unprotect c3df4df28809189e
+  4:0 5 | Reserved storage cannot exceed the live charge on its budget.
+
+private_element::accessors 03be6f4ac3dea1db
+  2:1 5 | An accessor needs a getter or setter. A pair must contain two distinct functions.
+private_element::check_functions
+
+programs::check_module_heap 208b1d43c0d5def1
+  5 6 | The realm links module stores only when its module ledger is nonempty. The preceding link_meta pass then binds the table to the live heap even if import.meta was never evaluated.
 programs::owns_namespace c856040a62cd8a4a
-  6:1 | The load must have succeeded with this namespace.
-programs::check_unique f6d704ce4989556e
-  23:0 24 | Metadata objects, shared module identities and local import keys must each be unique.
-  38 | Each child encoded in the temporary serial fixes one more key bit. After 128 edges the key must match or a link must be vacant.
-programs::check_meta
+  6:1 | Only a successful load with this exact namespace can own a queued import.
+programs::check_payer 5642c4e8759f1888
+  4 | An interrupted table exists only after a failed live rewrite.
+  3 | Linking a restored program requires a retained registry on the receiving payer. An empty table has no link to resolve and parking is a live transition.
+programs::registration 05fb8c2ae9e93ee7
+  4 | Registration requires the fresh retained registry issued for occupied program rows.
+programs::link_meta 9dd96c37a0cdbad4
+  30 | A new program table starts empty or awaiting import.meta linking. Live means it has already been linked to a heap.
 programs::check_loads
-programs::read_snapshot fab52a41f5453f74
-  14:0 15 136:0 137 | The decoded module count must equal the trusted ledger and cannot exceed the program count.
-  19:0 20:2 21:4 23 | Programs must fit the table. Empty tables have no spare slots. Before v36, a table with spare slots was always more than half full.
-  59 104:0 105 112 120 | Origins, completions and load tags must be known. Shared modules require source origin.
-  34 | A truncated program table fails the minimum size check.
-  58:1 | Earlier writers had no adapter origin.
+programs::read_snapshot c1fa1f3916cda116
+  14:0 15 145:0 146 | The program count must fit the writer capacity and agree with the saved module ledger.
+  23 19:0 20:2 21:4 | Live programs must fit the allocation. An empty table has no allocation. A writer without collection cannot retain surplus beyond the growth bound.
+  33 | A failed bound on the remaining program stream aborts the read.
+  48 | Zero count requires zero capacity by the growth bound above. That case returns an empty table before allocation.
+  86 | Propagating a failed legacy bridge scan aborts restore.
+  106:0 107 114 122 | Shared modules require source origins. Unknown load or completion tags reject the record.
+programs::extend 1fcc3174bee78018
+  2 4 | The reader extends Table::Empty once with the saved count. It never appends to a retained, parked or interrupted table.
+programs::owner c37f2c715258f0e1
+  3 | Parking is local to a live registry. The reader constructs only empty or retained tables.
+programs::count 8911561253641bec
+  2 | During restore the occupied prefix is read for a module ledger, import.meta or an indexed program reference. None can resolve against an empty table.
+  3 | Parking is local to a live registry. The reader constructs only empty or retained tables.
+programs::outcome@1
+programs::row f919e117abd497ef
+  2:1 3 6:0 6:2 7 | A published row must be ready and carry its own position and registry stamp. Temporary uniqueness links are cleared before lookup.
+programs::check_unique 230ad90aada37fe4
+  32:0 33 | Metadata objects, shared module identities and local import keys must each be unique.
+  35:1 36 | The trie admits only rows prepared as branches in this same scan.
+  62 | The closing ? aborts on failure to assign a checked position before publishing the row.
+  52 | Each descent consumes one key bit. At depth 128 the matching key was rejected or a link was vacant.
+programs::borrowed@2 e273ae92f932fff8
+  2 | The reader cannot reconstruct the parked storage used between live executions.
+programs::outcome@2
+programs::read_header 1d6fcd19e04aa346
+  12:1 13 | The earlier job writers cannot encode adapter origins. Other unknown origins reject the program.
+programs::resolve 220130aafba18f16
+  11:0 12 25:0 25:2 26 19:0 20 | Source cannot be eval, an adapter must be script and inherited eval must name an earlier source.
+  17 | Parked storage is process-local and has no saved origin tag.
+programs::require_source 91a8a708f2dfc819
+  6:0 7:0 9 | An inherited referrer must name an original script or module.
+programs::check_root 97bd84a3738e0963
+  1:0 1:2 1:4 2 | A local import must be a source module whose referrer precedes it.
+programs::read
 programs::reject_untagged_bridge 4a00239fcde4f0ae
   12:0 17 | A legacy script in slot zero with source origin and the reserved __willclimb string is ambiguous. Restore fails with MissingAdapterOrigin.
-programs::outcome@1
-programs::resolve 8e152c3301eb4e41
-  11:0 12 24:0 24:2 25 | Metadata objects and local loads are unique. Origin must match goal; referrers refer to an earlier source program (programs:125–140, 259–305).
-  18:0 19 | Adapters must be scripts.
-programs::require_source c9f1c2cfaca9b242
-  7:0 9 | Metadata objects and local loads are unique. Origin must match goal; referrers refer to an earlier source program (programs:125–140, 259–305).
-  6:0 | An inherited source must point to an original script or module.
-programs::outcome@2
-programs::check_root 97bd84a3738e0963
-  1:0 1:2 1:4 2 | Metadata objects and local loads are unique. Origin must match goal; referrers refer to an earlier source program (programs:125–140, 259–305).
-programs::read
 
-snapshot::legacy_gc
-snapshot::supports_host_bindings
+promise_objects::check_intrinsic 3ce8ea7bfc649d24
+  4:0 5 | An intrinsic promise must match the original resolver pair. A mismatched promise fails the link.
+promise_objects::restore bea9270601099acf
+  9:0 10 | The restored await handlers must match the original callback pair of the suspended output.
+
+registers::write b9accd0d689bafb9
+  3:2 4 | An inconsistent mutable view of nonempty host registers cannot restore a frame.
+
+snapshot::supports_host_bindings 8478da2b5b91c4ec
+  1:1 | Only the keyed function and host method tags ask for this feature. The owned v37 preview emitted neither. See damaged_v37_writer.
 snapshot::read_snapshot
-snapshot::new@2 0e4b07c38e8dca88
-  9:0 10 | The standalone frame must match the requested version.
-snapshot::realm@2 f701408bf50ed345
+snapshot::from_owned_v35
+snapshot::new@5 f1b6c676dba372b5
+  7:0 8 | A standalone record cannot use an attestation for a realm writer.
+  12:0 13 | The standalone frame must match the requested version.
+snapshot::realm@2 efa1d3cbc4701ba9
   10:0 11 | Main went directly from v30 to v32. No writer defines v31.
+  21 | A storage writer attestation must match its specific realm version. damaged_v35_writer, damaged_v36_writer and damaged_v37_writer check this refusal.
 snapshot::open
-snapshot::legacy_adapter_origin
+snapshot::bytecode_version 5de5e097c8420ca6
+  11 | A v35 realm must consistently identify bytecode 24 or 25. An attested v36 or v37 storage preview must identify 25. Mixed or mismatched program headers reject the realm.
+snapshot::legacy_storage
 snapshot::legacy_disposal
+snapshot::legacy_gc
+snapshot::legacy_adapter_origin
 snapshot::heap_present a416873e2499dabf
   2:2 3 | Before v29 a realm without a heap did not record its Intl mode. Restore fails with MissingLocaleMode.
 snapshot::migrate_locale_mode 97a8e3fd3dba0e2e
   1:2 2 | v29 cannot preserve the retired no-Intl semantics. The unsupported_locale_mode test checks the explicit refusal of no-intl-27.textproto.
 snapshot::missing_import_graph 5a05ef46e9ce4061
   0 1 1:0 1:1 2 4 6 | Both outcomes reject the load: v26 could omit required grants; later writers must include the import graph.
-snapshot::finish@2
+snapshot::finish@2 944cc287abbe90f0
+  2:0 3 7:0 8 | All declared bytes must be consumed with no trailing atoms.
 snapshot::require_remaining 649c932f0cef4451
   4:0 5 | A field cannot exceed the remaining logical frame length.
 snapshot::expected
 snapshot::require_frame_table
-snapshot::require_memory d1eedf41c34587d8
-  9:0 10 | Restored storage cannot exceed the checkpoint after repricing the parked frame table.
+snapshot::reprice_store
+snapshot::require_memory 6eec1f6da45fbc27
+  10:0 11 | Restored storage cannot exceed the checkpoint after repricing migrated storage.
 snapshot::require_store
-snapshot::reconcile fa751714ca3a60e1
-  2:0 3 | Restored resource usage must match the migrated checkpoint.
+snapshot::reconcile 868c0c64f30a23d9
+  4:0 5 | Restored resource usage must match the migrated checkpoint.
 snapshot::check@2
 snapshot::traversal
 snapshot::after_cleanup
-snapshot::fields 8ab21788ec00f5e0
-  14:0 15 | A codec error aborts the field read.
-snapshot::structure@4
+snapshot::fields
+snapshot::decode_fields
+snapshot::structure@2
 snapshot::begin@2
 snapshot::end@2
 snapshot::named_value@2
@@ -871,29 +1251,27 @@ snapshot::u64@2
 snapshot::flag@2
 snapshot::size@2
 snapshot::value@2
-snapshot::check_end c07bcfe1998de3a2
-  2:0 3 5:0 6 | All declared bytes must be consumed with no trailing atoms.
-snapshot::codec fa1d13262f451768
-  4:0 5 9 10 11 | A codec failure or a retry after that failure cannot yield a successful restore.
-snapshot::read 4d7219d41ddf832e
-  2:0 3 | Reading past the declared frame length is invalid.
-snapshot::structure@5
-snapshot::u8@3 e5307e3ebe3f1710
-  1:1 2 | The next atom must have the declared u8 width.
-snapshot::u16@3 147dd4992e1c9e15
-  1:1 2 | The next atom must have the declared u16 width.
-snapshot::u32@3 8827d2cfe10670db
-  1:1 2 | The next atom must have the declared u32 width.
-snapshot::u64@3 197d5558b89e14a0
-  1:1 2 | The next atom must have the declared u64 width.
-snapshot::flag@3 03b44282aca24265
-  4 | Only 0 and 1 encode a boolean.
+snapshot::read bcd1deb1cc929225
+  7:0 8 | Reading past the declared frame length is invalid.
+  12 13 14 15 | End of input within an atom stream or an error from the codec leaves the read incomplete.
+snapshot::structure@3 3c7229f2501bf171
+  5:0 6 7 | An error reporting a field or record boundary latches codec failure.
+snapshot::u8@3 afe60736f09e157e
+  3 | An atom of the wrong width fails field type validation.
+snapshot::u16@3 1c8429acb5b0a076
+  3 | An atom of the wrong width fails field type validation.
+snapshot::u32@3 0dedf43213abd18a
+  3 | An atom of the wrong width fails field type validation.
+snapshot::u64@3 3c219754b686bb34
+  3 | An atom of the wrong width fails field type validation.
+snapshot::flag@3 84b2c7f73cb4a4a1
+  4 5 | Only a byte of value zero or one can represent a flag.
 snapshot::size@3
 snapshot::value@3 e0f43078dabd84b6
   13 | Unknown value tags are invalid.
 snapshot::widen ff33379ed468f1ea
   0 1 2 3 4 5 6 7 8 9 11 13 | FieldError is widened only after decoding failed.
-snapshot::check@3
+snapshot::check@4
 snapshot::require_link 48dad5706679098d
   1:1 4 | Failed role check or conversion of a link error. require_link must succeed before the reader can publish the realm.
 snapshot::link 227e5e0de615c05e
@@ -902,23 +1280,30 @@ snapshot::poll c3ea2ddf192a27a7
   4:1 4:2 5 | A prior or current cancellation aborts the load.
 snapshot::inherit
 
-suspension::entry be161a2fab8def13
-  1:0 2 | Restore only reads indices from the permutation of live frames or the live range itself.
-suspension::check_unique
-suspension::group_by
-suspension::grouped_entry
-suspension::read_snapshot 9ac8a08eec90fbb4
-  28 | The VM omits the entire table when there are no parked frames.
-  29 64 | Table admission or decoding the activation failed before commit.
-  37 40:0 41 74 88:0 89 | Host reservation, staging or final cancellation check failed. There is no publication.
+suspension::entry
+suspension::laid_out e8dc8be5b1bd339b
+  1:0 2 | A requested entry must lie within the live frame count.
+suspension::append ae431dd02985003e
+  8:0 9 | The next slot of a staged table must still be empty.
+suspension::group_by 845243c5d975429a
+  11:0 16 | A decoder without ownership of the freshly admitted frame table cannot restore it.
+  53 | The closing ? propagates a failed sort, including cancellation during comparison.
+suspension::read_snapshot b1a99204d9286d62
+  29 | The VM omits the entire table when there are no parked frames.
+  30 67 | Table admission or decoding the activation failed before commit.
+  39 42:0 43 77 90:0 91 | Host reservation, empty slot preparation or cancellation failed before publication.
 suspension::read_entry
 suspension::read_header e353e052ed9be326
   16 | The closing ? propagates a failed owner insertion, including duplicate owner IDs.
-suspension::admit_table 2468bf31fce62764
+suspension::admit_table efbb59ef8eea9622
   12:0 13:0 13:2 13:3 14:0 15:0 17 19:0 20 21 | The VM omits the entire suspension record when the checkpoint has zero frames, including its closing event. Its dimensions must fit the checkpoint and no frames can already be charged.
-suspension::prepare_table
-suspension::insert@2 3fc59ea38bc612ce
-  26:0 27 45 | Keys must be unique. After all 32 key bits an existing node would have the same key, so a valid insertion always finds an empty link.
+suspension::grouped_entry
+suspension::prepare_table bb404a60880ed908
+  12:0 13 | New host storage must have no live frame entries before issuing row identities.
+suspension::check e0abffc9bce7ab45
+  1:0 2 | Every host slot must retain the row identity issued for this table and position.
+suspension::insert@2 3b5d5eb888d3b53b
+  24:0 25 43 | Keys must be unique. After all 32 key bits an existing node would have the same key, so a valid insertion always finds an empty link.
 suspension::window be85d2148c4d21dc
   18 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
 
@@ -931,96 +1316,103 @@ template::check_text ecef704516dfc36a
 template::check_snapshot 486a3726d87c06bb
   14:0 15 21 26 | Tagged template PCs, lengths and raw/cooked UTF-16 contents must agree with retained code.
 
-vm::restore@1
-vm::restore_with_functions d98076b319a0afec
-  22 | The closing ? propagates a failed write to a validated host function slot. No realm is published.
-vm::restored
-vm::restore@2 9ca6d24519f7189b
-  18:0 19 | The secondary realm flag must agree with the restored heap before linking scopes and host roots.
-vm::finish_restore
-vm::validate_root
-vm::restore_heap d04e70a2b9d6d75a
-  39 | Only an invalid heap link can fail this object kind check.
-  78:0 79 | A realm without a heap cannot retain buffers.
-vm::restore_scopes c7bb1f67717821c3
-  45:0 46 94:0 95 113:0 114 132:1 | Module/scope identity, promise realm or collection owner mismatch. A shared module cannot lose its graph.
-  58:1 66:1 73 76:0 76:2 77 81:1 86:1 89:1 | Invalid private name, parent environment, callee or receiver. The scope reader requires the predicate to succeed (environment:1748–1839).
-  105 125 136 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+vm::restore
+vm::restore_with_functions
+vm::restore_inner
+vm::restore_sections 69aca6ca9b90da7f
+  18:0 25 | The secondary-realm flag must agree with the decoded heap.
+vm::restore_heap 7a6bdca965a2a93b
+  54 | Only an invalid heap link can fail this object kind check.
+  101 | The closing ? propagates a failed collection link.
+  104:0 105 | A realm without a heap cannot retain buffers.
+vm::restore_scopes cf07d2bd49a1a249
+  37:0 38 86:0 87 114:0 115 | Module scopes must be unique, accounted for and backed by module code. A shared module requires its graph.
+  126 138 | The closing ? propagates a failed module job link or argument check.
+  50:1 58:1 65 68:0 68:2 69 73:1 78:1 81:1 | The scope reader requires a valid private name, callee, parent environment and receiver binding.
 vm::valid_module_result e6ca689ba2c7a99e
   2:0 3 5:1 6 | A module result must be a promise in the primary realm.
-vm::restore_links 3169dcf907a9a2b7
-  11:1 14 44:0 45 | An absent heap cannot have parked frames. Every owner must resolve to its saved frame group.
-  73:0 75 | An argument or for-in token may not be shared by two live parked registers.
-vm::check_restored_slot fdf1347cc7d61a3f
-  17:0 17:2 18 | Realm ownership, counts, object kinds and back-links are cross-checked before publication.
-vm::check_restored_object a27d98530b69f93e
-  21:0 22 27:0 29 34:0 36 | Realm ownership, counts, object kinds and back-links are cross-checked before publication.
-  49:0 50 53:0 54:3 56 63:0 65:0 67 | Class homes follow the class; method homes precede the method. The function and scope share a realm. Module code is primary-only.
+vm::restore_links be264de36c6880a1
+  17:1 20 47:0 48 | An absent heap cannot have parked frames. Every owner must resolve to its saved frame group.
+vm::check_restored_slot 02e15eb46b2725e7
+  18:0 19:0 21 | The global scope for a restored object must be global and belong to the same realm.
+vm::check_restored_object 1e6928ab176daeb8
+  54:0 55 58:0 59:3 61 69:0 71:0 73 | Class homes follow the class and method homes precede the method. The function and scope share a realm. Module code is primary-only.
+  21:0 22 | A proxy constructor tag must agree with the target.
+  27:0 29 34:0 41 | The collection must link back to its own heap slot and each iterator must follow its collection.
+vm::validate_root
 
-vm_call::parked_array 2437709807186712
-  3:1 4:1 5:1 6:1 7:1 11 | The decoder constructs this native frame with awaiting_array:172–188. The invocation is present, has no new_target or destination and resumes ArrayAsync.
+vm_call::disposing 458322311ef9b7d8
+  2 | The reader cannot construct a DisposeAsync continuation. The writer refuses to save native cleanup.
+vm_call::await_output 712c1f98d86f2e17
+  8 9 10 14 | The reader asks for native output only when deriving a bound draining return. Array.fromAsync uses separate staged admission and native disposal cannot be saved.
+vm_call::site 090afcae4a362779
+  3 4 6 7 9 10 | Deriving a draining return requires a bound instruction origin. Host JSON, call, job, finishing, work and builtin origins cannot own that continuation.
+vm_call::realm ab97654bda821690
+  2 3 | A draining return derives its realm from its instruction origin. Host JSON cannot own a draining return. The reader stages native arrays separately.
 vm_call::awaiting_array
 
 vm_function::valid_field bdef47fc46017e62
   9:1 | A saved field requires valid initializer metadata for its class.
 
 vm_private::declaring 13ec6b97010dd31b
-  10:1 17 19:0 20 | Class declaration and binding must agree on the function, environment, class and method kind. Private fields bypass this method path (vm_private:177).
+  10:1 17 19:0 20 | The binding must belong to its declaring class and have the declared method kind. Private fields bypass this method check.
 vm_private::method bd19840e8d04337d
-  5:0 6:0 8 | Class declaration and binding must agree on the function, environment, class and method kind. Private fields bypass this method path (vm_private:177).
-vm_private::check_binding 533669b7588c88b9
-  23:1 24 42 | Class declaration and binding must agree on the function, environment, class and method kind. Private fields bypass this method path (vm_private:177).
+  5:0 6:0 8 | The binding must belong to its declaring class and have the declared method kind. Private fields bypass this method check.
+vm_private::check_binding a2e3046a8be80521
+  23:1 24 | A private method or accessor must resolve to a function.
 
 weak_cell::read@1 079619a605d551b3
-  16 | FinalizationRegistry cannot hold its own target as the held value.
-weak_cell::read@2 21485cfd1367b0f3
-  12:0 13 | FinalizationRegistry cannot hold its own target as the held value.
+  16 | Weak targets and unregister tokens must be objects or symbols.
+weak_cell::new 4855ed7d9bc56a53
+  1:0 2 | A FinalizationRegistry cannot retain its own target as the held value.
+weak_cell::read@2
 
 # Other routines reached by this test also serve execution, compilation or the
 # host. A previously unclassified helper with both hits and misses fails review.
 # Only list functions here if their partial coverage is outside the reader.
-shared heap find_iter_with | Both lookup of live bytecode operands and restore of mapped argument names use the heap string iterator.
-shared builtins/string_index find_iter locate | Search immutable UTF-16 operands in the intern table during execution as well as restore. A mapped formal must already be interned.
-shared heap index_key | Index property keys in proxy operations and in the immutable captures of keyed zip iterators.
-shared bigint_store parts read of get@2 writable encode | Borrow limb storage, encode end offsets and read magnitudes for BigInt operations.
-shared bigint_store find index | Intern magnitudes and rebuild the same lookup table when the store grows.
-shared buffers invalidate | Live writes dirty clean mirrors. During restore bytes_mut fills an unbound block before installing its saved owner and dirty state.
-shared buffers get@1 slot@2 bytes@1 bytes@2 bytes_mut | Access backing slots and bytes for live buffer reads and writes.
+shared bigint_store/bigint_storage parts@1 | Select live BigInt storage or the empty view for arithmetic, interning and serialization.
+shared bigint_store/bigint_storage of writable encode | Borrow limb storage, encode end offsets and read magnitudes for BigInt operations.
+shared bigint_store/bigint_storage get@3 | Resolve a live BigInt ID, including implicit zero, to a magnitude for arithmetic and comparisons.
+shared bigint_store/bigint_storage find | Intern magnitudes and rebuild the same lookup table when the store grows.
+shared binary size | Select the element width for live typed arrays and DataView operations.
+shared buffers get@1 slot@2 | Access backing slots and bytes for live buffer reads and writes.
 shared builtins/bigint new@1 compare@1 compare@2 | Construct integer views and compare magnitudes for arithmetic.
 shared builtins/calendar parse@1 | Parse calendar names and aliases used by Temporal; the saved calendar token has its own decoder.
 shared builtins/canonical_tag run byte aliases known_variants identity language@2 sorted_parts next before extensions fields matching is_canonical value_alias is_true | Canonicalize language tags, aliases and extensions for Intl locale selection.
 shared builtins/date from_millis@1 clip | Apply the ECMAScript time range and TimeClip rules to dates and clocks.
 shared builtins/date_language name | Map a DateTimeFormat language to its canonical locale spelling.
-shared builtins/date_style resolve settings fields has_date has_time defaults month_width match_widths | Resolve component widths and defaults when constructing a date formatter.
 shared builtins/date_style from_number from_minutes | Range-check fractional digits and fixed offsets for date options.
+shared builtins/date_style resolve | Check component and style conflicts for date and time formatting.
 shared builtins/duration new integer@2 | Enforce shared sign, integral field and magnitude limits on Temporal durations.
 shared builtins/duration_style push finish | Resolve Intl.DurationFormat unit styles and fractional digits in option order.
 shared builtins/gregorian is_leap_year months | Calculate month lengths for ordinary Gregorian dates.
 shared builtins/intl_choice exact | Match an Intl option against its allowed spellings.
 shared builtins/json value number digits raw_with require string synchronous | Parse JSON text for JSON.rawJSON, including numeric syntax.
 shared builtins/language_tag parse_with synchronous take_if language_id variants@2 script@2 region@2 variant unicode_field | Parse locale subtags and Unicode fields for Intl constructors.
-shared builtins/number format_into | Format numeric property keys using the regular number-to-string conversion.
+shared builtins/number new@1 decimal@2 format_into | Distinguish finite numbers and format numeric property keys using the ordinary number-to-string conversion.
 shared builtins/number_locale name lookup | Match canonical number locale spellings to the locale table.
 shared builtins/number_parse push@1 read accept@2 end accept@3 | Consume numeric text for primitive conversion and integer-indexed property lookup.
 shared builtins/number_style new valid_increment check | Validate precision, rounding and digit options during number formatter construction.
 shared builtins/number_unit parse@1 parse@2 | Parse currency codes and sanctioned measurement units for number formatting.
-shared builtins/promise_elements previous | Follow a combinator's element chain when settling a live promise.
-shared builtins/regexp letter@1 letter@2 emit push parse@1 finish term finish_branch quantifier append group resume_name name_step extend read_name check_references atom | Parse patterns, allocate syntax nodes and resolve captures for RegExp construction.
+shared builtins/number_unit parse@3 | Parse currency codes and sanctioned measurement units for number formatting.
+shared builtins/regexp letter@1 letter@2 emit push finish term finish_branch quantifier append group resume_name name_step extend read_name check_references atom | Parse patterns, allocate syntax nodes and resolve captures for RegExp construction.
 shared builtins/regexp set_info@2 set@2 set_escape property class close_class operand range join | Parse character sets, ranges, Unicode properties and escapes for RegExp construction.
+shared builtins/regexp parse@2 | Parse patterns, allocate syntax nodes and resolve captures for RegExp construction.
 shared builtins/regexp/regexp_host measure view | Size and borrow scratch space for the pattern parser.
 shared builtins/regexp/regexp_properties parse | Look up Unicode property escapes while parsing a pattern.
 shared builtins/regexp/regexp_text add encoded advance count_unit modifiers modifier_list quantifier escape set_character name_step surrogate_pair | Scan RegExp source, including escaped characters and surrogate pairs.
 shared builtins/segment next_segment parse read joins@1 advance@1 class@1 joins@2 advance@2 class@2 joins@3 advance@3 extensible connects property | Execute Unicode segmentation; the saved cursor reader reuses these ordinary boundary scans.
 shared builtins/segment_locale lookup | Resolve a Segmenter locale against supported language data.
-shared builtins/string_index insert inherit search distinguish side radix trie immediate | Find and publish UTF-16 spellings during execution and restore. The decoder also uses ranks when overlapping ranges exhaust the comparison allowance.
+shared builtins/string_index find_iter locate | Search immutable UTF-16 operands in the intern table during execution as well as restore. A mapped formal must already be interned.
+shared builtins/string_index bind inherit search distinguish side radix trie immediate | Find and publish UTF-16 spellings during execution and restore. The decoder also uses ranks when overlapping ranges exhaust the comparison allowance.
 shared heap append_slot | Publish reserved entries during execution. Restore inserts strings through index_ranges.
 shared builtins/temporal new@1 new@2 | Check date and time ranges in Temporal value constructors.
 shared builtins/typed_array new@1 | Check a buffer's initial and maximum lengths when creating its shape.
 shared builtins/typed_index classify | Classify property keys as integer indices for typed array access.
-shared bytecode/flow initialize reach step depth_after walk | Verify control-flow edges and scope depths for every newly built program.
 shared bytecode source_bytes | Expose a UTF-8 view to callers of Program::source; some sources use surrogate markers.
-shared bytecode with_sections plan finish | Size and finalize a program in the compiler's ordinary bytecode builder.
-shared bytecode verify_image confirm_view copy_bytes | Verify new program images and check host views while copying or publishing bytecode.
+shared bytecode plan | Size and finalize a program in the compiler's ordinary bytecode builder.
+shared bytecode verify_image copy_bytes | Verify new program images and check host views while copying or publishing bytecode.
+shared bytecode/flow initialize reach step depth_after walk | Verify control-flow edges and scope depths for every newly built program.
 shared bytecode/module_rows validate text name key_of | Check import and export entries as part of general bytecode verification.
 shared bytecode/records decode@1 decode@2 decode@3 decode@4 decode@5 | Decode the packed selectors, instructions, functions and constants used during normal execution.
 shared bytecode/records register pair | Resolve instruction cursors to one or two registers within a live register window.
@@ -1028,39 +1420,52 @@ shared bytecode/region new advance enter_body start_generator resume_at argument
 shared bytecode/sections view valid_for text slot | Borrow section slices and text records from any program image.
 shared bytecode/validation region template instruction private_name register cursor reference verify valid_span accepts_private_method accepts_method | Validate instruction operands, source spans and method roles for newly compiled bytecode.
 shared collection slot table item search append table_mut item_mut canonical_key | Look up and insert Map and Set entries with the ordinary key and table operations.
-shared environment push_module module_mut module_position | Index module bindings for imports and for restored module scopes.
+shared environment push_module | Index module bindings for imports and for restored module scopes.
 shared environment name_position candidate | Resolve live and deleted bindings during name lookup and declaration.
-shared environment create_global module_scope with_object private_name find_private declarations_since parameter export | Resolve scopes, names and binding identities used by ordinary guest execution.
-shared environment next_index stage_scope position binding_mut create_with chain@2 append commit_with | Stage and publish declarations in the same arena used by running code.
+shared environment create_global module_scope with_object private_name find_private parameter export | Resolve scopes, names and binding identities used by ordinary guest execution.
+shared environment stage_scope create_with chain@2 append commit_with | Stage and publish declarations in the same arena used by running code.
 shared environment scope@2 binding@2 belongs_to outer@2 | Traverse and update scope ownership and per-name binding chains during lookup.
-shared heap writable_from object raw_object object_mut require_ordinary_methods | Borrow object slots and guard ordinary operations against proxy receivers.
+shared heap find_iter_with | Both lookup of live bytecode operands and restore of mapped argument names use the heap string iterator.
+shared heap index_key | Index property keys in proxy operations and in the immutable captures of keyed zip iterators.
+shared heap writable_from raw_object require_ordinary_methods | Borrow object slots and guard ordinary operations against proxy receivers.
 shared heap intrinsic_in global_scope well_known symbol_key read_symbol weak_target | Resolve realm roots, symbols and weak targets during ordinary object access.
 shared heap field_link history_of duration private_entry | Look up class fields, templates, RegExp history, durations and private members in live objects.
-shared heap argument_entry argument_list argument_count joint_item joint_slot disposable_list resource_entry | Access the lists used by spread calls, iterator helpers, resource disposal and for-in loops.
-shared heap namespace_value namespace_entry export export_owner | Read live module namespace properties and their export cells.
-shared heap get indexed find_by | Read and intern heap strings through the shared text and prefix index.
-shared heap property_mut links find@2 at array_index previous_for parameter@2 | Traverse and update property chains, including array indices and mapped argument values.
-shared heap_storage read write | Check host storage views whenever an arena borrows slots.
-shared jobs slot link job request next@3 append rest | Enqueue and traverse ordinary promise jobs and async generator requests.
-shared jobs claim phase dormant waiting@2 | Manage live resolver claims, reaction lists and pending Atomics waits.
+shared heap argument_entry argument_list argument_count disposable_list | Access the lists used by spread calls, iterator helpers, resource disposal and for-in loops.
+shared heap namespace_value namespace_entry | Read live module namespace properties and their export cells.
+shared heap indexed find_by | Read and intern heap strings through the shared text and prefix index.
+shared heap find@2 array_index previous_for | Traverse and update property chains, including array indices and mapped argument values.
+shared heap object@1 object_mut@2 | Borrow object slots and guard ordinary operations against proxy receivers.
+shared heap links@2 at@3 parameter@3 | Traverse and update property chains, including array indices and mapped argument values.
+shared heap_storage read write_with | Check host storage views whenever an arena borrows slots.
+shared jobs interrupt destination | Active and interrupted batches come from live captures. Restored jobs enter a fresh, idle queue.
+shared jobs slot link request append rest | Enqueue and traverse ordinary promise jobs and async generator requests.
+shared jobs phase waiting@2 | Manage live resolver claims, reaction lists and pending Atomics waits.
+shared jobs claim@1 | Manage live resolver claims, reaction lists and pending Atomics waits.
+shared jobs next@2 | Enqueue and traverse ordinary promise jobs and async generator requests.
 shared length new | Enforce the safe-integer bound on ECMAScript lengths.
-shared module_state lookup find visit promise | Look up module graph rows, maintain visit order and access evaluation promises during linking.
+shared module_state find visit promise | Look up module graph rows, maintain visit order and access evaluation promises during linking.
+shared module_state lookup@1 | Look up module graph rows, maintain visit order and access evaluation promises during linking.
+shared object_kind is_callable | Classify live guest and host call targets during ordinary execution.
 shared object_receiver new | Reject null and undefined receivers before ordinary property access.
-shared policy memory needs status check_grant growth reserve_live admit_fuel finish_request poll_request storage poll projected after_charge | Enforce resource grants and cancellation on all metered host calls and allocations.
-shared policy extend_storage reclaim_storage grow_live refund drop@2 | Grow and release live storage reservations, including rollback on drop.
+shared policy memory needs status check_grant growth host_call storage poll projected after_charge | Enforce resource grants and cancellation on all metered host calls and allocations.
+shared policy extend_storage reclaim_storage grow_live | Grow and release live storage reservations, including rollback on drop.
+shared policy drop@3 | Grow and release live storage reservations, including rollback on drop.
 shared private_element check capture | Check private member links and follow the defining class during ordinary private access.
 shared programs module | Borrow a retained module and its load outcome during execution.
 shared property array_index | Recognize array index spellings during property access.
 shared property_index visit | Walk predecessor links when building the property lookup index.
 shared realm_lease drop@2 | Release a realm read lease and wake a waiting caller after a host query.
+shared realm_lease drop@4 | Notify a waiting executor after releasing the host lock.
+shared realm_lease acquire@3 | Take an exclusive read lease and arm a waiting executor for a host operation.
 shared registers boundary | Split a live frame into arguments and registers after checking its size.
-shared shared_memory initialize bytes@1 | Initialize the shared block supplied by the host and account for its storage.
+shared shared_memory initialize | Initialize the shared block supplied by the host and account for its storage.
 shared shared_memory bind resolve | Check block shape and identity for ordinary shared memory grants and accesses.
+shared shared_memory words | Select the live atomic words for ordinary access to plain or waitable shared memory.
+shared shared_memory bytes@1 | Initialize the shared block supplied by the host and account for its storage.
 shared shared_wait new@1 | Initialize host waiter storage before supplying the shared block.
 shared utf16 at value width | Decode UTF-16 code points and widths for string operations.
 shared value same_value_zero from_value | Compare collection keys and convert a value to a property key.
 shared value new@3 new@4 new@5 | Construct nonzero export, mapped parameter and private IDs used by live bindings.
 shared vm used | Query resource usage after loading to assert that spent fuel was preserved.
-shared vm_call callbacks draining | Identify pending callbacks and draining generators when parking or resuming a live activation.
 shared vm_function initializer_meta permits | Check class field initializer roles and instruction positions during initial field attachment.
 shared weak_cell index | Return the heap index of a weak object or symbol target.

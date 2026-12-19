@@ -6,26 +6,36 @@
 use core::pin::pin;
 
 use jillclimb::{
-    ExtensionHost, HostArguments, HostCall, HostResult, HostResume, ObjectId, OutputError,
+    ExtensionHost, HostArguments, HostResume, NativeCall, NativeResult, ObjectId, OutputError,
     Value as Js,
 };
 use jillclimb_extension_definitions::{self as def, Definition};
 use jillclimb_extension_interface::{self as setup, EXCEPTION as EXCEPTION_BRAND};
 use jillclimb_extension_metadata as brand;
 use jillclimb_extension_operands::{
-    MAX_SAFE_INTEGER, NON_NULL, arg, at, field, integer, invoke, number, object, output_fault, ty,
+    MAX_SAFE_INTEGER, NativeType, Tag, arg, at, field, integer, invoke, native_global, number,
+    object, output_fault,
 };
+use jillclimb_extension_transfer::Transfer;
 use jillclimb_extension_values::{self as values, ordinal};
-use willclimb::{Error, Extern, Host, Store, SyncDirection, Value, module::Bounds};
+use willclimb::{
+    Error, ExceptionId, GlobalAddr, GlobalEntry, Host, MemoryAddr, MemoryEntry, Store,
+    SyncDirection, TableAddr, TagId,
+    module::{MemoryBounds, TableBounds},
+};
+use willclimb_engine::{
+    BridgeMemory, bridge_exception_at, bridge_exception_tag, bridge_global, bridge_memory,
+    bridge_table,
+};
 
 pub const FIRST: u32 = GLOBAL;
 pub const LAST: u32 = VALUE_TYPE;
 
 pub const GLOBAL: u32 = 96;
-const GLOBAL_VALUE: u32 = 97;
+pub const GLOBAL_VALUE: u32 = 97;
 pub const GLOBAL_SET: u32 = 98;
 pub const TABLE: u32 = 99;
-const TABLE_LENGTH: u32 = 100;
+pub const TABLE_LENGTH: u32 = 100;
 pub const TABLE_GROW: u32 = 101;
 pub const TABLE_GET: u32 = 102;
 pub const TABLE_SET: u32 = 103;
@@ -60,10 +70,43 @@ pub const GLOBAL_INPUT: u32 = 15;
 const INDEX: u32 = 16;
 pub const PAYLOAD: u32 = 17;
 
+/// Constructor replies store already-coerced booleans in private state.
+#[derive(Clone, Copy)]
+pub enum Flag {
+    Mutable,
+    Wide,
+    Shared,
+}
+
+impl Flag {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Mutable => "mutable",
+            Self::Wide => "wide",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// A missing or damaged reply is not a guest-supplied false.
+    pub async fn read<J>(
+        self,
+        call: &mut NativeCall<'_, J>,
+        state: ObjectId,
+    ) -> Result<bool, Failure>
+    where
+        J: ExtensionHost,
+    {
+        let Js::Boolean(value) = call.own_data(state, self.key()).await? else {
+            return Err(Error::InvalidState.into());
+        };
+        Ok(value)
+    }
+}
+
 pub enum Action {
-    Complete(HostResult),
-    Read(Value),
-    GlobalInput(ObjectId, u16, Js),
+    Complete(NativeResult),
+    Read(GlobalEntry),
+    GlobalInput(ObjectId, NativeType, Js),
     Write(ObjectId, Js),
     Construct(ObjectId, ObjectId),
     Indexed(ObjectId, u64),
@@ -72,19 +115,46 @@ pub enum Action {
 
 pub enum Image {
     Fixed(Definition<'static>),
-    Signature(ObjectId),
+    Signature(Signature),
+    InvalidInitializer(TableBounds),
 }
 
 impl Image {
-    pub fn get<'a, J>(&self, call: &'a HostCall<'_, J>) -> Result<Definition<'a>, Error>
+    /// Revalidate each descriptor after reentry while filling the private buffer.
+    pub async fn signature<J>(
+        call: &mut NativeCall<'_, J>,
+        params: ObjectId,
+    ) -> Result<Self, Failure>
+    where
+        J: ExtensionHost,
+    {
+        let count = offset(call, params, "length").await?;
+        if count > J::ADDRESSABLE_BYTES {
+            return Err(Failure::Range);
+        }
+        let bytes = call
+            .indexed_buffer(params, ordinal(count)?, |value| {
+                let parameter = jillclimb_extension_operands::TagParameter::parse(code(value)?)?;
+                Ok::<_, Failure>(parameter.code())
+            })
+            .await??;
+        Ok(Self::Signature(Signature { bytes, count }))
+    }
+
+    pub fn get<'a, J>(&self, call: &'a NativeCall<'_, J>) -> Result<Definition<'a>, Error>
     where
         J: ExtensionHost,
     {
         match self {
             Self::Fixed(image) => Ok(*image),
-            Self::Signature(id) => Ok(Definition::Tag(
-                call.bytes_by_id(*id)
+            Self::InvalidInitializer(bounds) => Ok(Definition::Table {
+                element: def::Element::parse(def::FUNCREF)?,
+                bounds: *bounds,
+            }),
+            Self::Signature(signature) => Ok(Definition::Tag(
+                call.bytes_by_id(signature.bytes)
                     .map_err(|_| Error::InvalidState)?
+                    .filter(|bytes| bytes.len() == signature.count)
                     .ok_or(Error::InvalidState)?,
             )),
         }
@@ -95,6 +165,12 @@ impl From<Definition<'static>> for Image {
     fn from(definition: Definition<'static>) -> Self {
         Self::Fixed(definition)
     }
+}
+
+/// A completed parameter buffer and the extent used to build it.
+pub struct Signature {
+    bytes: ObjectId,
+    count: usize,
 }
 
 pub enum Failure {
@@ -114,7 +190,7 @@ impl From<OutputError> for Failure {
     }
 }
 
-pub async fn install<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<(), OutputError>
+pub async fn install<J>(call: &mut NativeCall<'_, J>, ctx: ObjectId) -> Result<(), OutputError>
 where
     J: ExtensionHost,
 {
@@ -172,7 +248,7 @@ where
 
 pub async fn dispatch<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     id: u32,
 ) -> Result<Action, Failure>
@@ -184,14 +260,13 @@ where
         if matches!(id, GLOBAL_VALUE | GLOBAL_SET) {
             let receiver = call.receiver();
             let (record, i) = slot(call, ctx, receiver, brand::GLOBAL).await?;
-            let global = Extern::Global(i);
-            let info = store.global_type(global)?;
-            let t = ty(store.owner(global)?, info.ty)?;
-            values::exposed(t)?;
+            let global = bridge_global(store, GlobalAddr(i))?;
+            let (info, t) = native_global(store, global)?;
+            t.exposed()?;
             if id == GLOBAL_VALUE {
-                return Ok(Action::Read(store.global(global)?));
+                return Ok(Action::Read(global));
             }
-            if !info.mutable {
+            if !info.mutable() {
                 return Err(Error::Argument.into());
             }
             return Ok(Action::GlobalInput(record, t, arg(call, 0)));
@@ -202,7 +277,7 @@ where
     };
     let value = match result {
         Ok(v) => v,
-        Err(e) => return Ok(Action::Complete(HostResult::Throw(e))),
+        Err(e) => return Ok(Action::Complete(NativeResult::Throw(e))),
     };
     Ok(match resume.step {
         PROTOTYPE => {
@@ -220,10 +295,10 @@ where
 
 async fn start_resource<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     id: u32,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
     H: Host,
@@ -254,15 +329,15 @@ where
         VALUE_TYPE => string(call, ctx, input, TYPE_NAME, Js::Undefined).await,
         TABLE_LENGTH | TABLE_GROW | TABLE_SET | TABLE_GET => {
             let (record, i) = slot(call, ctx, receiver, brand::TABLE).await?;
-            let (_, bounds, len) = store.table_type(Extern::Table(i))?;
+            let (_, bounds, len) = store.table_type(bridge_table(store, TableAddr(i))?)?;
             if id == TABLE_LENGTH {
-                return output_size(call, len, bounds.wide).await;
+                return output_size(call, len, bounds.wide()).await;
             }
-            index(call, ctx, input, bounds.wide, INDEX, record).await
+            index(call, ctx, input, bounds.wide(), INDEX, record).await
         }
         MEMORY_GROW | MEMORY_BUFFER => {
             let (record, i) = slot(call, ctx, receiver, brand::MEMORY).await?;
-            let mem = Extern::Memory(i);
+            let mem = bridge_memory(store, MemoryAddr(i))?;
             if id == MEMORY_BUFFER {
                 return memory_buffer(store, call, ctx, record, mem).await;
             }
@@ -270,7 +345,7 @@ where
                 call,
                 ctx,
                 input,
-                store.memory_type(mem)?.wide,
+                store.memory_type(mem)?.wide(),
                 INDEX,
                 record,
             )
@@ -279,12 +354,13 @@ where
         EXCEPTION_IS | EXCEPTION_GET | EXCEPTION_STACK => {
             let (record, i) = slot(call, ctx, receiver, EXCEPTION_BRAND).await?;
             if id == EXCEPTION_STACK {
-                return Ok(HostResult::Return(Js::Undefined));
+                return Ok(NativeResult::Return(Js::Undefined));
             }
             let (_, tag) = slot(call, ctx, input, brand::TAG).await?;
             if id == EXCEPTION_IS {
-                return Ok(HostResult::Return(Js::Boolean(
-                    store.exception_payload(i)?.0 == Extern::Tag(tag),
+                return Ok(NativeResult::Return(Js::Boolean(
+                    bridge_exception_tag(store, bridge_exception_at(store, ExceptionId(i))?)?
+                        == TagId(tag),
                 )));
             }
             let position = arg(call, 1);
@@ -295,18 +371,18 @@ where
 }
 
 async fn resume_resource<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     id: u32,
     resume: HostResume,
     value: Js,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
     let HostResume { step, state } = resume;
     if id == VALUE_TYPE {
-        return Ok(HostResult::Return(Js::Number(f64::from(value_type(
+        return Ok(NativeResult::Return(Js::Number(f64::from(value_type(
             call, value,
         )?))));
     }
@@ -315,7 +391,8 @@ where
     match step {
         MUTABLE => {
             let flag = call.truthy(value)?;
-            call.put(state, "mutable", Js::Boolean(flag)).await?;
+            call.put(state, Flag::Mutable.key(), Js::Boolean(flag))
+                .await?;
             property(call, ctx, input, "value", TYPE, state).await
         }
         TYPE => string(call, ctx, value, TYPE_NAME, Js::Object(state)).await,
@@ -325,9 +402,7 @@ where
             if id == GLOBAL {
                 return prototype(call, ctx, state, id).await;
             }
-            if !matches!(t, def::FUNCREF | def::EXTERNREF) {
-                return Err(Error::Argument.into());
-            }
+            def::Element::parse(t)?;
             property(call, ctx, input, "address", ADDRESS, state).await
         }
         ADDRESS if !matches!(value, Js::Undefined) => {
@@ -343,11 +418,11 @@ where
                     _ => return Err(Error::Argument.into()),
                 }
             };
-            call.put(state, "wide", Js::Boolean(wide)).await?;
+            call.put(state, Flag::Wide.key(), Js::Boolean(wide)).await?;
             property(call, ctx, input, "initial", INITIAL, state).await
         }
         INITIAL | MAXIMUM if step == INITIAL || !matches!(value, Js::Undefined) => {
-            let wide = call.own_data(state, "wide").await? == Js::Boolean(true);
+            let wide = Flag::Wide.read(call, state).await?;
             index(
                 call,
                 ctx,
@@ -375,7 +450,8 @@ where
         }
         SHARED => {
             let flag = call.truthy(value)?;
-            call.put(state, "shared", Js::Boolean(flag)).await?;
+            call.put(state, Flag::Shared.key(), Js::Boolean(flag))
+                .await?;
             prototype(call, ctx, state, id).await
         }
         PARAMETERS => {
@@ -399,7 +475,7 @@ where
 /// Allocation of replacement buffers can wait until the next getter.
 pub async fn sync_memories<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     direction: SyncDirection,
 ) -> Result<(), Error>
@@ -424,7 +500,7 @@ where
 
 pub async fn sync_record<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     record: ObjectId,
     direction: SyncDirection,
 ) -> Result<(), Error>
@@ -435,8 +511,9 @@ where
     let Js::Object(buffer) = values::get(call, record, "buffer").await? else {
         return Ok(());
     };
-    let mem = Extern::Memory(offset(call, record, "id").await?);
-    let shared = store.memory_type(mem)?.shared;
+    let id = MemoryAddr(offset(call, record, "id").await?);
+    let mem = bridge_memory(store, id)?;
+    let shared = store.memory_type(mem)?.shared();
     if matches!(direction, SyncDirection::Refresh)
         && !shared
         && store.memory_epoch(mem)? != offset(call, record, "generation").await?
@@ -444,63 +521,25 @@ where
         let mirror = call
             .mirror_id_by_id(buffer)
             .map_err(|_| Error::InvalidState)?;
-        store.detach_memory_mirror(mem, mirror, |owner| {
-            call.detach_mirror(buffer, owner).map_err(output_fault)
+        BridgeMemory::new(store, mem)?.detach_memory_mirror(mirror, |obsolete| {
+            call.detach_bound(buffer, obsolete)
+                .map_err(|_| Error::InvalidState)
         })?;
         return values::put(call, record, "buffer", Js::Undefined).await;
     }
     let len = offset(call, record, "size").await?;
-    transfer_memory(store, call, mem, buffer, len, direction).await
-}
-
-async fn transfer_memory<H, J>(
-    store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
-    mem: Extern,
-    buffer: ObjectId,
-    len: usize,
-    direction: SyncDirection,
-) -> Result<(), Error>
-where
-    J: ExtensionHost,
-    H: Host,
-{
-    let mirror = call
-        .mirror_id_by_id(buffer)
-        .map_err(|_| Error::InvalidState)?;
-    let shared = store.memory_type(mem)?.shared;
-    store
-        .charge(u64::try_from(len).map_err(|_| Error::Overflow)?, 0)
-        .await?;
-    store.sync_memory(mem, mirror, len, direction, |owner, transfer| {
-        call.sync_buffer_by_id(buffer, shared, owner, transfer)
-            .map_err(|_| Error::InvalidState)
-    })
-}
-
-/// Wasm growth can succeed even when a JS buffer of that size cannot
-/// be addressed. Preserve the catchable allocation error on the getter.
-pub async fn buffer<J>(
-    call: &mut HostCall<'_, J>,
-    len: usize,
-    shared: bool,
-) -> Result<ObjectId, Failure>
-where
-    J: ExtensionHost,
-{
-    if len > J::ADDRESSABLE_BYTES {
-        return Err(Failure::Range);
-    }
-    Ok(call.buffer(len, shared).await?)
+    Transfer::new(store, call, mem, buffer, len, direction)
+        .await?
+        .apply()
 }
 
 async fn memory_buffer<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     record: ObjectId,
-    mem: Extern,
-) -> Result<HostResult, Failure>
+    mem: MemoryEntry,
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
     H: Host,
@@ -508,13 +547,16 @@ where
     let generation = call.own_data(record, "generation").await?;
     let next = Js::Number(number(store.memory_epoch(mem)?)?);
     if generation == next {
-        return Ok(HostResult::Return(call.own_data(record, "buffer").await?));
+        return Ok(NativeResult::Return(call.own_data(record, "buffer").await?));
     }
     let len = store.memory(mem)?.len();
-    let shared = store.memory_type(mem)?.shared;
-    let buffer = buffer(call, len, shared).await?;
-    if shared {
-        call.freeze(buffer).await?;
+    let shared = store.memory_type(mem)?.shared();
+    // Growth can succeed even when the JS getter must throw a range error.
+    if len > J::ADDRESSABLE_BYTES {
+        return Err(Failure::Range);
+    }
+    let buffer = if shared {
+        let pending = call.prepare_mirror(len).await?;
         // An old shared prefix can receive writes even after growth.
         sync_record(store, call, record, SyncDirection::Publish).await?;
         let previous = if matches!(generation, Js::Undefined) {
@@ -526,10 +568,14 @@ where
             .map(|b| call.mirror_id_by_id(b))
             .transpose()
             .map_err(|_| Error::InvalidState)?;
-        let owner = store.check_memory_alias(mem, mirror, len)?;
-        call.alias_mirror(previous, buffer, owner).await?;
-    }
-    transfer_memory(store, call, mem, buffer, len, SyncDirection::Refresh).await?;
+        let owner = BridgeMemory::new(store, mem)?.check_memory_alias(mirror, len)?;
+        call.alias_mirror(previous, pending, owner).await?
+    } else {
+        call.buffer(len, false).await?
+    };
+    Transfer::new(store, call, mem, buffer, len, SyncDirection::Refresh)
+        .await?
+        .apply()?;
     call.put(record, "size", Js::Number(number(len)?)).await?;
     call.put(record, "generation", next).await?;
     call.put(record, "buffer", Js::Object(buffer)).await?;
@@ -544,14 +590,14 @@ where
         )
         .await?;
     }
-    Ok(HostResult::Return(Js::Object(buffer)))
+    Ok(NativeResult::Return(Js::Object(buffer)))
 }
 async fn prototype<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     state: ObjectId,
     id: u32,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
@@ -573,7 +619,7 @@ where
 }
 
 pub async fn slot<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     input: Js,
     kind: u8,
@@ -591,7 +637,7 @@ where
 }
 
 pub async fn offset<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     state: ObjectId,
     key: &str,
 ) -> Result<usize, Error>
@@ -606,13 +652,13 @@ pub fn code(v: Js) -> Result<u8, Error> {
 }
 
 async fn property<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     input: Js,
     key: &str,
     step: u32,
     state: ObjectId,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
@@ -629,12 +675,12 @@ where
 }
 
 async fn items<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     input: Js,
     mapper: Js,
     state: ObjectId,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
@@ -646,16 +692,16 @@ where
 }
 
 async fn string<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     input: Js,
     step: u32,
     state: Js,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
-    Ok(HostResult::Call {
+    Ok(NativeResult::Call {
         callee: field(call, ctx, "concat").await?,
         receiver: Js::String(call.intern_str("").await?),
         new_target: None,
@@ -664,7 +710,7 @@ where
     })
 }
 
-fn value_type<J>(call: &HostCall<'_, J>, v: Js) -> Result<u8, Error>
+fn value_type<J>(call: &NativeCall<'_, J>, v: Js) -> Result<u8, Error>
 where
     J: ExtensionHost,
 {
@@ -688,7 +734,7 @@ where
     Err(Error::Argument)
 }
 
-pub async fn initial<J>(call: &mut HostCall<'_, J>, t: u16) -> Result<Js, Failure>
+pub async fn initial<J>(call: &mut NativeCall<'_, J>, t: NativeType) -> Result<Js, Failure>
 where
     J: ExtensionHost,
 {
@@ -696,20 +742,48 @@ where
     if !matches!(value, Js::Undefined) {
         return Ok(value);
     }
-    if t & NON_NULL != 0 {
+    if t.non_null() {
         return Err(Error::Argument.into());
     }
-    Ok(
-        match u8::try_from(values::exposed(t)?).map_err(|_| Error::Argument)? {
-            def::I64 => call.bigint64(0, false).await?,
-            def::I32 | def::F32 | def::F64 => Js::Number(0.0),
-            def::EXTERNREF => Js::Undefined,
-            _ => Js::Null,
-        },
-    )
+    Ok(match t.exposed()? {
+        Tag::I64 => call.bigint64(0, false).await?,
+        Tag::I32 | Tag::F32 | Tag::F64 => Js::Number(0.0),
+        Tag::EXTERN => Js::Undefined,
+        _ => Js::Null,
+    })
 }
 
-pub async fn bounds<J>(call: &mut HostCall<'_, J>, state: ObjectId) -> Result<Bounds, Failure>
+pub async fn memory_bounds<J>(
+    call: &mut NativeCall<'_, J>,
+    state: ObjectId,
+) -> Result<MemoryBounds, Failure>
+where
+    J: ExtensionHost,
+{
+    let (wide, min, max) = bounds(call, state).await?;
+    if Flag::Shared.read(call, state).await? {
+        MemoryBounds::new_shared(wide, min, max.ok_or(Error::Argument)?)
+    } else {
+        MemoryBounds::new(wide, min, max)
+    }
+    .map_err(|_| Failure::Range)
+}
+
+pub async fn table_bounds<J>(
+    call: &mut NativeCall<'_, J>,
+    state: ObjectId,
+) -> Result<TableBounds, Failure>
+where
+    J: ExtensionHost,
+{
+    let (wide, min, max) = bounds(call, state).await?;
+    TableBounds::new(wide, min, max).map_err(|_| Failure::Range)
+}
+
+async fn bounds<J>(
+    call: &mut NativeCall<'_, J>,
+    state: ObjectId,
+) -> Result<(bool, u64, Option<u64>), Failure>
 where
     J: ExtensionHost,
 {
@@ -721,30 +795,18 @@ where
     } else {
         Some(size(call, upper)?)
     };
-    let shared = call.own_data(state, "shared").await? == Js::Boolean(true);
-    let wide = call.own_data(state, "wide").await? == Js::Boolean(true);
-    if max.is_some_and(|max| min > max) {
-        return Err(Failure::Range);
-    }
-    if shared && max.is_none() {
-        return Err(Error::Argument.into());
-    }
-    Ok(Bounds {
-        min,
-        max,
-        shared,
-        wide,
-    })
+    let wide = Flag::Wide.read(call, state).await?;
+    Ok((wide, min, max))
 }
 
 async fn index<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     input: Js,
     wide: bool,
     step: u32,
     state: ObjectId,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
@@ -759,7 +821,7 @@ where
     Ok(invoke(call, ctx, callee, args, step, Js::Object(state)).await?)
 }
 
-fn size<J>(call: &HostCall<'_, J>, value: Js) -> Result<u64, Error>
+fn size<J>(call: &NativeCall<'_, J>, value: Js) -> Result<u64, Error>
 where
     J: ExtensionHost,
 {
@@ -787,15 +849,18 @@ pub fn position(value: u64) -> Result<usize, Failure> {
     usize::try_from(value).map_err(|_| Failure::Range)
 }
 
-pub fn growth(v: Value) -> Result<usize, Failure> {
-    jillclimb_extension_operands::grown(v)?.ok_or(Failure::Range)
+pub const fn growth(v: willclimb::Growth) -> Result<usize, Failure> {
+    match v {
+        willclimb::Growth::Previous(n) => Ok(n),
+        willclimb::Growth::Refused => Err(Failure::Range),
+    }
 }
 
 pub async fn output_size<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     n: usize,
     wide: bool,
-) -> Result<HostResult, Failure>
+) -> Result<NativeResult, Failure>
 where
     J: ExtensionHost,
 {
@@ -805,5 +870,5 @@ where
     } else {
         Js::Number(number(n)?)
     };
-    Ok(HostResult::Return(value))
+    Ok(NativeResult::Return(value))
 }

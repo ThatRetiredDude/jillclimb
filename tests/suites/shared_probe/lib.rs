@@ -10,16 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use jillclimb::{
-    ExtensionHost, FuelPump, FuelState, Host, PumpError, Request, SharedId, SharedMemory,
+    ExtensionHost, FuelPump, Host, PumpError, Request, SharedEscrow, SharedId, SharedMemory,
     SharedToken,
 };
-use jillclimb_host::RealmSlot;
+use jillclimb_host::RealmFuel;
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {
         type BufferBytes = Vec<u8>;
 
         fn shared_memory(&self, key: SharedId) -> Option<&SharedMemory<'_>> {
+            // A later callback can hide an observable permission withdrawal.
+            if self.asked_to_authorize() {
+                self.looked_up.store(true, Ordering::SeqCst);
+            }
             if self.cancel_lookup.swap(false, Ordering::SeqCst) {
                 self.cancel();
             }
@@ -34,16 +38,22 @@ macro_rules! storage {
             }
         }
 
-        fn escrow_shared(&self, key: SharedId) -> io::Result<Option<SharedToken>> {
+        fn escrow_shared(&self, key: SharedId) -> io::Result<Option<SharedEscrow<'_>>> {
             if !self.escrow {
                 return Ok(None);
             }
+            let key = if self.stale_escrow {
+                SharedId::new(1)
+            } else {
+                key
+            };
             Ok(self.shared_memory(key).map(|block| {
-                SharedToken::new(if std::ptr::eq(block, self.first) {
+                let token = SharedToken::new(if std::ptr::eq(block, self.first) {
                     u64::MAX
                 } else {
                     0
-                })
+                });
+                SharedEscrow::new(block, token)
             }))
         }
 
@@ -76,12 +86,13 @@ pub const CREATE_CHILD: jillclimb::ExtensionId = jillclimb::ExtensionId::new(1);
 pub enum ChildGrant {
     Denied,
     Granted,
+    RegrantOnMemoryLookup,
     UntilSharedAuthorization,
 }
 
 /// Keys zero and one deliberately alias. Key two addresses another block.
 pub struct Probe<'a> {
-    pub pump: FuelPump<RealmSlot<FuelState>>,
+    pub pump: FuelPump<RealmFuel>,
     first: &'a SharedMemory<'a>,
     second: &'a SharedMemory<'a>,
     plan: Mutex<Option<(Purpose, Action)>>,
@@ -91,8 +102,10 @@ pub struct Probe<'a> {
     cancel_lookup: AtomicBool,
     imports: jillclimb_host::Imports,
     escrow: bool,
+    stale_escrow: bool,
     child_grant: ChildGrant,
     asked: AtomicBool,
+    looked_up: AtomicBool,
 }
 
 impl<'a> Probe<'a> {
@@ -108,8 +121,10 @@ impl<'a> Probe<'a> {
             cancel_lookup: AtomicBool::new(false),
             imports: jillclimb_host::Imports::new(false),
             escrow: false,
+            stale_escrow: false,
             child_grant: ChildGrant::Denied,
             asked: AtomicBool::new(false),
+            looked_up: AtomicBool::new(false),
         }
     }
 
@@ -117,6 +132,12 @@ impl<'a> Probe<'a> {
     /// Restore maps both of its aliases to key zero.
     pub const fn with_escrow(mut self) -> Self {
         self.escrow = true;
+        self
+    }
+
+    /// Simulate a retained registry that still resolves to the old block.
+    pub const fn stale_escrow(mut self) -> Self {
+        self.stale_escrow = true;
         self
     }
 
@@ -217,17 +238,19 @@ impl jillclimb::SecondaryRealmHost for Probe<'_> {
             ChildGrant::Denied => false,
             ChildGrant::Granted => true,
             ChildGrant::UntilSharedAuthorization => !self.asked_to_authorize(),
+            ChildGrant::RegrantOnMemoryLookup => {
+                !self.asked_to_authorize() || self.looked_up.load(Ordering::SeqCst)
+            }
         })
     }
 }
 
 impl ExtensionHost for Probe<'_> {
     async fn extension(
-        &self,
-        id: jillclimb::ExtensionId,
-        _: jillclimb::HostCall<'_, Self>,
-    ) -> io::Result<Option<jillclimb::HostResult>> {
+        request: jillclimb::HostDispatch<'_, Self>,
+    ) -> io::Result<Option<jillclimb::HostResult<'_, Self>>> {
         static SETUP: jillclimb::RealmSetup = jillclimb::RealmSetup::new(None, &[]);
+        let (_, id, _) = request.into_parts();
         Ok((id == CREATE_CHILD).then_some(jillclimb::HostResult::CreateRealm(&SETUP)))
     }
 }

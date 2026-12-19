@@ -1,0 +1,1 @@
+(module (import "" "mem" (memory i64 {pages})))

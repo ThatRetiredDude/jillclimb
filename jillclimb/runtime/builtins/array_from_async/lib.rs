@@ -3,20 +3,21 @@
 
 use core::pin::pin;
 
-use jillclimb_array_from::{Factory, Operation};
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_array_from::{Factory, Inputs, Operation};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Request};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::WellKnownSymbol;
-use jillclimb_iterator_record::{Progress, Record};
+use jillclimb_iterator_record::{Acquisition, Record};
+use jillclimb_jobs::AwaitOutput;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_objects::{AsyncOutput, Capability};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-pub type Step = Operation<Resume>;
+pub type Step = jillclimb_async_step::AsyncStep<Resume>;
 
-/// Retain only guest handles and the stage of the current callback.
+/// The factory stage and output belong to one heap, including after restore.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     output: AsyncOutput,
@@ -24,42 +25,79 @@ pub struct Resume {
 }
 
 impl Resume {
-    pub const fn capability(&self) -> Capability {
-        self.output.capability()
+    pub fn restore<H>(
+        heap: &Heap<H>,
+        owner: ObjectId,
+        expected: Capability,
+        parked: jillclimb_array_from::Parked,
+        arguments: &[Value],
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let output = AsyncOutput::restore(heap, owner, expected)?;
+        if heap.await_callbacks(parked.output())? != expected.callbacks {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Self {
+            output,
+            stage: Stage::Factory(parked.resume(heap, arguments)?),
+        })
     }
 
-    pub const fn take_output(&mut self) -> Value {
-        self.output.take_output()
+    pub fn gc_parked(self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result<Self> {
+        let Stage::Factory(next) = self.stage else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Self {
+            output: self.output.gc_parked(gc)?,
+            stage: Stage::Factory(next.gc_parked(gc)?),
+        })
     }
 
-    const fn at(self, stage: Stage) -> Self {
-        Self { stage, ..self }
+    pub const fn callbacks(&self) -> AwaitOutput {
+        self.output.callbacks()
+    }
+
+    /// Return the promise once, at the first suspension or at completion
+    /// if no await parked the frame.
+    pub fn take_output<H>(&mut self, heap: &Heap<H>) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.output.take_output(heap)
     }
 
     /// A saved factory must already have returned its promise.
-    pub fn parked(&self) -> Option<jillclimb_array_from::Parked> {
+    pub fn parked<H>(
+        &self,
+        heap: &Heap<H>,
+    ) -> Result<(Capability, jillclimb_array_from::Parked), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (cap, initial) = self.output.settlement(heap)?;
         if let Stage::Factory(next) = self.stage
-            && matches!(self.output, AsyncOutput::Returned(_))
+            && initial.is_none()
+            && let Some(parked) = next.parked(heap)?
         {
-            next.parked()
+            Ok((cap, parked))
         } else {
-            None
+            Err(Fault::InvalidState)
         }
-    }
-
-    pub fn restore(cap: Capability, parked: jillclimb_array_from::Parked) -> Option<Self> {
-        Some(Self {
-            output: AsyncOutput::Returned(cap),
-            stage: Stage::Factory(parked.resume()?),
-        })
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
+    Open(Inputs, Pending),
+    Factory(jillclimb_array_from::AsyncResume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
     Method(Protocol),
-    Open(Protocol, jillclimb_iterator_record::Resume),
-    Factory(jillclimb_array_from::Resume),
+    Iterator(Protocol, jillclimb_iterator_record::Opening),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +109,7 @@ enum Protocol {
 enum Open {
     Lookup(Protocol),
     Method(Protocol, Value),
-    Iterator(Protocol, Progress),
+    Iterator(Protocol, Acquisition),
 }
 
 impl Open {
@@ -101,7 +139,7 @@ impl Open {
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
                         return Ok(Acquired::Step(
-                            step.map_resume(|()| Stage::Method(protocol)),
+                            step.map_resume(|()| Pending::Method(protocol)),
                         ));
                     };
                     Self::Method(protocol, method)
@@ -112,14 +150,14 @@ impl Open {
                 },
                 Self::Method(protocol, method) => {
                     let progress = Record::from_method(host, budget, heap, items, method)?;
-                    Self::Iterator(protocol, progress)
+                    Self::Iterator(protocol, Acquisition::Step(progress))
                 }
-                Self::Iterator(protocol, Progress::Step(step)) => {
+                Self::Iterator(protocol, Acquisition::Step(step)) => {
                     return Ok(Acquired::Step(
-                        step.map_resume(|next| Stage::Open(protocol, next)),
+                        step.map_resume(|next| Pending::Iterator(protocol, next)),
                     ));
                 }
-                Self::Iterator(Protocol::Sync, Progress::Opened(record)) => {
+                Self::Iterator(Protocol::Sync, Acquisition::Opened(record)) => {
                     let next = record.next_method().map_or(Value::Undefined, Value::Object);
                     let wrapper = pin!(jillclimb_async_iterator::wrap(
                         host,
@@ -134,11 +172,8 @@ impl Open {
                         Record::direct(host, budget, heap, wrapper)?,
                     )
                 }
-                Self::Iterator(Protocol::Async, Progress::Opened(record)) => {
+                Self::Iterator(Protocol::Async, Acquisition::Opened(record)) => {
                     return Ok(Acquired::Record(Some(record)));
-                }
-                Self::Iterator(_, Progress::Value(_) | Progress::Done) => {
-                    return Err(Fault::InvalidState);
                 }
             };
         }
@@ -147,7 +182,7 @@ impl Open {
 
 enum Acquired {
     Record(Option<Record>),
-    Step(CallStep<Stage>),
+    Step(CallStep<Pending>),
 }
 
 /// Enter or resume the native frame. Only guest completions settle
@@ -156,33 +191,84 @@ pub async fn invoke<H, C>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
+    request: Request<'_, Resume>,
     is_constructor: C,
-    next: Option<(Resume, Result<Value, Value>)>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
     C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 {
+    heap.check_payer(budget)?;
+    if let Request::Resume(state, _) = &request {
+        heap.await_callbacks(state.callbacks())?;
+    }
     budget.charge_fuel(host, 1).await?;
-    let (state, event) = if let Some((state, result)) = next {
-        let (Ok(value) | Err(value)) = result;
-        heap.check_value(value)?;
-        (state, Some((state.stage, result)))
-    } else {
-        if call.new_target.is_some() {
-            return Ok(Step::Run(CallStep::Complete(TYPE_ERROR)));
+    let (output, step) = match request {
+        Request::Begin(call) => {
+            if call.new_target.is_some() {
+                return Ok(Step::Run(CallStep::Complete(TYPE_ERROR)));
+            }
+            // Issue the heap identity before publishing a Promise.
+            heap.suspend_getter(())?;
+            let cap = pin!(Capability::intrinsic(host, budget, heap)).await?;
+            let output = AsyncOutput::initial(heap, cap)?;
+            let step = if let Some(inputs) = Inputs::new(heap, call)? {
+                pin!(acquire(
+                    host,
+                    budget,
+                    heap,
+                    inputs,
+                    output.callbacks(),
+                    Open::Lookup(Protocol::Async),
+                    is_constructor
+                ))
+                .await?
+            } else {
+                Operation::Run(CallStep::Complete(TYPE_ERROR))
+            };
+            (output, step)
         }
-        let cap = pin!(Capability::intrinsic(host, budget, heap)).await?;
-        let state = Resume {
-            output: AsyncOutput::Initial(cap),
-            stage: Stage::Method(Protocol::Async),
-        };
-        (state, None)
+        Request::Resume(state, result) => {
+            let (Ok(value) | Err(value)) = result;
+            heap.check_value(value)?;
+            let step = match state.stage {
+                Stage::Factory(next) => {
+                    let mut factory = Factory::new(host, budget, heap, is_constructor);
+                    pin!(factory.proceed(next, result))
+                        .await?
+                        .map_resume(Stage::Factory)
+                }
+                Stage::Open(_, Pending::Method(_)) if result.is_err() => {
+                    Operation::Run(CallStep::Complete(BuiltinStep::Throw(value)))
+                }
+                Stage::Open(inputs, pending) => {
+                    let open = match pending {
+                        Pending::Method(protocol) => Open::Method(protocol, value),
+                        Pending::Iterator(protocol, next) => {
+                            Open::Iterator(protocol, next.resume(host, budget, heap, result)?)
+                        }
+                    };
+                    pin!(acquire(
+                        host,
+                        budget,
+                        heap,
+                        inputs,
+                        state.output.callbacks(),
+                        open,
+                        is_constructor
+                    ))
+                    .await?
+                }
+            };
+            (state.output, step)
+        }
     };
-    let op = pin!(proceed(host, budget, heap, call, is_constructor, event)).await?;
-    let Operation::Run(CallStep::Complete(done)) = op else {
-        return Ok(op.map_resume(|stage| state.at(stage)));
+    let done = match step {
+        Operation::Run(CallStep::Complete(done)) => done,
+        Operation::Run(call) => {
+            return Ok(Step::Run(call.map_resume(|stage| Resume { output, stage })));
+        }
+        Operation::Await(value, stage) => return Ok(Step::Await(value, Resume { output, stage })),
     };
     let result = match done {
         BuiltinStep::Return(value) => Ok(value),
@@ -191,46 +277,32 @@ where
             Err(pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?)
         }
     };
-    Ok(Step::Settle(state.output, result))
+    Ok(Step::Settle(output, result))
 }
 
-async fn proceed<H, C>(
+async fn acquire<H, C>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
+    inputs: Inputs,
+    output: AwaitOutput,
+    open: Open,
     is_constructor: C,
-    event: Option<(Stage, Result<Value, Value>)>,
 ) -> Result<Operation<Stage>, Fault<H::Error>>
 where
     H: HeapHost,
     C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 {
-    let mut factory = Factory::new(host, budget, heap, call, &is_constructor);
-    let open = match event {
-        Some((Stage::Factory(next), result)) => {
-            let op = pin!(factory.proceed(next, result)).await?;
-            return Ok(op.map_resume(Stage::Factory));
-        }
-        Some((Stage::Open(protocol, next), result)) => {
-            Open::Iterator(protocol, next.resume(host, budget, heap, result)?)
-        }
-        Some((Stage::Method(protocol), Ok(method))) => Open::Method(protocol, method),
-        Some((Stage::Method(_), Err(reason))) => {
-            return Ok(Operation::Run(CallStep::Complete(BuiltinStep::Throw(
-                reason,
-            ))));
-        }
-        None if !factory.valid_mapper()? => {
-            return Ok(Operation::Run(CallStep::Complete(TYPE_ERROR)));
-        }
-        None => Open::Lookup(Protocol::Async),
-    };
-    let record = match pin!(open.run(host, budget, heap, call.arg(0))).await? {
+    let items = inputs.items(heap)?;
+    let record = match pin!(open.run(host, budget, heap, items)).await? {
         Acquired::Record(record) => record,
-        Acquired::Step(step) => return Ok(Operation::Run(step)),
+        Acquired::Step(step) => {
+            return Ok(Operation::Run(
+                step.map_resume(|reader| Stage::Open(inputs, reader)),
+            ));
+        }
     };
-    let mut factory = Factory::new(host, budget, heap, call, is_constructor);
-    let op = pin!(factory.start_async(record)).await?;
+    let mut factory = Factory::new(host, budget, heap, is_constructor);
+    let op = pin!(factory.start_async(inputs, record, output)).await?;
     Ok(op.map_resume(Stage::Factory))
 }

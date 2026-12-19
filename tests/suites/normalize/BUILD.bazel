@@ -1,7 +1,17 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "normalize_test",
     src = "test.rs",
     deps = ["//jillclimb/runtime/builtins/normalize"],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/normalize",
+        "//jillclimb/runtime/utf16",
+    ],
 )

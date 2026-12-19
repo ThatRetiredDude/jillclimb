@@ -3,14 +3,15 @@
 
 use core::pin::pin;
 
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::to_number;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead};
-use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::array_length;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Change, Descriptor, Partial};
+use jillclimb_proxy_trap::Reflect;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 /// One object, up to four property names and four properties.
@@ -56,7 +57,7 @@ impl Definition {
 /// Internal descriptors pass through an original Reflect method and must
 /// not pick up inherited fields during its `ToPropertyDescriptor` step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Exposure {
+enum Exposure {
     Guest,
     Internal,
 }
@@ -96,14 +97,7 @@ where
         PropertyRead::Uninitialized => return Ok(BuiltinStep::Error(ErrorKind::Reference)),
         PropertyRead::Present(desc) => desc,
     };
-    let id = pin!(publish(
-        host,
-        budget,
-        heap,
-        descriptor.into(),
-        Exposure::Guest
-    ))
-    .await?;
+    let id = pin!(publish(host, budget, heap, descriptor.into())).await?;
     Ok(BuiltinStep::Return(Value::Object(id)))
 }
 
@@ -113,14 +107,13 @@ pub async fn publish<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     update: Partial,
-    exposure: Exposure,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
     pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;
     let mut batch = heap.batch();
-    let result = stage(host, budget, &mut batch, update, exposure)?;
+    let result = stage(host, budget, &mut batch, update, Exposure::Guest)?;
     budget.check(host)?;
     batch.commit();
     Ok(result)
@@ -150,8 +143,11 @@ where
     let attributes = stage(host, budget, &mut batch, update, Exposure::Internal)?;
     let step = jillclimb_proxy_trap::reflect(
         &batch,
-        ReflectMethod::DefineProperty,
-        Arguments::Three([target, name, Value::Object(attributes)]),
+        object,
+        Reflect::DefineProperty {
+            key: key.into(),
+            attributes,
+        },
         resume,
     )?;
     budget.check(host)?;
@@ -215,10 +211,7 @@ pub fn normalize_length<H>(
 where
     H: HeapHost,
 {
-    let Change::Data {
-        value: Some(value), ..
-    } = &mut descriptor.change
-    else {
+    let Change::Data { value, .. } = &mut descriptor.change else {
         return Ok(None);
     };
     if !is_array_length(heap, object, key)? {
@@ -283,23 +276,27 @@ where
         Exposure::Internal => None,
     };
     // Check handles before creating the object or interning any field names.
+    let accessor = |id: Option<ObjectId>| {
+        if let Some(id) = id
+            && !heap.kind(id)?.is_callable()
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Some(id.map_or(Value::Undefined, Value::Object)))
+    };
     let (first, second) = match update.change {
         Change::Generic => (("value", None), ("writable", None)),
         Change::Data { value, writable } => {
-            if let Some(value) = value {
-                heap.check_value(value)?;
-            }
-            (("value", value), ("writable", writable.map(Value::Boolean)))
+            heap.check_value(value)?;
+            (
+                ("value", Some(value)),
+                ("writable", writable.map(Value::Boolean)),
+            )
         }
-        Change::Accessor { get, set } => {
-            for id in [get.flatten(), set.flatten()].into_iter().flatten() {
-                if !heap.kind(id)?.is_callable() {
-                    return Err(Fault::InvalidState);
-                }
-            }
-            let value = |id: Option<ObjectId>| id.map_or(Value::Undefined, Value::Object);
-            (("get", get.map(value)), ("set", set.map(value)))
-        }
+        Change::Writable(flag) => (("value", None), ("writable", Some(Value::Boolean(flag)))),
+        Change::Getter(get) => (("get", accessor(get)?), ("set", None)),
+        Change::Setter(set) => (("get", None), ("set", accessor(set)?)),
+        Change::Accessors { get, set } => (("get", accessor(get)?), ("set", accessor(set)?)),
     };
     let object = heap.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
     for (name, value) in [

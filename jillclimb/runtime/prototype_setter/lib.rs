@@ -5,13 +5,14 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
+use jillclimb_call::{CallStep, ErrorKind};
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intrinsic::{Builtin, ErrorMethod, IteratorMethod, Key, ReflectMethod};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
+use jillclimb_intrinsic::{Builtin, ErrorMethod, IteratorMethod, Key};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_proxy_trap::Reflect;
+use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 const DONE: CallStep<Resume> = Complete(Return(Value::Undefined));
@@ -19,33 +20,40 @@ const DONE: CallStep<Resume> = Complete(Return(Value::Undefined));
 /// Only the intrinsic accessors using this algorithm can select a home and key.
 #[derive(Clone, Copy)]
 pub enum Setter {
-    IteratorConstructor,
-    IteratorTag,
-    ErrorStack,
+    IteratorConstructor(Value),
+    IteratorTag(Value),
+    ErrorStack(StringId),
 }
 
 impl Setter {
-    pub const fn iterator(method: IteratorMethod) -> Option<Self> {
+    pub const fn iterator(method: IteratorMethod, value: Value) -> Option<Self> {
         if matches!(method, IteratorMethod::SetConstructor) {
-            Some(Self::IteratorConstructor)
+            Some(Self::IteratorConstructor(value))
         } else if matches!(method, IteratorMethod::SetToStringTag) {
-            Some(Self::IteratorTag)
+            Some(Self::IteratorTag(value))
         } else {
             None
         }
     }
 
+    const fn value(self) -> Value {
+        match self {
+            Self::IteratorConstructor(value) | Self::IteratorTag(value) => value,
+            Self::ErrorStack(text) => Value::String(text),
+        }
+    }
+
     const fn builtin(self) -> Builtin {
         match self {
-            Self::IteratorConstructor => Builtin::Iterator(IteratorMethod::SetConstructor),
-            Self::IteratorTag => Builtin::Iterator(IteratorMethod::SetToStringTag),
-            Self::ErrorStack => Builtin::Error(ErrorMethod::SetStack),
+            Self::IteratorConstructor(_) => Builtin::Iterator(IteratorMethod::SetConstructor),
+            Self::IteratorTag(_) => Builtin::Iterator(IteratorMethod::SetToStringTag),
+            Self::ErrorStack(_) => Builtin::Error(ErrorMethod::SetStack),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 impl Resume {
     pub async fn resume<H>(
@@ -58,18 +66,21 @@ impl Resume {
     where
         H: HeapHost,
     {
+        let next = self.0.enter(heap)?;
+        heap.check_payer(budget)?;
         budget.charge_fuel(host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(thrown) => return Ok(Complete(Throw(thrown))),
         };
-        match (self.0, value) {
+        match (next, value) {
             (Next::Write, Value::Boolean(true)) => Ok(DONE),
             (Next::Write, Value::Boolean(false)) => Ok(TYPE),
             (Next::Own(write), value) => {
                 if jillclimb_proxy_trap::attributes(host, budget, heap, value)?.is_some() {
                     return write.set(heap);
                 }
+                let resume = Self(heap.suspend_getter(Next::Write)?);
                 pin!(jillclimb_descriptor_value::request(
                     host,
                     budget,
@@ -77,7 +88,7 @@ impl Resume {
                     write.receiver,
                     write.key,
                     Descriptor::data(write.value).into(),
-                    Self(Next::Write)
+                    resume
                 ))
                 .await
             }
@@ -100,15 +111,20 @@ struct Write {
 }
 
 impl Write {
-    fn set<H>(self, heap: &Heap<H>) -> Result<CallStep<Resume>, Fault<H::Error>>
+    fn set<H>(self, heap: &mut Heap<H>) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let resume = Resume(heap.suspend_getter(Next::Write)?);
         jillclimb_proxy_trap::reflect(
             heap,
-            ReflectMethod::Set,
-            Arguments::Three([Value::Object(self.receiver), self.key.value(), self.value]),
-            Resume(Next::Write),
+            self.receiver,
+            Reflect::Set {
+                key: self.key.into(),
+                receiver: None,
+                value: self.value,
+            },
+            resume,
         )
     }
 }
@@ -120,19 +136,20 @@ pub async fn begin<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     setter: Setter,
-    call: Call<'_>,
+    this: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let definition = setter.builtin().definition();
-    let receiver = if let Value::Object(id) = call.receiver
+    let receiver = if let Value::Object(id) = this
         && id != heap.intrinsic(definition.owner)?
     {
         id
     } else {
-        let reason = match call.receiver {
+        let reason = match this {
             Value::Undefined => "setter received undefined as 'this'",
             Value::Null => "setter received null as 'this'",
             Value::Boolean(_)
@@ -141,13 +158,13 @@ where
             | Value::Symbol(_)
             | Value::BigInt(_) => "setter requires an object receiver",
             Value::Object(_) => match setter {
-                Setter::IteratorConstructor => {
+                Setter::IteratorConstructor(_) => {
                     "cannot replace Iterator.prototype.constructor through its setter"
                 }
-                Setter::IteratorTag => {
+                Setter::IteratorTag(_) => {
                     "cannot replace Iterator.prototype[Symbol.toStringTag] through its setter"
                 }
-                Setter::ErrorStack => "cannot replace Error.prototype.stack through its setter",
+                Setter::ErrorStack(_) => "cannot replace Error.prototype.stack through its setter",
             },
         };
         let error = pin!(Diagnostic::Type(reason).create(host, budget, heap)).await?;
@@ -168,10 +185,11 @@ where
     let write = Write {
         receiver,
         key,
-        value: call.arg(0),
+        value: setter.value(),
     };
     if jillclimb_descriptor_value::requires_dispatch(heap.kind(receiver)?) {
-        return jillclimb_proxy_trap::own_attributes(heap, receiver, key, Resume(Next::Own(write)));
+        let resume = Resume(heap.suspend_getter(Next::Own(write))?);
+        return jillclimb_proxy_trap::own_attributes(heap, receiver, key, resume);
     }
     if heap.own(host, budget, receiver, key)?.is_some() {
         return write.set(heap);

@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "map_group",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/collection_builtin:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/array_like",
         "//jillclimb/runtime/builtins/collection_constructor",

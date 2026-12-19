@@ -476,7 +476,7 @@ fn emitter_and_verifier_can_be_different_types() {
             &emitter,
             &mut budget,
             include_str!("provider_cases/emitter_and_verifier_can_be_different_types_source.js"),
-            CompileOptions::default(),
+            jillclimb_bytecode::CompileOptions::default(),
             layout,
         ))
         .unwrap();
@@ -488,16 +488,21 @@ fn emitter_and_verifier_can_be_different_types() {
             .unwrap();
         builder.emit(Instruction::LeaveScope).unwrap();
         builder.emit(Instruction::Return { src: dst }).unwrap();
-        let program = run(builder.finish(&verifier, &mut memory)).unwrap();
-        let (copy, charge) = run(program.duplicate(&emitter, &mut memory)).unwrap();
-        assert_eq!(charge.used(Resource::MemoryBytes), 2 * program.byte_len());
+        let program = run(builder.finish(&verifier, &mut memory))
+            .unwrap()
+            .into_top_level()
+            .unwrap();
+        let copy = run(program.duplicate(&emitter, &mut memory)).unwrap();
+        assert_eq!(
+            copy.budget().used(Resource::MemoryBytes),
+            2 * program.byte_len()
+        );
         let runtime = Services::new(false);
         assert_eq!(
-            run(Realm::new(&runtime, &policy).execute(&copy)).unwrap(),
+            run(Realm::new(&runtime, &policy).execute(copy.program())).unwrap(),
             Value::Number(6.0)
         );
         drop(copy);
-        drop(charge);
         drop(program);
         drop(memory);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);

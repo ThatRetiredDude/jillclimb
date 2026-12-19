@@ -4,8 +4,9 @@ interpreter_library(
     name = "lower",
     src = "lib.rs",
     visibility = [
-        "//jillclimb:__subpackages__",
-        "//tests/suites:__subpackages__",
+        "//jillclimb/compiler/parsed:__pkg__",
+        "//tests/suites/lower:__pkg__",
+        "//tests/suites/lower_member:__pkg__",
     ],
     deps = [
         "//jillclimb/compiler/lower_binding",

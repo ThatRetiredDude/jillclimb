@@ -1,0 +1,8 @@
+//@ check-pass
+use jillclimb_buffers::{BufferHost, BufferId, Buffers};
+use jillclimb_policy::Budget;
+pub async fn bind<H: BufferHost>(host: &H, store: &mut Buffers<H>, budget: &mut Budget,
+    previous: BufferId, next: BufferId) -> Option<()> {
+    let copy = store.bind_local_shared(host, budget, Some(previous), next);
+    copy.await.ok()
+}

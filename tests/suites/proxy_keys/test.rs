@@ -2,19 +2,19 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxySlots};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, OwnQuery, Source};
+use jillclimb_heap::{ObjectKind, OwnedHeap, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_key_list::Array;
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_proxy_keys::{Resume, begin, resume};
 use jillclimb_value::{PropertyKey, Value};
 
 struct Test {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     slots: ProxySlots,
     array: Value,
 }
@@ -124,11 +124,25 @@ impl Test {
     }
 
     fn property(&self, step: CallStep<Resume>, name: Value) -> Resume {
-        self.request(
-            step,
-            Intrinsic::ReflectGetOwnPropertyDescriptor,
-            &[Value::Object(self.slots.target), name],
-        )
+        let CallStep::Forward {
+            callee,
+            receiver: Value::Undefined,
+            new_target: None,
+            args: Source::Own(OwnQuery::Attributes, target, key),
+            resume,
+        } = step
+        else {
+            panic!("expected own attributes, got {step:?}")
+        };
+        assert_eq!(
+            callee,
+            self.heap
+                .intrinsic(Intrinsic::ReflectGetOwnPropertyDescriptor)
+                .unwrap()
+        );
+        assert_eq!(target, self.slots.target);
+        assert_eq!(key.value(), name);
+        resume
     }
 
     fn descriptor(&mut self, next: Resume, configurable: bool) -> CallStep<Resume> {
@@ -158,7 +172,7 @@ impl Test {
             panic!("expected a list, got {step:?}")
         };
         assert!(!self.heap.has_work());
-        let mut array = Array::new(&self.heap, value).unwrap();
+        let mut array = Array::new(&mut self.heap, value).unwrap();
         for &key in expected {
             assert_eq!(
                 array.next(&Local, &mut self.budget, &self.heap).unwrap(),
@@ -344,4 +358,172 @@ fn release_before_poll() {
             assert!(test.budget.used(Resource::Fuel) > fuel);
         }
     }
+}
+
+/// Neither the trap reply nor the length read may start work on a peer,
+/// even when one budget paid for identical bootstraps and local indices.
+#[test]
+fn detached_replies_keep_their_issuing_heap() {
+    let mut test = Test::new(&Policy::default());
+    let mut peer = ready(jillclimb_bootstrap::initialize(&Local, &mut test.budget)).unwrap();
+    ready(peer.reserve(&Local, &mut test.budget, 3, 0)).unwrap();
+    let mut create = || {
+        peer.create_object(&Local, &mut test.budget, ObjectKind::Ordinary, None)
+            .unwrap()
+    };
+    assert_eq!(create(), test.slots.target);
+    assert_eq!(create(), test.slots.handler);
+    assert_eq!(Value::Object(create()), test.array);
+
+    let step = ready(begin(&Local, &mut test.budget, &mut test.heap, test.slots)).unwrap();
+    let start = test.request(step, Intrinsic::Object, &[Value::Object(test.slots.target)]);
+    let step = test.next(start, Ok(test.array));
+    let name = test.text("length");
+    let length = test.request(step, Intrinsic::ReflectGet, &[test.array, name]);
+    let fuel = test.budget.used(Resource::Fuel);
+    let memory = test.budget.used(Resource::MemoryBytes);
+    for (next, value) in [(length, Value::Number(1.0)), (start, test.array)] {
+        let attempted = ready(resume(&Local, &mut test.budget, &mut peer, next, Ok(value)));
+        assert!(
+            matches!(attempted, Err(Fault::InvalidState)),
+            "{attempted:?}"
+        );
+        assert!(!peer.has_work());
+        assert_eq!(test.budget.used(Resource::Fuel), fuel);
+        assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    }
+    let step = test.next(length, Ok(Value::Number(1.0)));
+    let read = test.read(step, 0);
+    read.abandon(&mut test.budget, &mut test.heap).unwrap();
+    assert!(!test.heap.has_work());
+}
+
+/// An unrelated meter cannot fund either the first lookup or an abrupt
+/// reply before the first key frame is opened.
+#[test]
+fn lookup_and_throw_require_the_heap_payer() {
+    let mut test = Test::new(&Policy::default());
+    let mut other = Budget::new(&Policy::default());
+    let fuel = other.used(Resource::Fuel);
+    assert!(matches!(
+        ready(begin(&Local, &mut other, &mut test.heap, test.slots)),
+        Err(Fault::InvalidState)
+    ));
+    let step = ready(begin(&Local, &mut test.budget, &mut test.heap, test.slots)).unwrap();
+    let start = test.request(step, Intrinsic::Object, &[Value::Object(test.slots.target)]);
+    let thrown = Value::Number(11.0);
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut other,
+            &mut test.heap,
+            start,
+            Err(thrown)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), fuel);
+    assert!(matches!(
+        test.next(start, Err(thrown)),
+        CallStep::Complete(BuiltinStep::Throw(value)) if value == thrown
+    ));
+}
+
+/// A consumed indexed reply cannot retire the following getter's list.
+#[test]
+fn abandoned_copy_cannot_discard_the_next_element() {
+    let mut test = Test::new(&Policy::default());
+    let a = test.text("a");
+    let step = test.length(2.0);
+    let start = test.read(step, 0);
+    let step = test.next(start, Ok(a));
+    let next = test.read(step, 1);
+    let fuel = test.budget.used(Resource::Fuel);
+    let bytes = test.budget.used(Resource::MemoryBytes);
+    drop(resume(
+        &Local,
+        &mut test.budget,
+        &mut test.heap,
+        start,
+        Err(a),
+    ));
+    assert!(matches!(
+        start.abandon(&mut test.budget, &mut test.heap),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut test.budget,
+            &mut test.heap,
+            start,
+            Ok(a)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(test.heap.has_work());
+    assert_eq!(test.budget.used(Resource::Fuel), fuel);
+    assert_eq!(test.budget.used(Resource::MemoryBytes), bytes);
+    next.abandon(&mut test.budget, &mut test.heap).unwrap();
+}
+
+/// A copied descriptor reply cannot erase a missing non-configurable
+/// key while the next target descriptor is being observed.
+#[test]
+fn delivered_descriptor_preserves_fixed_key_failure() {
+    let mut test = Test::new(&Policy::default());
+    let fixed = test.text("fixed");
+    let last = test.text("last");
+    let step = test.report(&[], true, &[fixed, last]);
+    let first = test.property(step, fixed);
+    let step = test.descriptor(first, false);
+    let next = test.property(step, last);
+    let fuel = test.budget.used(Resource::Fuel);
+    let memory = test.budget.used(Resource::MemoryBytes);
+    let stale = ready(resume(
+        &Local,
+        &mut test.budget,
+        &mut test.heap,
+        first,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(stale, Err(Fault::InvalidState)));
+    assert_eq!(test.budget.used(Resource::Fuel), fuel);
+    assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    let done = test.descriptor(next, true);
+    diagnostic(&test, done);
+    assert!(!test.heap.has_work());
+}
+
+/// Replaying a shorter length must not bypass an outstanding getter.
+#[test]
+fn consumed_inquiries_cannot_open_another_list() {
+    let mut test = Test::new(&Policy::default());
+    let step = ready(begin(&Local, &mut test.budget, &mut test.heap, test.slots)).unwrap();
+    let start = test.request(step, Intrinsic::Object, &[Value::Object(test.slots.target)]);
+    let step = test.next(start, Ok(test.array));
+    let name = test.text("length");
+    let length = test.request(step, Intrinsic::ReflectGet, &[test.array, name]);
+    let step = test.next(length, Ok(Value::Number(1.0)));
+    let read = test.read(step, 0);
+    let fuel = test.budget.used(Resource::Fuel);
+    let memory = test.budget.used(Resource::MemoryBytes);
+    for (next, value) in [(start, test.array), (length, Value::Number(0.0))] {
+        let stale = ready(resume(
+            &Local,
+            &mut test.budget,
+            &mut test.heap,
+            next,
+            Ok(value),
+        ));
+        assert!(matches!(stale, Err(Fault::InvalidState)));
+        assert_eq!(test.budget.used(Resource::Fuel), fuel);
+        assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    }
+    assert!(
+        matches!(test.next(read, Err(name)), CallStep::Complete(BuiltinStep::Throw(v)) if v == name)
+    );
+    assert!(!test.heap.has_work());
+    let fresh = test.report(&[], true, &[]);
+    test.finish(fresh, &[]);
 }

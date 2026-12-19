@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Policy, Program, Realm, Value, compile,
+    HostBinding, HostDispatch, HostResult, Policy, Program, Realm, Value, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -167,15 +167,14 @@ impl Host for Provider {
 }
 impl ExtensionHost for Provider {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, call) = request.into_parts();
         assert_eq!(service, SCRIPT);
-        let [Value::String(source)] = call.arguments() else {
+        let [Value::String(_)] = call.arguments() else {
             panic!("the script request must supply its source");
         };
-        Ok(Some(HostResult::EvaluateScript(*source)))
+        Ok(Some(call.evaluate_script()))
     }
 }
 jillclimb_host::implement_storage!(Provider => storage; scripts);

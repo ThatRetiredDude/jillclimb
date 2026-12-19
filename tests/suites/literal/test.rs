@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_literal::{Error, Kind, scan, unicode_escape};
+use jillclimb_literal::{Error, Kind, Token, unicode_escape};
+use jillclimb_utf16::{CodePoint, SourceEncoding};
+
+fn scan(source: &str) -> Result<Token<'_>, Error> {
+    jillclimb_literal::scan(source.into())
+}
 
 /// Literal values use UTF-16 and preserve unpaired surrogate escapes.
 #[test]
@@ -127,9 +132,37 @@ fn invalid_escapes() -> Result<(), Error> {
 fn unicode_escapes() {
     let input = format!("{{{}10ffff}}rest", "0".repeat(65_536));
     let mut chars = input.chars();
-    assert_eq!(unicode_escape(&mut chars), Some(0x10_ffff));
+    assert_eq!(
+        unicode_escape(&mut chars).map(CodePoint::value),
+        Some(0x10_ffff)
+    );
     assert_eq!(chars.as_str(), "rest");
     let mut chars = "D8000".chars();
-    assert_eq!(unicode_escape(&mut chars), Some(0xd800));
+    assert_eq!(
+        unicode_escape(&mut chars).map(CodePoint::value),
+        Some(0xd800)
+    );
     assert_eq!(chars.as_str(), "0");
+}
+
+/// Raw markers carry guest surrogates through both template iterators.
+/// A Unicode escape naming the same scalar keeps its literal value.
+#[test]
+fn template_source_encoding() -> Result<(), Error> {
+    let source = include_str!("cases/template_source_encoding.raw.js");
+    let token = jillclimb_literal::scan(SourceEncoding::Surrogates.text(source))?;
+    assert!(token.cooked().unwrap().eq([0xd800, 0xdb80, 0xdc00]));
+    assert!(
+        token
+            .template_raw()
+            .unwrap()
+            .eq([0xd800].into_iter().chain(r"\u{f0000}".encode_utf16()))
+    );
+    assert!(
+        scan(source)?
+            .cooked()
+            .unwrap()
+            .eq("\u{f0000}\u{f0000}".encode_utf16())
+    );
+    Ok(())
 }

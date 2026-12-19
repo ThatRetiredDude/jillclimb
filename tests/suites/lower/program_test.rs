@@ -848,7 +848,7 @@ fn mismatched_syntax_roles() {
             node.kind = changed;
             let mut budget = Budget::new(policy);
             let lower_nodes = |budget: &mut Budget, nodes: &[Node]| {
-                run(pin!(lower(&Local, budget, source, options, nodes)))
+                run(pin!(lower(&Local, budget, source, options.into(), nodes)))
             };
             let error = lower_nodes(&mut budget, &altered).err();
             assert_eq!(error, Some(Fault::InvalidState), "{changed:?} in {source}");
@@ -856,7 +856,10 @@ fn mismatched_syntax_roles() {
             let spent = budget.used(Resource::CompileWork);
             assert!(spent > 0);
 
-            let retry = lower_nodes(&mut budget, nodes).unwrap();
+            let retry = lower_nodes(&mut budget, nodes)
+                .unwrap()
+                .into_top_level()
+                .unwrap();
             let fresh = run(pin!(compile(&Local, source, options, policy))).unwrap();
             assert_eq!(budget.used(Resource::MemoryBytes), retry.byte_len());
             assert!(budget.used(Resource::CompileWork) > spent);
@@ -884,7 +887,7 @@ fn checked_emission_keeps_the_full_work_boundary() {
             &Local,
             &mut budget,
             source,
-            options,
+            options.into(),
             tree.nodes().unwrap(),
         ))
         .unwrap();
@@ -901,5 +904,55 @@ fn checked_emission_keeps_the_full_work_boundary() {
         assert!(expected.identical(&Local, &mut budget, &actual).unwrap());
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&actual)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Interleaved parses with the same source extent retain independent cache
+/// identities and guest results even when lowered in reverse order.
+#[test]
+fn lowering_uses_the_source_and_options_of_each_parse() {
+    let policy = Policy::default();
+    let mut first_budget = Budget::new(&policy);
+    let mut second_budget = Budget::new(&policy);
+    let options = CompileOptions::default();
+    let strict = CompileOptions {
+        strict: true,
+        ..options
+    };
+    let null = include_str!("program_cases/parse_null.js");
+    let boolean = include_str!("program_cases/parse_true.js");
+    assert_eq!(null.len(), boolean.len());
+    let first = run(jillclimb_parsed::parse(
+        &Local,
+        &mut first_budget,
+        null,
+        options,
+    ))
+    .unwrap();
+    let second = run(jillclimb_parsed::parse(
+        &Local,
+        &mut second_budget,
+        boolean,
+        strict,
+    ))
+    .unwrap();
+    let realm = Realm::new(&Local, &policy);
+    for (mut parsed, source, options, expected) in [
+        (second, boolean, strict, Value::Boolean(true)),
+        (first, null, options, Value::Null),
+    ] {
+        let program = run(parsed.input().unwrap().lower())
+            .unwrap()
+            .into_top_level()
+            .unwrap();
+        let mut cache = jillclimb::export_cache(&program);
+        let restored = run(jillclimb::import_cache(
+            &Local, source, options, &policy, &mut cache,
+        ))
+        .unwrap();
+        assert_eq!(
+            run(realm.execute(&restored.borrowed().unwrap())).unwrap(),
+            expected
+        );
     }
 }

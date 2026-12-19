@@ -2,21 +2,21 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{
     BigIntMethod, Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol,
 };
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Partial};
-use jillclimb_string_call::Resume;
+use jillclimb_string_call::{Ordinary, Replacement, Resume, WorkResume};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     convert: ObjectId,
 }
 
@@ -25,11 +25,10 @@ impl Realm {
         let mut heap = Heap::new();
         let mut budget = Budget::new(&Policy::default());
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-        ready(heap.reserve(&Local, &mut budget, roots + 64, 256)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, roots + 64, 512)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
         for &name in WellKnownSymbol::ALL {
-            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-            heap.install_symbol(name, symbol).unwrap();
+            heap.create_well_known(&Local, &mut budget, name).unwrap();
         }
         let array = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -77,10 +76,7 @@ impl Realm {
         };
         let key = PropertyKey::Symbol(self.heap.well_known(name).unwrap());
         let descriptor = Partial {
-            change: Change::Accessor {
-                get: Some(Some(self.convert)),
-                set: None,
-            },
+            change: Change::Getter(Some(self.convert)),
             ..Partial::default()
         };
         assert!(
@@ -90,7 +86,10 @@ impl Realm {
         );
     }
 
-    fn called(&self, step: CallStep<Resume>, subject: Value, arguments: &[Value]) -> Resume {
+    fn called<R>(&self, step: CallStep<R>, subject: Value, arguments: &[Value]) -> R
+    where
+        R: Copy + core::fmt::Debug,
+    {
         let CallStep::Call {
             callee,
             receiver,
@@ -119,7 +118,7 @@ impl Realm {
             &Local,
             &mut self.budget,
             &mut self.heap,
-            method,
+            Ordinary::select(method).unwrap(),
             call,
         ))
         .unwrap()
@@ -128,7 +127,7 @@ impl Realm {
     fn resume(
         &mut self,
         state: Resume,
-        call: Call<'_>,
+        args: &[Value],
         result: Result<Value, Value>,
     ) -> CallStep<Resume> {
         ready(jillclimb_string_call::resume(
@@ -136,13 +135,13 @@ impl Realm {
             &mut self.budget,
             &mut self.heap,
             state,
-            call,
+            args,
             result,
         ))
         .unwrap()
     }
 
-    fn reject_resume(&mut self, state: Resume, call: Call<'_>, reply: Result<Value, Value>) {
+    fn reject_resume(&mut self, state: Resume, args: &[Value], reply: Result<Value, Value>) {
         let slots = self.heap.slot_count().unwrap();
         let bytes = self.budget.used(Resource::MemoryBytes);
         let result = ready(jillclimb_string_call::resume(
@@ -150,7 +149,7 @@ impl Realm {
             &mut self.budget,
             &mut self.heap,
             state,
-            call,
+            args,
             reply,
         ));
         assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
@@ -158,7 +157,10 @@ impl Realm {
         assert_eq!(self.budget.used(Resource::MemoryBytes), bytes);
     }
 
-    fn pending(&self, step: CallStep<Resume>, subject: Value, hint: &str) -> Resume {
+    fn pending<R>(&self, step: CallStep<R>, subject: Value, hint: &str) -> R
+    where
+        R: Copy + core::fmt::Debug,
+    {
         let CallStep::Call {
             callee,
             receiver,
@@ -182,16 +184,14 @@ impl Realm {
 
     fn work(
         &mut self,
-        call: Call<'_>,
         registers: &mut [Value],
-        resume: Resume,
+        resume: WorkResume,
         result: Value,
-    ) -> WorkStep<Resume> {
+    ) -> WorkStep<WorkResume> {
         ready(jillclimb_string_call::resume_work(
             &Local,
             &mut self.budget,
             &mut self.heap,
-            call,
             registers,
             resume,
             Ok(result),
@@ -208,14 +208,17 @@ fn invoke(receiver: Value, args: &[Value]) -> Call<'_> {
     }
 }
 
-fn done(step: CallStep<Resume>) -> BuiltinStep {
+fn done<R>(step: CallStep<R>) -> BuiltinStep
+where
+    R: Copy + core::fmt::Debug,
+{
     let CallStep::Complete(outcome) = step else {
         panic!("{step:?}")
     };
     outcome
 }
 
-fn run(step: WorkStep<Resume>) -> CallStep<Resume> {
+fn run(step: WorkStep<WorkResume>) -> CallStep<WorkResume> {
     let WorkStep::Run(step) = step else {
         panic!("{step:?}")
     };
@@ -234,12 +237,12 @@ fn ordered_endpoints() {
     let expected = realm.text("abc");
     let step = realm.begin(StringMethod::Substring, call);
     let pending = realm.pending(step, subject, "string");
-    let step = realm.resume(pending, call, Ok(input));
+    let step = realm.resume(pending, &[], Ok(input));
     let pending = realm.pending(step, args[0], "number");
-    let step = realm.resume(pending, call, Ok(Value::Number(3.9)));
+    let step = realm.resume(pending, &[], Ok(Value::Number(3.9)));
     let pending = realm.pending(step, args[1], "number");
     assert_eq!(
-        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        done(realm.resume(pending, &[], Ok(Value::Undefined))),
         BuiltinStep::Return(expected)
     );
 }
@@ -270,7 +273,7 @@ fn resumed_concat() {
     ] {
         let step = realm.begin(method, call);
         let next = realm.pending(step, subject, "string");
-        let BuiltinStep::Return(Value::String(id)) = done(realm.resume(next, call, Ok(value)))
+        let BuiltinStep::Return(Value::String(id)) = done(realm.resume(next, &args, Ok(value)))
         else {
             panic!()
         };
@@ -294,7 +297,7 @@ fn resumed_concat() {
         let step = realm.begin(method, call);
         let next = realm.pending(step, subject, "string");
         let slots = realm.heap.slot_count().unwrap();
-        assert_eq!(done(realm.resume(next, call, value)), expected);
+        assert_eq!(done(realm.resume(next, &args, value)), expected);
         assert_eq!(realm.heap.slot_count().unwrap(), slots);
     }
 }
@@ -317,7 +320,7 @@ fn conditional_padding() {
     let pending = realm.pending(step, filler, "string");
     let expected = realm.text("xun");
     assert_eq!(
-        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        done(realm.resume(pending, &[], Ok(Value::Undefined))),
         BuiltinStep::Return(expected)
     );
 }
@@ -333,12 +336,12 @@ fn symbol_and_throw() {
     let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
     let step = realm.begin(StringMethod::Constructor, call);
     let pending = realm.pending(step, arg, "string");
-    assert_eq!(done(realm.resume(pending, call, Ok(symbol))), TYPE);
+    assert_eq!(done(realm.resume(pending, &[], Ok(symbol))), TYPE);
     let call = invoke(arg, &args);
     let step = realm.begin(StringMethod::IndexOf, call);
     let pending = realm.pending(step, arg, "string");
     assert_eq!(
-        done(realm.resume(pending, call, Err(symbol))),
+        done(realm.resume(pending, &[], Err(symbol))),
         BuiltinStep::Throw(symbol)
     );
     assert_eq!(
@@ -347,10 +350,10 @@ fn symbol_and_throw() {
     );
 }
 
-/// A pending receiver conversion cannot turn concat into construction.
+/// A pending receiver conversion cannot change the concat window length.
 /// A valid retry still joins the two halves of a surrogate pair.
 #[test]
-fn changed_concat_target() {
+fn changed_concat_extent() {
     let mut realm = Realm::new();
     let receiver = realm.object();
     let [head, tail] = [0xd800, 0xdc00].map(|unit| {
@@ -365,13 +368,9 @@ fn changed_concat_target() {
     let call = invoke(receiver, &args);
     let step = realm.begin(StringMethod::Concat, call);
     let pending = realm.pending(step, receiver, "string");
-    let construct = Call {
-        new_target: Some(realm.convert),
-        ..call
-    };
-    realm.reject_resume(pending, construct, Ok(head));
+    realm.reject_resume(pending, &[], Ok(head));
     assert_eq!(
-        done(realm.resume(pending, call, Ok(head))),
+        done(realm.resume(pending, &args, Ok(head))),
         BuiltinStep::Return(realm.text("\u{10000}"))
     );
 }
@@ -387,7 +386,7 @@ fn normalization_form() {
     let step = realm.begin(StringMethod::Normalize, call);
     let pending = realm.pending(step, args[0], "string");
     assert_eq!(
-        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        done(realm.resume(pending, &[], Ok(Value::Undefined))),
         BuiltinStep::Error(ErrorKind::Range)
     );
     let step = realm.begin(StringMethod::Normalize, call);
@@ -395,14 +394,14 @@ fn normalization_form() {
     let nfc = realm.text("NFC");
     let expected = realm.text("Å");
     assert_eq!(
-        done(realm.resume(pending, call, Ok(nfc))),
+        done(realm.resume(pending, &[], Ok(nfc))),
         BuiltinStep::Return(expected)
     );
 }
 
-/// Guest exceptions do not bypass a stricter policy on resume.
+/// Guest exceptions cannot switch the paying account on resume.
 #[test]
-fn exhausted_callback() {
+fn foreign_callback_payer() {
     let mut realm = Realm::new();
     let receiver = realm.object();
     let call = invoke(receiver, &[]);
@@ -411,17 +410,31 @@ fn exhausted_callback() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut budget = Budget::new(&policy);
-    assert!(matches!(
+    let mut resume = |payer: &mut Budget| {
         ready(jillclimb_string_call::resume(
             &Local,
-            &mut budget,
+            payer,
             &mut realm.heap,
             pending,
-            call,
-            Err(receiver)
-        )),
+            &[],
+            Err(receiver),
+        ))
+    };
+    assert!(matches!(resume(&mut budget), Err(Fault::InvalidState)));
+    assert_eq!(budget.used(Resource::Fuel), 0);
+
+    // One unit pays for string resume. Primitive conversion must still
+    // charge the original payer before forwarding the exception.
+    let Limit::Finite(limit) = realm.budget.policy().limit(Resource::Fuel) else {
+        panic!()
+    };
+    let spare = limit - realm.budget.used(Resource::Fuel) - 1;
+    ready(realm.budget.charge_fuel(&Local, spare)).unwrap();
+    assert!(matches!(
+        resume(&mut realm.budget),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+    assert_eq!(realm.budget.used(Resource::Fuel), limit);
 }
 
 /// Predicates convert the subject before checking Symbol.match. On a falsy
@@ -438,17 +451,17 @@ fn predicate_order() {
     for is_regexp in [true, false] {
         let step = realm.begin(StringMethod::Includes, call);
         let pending = realm.pending(step, subject, "string");
-        let step = realm.resume(pending, call, Ok(text));
+        let step = realm.resume(pending, &[], Ok(text));
         let pending = realm.called(step, args[0], &[]);
-        let step = realm.resume(pending, call, Ok(Value::Boolean(is_regexp)));
+        let step = realm.resume(pending, &[], Ok(Value::Boolean(is_regexp)));
         if is_regexp {
             assert_eq!(done(step), TYPE);
         } else {
             let pending = realm.pending(step, args[0], "string");
-            let step = realm.resume(pending, call, Ok(needle));
+            let step = realm.resume(pending, &[], Ok(needle));
             let pending = realm.pending(step, args[1], "number");
             assert_eq!(
-                done(realm.resume(pending, call, Ok(Value::Number(1.0)))),
+                done(realm.resume(pending, &[], Ok(Value::Number(1.0)))),
                 BuiltinStep::Return(Value::Boolean(true))
             );
         }
@@ -466,24 +479,24 @@ fn split_fallback_order() {
     let call = invoke(subject, &args);
     let step = realm.begin(StringMethod::Split, call);
     let pending = realm.called(step, args[0], &[]);
-    let step = realm.resume(pending, call, Ok(Value::Object(realm.convert)));
+    let step = realm.resume(pending, &[], Ok(Value::Object(realm.convert)));
     let pending = realm.called(step, args[0], &[subject, args[1]]);
     assert_eq!(
-        done(realm.resume(pending, call, Ok(subject))),
+        done(realm.resume(pending, &[], Ok(subject))),
         BuiltinStep::Return(subject)
     );
 
     let step = realm.begin(StringMethod::Split, call);
     let pending = realm.called(step, args[0], &[]);
-    let step = realm.resume(pending, call, Ok(Value::Null));
+    let step = realm.resume(pending, &[], Ok(Value::Null));
     let pending = realm.pending(step, subject, "string");
     let text = realm.text("aundefinedb");
-    let step = realm.resume(pending, call, Ok(text));
+    let step = realm.resume(pending, &[], Ok(text));
     let pending = realm.pending(step, args[1], "number");
-    let step = realm.resume(pending, call, Ok(Value::Number(-1.0)));
+    let step = realm.resume(pending, &[], Ok(Value::Number(-1.0)));
     let pending = realm.pending(step, args[0], "string");
     let BuiltinStep::Return(Value::Object(id)) =
-        done(realm.resume(pending, call, Ok(Value::Undefined)))
+        done(realm.resume(pending, &[], Ok(Value::Undefined)))
     else {
         panic!()
     };
@@ -508,7 +521,7 @@ fn abrupt_numeric_arguments() {
         let step = realm.begin(StringMethod::IndexOf, call);
         let resume = realm.pending(step, argument, "number");
         assert_eq!(
-            done(realm.resume(resume, call, Err(argument))),
+            done(realm.resume(resume, &[], Err(argument))),
             BuiltinStep::Throw(argument)
         );
         assert_eq!(realm.heap.slot_count().unwrap(), before);
@@ -532,12 +545,12 @@ fn abrupt_nullish_results() {
         for b in [Value::Undefined, Value::Null] {
             let step = realm.begin(StringMethod::IndexOf, call);
             let pending = realm.pending(step, subject, "string");
-            let step = realm.resume(pending, call, Ok(a));
+            let step = realm.resume(pending, &[], Ok(a));
             let pending = realm.pending(step, needle, "string");
-            let step = realm.resume(pending, call, Ok(b));
+            let step = realm.resume(pending, &[], Ok(b));
             let pending = realm.pending(step, position, "number");
             assert_eq!(
-                done(realm.resume(pending, call, Err(position))),
+                done(realm.resume(pending, &[], Err(position))),
                 BuiltinStep::Throw(position)
             );
             assert_eq!(realm.heap.slot_count().unwrap(), before);
@@ -563,27 +576,16 @@ fn prototype_after_revocation() {
         .heap
         .install_intrinsic(Intrinsic::ReflectGet, get)
         .unwrap();
-    let target = realm
+    let (target, revoke) = realm
         .heap
-        .create_object(
+        .create_revocable_proxy(
             &Local,
             &mut realm.budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Constructor,
-                slots: Some(ProxySlots {
-                    target: realm.convert,
-                    handler: get,
-                }),
+            ProxyKind::Constructor,
+            ProxySlots {
+                target: realm.convert,
+                handler: get,
             },
-            None,
-        )
-        .unwrap();
-    let revoke = realm
-        .heap
-        .create_object(
-            &Local,
-            &mut realm.budget,
-            ObjectKind::ProxyRevoker(Some(target)),
             None,
         )
         .unwrap();
@@ -612,14 +614,14 @@ fn prototype_after_revocation() {
         .revoke_proxy(&Local, &mut realm.budget, revoke)
         .unwrap();
     let before = realm.heap.slot_count().unwrap();
-    assert_eq!(done(realm.resume(resume, call, Ok(Value::Null))), TYPE);
+    assert_eq!(done(realm.resume(resume, &[], Ok(Value::Null))), TYPE);
     assert_eq!(
-        done(realm.resume(resume, call, Err(args[0]))),
+        done(realm.resume(resume, &[], Err(args[0]))),
         BuiltinStep::Throw(args[0])
     );
     assert_eq!(realm.heap.slot_count().unwrap(), before);
     let BuiltinStep::Return(Value::Object(wrapper)) =
-        done(realm.resume(resume, call, Ok(Value::Object(get))))
+        done(realm.resume(resume, &[], Ok(Value::Object(get))))
     else {
         panic!()
     };
@@ -653,10 +655,7 @@ fn prototype_after_conversion() {
         .intern_str(&Local, &mut realm.budget, "prototype")
         .unwrap();
     let descriptor = Partial {
-        change: Change::Accessor {
-            get: Some(Some(realm.convert)),
-            set: None,
-        },
+        change: Change::Getter(Some(realm.convert)),
         ..Partial::default()
     };
     assert!(
@@ -679,22 +678,21 @@ fn prototype_after_conversion() {
     };
     let step = realm.begin(method, call);
     let pending = realm.pending(step, args[0], "string");
-    let step = realm.resume(pending, call, Ok(text));
+    let step = realm.resume(pending, &[], Ok(text));
     let pending = realm.called(step, Value::Object(target), &[]);
-    // Neither a lost target nor a forged result may publish a wrapper.
+    // Neither a forged result nor a reply from another heap can publish a wrapper.
     let missing = ObjectId::new(u32::MAX);
-    for new_target in [None, Some(missing)] {
-        realm.reject_resume(
-            pending,
-            Call { new_target, ..call },
-            Ok(Value::Object(parent)),
-        );
+    let mut other = Realm::new();
+    let fuel = other.budget.used(Resource::Fuel);
+    for reply in [Ok(Value::Undefined), Err(Value::Null)] {
+        other.reject_resume(pending, &[], reply);
     }
+    assert_eq!(other.budget.used(Resource::Fuel), fuel);
     for reply in [Ok(Value::Object(missing)), Err(Value::Object(missing))] {
-        realm.reject_resume(pending, call, reply);
+        realm.reject_resume(pending, &[], reply);
     }
     let BuiltinStep::Return(Value::Object(wrapper)) =
-        done(realm.resume(pending, call, Ok(Value::Object(parent))))
+        done(realm.resume(pending, &[], Ok(Value::Object(parent))))
     else {
         panic!()
     };
@@ -717,7 +715,7 @@ fn prototype_after_conversion() {
         let step = realm.begin(method, call);
         let pending = realm.called(step, Value::Object(target), &[]);
         assert_eq!(
-            done(realm.resume(pending, call, Err(text))),
+            done(realm.resume(pending, &[], Err(text))),
             BuiltinStep::Throw(text)
         );
         assert_eq!(realm.heap.slot_count().unwrap(), before);
@@ -738,7 +736,7 @@ fn prototype_after_conversion() {
     let step = realm.begin(method, call);
     let pending = realm.called(step, Value::Object(target), &[]);
     assert_eq!(
-        done(realm.resume(pending, call, Err(text))),
+        done(realm.resume(pending, &[], Err(text))),
         BuiltinStep::Throw(text)
     );
 }
@@ -754,20 +752,8 @@ fn replacement_callbacks_follow_hook_and_argument_coercion() {
     let text = realm.text("abb");
     let needle = realm.text("b");
     let dollar = realm.text("$&");
-    // The single-call interface cannot supply the window for two callbacks.
-    let primitive_args = [needle, Value::Object(realm.convert)];
-    let before = realm.heap.slot_count().unwrap();
-    assert!(matches!(
-        ready(jillclimb_string_call::begin(
-            &Local,
-            &mut realm.budget,
-            &mut realm.heap,
-            StringMethod::ReplaceAll,
-            invoke(text, &primitive_args),
-        )),
-        Err(Fault::Unsupported)
-    ));
-    assert_eq!(realm.heap.slot_count().unwrap(), before);
+    assert!(Ordinary::select(StringMethod::ReplaceAll).is_none());
+    assert!(Ordinary::select(StringMethod::Replace).is_none());
     realm.add_getter(search, WellKnownSymbol::Replace);
     let args = [search, Value::Object(realm.convert)];
     let call = invoke(subject, &args);
@@ -775,29 +761,29 @@ fn replacement_callbacks_follow_hook_and_argument_coercion() {
         &Local,
         &mut realm.budget,
         &mut realm.heap,
-        StringMethod::ReplaceAll,
+        Replacement::ReplaceAll,
         call,
     ))
     .unwrap();
     let pending = realm.called(run(step), search, &[]);
-    let step = realm.work(call, &mut [], pending, Value::Undefined);
+    let step = realm.work(&mut [], pending, Value::Undefined);
     let pending = realm.pending(run(step), subject, "string");
-    let step = realm.work(call, &mut [], pending, text);
+    let step = realm.work(&mut [], pending, text);
     let pending = realm.pending(run(step), search, "string");
-    let WorkStep::Prepare { slots: 2, resume } = realm.work(call, &mut [], pending, needle) else {
+    let WorkStep::Prepare { slots: 2, resume } = realm.work(&mut [], pending, needle) else {
         panic!()
     };
     let mut registers = [Value::Undefined; 2];
-    let mut step = realm.work(call, &mut registers, resume, Value::Undefined);
+    let mut step = realm.work(&mut registers, resume, Value::Undefined);
     for (offset, value) in [(1.0, dollar), (2.0, Value::Number(9.0))] {
         let pending = realm.called(
             run(step),
             Value::Undefined,
             &[needle, Value::Number(offset), text],
         );
-        step = realm.work(call, &mut registers, pending, result);
+        step = realm.work(&mut registers, pending, result);
         let pending = realm.pending(run(step), result, "string");
-        step = realm.work(call, &mut registers, pending, value);
+        step = realm.work(&mut registers, pending, value);
     }
     assert_eq!(done(run(step)), BuiltinStep::Return(realm.text("a$&9")));
 }
@@ -830,7 +816,7 @@ fn integer_coercion_respects_operand_type() {
         let mut step = realm.begin(StringMethod::Constructor, call);
         if arg == object {
             let pending = realm.pending(step, object, "string");
-            step = realm.resume(pending, call, Ok(bigint));
+            step = realm.resume(pending, &[], Ok(bigint));
         }
         let CallStep::Call {
             callee,
@@ -845,7 +831,7 @@ fn integer_coercion_respects_operand_type() {
         assert_eq!(receiver, bigint);
         assert!(args.as_ref().is_empty());
         assert_eq!(
-            done(realm.resume(resume, call, Ok(text))),
+            done(realm.resume(resume, &[], Ok(text))),
             BuiltinStep::Return(text)
         );
     }
@@ -856,7 +842,7 @@ fn integer_coercion_respects_operand_type() {
     };
     assert_eq!(callee, formatter);
     assert_eq!(
-        done(realm.resume(resume, call, Ok(text))),
+        done(realm.resume(resume, &[], Ok(text))),
         BuiltinStep::Return(Value::Boolean(true))
     );
     assert_eq!(
@@ -883,7 +869,7 @@ fn full_heap_case_conversion() {
             &Local,
             &mut budget,
             &mut heap,
-            StringMethod::ToUpperCase,
+            Ordinary::select(StringMethod::ToUpperCase).unwrap(),
             call,
         ))
         .unwrap();
@@ -896,7 +882,7 @@ fn full_heap_case_conversion() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                StringMethod::ToLowerCase,
+                Ordinary::select(StringMethod::ToLowerCase).unwrap(),
                 call,
             )),
             Err(Fault::Exhausted(Resource::MemoryBytes))
@@ -915,7 +901,7 @@ fn full_heap_case_conversion() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                StringMethod::ToUpperCase,
+                Ordinary::select(StringMethod::ToUpperCase).unwrap(),
                 invoke(value, &[]),
             ));
             if fuel == exact {
@@ -928,4 +914,27 @@ fn full_heap_case_conversion() {
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         }
     }
+}
+
+/// A converted subject cannot escape as the same local ID on another heap.
+#[test]
+fn foreign_subject_reply() {
+    let mut a = Realm::new();
+    let mut b = Realm::new();
+    let subject = a.object();
+    assert_eq!(b.object(), subject);
+    let call = invoke(subject, &[]);
+    let step = a.begin(StringMethod::Trim, call);
+    let pending = a.pending(step, subject, "string");
+    let step = b.begin(StringMethod::Trim, call);
+    let _ = b.pending(step, subject, "string");
+    let value = a.text("subject");
+    assert_eq!(value, b.text("foreign"));
+    let fuel = b.budget.used(Resource::Fuel);
+    b.reject_resume(pending, &[], Ok(value));
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    assert_eq!(
+        done(a.resume(pending, &[], Ok(value))),
+        BuiltinStep::Return(value)
+    );
 }

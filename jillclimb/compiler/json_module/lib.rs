@@ -8,8 +8,8 @@ use core::future::Future;
 use core::pin::pin;
 
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
-    Sections, Text,
+    AssemblyLayout, Builder, CodeHost, Constant, Instruction, Layout, Register, Sections, Text,
+    TopLevel, TopLevelGoal, TopLevelOptions,
 };
 use jillclimb_default_export::{DefaultExport, identity};
 use jillclimb_json::{Kind, Member, ParseError, Record, Slot};
@@ -44,8 +44,8 @@ pub struct JsonModule<'a> {
 }
 
 impl<'a> JsonModule<'a> {
-    pub const OPTIONS: CompileOptions = CompileOptions {
-        goal: Goal::Module,
+    pub const OPTIONS: TopLevelOptions = TopLevelOptions {
+        goal: TopLevelGoal::Module,
         strict: true,
     };
 
@@ -67,7 +67,7 @@ impl<'a> JsonModule<'a> {
         host: &H,
         scratch: &S,
         policy: &Policy,
-    ) -> Result<Program<H::BytecodeBuffer>, JsonModuleError<H::CodeError>>
+    ) -> Result<TopLevel<H::BytecodeBuffer>, JsonModuleError<H::CodeError>>
     where
         H: CodeHost,
         S: JsonModuleStorage,
@@ -155,7 +155,7 @@ impl<'a> JsonModule<'a> {
         size: usize,
         plan: Plan,
         data: Data<'_>,
-    ) -> Result<Program<H::BytecodeBuffer>, JsonModuleError<H::CodeError>>
+    ) -> Result<TopLevel<H::BytecodeBuffer>, JsonModuleError<H::CodeError>>
     where
         H: CodeHost,
     {
@@ -169,20 +169,20 @@ impl<'a> JsonModule<'a> {
             buffer.as_mut(),
         )
         .map_err(Fault::widen)?;
-        let (mut builder, mut code) = pin!(Builder::with_sections(
+        let program = pin!(Builder::assemble(
             host,
-            &mut memory,
+            AssemblyLayout::current(&mut memory, plan.layout),
             source,
-            Self::OPTIONS,
-            plan.layout,
-            plan.sections
+            Self::OPTIONS.into(),
+            plan.sections,
+            async |budget, builder| {
+                data.emit(host, budget, builder)
+                    .map_err(JsonModuleError::widen)
+            },
         ))
         .await?;
-        data.emit(host, &mut code, &mut builder)
-            .map_err(JsonModuleError::widen)?;
-        let program = pin!(builder.finish(host, &mut code)).await?;
-        code.keep();
-        Ok(program)
+        drop(buffer);
+        program.finish_top_level().map_err(Into::into)
     }
 }
 

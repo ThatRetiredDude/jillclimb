@@ -6,7 +6,6 @@ use jillclimb_bigint_store::BigInts;
 use jillclimb_bootstrap::initialize;
 use jillclimb_buffers::Buffers;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::ObjectKind;
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, DataViewMethod, Intrinsic, Role, TypedArrayMethod};
 use jillclimb_policy::{Budget, Policy, Resource};
@@ -25,20 +24,10 @@ fn with_buffer(shape: Buffer, run: impl FnOnce(Views<'_, Local>, Value)) {
     let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
     let mut buffers = Buffers::new();
     let mut integers = BigInts::new();
-    let id = ready(buffers.prepare(&Local, &mut budget, shape))
-        .unwrap()
-        .commit()
-        .unwrap();
     ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
     let prototype = heap.intrinsic(Intrinsic::ArrayBufferPrototype).unwrap();
-    let buffer = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::ArrayBuffer(id),
-            Some(prototype),
-        )
-        .unwrap();
+    let prepared = ready(buffers.prepare(&Local, &mut budget, shape)).unwrap();
+    let buffer = ready(heap.publish_buffer(prepared.ready(), Some(prototype), None)).unwrap();
     run(
         Views {
             host: &Local,
@@ -391,7 +380,7 @@ fn sharing_and_copying() {
             &[buffer, Value::Number(4.0)],
         ));
         let backing = v.inputs().buffer(buffer).unwrap();
-        v.buffers.get_mut(backing.id).unwrap().1[4..8]
+        v.buffers.get_mut(v.host, v.budget, backing.id).unwrap().1[4..8]
             .copy_from_slice(&0xffa5_872cu32.to_le_bytes());
         assert_eq!(returned(typed(&mut v, T::Buffer, source, &[])), buffer);
         assert_eq!(
@@ -521,7 +510,7 @@ fn slices_and_subarrays() {
         let tracking = returned(typed(&mut v, T::Subarray, source, &args[..1]));
         assert_eq!(returned(typed(&mut v, T::Buffer, tracking, &[])), buffer);
         assert_ne!(returned(typed(&mut v, T::Buffer, slice, &[])), buffer);
-        v.buffers.get_mut(backing.id).unwrap().1[4] = 31;
+        v.buffers.get_mut(v.host, v.budget, backing.id).unwrap().1[4] = 31;
         assert_eq!(
             returned(typed(&mut v, T::At, fixed, &[])),
             Value::Number(31.0)
@@ -683,7 +672,8 @@ fn overlapping_ranges() {
         let src = returned(concrete(&mut v, T::Uint8Array, &[buffer, n(1.0), n(3.0)]));
         let dst = returned(concrete(&mut v, T::Uint16Array, &[buffer, n(0.0), n(5.0)]));
         let backing = v.inputs().buffer(buffer).unwrap().id;
-        v.buffers.get_mut(backing).unwrap().1[1..4].copy_from_slice(&[22, 33, 44]);
+        v.buffers.get_mut(v.host, v.budget, backing).unwrap().1[1..4]
+            .copy_from_slice(&[22, 33, 44]);
         assert_eq!(
             returned(typed(&mut v, T::Set, dst, &[src, n(1.0)])),
             Value::Undefined
@@ -727,8 +717,8 @@ fn raw_range_copies() {
         let backing = v.inputs().buffer(buffer).unwrap().id;
         let nan = 0xffa5_872cu32.to_le_bytes();
         let minus_zero = (-0.0_f32).to_le_bytes();
-        v.buffers.get_mut(backing).unwrap().1[4..8].copy_from_slice(&nan);
-        v.buffers.get_mut(backing).unwrap().1[8..12].copy_from_slice(&minus_zero);
+        v.buffers.get_mut(v.host, v.budget, backing).unwrap().1[4..8].copy_from_slice(&nan);
+        v.buffers.get_mut(v.host, v.budget, backing).unwrap().1[8..12].copy_from_slice(&minus_zero);
         assert_eq!(returned(typed(&mut v, T::Reverse, data, &[])), data);
         assert_eq!(v.buffers.get(backing).unwrap().1[..4], minus_zero);
         assert_eq!(v.buffers.get(backing).unwrap().1[4..8], nan);
@@ -885,15 +875,237 @@ fn inert_factory_refusals() {
         for descriptor in [
             Partial::value(Value::Object(other)),
             Partial {
-                change: Change::Accessor {
-                    get: Some(Some(other)),
-                    set: None,
-                },
+                change: Change::Getter(Some(other)),
                 ..Partial::default()
             },
         ] {
             define(&mut v, array, key, descriptor);
             assert_eq!(from(&mut v, to, &[source]), unsupported);
         }
+    });
+}
+
+/// A checked destination cannot authorize a sorted prefix on another heap.
+#[test]
+fn prefix_keeps_its_destination() {
+    use jillclimb_buffer_builtin::Failure;
+    use jillclimb_policy::Fault;
+    use jillclimb_typed_index::Index;
+    use jillclimb_typed_write::{Target, Update};
+
+    realm(|mut source, buffer| {
+        let Value::Object(id) = returned(concrete(
+            &mut source,
+            TypedArrayMethod::Uint8Array,
+            &[buffer],
+        )) else {
+            panic!("expected byte view")
+        };
+        let (target, _) = Target::new(&mut source, id).unwrap().unwrap();
+        // Reject even an empty replacement before a comparator reply
+        // can move scratch values on the strength of this identity.
+        let mut empty = Buffers::new();
+        core::mem::swap(source.buffers, &mut empty);
+        assert!(matches!(target.id(&source), Err(Fault::InvalidState)));
+        core::mem::swap(source.buffers, &mut empty);
+        let values = [Value::Number(17.0)];
+        let update = Update::Prefix(target, &values);
+        realm(|mut other, buffer| {
+            assert_eq!(
+                returned(concrete(
+                    &mut other,
+                    TypedArrayMethod::Uint8Array,
+                    &[buffer]
+                )),
+                Value::Object(id)
+            );
+            // Keeping the original heap while exchanging only the backing
+            // store must not redirect the write to a same-numbered block.
+            core::mem::swap(source.buffers, other.buffers);
+            let fuel = source.budget.used(Resource::Fuel);
+            let result = ready(Update::Prefix(target, &values).finish(&mut source));
+            let shape = source.inputs().buffer(buffer);
+            core::mem::swap(source.buffers, other.buffers);
+            assert_eq!(
+                ready(other.get(id, Index::At(0))).unwrap(),
+                Some(Value::Number(0.0))
+            );
+            assert!(matches!(result, Err(Failure::Fault(Fault::InvalidState))));
+            assert!(matches!(shape, Err(Failure::Fault(Fault::InvalidState))));
+            assert_eq!(source.budget.used(Resource::Fuel), fuel);
+
+            let fuel = other.budget.used(Resource::Fuel);
+            let memory = other.budget.used(Resource::MemoryBytes);
+            let result = ready(update.finish(&mut other));
+            let charged = other.budget.used(Resource::Fuel);
+            assert_eq!(
+                ready(other.get(id, Index::At(0))).unwrap(),
+                Some(Value::Number(0.0))
+            );
+            assert!(matches!(result, Err(Failure::Fault(Fault::InvalidState))));
+            assert_eq!(charged, fuel);
+            assert_eq!(other.budget.used(Resource::MemoryBytes), memory);
+        });
+        let update = Update::Prefix(target, &values);
+        assert_eq!(
+            ready(update.finish(&mut source)).ok(),
+            Some(Value::Object(id))
+        );
+        assert_eq!(
+            ready(source.get(id, Index::At(0))).unwrap(),
+            Some(values[0])
+        );
+    });
+}
+
+/// A fixed-length view that loses its last element accepts no sorted prefix.
+#[test]
+fn pending_prefix_uses_current_bounds() {
+    use jillclimb_typed_write::{Target, Update};
+
+    realm(|mut source, buffer| {
+        let args = [buffer, Value::Number(0.0), Value::Number(8.0)];
+        let Value::Object(id) =
+            returned(concrete(&mut source, TypedArrayMethod::Uint8Array, &args))
+        else {
+            panic!("expected byte view")
+        };
+        let (target, _) = Target::new(&mut source, id).unwrap().unwrap();
+        let values = [Value::Number(17.0)];
+        let update = Update::Prefix(target, &values);
+        let backing = source.inputs().buffer(buffer).unwrap();
+        ready(source.buffers.resize(
+            &Local,
+            source.budget,
+            backing.id,
+            backing.shape.resized(3).unwrap(),
+        ))
+        .unwrap();
+        let result = ready(update.finish(&mut source));
+        assert_eq!(source.buffers.get(backing.id).unwrap().1[0], 0);
+        assert_eq!(result.ok(), Some(Value::Object(id)));
+    });
+}
+
+/// `DataView` index conversion may grow the integer table but may not
+/// substitute a different value at the same index on the same payer.
+#[test]
+fn data_setter_keeps_its_integer_table() {
+    realm(|mut v, buffer| {
+        let receiver = returned(construct(&mut v, &[buffer]));
+        let n = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
+        let setter = jillclimb_data_access::Setter::new(
+            &mut v,
+            Call {
+                receiver,
+                new_target: None,
+                args: &[],
+            },
+            jillclimb_binary::ElementType::BigInt64,
+        )
+        .unwrap();
+        let mut other = BigInts::new();
+        assert_eq!(
+            ready(other.intern64(v.host, v.budget, 19, true)).unwrap(),
+            n
+        );
+        std::mem::swap(v.integers, &mut other);
+        let fuel = v.budget.used(Resource::Fuel);
+        let refused = setter.set(&mut v, 0, Value::BigInt(n));
+        let id = v.buffers.id_at(0).unwrap();
+        assert_eq!(v.buffers.get(id).unwrap().1, [0; 16]);
+        assert_eq!(v.budget.used(Resource::Fuel), fuel);
+        assert!(matches!(
+            refused,
+            Err(jillclimb_buffer_builtin::Failure::Fault(
+                jillclimb_policy::Fault::InvalidState
+            ))
+        ));
+        std::mem::swap(v.integers, &mut other);
+        setter.set(&mut v, 0, Value::BigInt(n)).unwrap();
+        assert_eq!(&v.buffers.get(id).unwrap().1[..8], &7_u64.to_be_bytes());
+    });
+}
+
+/// Offset and value callbacks both reject a misplaced `BigInt` reply
+/// before charging fuel. Either continuation can retry on its own table.
+#[test]
+fn data_conversion_keeps_its_integer_table() {
+    use jillclimb_call::CallStep;
+    use jillclimb_data_builtin::{begin, resume};
+
+    realm(|mut v, buffer| {
+        let receiver = returned(construct(&mut v, &[buffer]));
+        let id = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
+        let mut other = BigInts::new();
+        assert_eq!(
+            ready(other.intern64(v.host, v.budget, 19, true)).unwrap(),
+            id
+        );
+        let n = Value::BigInt(id);
+        for (args, reply) in [
+            ([buffer, n], Value::Number(0.0)),
+            ([Value::Null, buffer], n),
+        ] {
+            let call = Call {
+                receiver,
+                new_target: None,
+                args: &args,
+            };
+            let step = ready(begin(&mut v, DataViewMethod::SetBigInt64, call)).unwrap();
+            let CallStep::Call { resume: next, .. } = step else {
+                panic!("expected coercion")
+            };
+            std::mem::swap(v.integers, &mut other);
+            let fuel = v.budget.used(Resource::Fuel);
+            assert!(matches!(
+                ready(resume(&mut v, next, Ok(reply))),
+                Err(jillclimb_policy::Fault::InvalidState)
+            ));
+            assert_eq!(v.budget.used(Resource::Fuel), fuel);
+            std::mem::swap(v.integers, &mut other);
+            assert!(matches!(
+                ready(resume(&mut v, next, Ok(reply))).unwrap(),
+                CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+            ));
+            assert_eq!(
+                returned(data(&mut v, DataViewMethod::GetBigInt64, receiver, &[])),
+                n
+            );
+        }
+    });
+}
+
+/// A saved `BigInt` prefix cannot resolve its indices on an equal-sized
+/// replacement table, even when both retained tables share one payer.
+#[test]
+fn prefix_integer_owner() {
+    use jillclimb_typed_write::{Target, Update};
+
+    realm(|mut v, buffer| {
+        let Value::Object(object) =
+            returned(concrete(&mut v, TypedArrayMethod::BigInt64Array, &[buffer]))
+        else {
+            panic!("expected integer view")
+        };
+        let (target, indexed) = Target::new(&mut v, object).unwrap().unwrap();
+        let n = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
+        let mut peer = BigInts::new();
+        assert_eq!(ready(peer.intern64(v.host, v.budget, 19, true)).unwrap(), n);
+        let values = [Value::BigInt(n)];
+        core::mem::swap(v.integers, &mut peer);
+        let before = v.budget.used(Resource::Fuel);
+        let result = ready(Update::Prefix(target, &values).finish(&mut v));
+        assert_eq!(v.buffers.get(indexed.backing.id).unwrap().1[0], 0);
+        assert!(matches!(
+            result,
+            Err(jillclimb_buffer_builtin::Failure::Fault(
+                jillclimb_policy::Fault::InvalidState
+            ))
+        ));
+        assert_eq!(v.budget.used(Resource::Fuel), before);
+        core::mem::swap(v.integers, &mut peer);
+        ready(Update::Prefix(target, &values).finish(&mut v)).unwrap();
+        assert_eq!(v.buffers.get(indexed.backing.id).unwrap().1[0], 7);
     });
 }

@@ -23,5 +23,6 @@ compile_fail_test(
     deps = [
         "//jillclimb/runtime/builtins/string_builtin",
         "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
     ],
 )

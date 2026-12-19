@@ -5,19 +5,19 @@ use std::pin::pin;
 use std::task::{Context, Waker};
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapSlot, ObjectKind};
+use jillclimb_heap::{HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_instanceof::Resume;
 use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -55,7 +55,7 @@ impl Realm {
         ready(jillclimb_instanceof::operator(
             &Local,
             &mut self.budget,
-            &self.heap,
+            &mut self.heap,
             value,
             constructor,
         ))
@@ -66,7 +66,7 @@ impl Realm {
         ready(jillclimb_instanceof::ordinary(
             &Local,
             &mut self.budget,
-            &self.heap,
+            &mut self.heap,
             constructor,
             value,
         ))
@@ -77,7 +77,7 @@ impl Realm {
         ready(jillclimb_instanceof::resume(
             &Local,
             &mut self.budget,
-            &self.heap,
+            &mut self.heap,
             state,
             result,
         ))
@@ -171,6 +171,17 @@ fn custom_method() {
     assert_eq!(callee, method);
     assert_eq!(receiver, target);
     assert_eq!(args.as_ref(), [instance]);
+    let mut peer = Realm::new();
+    let fuel = peer.budget.used(Resource::Fuel);
+    let changed = ready(jillclimb_instanceof::resume(
+        &Local,
+        &mut peer.budget,
+        &mut peer.heap,
+        resume,
+        Ok(Value::Boolean(true)),
+    ));
+    assert!(matches!(changed, Err(Fault::InvalidState)), "{changed:?}");
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
     assert_eq!(done(realm.resume(resume, Ok(target))), returned(true));
     assert_eq!(
         done(realm.resume(resume, Ok(Value::Number(-0.0)))),
@@ -258,7 +269,7 @@ fn bounded_chain() {
         let result = ready(jillclimb_instanceof::operator(
             &Local,
             &mut meter,
-            &realm.heap,
+            &mut realm.heap,
             value,
             ctor,
         ));
@@ -349,7 +360,8 @@ fn bound_scratch() {
     meter.start_execution();
     let value = Value::Boolean(true);
     {
-        let task = jillclimb_instanceof::operator(&Local, &mut meter, &realm.heap, value, outer);
+        let task =
+            jillclimb_instanceof::operator(&Local, &mut meter, &mut realm.heap, value, outer);
         assert!(
             pin!(task)
                 .poll(&mut Context::from_waker(Waker::noop()))
@@ -357,7 +369,29 @@ fn bound_scratch() {
         );
     }
     assert_eq!(meter.used(Resource::MemoryBytes), 0);
+    // Abandoning just the lower-level lookup must relinquish its
+    // partially visited suffix before another traversal can start.
+    let Value::Object(target) = outer else {
+        unreachable!()
+    };
+    {
+        let path = realm.heap.instance_path(&Local, &mut meter).unwrap();
+        assert!(
+            pin!(path.method(target))
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(meter.used(Resource::MemoryBytes), 0);
     let before = realm.budget.used(Resource::MemoryBytes);
+    {
+        let path = realm.heap.instance_path(&Local, &mut realm.budget).unwrap();
+        let (_, selected) = ready(path.method(target)).unwrap();
+        assert!(matches!(
+            selected,
+            Some((_, jillclimb_heap::Selection::Own(_)))
+        ));
+    }
     assert_eq!(done(realm.op(value, outer)), returned(false));
     assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
 }
@@ -367,17 +401,24 @@ fn bound_scratch() {
 #[test]
 fn intercepted_checks() {
     let mut realm = Realm::new();
+    let handler = realm.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
     let target = realm.obj(
         ObjectKind::Proxy {
             kind: jillclimb_heap::ProxyKind::Constructor,
-            slots: None,
+            slots: Some(jillclimb_heap::ProxySlots {
+                target: realm.intrinsic(Intrinsic::Object),
+                handler,
+            }),
         },
         None,
     );
     let parent = realm.obj(
         ObjectKind::Proxy {
             kind: jillclimb_heap::ProxyKind::Object,
-            slots: None,
+            slots: Some(jillclimb_heap::ProxySlots {
+                target: handler,
+                handler,
+            }),
         },
         None,
     );
@@ -432,4 +473,112 @@ fn intercepted_checks() {
         done(realm.resume(next, Ok(Value::Object(inserted)))),
         returned(true)
     );
+}
+
+/// A returned scratch page cannot suppress a later operator's inherited method.
+#[test]
+fn old_instance_visits() {
+    use std::sync::{Arc, Mutex};
+
+    use jillclimb_heap::{Heap, HeapHost};
+    use jillclimb_policy::Host;
+
+    #[derive(Default)]
+    struct Replay(Arc<Mutex<Option<HeapSlot>>>);
+
+    impl Host for Replay {
+        type Error = <Local as Host>::Error;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl HeapHost for Replay {
+        type HeapSlots = Slots;
+        type StringUnits = Vec<u16>;
+
+        async fn heap_slots(&self, count: usize) -> Result<Slots, Self::Error> {
+            Ok(Slots(Local.heap_slots(count).await?, Arc::clone(&self.0)))
+        }
+
+        async fn string_units(&self, count: usize) -> Result<Vec<u16>, Self::Error> {
+            Local.string_units(count).await
+        }
+    }
+
+    struct Slots(Vec<HeapSlot>, Arc<Mutex<Option<HeapSlot>>>);
+
+    impl AsRef<[HeapSlot]> for Slots {
+        fn as_ref(&self) -> &[HeapSlot] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[HeapSlot]> for Slots {
+        fn as_mut(&mut self) -> &mut [HeapSlot] {
+            if let [slot] = self.0.as_mut_slice()
+                && let Some(old) = *self.1.lock().unwrap()
+            {
+                *slot = old;
+            }
+            &mut self.0
+        }
+    }
+
+    impl Drop for Slots {
+        fn drop(&mut self) {
+            if let [slot] = self.0.as_slice() {
+                *self.1.lock().unwrap() = Some(*slot);
+            }
+        }
+    }
+
+    let host = Replay::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    let name = WellKnownSymbol::HasInstance;
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(&host, &mut budget, roots + 16, name.description().len())).unwrap();
+    heap.initialize_roots(&host, &mut budget).unwrap();
+    let key = PropertyKey::Symbol(heap.create_well_known(&host, &mut budget, name).unwrap());
+    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    let inner = heap.create_object(&host, &mut budget, kind, None).unwrap();
+    let proto = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let above = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, Some(proto))
+        .unwrap();
+    let property = Descriptor {
+        kind: Kind::Data {
+            value: Value::Boolean(true),
+            writable: false,
+        },
+        configurable: false,
+        enumerable: false,
+    };
+    assert!(
+        heap.define(&host, &mut budget, proto, key, property.into())
+            .unwrap()
+    );
+    let ctor = heap
+        .create_bound_function(&host, &mut budget, inner, Some(above), Value::Null, &[])
+        .unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    let mut run = || {
+        ready(jillclimb_instanceof::operator(
+            &host,
+            &mut budget,
+            &mut heap,
+            Value::Null,
+            Value::Object(ctor),
+        ))
+    };
+    assert_eq!(done(run().unwrap()), TYPE_ERROR);
+    let result = run();
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    *host.0.lock().unwrap() = None;
+    assert_eq!(done(run().unwrap()), TYPE_ERROR);
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
 }

@@ -1,0 +1,13 @@
+const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const wasm = new WebAssembly.Instance(mod, {{ "": {{ request }} }}).exports;
+wasm.start();
+const pending = wasm.current();
+let answer, reads = 0;
+pending.then(value => answer = value);
+({{
+  get then() {{
+    reads++;
+    if (wasm.current() !== pending) throw "changed externref";
+    return resolve => resolve(42);
+  }},
+}});

@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::future::pending;
 use std::io;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,7 @@ struct Storage {
     cancelled: AtomicBool,
     token: Arc<()>,
     requests: AtomicUsize,
-    visible: Arc<Mutex<Option<usize>>>,
+    visible: Arc<Mutex<Option<Range<usize>>>>,
 }
 
 impl Storage {
@@ -133,24 +134,28 @@ struct Buffer {
     read_start: usize,
     write_trim: usize,
     _token: Arc<()>,
-    visible: Arc<Mutex<Option<usize>>>,
+    visible: Arc<Mutex<Option<Range<usize>>>>,
 }
 
 impl Buffer {
-    fn end(&self) -> usize {
-        self.visible.lock().unwrap().unwrap_or(self.bytes.len() - 1)
+    fn range(&self) -> Range<usize> {
+        self.visible
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(self.read_start..self.bytes.len() - 1)
     }
 }
 
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.read_start..self.end()]
+        &self.bytes[self.range()]
     }
 }
 
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
-        let len = self.end() - self.write_trim;
+        let len = self.range().end - self.write_trim;
         if let Mode::FlipBit(bit) = self.mode {
             self.bytes[bit / 8] ^= 1 << (bit % 8);
         }
@@ -369,7 +374,7 @@ fn changed_pending_extent() {
             let mut budget = Budget::new(&policy);
             let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
             code.writer(|mut writer| {
-                *host.visible.lock().unwrap() = Some(end);
+                *host.visible.lock().unwrap() = Some(0..end);
                 assert!(matches!(
                     writer.forward(Forward::Jump),
                     Err(Fault::Capacity)
@@ -378,7 +383,7 @@ fn changed_pending_extent() {
                 *host.visible.lock().unwrap() = None;
                 let patch = writer.forward(Forward::Jump).unwrap();
                 let to = writer.emit(RETURN).unwrap();
-                *host.visible.lock().unwrap() = Some(end);
+                *host.visible.lock().unwrap() = Some(0..end);
                 assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
             });
             *host.visible.lock().unwrap() = None;
@@ -1108,7 +1113,7 @@ fn changed_image_extent() {
                     layout,
                 ))
                 .unwrap();
-                *host.visible.lock().unwrap() = Some(end);
+                *host.visible.lock().unwrap() = Some(0..end);
                 assert!(matches!(
                     code.constant(Constant::Number(81.0)),
                     Err(Fault::Capacity)
@@ -1124,25 +1129,39 @@ fn changed_image_extent() {
                 code.emit(load).unwrap();
                 code.emit(RETURN).unwrap();
                 if invalidate_finish {
-                    *host.visible.lock().unwrap() = Some(end);
+                    *host.visible.lock().unwrap() = Some(0..end);
                     assert!(matches!(
                         ready(code.finish(&host, &mut guard)),
                         Err(Fault::Capacity)
                     ));
                 } else {
                     let program = ready(code.finish(&host, &mut guard)).unwrap();
-                    *host.visible.lock().unwrap() = Some(end);
-                    assert!(program.source().is_none());
-                    assert!(program.constant(id).is_none());
-                    assert!(program.instruction(Target(0)).is_none());
-                    assert!(program.borrowed().is_none());
-                    let mut other = Budget::new(&policy);
-                    assert!(matches!(
-                        ready(program.duplicate(&target, &mut other)),
-                        Err(Fault::Capacity)
-                    ));
-                    target.assert_released(&other);
+                    let mut once = policy.clone();
+                    once.set(Resource::Fuel, Limit::Finite(size));
+                    let mut other = Budget::new(&once);
+                    let requests = target.requests.load(Relaxed);
+                    // An equal-length shift cannot replace a verified image either.
+                    for range in [0..end, 1..size + 1] {
+                        *host.visible.lock().unwrap() = Some(range);
+                        assert!(program.source().is_none());
+                        assert!(program.constant(id).is_none());
+                        assert!(program.instruction(Target(0)).is_none());
+                        assert!(program.borrowed().is_none());
+                        assert!(matches!(
+                            ready(program.duplicate(&target, &mut other)),
+                            Err(Fault::Capacity)
+                        ));
+                        assert_eq!(other.used(Resource::Fuel), 0);
+                        assert_eq!(target.requests.load(Relaxed), requests);
+                        target.assert_released(&other);
+                    }
                     *host.visible.lock().unwrap() = None;
+                    // The recovered allocation needs only one copy's fuel.
+                    let copy = ready(program.duplicate(&target, &mut other)).unwrap();
+                    assert_eq!(copy.program().constant(id), Some(Constant::Number(42.0)));
+                    drop(copy);
+                    assert_eq!(other.used(Resource::Fuel), size);
+                    target.assert_released(&other);
                     let body = program.borrowed().unwrap();
                     assert_eq!(body.source(), Some(source));
                     assert_eq!(body.constant(id), Some(Constant::Number(42.0)));
@@ -1175,6 +1194,13 @@ fn limb_callback_failure_and_retry() {
             ))
             .unwrap();
             code.unit(0xd800).unwrap();
+            // Another meter cannot fund the limb writer or receive its storage.
+            let mut peer = Budget::new(&Policy::default());
+            assert!(matches!(
+                code.limbs(&host, &mut peer, CAPACITY, |_, _| unreachable!()),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(peer.used(Resource::CompileWork), 0);
             let refusal = code
                 .limbs(&host, &mut memory, CAPACITY, |bytes, _| {
                     bytes.fill(0xab);
@@ -1225,7 +1251,7 @@ fn limb_callback_failure_and_retry() {
             .unwrap();
             code.emit(RETURN).unwrap();
             let program = ready(code.finish(&host, &mut memory)).unwrap();
-            assert!(program.limbs(limbs).unwrap().eq([7, 1]));
+            assert_eq!(program.limbs(limbs).unwrap(), [7, 1].map(u32::to_le_bytes));
             let mut pool = program
                 .text(Text {
                     start: 0,
@@ -1272,4 +1298,79 @@ fn cancellation_before_limb_commit() {
         assert_eq!(budget.used(Resource::CompileWork), 1);
         host.assert_released(&budget);
     }
+}
+
+/// A sibling with the same layout cannot verify a stopped payer's image.
+#[test]
+fn verification_rejoins_the_payer() {
+    let host = Storage::default();
+    let mut original = Budget::new(&Policy::default());
+    let mut sibling = Budget::new(&Policy::default());
+    let (mut first, mut paid) = ready(host.builder(&mut original, TINY)).unwrap();
+    let (mut second, mut peer) = ready(host.builder(&mut sibling, TINY)).unwrap();
+    first.emit(RETURN).unwrap();
+    second.emit(RETURN).unwrap();
+    host.cancelled.store(true, Relaxed);
+    assert!(paid.poll(&host).is_err());
+    host.cancelled.store(false, Relaxed);
+    let used = peer.used(Resource::MemoryBytes);
+    let attempt = ready(first.finish(&host, &mut peer));
+    assert!(matches!(attempt, Err(Fault::InvalidState)));
+    assert_eq!(peer.used(Resource::MemoryBytes), used);
+    drop(ready(second.finish(&host, &mut peer)).unwrap());
+    drop((paid, peer));
+    host.assert_released(&original);
+    host.assert_released(&sibling);
+}
+
+/// Refunding even one byte of the pending body prevents publication.
+#[test]
+fn verification_requires_the_live_image_charge() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let (mut builder, mut memory) = ready(host.builder(&mut budget, TINY)).unwrap();
+    builder.emit(RETURN).unwrap();
+    memory.shrink::<io::Error>(1).unwrap();
+    assert!(matches!(
+        ready(builder.finish(&host, &mut memory)),
+        Err(Fault::InvalidState)
+    ));
+    drop(memory);
+    host.assert_released(&budget);
+    host.verify_one(&mut budget, 1).unwrap();
+    host.assert_released(&budget);
+}
+
+/// A later literal writer shares work credit but cannot release a program
+/// that remains readable after its own partial image is discarded.
+#[test]
+fn limb_writer_keeps_the_earlier_image_charged() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let (mut code, mut memory) = ready(host.builder(&mut budget, TINY)).unwrap();
+    code.emit(RETURN).unwrap();
+    let first = ready(code.finish(&host, &mut memory)).unwrap();
+    memory.keep();
+    {
+        let (mut code, mut memory) = ready(Builder::with_text(
+            &host,
+            &mut budget,
+            include_str!("verification_cases/limb_writer.raw.js"),
+            CompileOptions::default(),
+            layout(1, 1, 2),
+            2,
+        ))
+        .unwrap();
+        let before = memory.used(Resource::CompileWork);
+        code.limbs(&host, &mut memory, 1, |bytes, mut work| {
+            work.step().map_err(jillclimb_policy::Stop::fault)?;
+            bytes.copy_from_slice(&13u32.to_le_bytes());
+            Ok(1)
+        })
+        .unwrap();
+        // One initialization and one conversion step.
+        assert_eq!(memory.used(Resource::CompileWork), before + 2);
+    }
+    assert!(first.instruction(Target(0)).is_some());
+    assert_eq!(budget.used(Resource::MemoryBytes), first.byte_len());
 }

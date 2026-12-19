@@ -25,7 +25,10 @@ struct TestHost {
     inject: Mutex<Option<(Request, Failure)>>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
+    panic_on_drop: Arc<AtomicBool>,
     substitute: Arc<Mutex<Option<Substitute>>>,
+    replay: Arc<AtomicBool>,
+    copy: Arc<AtomicBool>,
     requests: AtomicUsize,
     live: Arc<AtomicUsize>,
 }
@@ -48,14 +51,14 @@ impl TestHost {
             Some(Failure::Long) => slots.checked_add(1).ok_or(io::ErrorKind::OutOfMemory)?,
             Some(Failure::Pending) | None => slots,
         };
-        let buffer = self.reserve(len, initial)?;
+        let buffer = self.reserve(kind, len, initial)?;
         if matches!(failure, Some(Failure::Pending)) {
             std::future::pending::<()>().await;
         }
         Ok(buffer)
     }
 
-    fn reserve<T>(&self, len: usize, initial: T) -> io::Result<Buffer<T>>
+    fn reserve<T>(&self, kind: Request, len: usize, initial: T) -> io::Result<Buffer<T>>
     where
         T: Copy,
     {
@@ -67,10 +70,13 @@ impl TestHost {
         data.resize(extent, initial);
         self.live.fetch_add(1, Relaxed);
         Ok(Buffer {
+            copy: Arc::clone(&self.copy),
+            replay: (kind == Request::Frames).then(|| Arc::clone(&self.replay)),
             data,
             live: Arc::clone(&self.live),
             cancelled: Arc::clone(&self.cancelled),
             cancel_on_drop: Arc::clone(&self.cancel_on_drop),
+            panic_on_drop: Arc::clone(&self.panic_on_drop),
             substitute: Arc::clone(&self.substitute),
         })
     }
@@ -82,8 +88,8 @@ impl Cancellation for TestHost {
     }
 }
 
-impl FrameHost<usize> for TestHost {
-    type Frames = Buffer<Frame<usize>>;
+impl<C: Copy + Send> FrameHost<C> for TestHost {
+    type Frames = Buffer<Frame<C>>;
     type Error = io::Error;
 
     async fn frames(&self, slots: usize) -> io::Result<Self::Frames> {
@@ -98,7 +104,7 @@ impl RegisterAccess for TestHost {
     }
 }
 
-impl StackHost<usize> for TestHost {
+impl<C: Copy + Send> StackHost<C> for TestHost {
     type Callers = Self;
     fn frame_provider(&self) -> &Self::Callers {
         self
@@ -134,10 +140,13 @@ enum Substitute {
 }
 
 struct Buffer<T> {
+    replay: Option<Arc<AtomicBool>>,
+    copy: Arc<AtomicBool>,
     data: Vec<T>,
     live: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
+    panic_on_drop: Arc<AtomicBool>,
     substitute: Arc<Mutex<Option<Substitute>>>,
 }
 
@@ -147,9 +156,17 @@ impl<T> AsRef<[T]> for Buffer<T> {
     }
 }
 
-impl<T> AsMut<[T]> for Buffer<T> {
+impl<T: Copy> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
         let substitute = *self.substitute.lock().unwrap();
+        if self.replay.as_ref().is_some_and(|flag| flag.load(Relaxed)) {
+            let spare = self.data.len() - 1;
+            self.data.swap(0, spare);
+        }
+        if self.replay.is_some() && self.copy.load(Relaxed) {
+            let spare = self.data.len() - 1;
+            self.data[spare] = self.data[0];
+        }
         match substitute {
             Some(Substitute::Blank) => std::slice::from_mut(self.data.last_mut().unwrap()),
             Some(Substitute::Overlong) => &mut self.data,
@@ -161,6 +178,7 @@ impl<T> AsMut<[T]> for Buffer<T> {
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.live.fetch_sub(1, Relaxed);
+        assert!(!self.panic_on_drop.swap(false, Relaxed), "host retirement");
         if self.cancel_on_drop.swap(false, Relaxed) {
             self.cancelled.store(true, Relaxed);
         }
@@ -212,10 +230,13 @@ fn call_windows() {
     stack.top().unwrap().registers[0] = Value::Boolean(true);
     let inline = [Value::Boolean(false)];
     ready(stack.push(&host, 30, 4, Arguments::Values(&inline))).unwrap();
-    assert_eq!(stack.top().unwrap().arguments, inline);
+    assert_eq!(stack.top().unwrap().arguments.values(), inline);
     assert_eq!(stack.pop().unwrap(), 30);
     let top = stack.top().unwrap();
-    assert_eq!(top.arguments, [Value::Number(7.0), Value::Undefined]);
+    assert_eq!(
+        top.arguments.values(),
+        [Value::Number(7.0), Value::Undefined]
+    );
     assert_eq!(top.registers, [Value::Boolean(true)]);
     assert_eq!(stack.pop().unwrap(), 20);
     assert_eq!(stack.top().unwrap().registers[1], Value::Number(7.0));
@@ -351,7 +372,7 @@ fn invalid_ranges() {
     let mut budget = Budget::new(&Policy::permissive());
     let mut stack = Stack::new(&mut budget);
     ready(stack.push(&host, 1, 0, NONE)).unwrap();
-    assert!(stack.top().unwrap().arguments.is_empty());
+    assert!(stack.top().unwrap().arguments.values().is_empty());
     let outside = Arguments::Registers { first: 0, count: 1 };
     assert!(matches!(
         ready(stack.push(&host, 2, 0, outside)),
@@ -402,7 +423,10 @@ fn changed_live_views() {
             assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
         }
         *host.substitute.lock().unwrap() = None;
-        assert_eq!(stack.top().unwrap().arguments, [Value::Number(42.0)]);
+        assert_eq!(
+            stack.top().unwrap().arguments.values(),
+            [Value::Number(42.0)]
+        );
         assert_eq!(stack.pop().unwrap(), 2);
         assert_eq!(stack.top().unwrap().registers[0], Value::Number(42.0));
         assert_eq!(stack.pop().unwrap(), 1);
@@ -472,7 +496,10 @@ fn forwarding() {
         ready(stack.push(&host, cursor, 1, Arguments::Forward { skip })).unwrap();
     }
     for cursor in (1..=4).rev() {
-        assert_eq!(stack.top().unwrap().arguments, &input[cursor - 1..]);
+        assert_eq!(
+            stack.top().unwrap().arguments.values(),
+            &input[cursor - 1..]
+        );
         assert_eq!(stack.pop().unwrap(), cursor);
     }
     drop(stack);
@@ -491,11 +518,12 @@ fn park_and_resume() {
     let args = [Value::Boolean(true)];
     let values = [Value::Number(2.0), Value::Null];
     assert!(matches!(
-        ready(
-            stack.resume(&host, 7, args.len(), values.len(), |_, _, _| panic!(
-                "missing charge"
-            ))
-        ),
+        ready(stack.resume(
+            &host,
+            7,
+            WindowLayout::new(args.len(), values.len()).unwrap(),
+            |_| panic!("missing charge")
+        )),
         Err(Fault::InvalidState)
     ));
     ready(stack.push(&host, 7, 2, Arguments::Values(&args))).unwrap();
@@ -517,19 +545,24 @@ fn park_and_resume() {
     ready(stack.resume(
         &host,
         parked,
-        args.len(),
-        values.len(),
-        |budget, slots, refund| {
-            let (a, r) = slots.split_at_mut(args.len());
-            a.copy_from_slice(&args);
-            r.copy_from_slice(&values);
-            budget.release(Resource::MemoryBytes, refund)
+        WindowLayout::new(args.len(), values.len()).unwrap(),
+        |slots| {
+            let source = [args.as_slice(), values.as_slice()].concat();
+            let done = slots
+                .transfer(
+                    &host,
+                    0,
+                    WindowLayout::new(args.len(), values.len()).unwrap(),
+                    &source,
+                )
+                .map_err(Fault::widen)?;
+            Ok(done)
         },
     ))
     .unwrap();
     let view = stack.top().unwrap();
     assert_eq!(*view.context, 7);
-    assert_eq!(view.arguments, args);
+    assert_eq!(view.arguments.values(), args);
     assert_eq!(view.registers, values);
     assert_eq!(view.budget.used(Resource::Frames), 1);
     drop(stack);
@@ -558,12 +591,17 @@ fn refused_transfer_at_peak() {
         ready(stack.push(&host, 2, 1, NONE)).unwrap();
         stack.top().unwrap().registers[0] = Value::Boolean(true);
         let fuel = stack.budget().used(Resource::Fuel);
-        let failed = ready(stack.resume(&host, parked, 0, 1, |budget, added, refund| {
-            assert_eq!(budget.used(Resource::MemoryBytes), peak);
-            assert_eq!(refund, size_of::<Value>());
-            added[0] = Value::Null;
-            Err(Fault::Host(io::ErrorKind::Interrupted.into()))
-        }));
+        let failed =
+            ready(
+                stack.resume(&host, parked, WindowLayout::new(0, 1).unwrap(), |added| {
+                    assert_eq!(added.budget().used(Resource::MemoryBytes), peak);
+                    assert_eq!(added.replaced_bytes(), size_of::<Value>());
+                    let _done = added
+                        .transfer(&host, 0, WindowLayout::new(0, 1).unwrap(), &[Value::Null])
+                        .map_err(Fault::widen)?;
+                    Err(Fault::Host(io::ErrorKind::Interrupted.into()))
+                }),
+            );
         assert!(matches!(failed, Err(Fault::Host(e)) if e.kind() == io::ErrorKind::Interrupted));
         let view = stack.top().unwrap();
         assert_eq!(*view.context, 2);
@@ -572,11 +610,15 @@ fn refused_transfer_at_peak() {
         assert_eq!(view.budget.used(Resource::Frames), 2);
         assert_eq!(view.budget.used(Resource::Fuel), fuel + 2);
         assert_eq!(host.live.load(Relaxed), 1);
-        ready(stack.resume(&host, parked, 0, 1, |budget, added, refund| {
-            assert_eq!(budget.used(Resource::MemoryBytes), peak);
-            added[0] = saved;
-            budget.release(Resource::MemoryBytes, refund)
-        }))
+        ready(
+            stack.resume(&host, parked, WindowLayout::new(0, 1).unwrap(), |added| {
+                assert_eq!(added.budget().used(Resource::MemoryBytes), peak);
+                let done = added
+                    .transfer(&host, 0, WindowLayout::new(0, 1).unwrap(), &[saved])
+                    .map_err(Fault::widen)?;
+                Ok(done)
+            }),
+        )
         .unwrap();
         assert_eq!(stack.top().unwrap().registers, [Value::Number(42.0)]);
         assert_eq!(stack.pop().unwrap(), parked);
@@ -605,7 +647,7 @@ fn prepare_native_registers() {
         ready(stack.push(&host, 2, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
         ready(stack.prepare(&host, 3)).unwrap();
         let top = stack.top().unwrap();
-        assert_eq!(top.arguments, [Value::Null]);
+        assert_eq!(top.arguments.values(), [Value::Null]);
         assert_eq!(top.registers, [Value::Undefined; 3]);
         assert_eq!(top.budget.used(Resource::Frames), 2);
         top.registers.fill(Value::Number(42.0));
@@ -652,7 +694,7 @@ fn retry_native_work() {
             let top = stack.top().unwrap();
             assert_eq!(*top.context, 1);
             assert!(top.registers.is_empty());
-            assert_eq!(top.arguments, [Value::Boolean(true)]);
+            assert_eq!(top.arguments.values(), [Value::Boolean(true)]);
             assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
             assert_eq!(top.budget.used(Resource::Frames), 1);
             assert_eq!(host.live.load(Relaxed), 1);
@@ -767,7 +809,7 @@ fn extend_native_registers() {
         assert!(top.registers[0].same_value(Value::Number(-0.0)));
         assert_eq!(top.registers[4], Value::Boolean(false));
         assert_eq!(top.registers[5..], [Value::Undefined; 7]);
-        assert_eq!(top.arguments, [Value::Null]);
+        assert_eq!(top.arguments.values(), [Value::Null]);
         assert_eq!(top.budget.used(Resource::Frames), 2);
         assert_eq!(stack.pop().unwrap(), 3);
         assert_eq!(stack.top().unwrap().registers, [Value::Null]);
@@ -832,7 +874,7 @@ fn replace_live_frame() {
     let requests = host.requests.load(Relaxed);
     ready(stack.replace(&host, 3, 5, Arguments::Forward { skip: 1 })).unwrap();
     let top = stack.top().unwrap();
-    assert_eq!(top.arguments, [Value::Null]);
+    assert_eq!(top.arguments.values(), [Value::Null]);
     let inputs = [
         Value::Boolean(false),
         Value::Number(7.0),
@@ -841,14 +883,14 @@ fn replace_live_frame() {
     top.registers[..3].copy_from_slice(&inputs);
     ready(stack.replace(&host, 4, 3, Arguments::Registers { first: 0, count: 3 })).unwrap();
     let top = stack.top().unwrap();
-    assert_eq!(top.arguments, inputs);
+    assert_eq!(top.arguments.values(), inputs);
     assert_eq!(top.registers, [Value::Undefined; 3]);
     assert_eq!(top.budget.used(Resource::Frames), 2);
     assert_eq!(host.requests.load(Relaxed), requests);
     assert_eq!(stack.pop().unwrap(), 4);
     assert_eq!(stack.top().unwrap().registers, parent);
     ready(stack.replace(&host, 5, 0, Arguments::Values(&inputs))).unwrap();
-    assert_eq!(stack.top().unwrap().arguments, inputs);
+    assert_eq!(stack.top().unwrap().arguments.values(), inputs);
     assert_eq!(stack.pop().unwrap(), 5);
     drop(stack);
     clean(&host, &budget);
@@ -878,7 +920,7 @@ fn replace_argument_sources() {
     assert_eq!(*stack.top().unwrap().context, 2);
     ready(stack.replace(&host, 3, 2, suffix)).unwrap();
     let view = stack.top().unwrap();
-    let [Value::Number(zero), Value::Number(nan)] = view.arguments else {
+    let [Value::Number(zero), Value::Number(nan)] = view.arguments.values() else {
         panic!("lost forwarded numbers")
     };
     assert_eq!(zero.to_bits(), (-0.0_f64).to_bits());
@@ -886,7 +928,7 @@ fn replace_argument_sources() {
     assert_eq!(view.registers, [Value::Undefined; 2]);
     ready(stack.replace(&host, 4, 4, Arguments::Forward { skip: usize::MAX })).unwrap();
     let view = stack.top().unwrap();
-    assert!(view.arguments.is_empty());
+    assert!(view.arguments.values().is_empty());
     assert_eq!(view.registers, [Value::Undefined; 4]);
     assert_eq!(host.requests.load(Relaxed), requests);
     assert_eq!(stack.pop().unwrap(), 4);
@@ -945,7 +987,7 @@ fn replace_growth_failure() {
             ready(stack.replace(&host, 3, 0, NONE)),
             Err(Fault::Cancelled)
         ));
-        assert_eq!(stack.top().unwrap().arguments, [Value::Null]);
+        assert_eq!(stack.top().unwrap().arguments.values(), [Value::Null]);
         assert_eq!(stack.pop().unwrap(), 2);
         drop(stack);
         clean(&host, &budget);
@@ -1048,4 +1090,404 @@ fn parked_window_rechecks_extent() {
         assert_eq!(registers, &[Value::Boolean(false); 2][..2 - n]);
         assert_eq!(buffer[2], Value::Undefined);
     }
+}
+
+/// Matching totals cannot conceal a different argument boundary after a
+/// suspension. Rejection leaves the original charge available for retry.
+#[test]
+fn resume_changed_boundary() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut stack = Stack::new(&mut budget);
+    let tuple = [Value::Null, Value::Boolean(true)];
+    let layout = WindowLayout::new(1, 1).unwrap();
+    let shifted = WindowLayout::new(2, 0).unwrap();
+    ready(stack.push(&host, 1, 1, Arguments::Values(&tuple[..1]))).unwrap();
+    stack.top().unwrap().registers[0] = tuple[1];
+    let context = ready(stack.park(async |_, _, _, _| Ok(()))).unwrap();
+    for candidate in [shifted, layout] {
+        let result = ready(stack.resume(&host, context, candidate, |target| {
+            let done = target
+                .transfer(&host, 0, layout, &tuple)
+                .map_err(Fault::widen)?;
+            Ok(done)
+        }));
+        assert_eq!(stack.budget().used(Resource::Frames), 1);
+        if candidate == shifted {
+            assert!(matches!(result, Err(Fault::Capacity)));
+            assert!(stack.is_empty());
+        } else {
+            result.unwrap();
+            let view = stack.top().unwrap();
+            assert_eq!(view.arguments.values(), &tuple[..1]);
+            assert_eq!(view.registers, &tuple[1..]);
+        }
+    }
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A pending outer reservation cannot stand in for a committed parked frame.
+#[test]
+fn resume_excludes_pending_frames() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut pending = budget
+        .reserve_live(&host, jillclimb_policy::live::Frames, 1)
+        .unwrap();
+    let mut stack = Stack::new(&mut pending);
+    let layout = WindowLayout::new(0, 0).unwrap();
+    let result = ready(stack.resume(&host, 1, layout, |slot| {
+        slot.transfer(&host, 0, layout, &[]).map_err(Fault::widen)
+    }));
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert!(stack.is_empty());
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    let context = ready(stack.park(async |_, _, _, _| Ok(()))).unwrap();
+    ready(stack.resume(&host, context, layout, |slot| {
+        slot.transfer(&host, 0, layout, &[]).map_err(Fault::widen)
+    }))
+    .unwrap();
+    assert_eq!(stack.pop().unwrap(), 2);
+    drop(stack);
+    drop(pending);
+    assert_eq!(budget.used(Resource::Frames), 0);
+    budget.poll(&host).unwrap();
+}
+
+/// A same-length substitute must neither expose different registers nor
+/// seed a larger stack with those values when the original view returns.
+#[test]
+fn a_split_register_view_can_be_retried_without_losing_values() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    {
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Number(42.0);
+        let bytes = stack.budget().used(Resource::MemoryBytes);
+        *host.substitute.lock().unwrap() = Some(Substitute::Blank);
+        assert!(matches!(stack.top(), Err(Fault::InvalidState)));
+        *host.substitute.lock().unwrap() = None;
+        assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
+        assert_eq!(stack.budget().used(Resource::Frames), 1);
+        ready(stack.grow(&host, 2)).unwrap();
+        assert_eq!(
+            stack.top().unwrap().registers,
+            [Value::Number(42.0), Value::Undefined]
+        );
+        assert_eq!(stack.pop().unwrap(), 1);
+    }
+    clean(&host, &budget);
+}
+
+/// A host destructor cannot roll back the charge or leave the old context
+/// attached to a committed native or tail-call register window.
+#[test]
+fn register_replacement_survives_unwind() {
+    for replace in [false, true] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Null;
+        host.panic_on_drop.store(true, Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if replace {
+                ready(stack.replace(&host, 2, 16, NONE))
+            } else {
+                ready(stack.grow(&host, 16))
+            }
+        }));
+        result.unwrap_err();
+        let top = stack.top().unwrap();
+        assert_eq!(top.registers.len(), 16);
+        let first = if replace {
+            Value::Undefined
+        } else {
+            Value::Null
+        };
+        assert_eq!(top.registers[0], first);
+        assert_eq!(top.registers[1..], [Value::Undefined; 15]);
+        assert!(top.budget.used(Resource::MemoryBytes) >= size_of_val(top.registers));
+        assert_eq!(stack.pop().unwrap(), if replace { 2 } else { 1 });
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
+/// An earlier caller at the same depth cannot authorize overwriting live registers.
+#[test]
+fn replayed_caller() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 1, NONE)).unwrap();
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    stack.pop().unwrap();
+    // Save the retired caller in the spare host slot when publishing the next one.
+    ready(stack.grow(&host, 2)).unwrap();
+    stack.top().unwrap().registers[1] = Value::Number(42.0);
+    host.replay.store(true, Relaxed);
+    ready(stack.push(&host, 3, 0, NONE)).unwrap();
+    let fuel = stack.budget().used(Resource::Fuel);
+    let replaced = ready(stack.replace(&host, 4, 0, Arguments::Values(&[Value::Null])));
+    host.replay.store(false, Relaxed);
+    let spent = stack.budget().used(Resource::Fuel);
+    let selected = stack.nearest(&host, |context| *context == 1).err();
+    // Restore the correct host view and retry the return.
+    host.replay.store(true, Relaxed);
+    let child = stack.pop().unwrap();
+    host.replay.store(false, Relaxed);
+    assert_eq!(stack.top().unwrap().registers[1], Value::Number(42.0));
+    assert_eq!(child, 3);
+    assert!(matches!(replaced, Err(Fault::InvalidState)));
+    assert!(matches!(selected, Some(Fault::InvalidState)));
+    assert_eq!(spent, fuel);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A retired job at the same slot and register extent cannot lower call depth.
+#[test]
+fn replayed_job_caller() {
+    #[derive(Clone, Copy)]
+    struct Cursor;
+    impl jillclimb_frames::JobFrame for Cursor {
+        type JobContext = ();
+        fn job((): ()) -> Self {
+            Self
+        }
+    }
+
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut stack = jillclimb_frames::Stack::<'_, TestHost, Cursor>::new(&mut budget);
+    ready(stack.push_job(&host, ())).unwrap();
+    ready(stack.push(&host, Cursor, 0, NONE)).unwrap();
+    stack.pop().unwrap();
+    assert!(!stack.at_call_limit(1));
+    stack.pop().unwrap();
+
+    ready(stack.push(&host, Cursor, 0, NONE)).unwrap();
+    // Swap the retired job into the spare when saving this guest.
+    host.replay.store(true, Relaxed);
+    ready(stack.push_job(&host, ())).unwrap();
+    assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
+    assert_eq!(stack.budget().used(Resource::Frames), 2);
+    // Swap the guest back on retry.
+    stack.pop().unwrap();
+    host.replay.store(false, Relaxed);
+    assert!(stack.at_call_limit(1));
+    stack.pop().unwrap();
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A context edit made through intervening native calls retires the old caller view.
+#[test]
+fn edited_caller() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    for i in 0..4 {
+        ready(stack.push(&host, i, 0, NONE)).unwrap();
+    }
+    host.copy.store(true, Relaxed);
+    *stack.nearest(&host, |i| *i == 0).unwrap().unwrap() = 19;
+    host.copy.store(false, Relaxed);
+    host.replay.store(true, Relaxed);
+    let replayed = stack
+        .nearest(&host, |i| *i == 0)
+        .map(Option::<&mut usize>::copied);
+    host.replay.store(false, Relaxed);
+    assert!(matches!(replayed, Err(Fault::InvalidState)), "{replayed:?}");
+    assert_eq!(stack.pop().unwrap(), 3);
+    assert_eq!(stack.pop().unwrap(), 2);
+    assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
+    host.replay.store(true, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 1);
+    host.replay.store(false, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 19);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// Collection must exclude borrowed arguments and retire old cursor copies.
+#[test]
+fn collected_callers() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    let args = [Value::Boolean(false)];
+    ready(stack.push(&host, 0, 1, Arguments::Values(&args))).unwrap();
+    let live = stack.top().unwrap().arguments;
+    let loan = live.park(live.values(), ()).unwrap();
+    let borrowed = Arguments::Registers { first: 0, count: 1 };
+    ready(stack.push(&host, 1, 1, borrowed)).unwrap();
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    host.copy.store(true, Relaxed);
+    let mut windows = Vec::new();
+    stack
+        .gc_frames()
+        .1
+        .visit(|context, args, regs| {
+            windows.push((*context, args.len(), regs.len()));
+            *context += 10;
+            for value in args.iter_mut().chain(regs) {
+                *value = Value::Boolean(true);
+            }
+            Ok(())
+        })
+        .unwrap();
+    host.copy.store(false, Relaxed);
+    assert_eq!(windows, [(0, 1, 1), (1, 0, 1), (2, 0, 0)]);
+    host.replay.store(true, Relaxed);
+    assert!(matches!(
+        stack
+            .gc_frames()
+            .1
+            .visit(|_, _, _| panic!("visited a stale caller")),
+        Err(Fault::InvalidState)
+    ));
+    host.replay.store(false, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 12);
+    assert_eq!(
+        stack.top().unwrap().arguments.values(),
+        [Value::Boolean(true)]
+    );
+    assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
+    host.replay.store(true, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 11);
+    host.replay.store(false, Relaxed);
+    assert_eq!(
+        loan.enter(stack.top().unwrap().arguments).unwrap().1,
+        [Value::Boolean(true)]
+    );
+    assert_eq!(stack.pop().unwrap(), 10);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A stale caller in a growth view cannot retire the recoverable table.
+#[test]
+fn replayed_growth() {
+    let mut host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 1, NONE)).unwrap();
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    stack.pop().unwrap();
+    // Fault only the original table. The replacement faithfully copies
+    // whichever caller it is given, even a retired one at this depth.
+    let replay = std::mem::take(&mut host.replay);
+    replay.store(true, Relaxed);
+    ready(stack.push(&host, 3, 0, NONE)).unwrap();
+    let before = stack.budget().used(Resource::MemoryBytes);
+    let result = ready(stack.push(&host, 4, 0, NONE));
+    replay.store(false, Relaxed);
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(stack.budget().used(Resource::Frames), 2);
+    assert_eq!(stack.budget().used(Resource::MemoryBytes), before);
+    replay.store(true, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 3);
+    replay.store(false, Relaxed);
+    assert_eq!(stack.pop().unwrap(), 1);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// Neither a child nor a replacement can inherit the selected handler.
+#[test]
+fn deferred_work_belongs_to_one_activation() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut stack = Stack::new(&mut budget);
+    assert!(matches!(stack.defer(()), Err(Fault::InvalidState)));
+    ready(stack.push(&host, 1, 0, NONE)).unwrap();
+    // Editing only the child preserves a selection on the untouched parent.
+    let original = stack.defer(Value::Null).unwrap();
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    *stack.top().unwrap().context = 3;
+    assert_eq!(stack.pop().unwrap(), 3);
+    assert_eq!(stack.enter_deferred(original).unwrap(), Value::Null);
+    let parent = stack.defer(Value::Null).unwrap();
+    ready(stack.push(&host, 2, 0, NONE)).unwrap();
+    assert!(matches!(
+        stack.enter_deferred(parent),
+        Err(Fault::InvalidState)
+    ));
+    let old = stack.defer(()).unwrap();
+    ready(stack.replace(&host, 2, 0, NONE)).unwrap();
+    assert!(matches!(
+        stack.enter_deferred(old),
+        Err(Fault::InvalidState)
+    ));
+    let child = stack.defer(()).unwrap();
+    stack.pop().unwrap();
+    // The child still owns the latest selection, but its caller is active.
+    assert!(matches!(
+        stack.enter_deferred(child),
+        Err(Fault::InvalidState)
+    ));
+    let fresh = stack.defer(Value::Null).unwrap();
+    assert_eq!(stack.enter_deferred(fresh).unwrap(), Value::Null);
+    let last = stack.defer(()).unwrap();
+    stack.pop().unwrap();
+    assert!(matches!(
+        stack.enter_deferred(last),
+        Err(Fault::InvalidState)
+    ));
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A mutable view can replace the activation without replacing its stack ID.
+#[test]
+fn mutable_access_cancels_dispatch() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 0, NONE)).unwrap();
+    let old = stack.defer(Value::Null).unwrap();
+    *stack.top().unwrap().context = 2;
+    assert!(matches!(
+        stack.enter_deferred(old),
+        Err(Fault::InvalidState)
+    ));
+    // Revoked tokens must never match a subsequently recycled key.
+    let stale = stack.defer(()).unwrap();
+    *stack.top().unwrap().context = 2;
+    let fresh = stack.defer(Value::Null).unwrap();
+    assert_eq!(stack.active_context(), Some(&2));
+    assert_eq!(stack.enter_deferred(fresh).unwrap(), Value::Null);
+    let next = stack.defer(Value::Null).unwrap();
+    assert!(matches!(
+        stack.enter_deferred(stale),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(stack.enter_deferred(next).unwrap(), Value::Null);
+    let stale = stack.defer(()).unwrap();
+    let current = stack.defer(Value::Null).unwrap();
+    assert!(matches!(
+        stack.enter_deferred(stale),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(stack.enter_deferred(current).unwrap(), Value::Null);
+    let old = stack.defer(()).unwrap();
+    *stack.nearest(&host, |_| true).unwrap().unwrap() = 3;
+    assert!(matches!(
+        stack.enter_deferred(old),
+        Err(Fault::InvalidState)
+    ));
+    let old = stack.defer(()).unwrap();
+    let _ = stack.gc_frames();
+    assert!(matches!(
+        stack.enter_deferred(old),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(stack.pop().unwrap(), 3);
+    drop(stack);
+    clean(&host, &budget);
 }

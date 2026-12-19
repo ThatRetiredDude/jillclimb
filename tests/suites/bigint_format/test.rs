@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::BigInt;
-use jillclimb_bigint_format::{capacity, concatenate, format};
+use jillclimb_bigint_format::{Radix, capacity, concatenate, format};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::StringId;
@@ -42,8 +42,8 @@ impl Host for Provider {
         &self,
         request: jillclimb_policy::Request,
     ) -> Result<NonZeroUsize, jillclimb_policy::PumpError> {
-        assert_eq!(request.resource, Resource::Fuel);
-        self.minimum.store(request.minimum.get(), Relaxed);
+        assert_eq!(request.resource(), Resource::Fuel);
+        self.minimum.store(request.minimum().get(), Relaxed);
         pending().await
     }
 }
@@ -117,18 +117,18 @@ fn publish_once() {
         let mut heap = Heap::new();
         let value = BigInt::new(true, &[0, 0, 1]).unwrap();
         assert_eq!(
-            finish(format(&host, &mut budget, &mut heap, value, 10)),
+            finish(format(&host, &mut budget, &mut heap, value, Radix::DECIMAL)),
             Err(Fault::Host(fmt::Error))
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         host.refuse = false;
-        let id = finish(format(&host, &mut budget, &mut heap, value, 10)).unwrap();
+        let id = finish(format(&host, &mut budget, &mut heap, value, Radix::DECIMAL)).unwrap();
         assert_eq!(
             String::from_utf16(heap.string(id).unwrap()).unwrap(),
             "-18446744073709551616"
         );
         assert_eq!(
-            finish(format(&host, &mut budget, &mut heap, value, 10)),
+            finish(format(&host, &mut budget, &mut heap, value, Radix::DECIMAL)),
             Ok(id)
         );
     }
@@ -143,13 +143,26 @@ fn fuel_boundary() {
     let mut budget = Budget::new(&policy);
     let mut heap = Heap::new();
     let value = BigInt::new(true, &[0, 1]).unwrap();
-    finish(format(&host, &mut budget, &mut heap, value, 16)).unwrap();
+    finish(format(
+        &host,
+        &mut budget,
+        &mut heap,
+        value,
+        Radix::HEXADECIMAL,
+    ))
+    .unwrap();
     let exact = budget.used(Resource::Fuel);
     for fuel in 0..=exact {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        let result = finish(format(&host, &mut budget, &mut heap, value, 16));
+        let result = finish(format(
+            &host,
+            &mut budget,
+            &mut heap,
+            value,
+            Radix::HEXADECIMAL,
+        ));
         if fuel == exact {
             assert_eq!(
                 String::from_utf16(heap.string(result.unwrap()).unwrap()).unwrap(),
@@ -251,7 +264,7 @@ fn concatenate_fuel_boundaries() {
     let value = BigInt::new(true, &[0, 1]).unwrap();
     let digits = b"-4294967296".map(u16::from);
     let units = [0xd800, 0, 0xdc00];
-    let size = 2 * units.len() + capacity::<fmt::Error>(value, 10).unwrap();
+    let size = 2 * units.len() + capacity::<fmt::Error>(value, Radix::DECIMAL).unwrap();
     let seed = |policy: &Policy| {
         let mut heap = Heap::new();
         let mut budget = Budget::new(policy);
@@ -315,7 +328,8 @@ fn transient_key() {
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
         let value = BigInt::new(true, &[0, 1]).unwrap();
-        let capacity = jillclimb_bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+        let capacity =
+            jillclimb_bigint_format::capacity::<fmt::Error>(value, Radix::DECIMAL).unwrap();
         let digits = b"-4294967296".map(u16::from);
         assert!(capacity >= digits.len());
         assert_eq!(
@@ -324,7 +338,7 @@ fn transient_key() {
                 &mut budget,
                 &mut heap,
                 value,
-                10
+                Radix::DECIMAL
             )),
             Err(Fault::Capacity)
         );
@@ -338,7 +352,7 @@ fn transient_key() {
                 &mut budget,
                 &mut batch,
                 value,
-                10,
+                Radix::DECIMAL,
             ))
             .unwrap();
             assert_eq!(batch.string(key).unwrap(), digits);
@@ -349,7 +363,7 @@ fn transient_key() {
             &mut budget,
             &mut heap,
             value,
-            10,
+            Radix::DECIMAL,
         ))
         .unwrap();
         assert_eq!(heap.string(key).unwrap(), digits);
@@ -363,7 +377,7 @@ fn transient_key() {
 fn borrowed_decimal() {
     let value = BigInt::new(true, &[0, 1]).unwrap();
     let digits = b"-4294967296".map(u16::from);
-    let size = jillclimb_bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+    let size = jillclimb_bigint_format::capacity::<fmt::Error>(value, Radix::DECIMAL).unwrap();
     assert!(size > digits.len());
     let bytes = 2 * size;
     for mut policy in [Policy::default(), Policy::permissive()] {
@@ -519,7 +533,8 @@ fn cancel_decimal() {
 fn digit_admission_fits_exact_grants() {
     let host = Provider::default();
     let large = BigInt::new(false, &[u32::MAX; 32]).unwrap();
-    for radix in 2..=36 {
+    for base in 2..=36 {
+        let radix = Radix::new(base).unwrap();
         for value in [
             BigInt::ZERO,
             BigInt::new(false, &[1]).unwrap(),
@@ -554,7 +569,7 @@ fn digit_admission_fits_exact_grants() {
                 // Each all-ones prefix has exactly ceil(bits / log2(radix))
                 // digits. Check the grant with an independent logarithm.
                 let visits = (1..=32)
-                    .map(|n| (f64::from(n * 32) / f64::from(radix).log2()).ceil())
+                    .map(|n| (f64::from(n * 32) / f64::from(radix.base()).log2()).ceil())
                     .sum::<f64>();
                 let available = cost / 2 - budget.used(Resource::Fuel);
                 let required = available + host.minimum.load(Relaxed);

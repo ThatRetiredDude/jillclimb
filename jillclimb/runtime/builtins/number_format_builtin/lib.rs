@@ -8,15 +8,14 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_record::Source;
+use jillclimb_intl_render::Staged;
 use jillclimb_number_localize::{Localized, Part};
 use jillclimb_number_options::Resolved;
 use jillclimb_number_parse::Intl;
 use jillclimb_number_round::{Magnitude, WIDTH};
 use jillclimb_number_style::{Options, PluralSelector};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation, Resource, live};
 use jillclimb_value::{BigIntId, ObjectId, Value};
-
-const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 enum Pattern<'a> {
     Single(&'a Localized<'a>),
@@ -98,7 +97,8 @@ impl<'a> Endpoint<'a> {
         let Self::Integer(value) = self else {
             return Ok(0);
         };
-        let digits = jillclimb_bigint_format::capacity(value, 10)?;
+        let digits =
+            jillclimb_bigint_format::capacity(value, jillclimb_bigint_format::Radix::DECIMAL)?;
         let workspace = jillclimb_number_localize::integer_capacity(digits, options)?;
         digits.checked_add(workspace).ok_or(Fault::Overflow)
     }
@@ -118,7 +118,10 @@ impl<'a> Endpoint<'a> {
         match self {
             Self::Primitive(value) => amount(host, budget, heap, value, options, bounded),
             Self::Integer(value) => {
-                let capacity = jillclimb_bigint_format::capacity(value, 10)?;
+                let capacity = jillclimb_bigint_format::capacity(
+                    value,
+                    jillclimb_bigint_format::Radix::DECIMAL,
+                )?;
                 let (spelling, output) = scratch
                     .split_at_mut_checked(capacity)
                     .ok_or(Fault::Capacity)?;
@@ -252,6 +255,8 @@ pub async fn format_with_integers<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.check(host)?;
     let (start, end) = match values {
         Values::Single(value) => (Endpoint::new(integers, value)?, None),
@@ -282,24 +287,53 @@ where
         0
     };
     let len = first_len.checked_add(last_len).ok_or(Fault::Overflow)?;
-    let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+    let mut guard = budget.reserve(host, live::MemoryBytes, 0)?;
+    let result = pin!(prepare(
+        host,
+        &mut guard,
+        heap,
+        options,
+        (start, end),
+        output,
+        (first_len, len)
+    ))
+    .await?;
+    // Returning storage can signal cancellation. Both successful results
+    // and guest errors must cross this boundary before publication.
+    match result.map(Staged::publish) {
+        Ok(value) => Ok(BuiltinStep::Return(value?)),
+        Err(error) => {
+            guard.check(host)?;
+            Ok(BuiltinStep::Error(error))
+        }
+    }
+}
+
+/// Own the scratch storage so that all exits release it. The pending
+/// result borrows the reservation but cannot retain the buffer.
+async fn prepare<'a, H>(
+    host: &'a H,
+    budget: &'a mut Reservation<'_>,
+    heap: &'a mut Heap<H>,
+    options: Options,
+    (start, end): (Endpoint<'_>, Option<Endpoint<'_>>),
+    output: Output,
+    (first_len, len): (usize, usize),
+) -> Result<Result<Staged<'a, H>, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let mut storage = if len == 0 {
         None
     } else {
-        Some(pin!(guard.extend_storage(host, len, || host.string_units(len))).await?)
-    };
-    // Returning host storage can signal cancellation. Check before publishing
-    // anything to the guest, including a catchable exception.
-    let release = |storage, budget: &mut Budget| {
-        drop(storage);
-        budget.check(host)
+        Some(pin!(budget.extend_storage(host, len, || host.string_units(len))).await?)
     };
     let scratch = if let Some(buffer) = &mut storage {
         buffer.as_mut()
     } else {
         &mut []
     };
-    guard.check(host)?;
+    budget.check(host)?;
     if scratch.len() != len {
         return Err(Fault::Capacity);
     }
@@ -308,26 +342,22 @@ where
         .ok_or(Fault::Capacity)?;
     let mut first = [0; WIDTH];
     let mut last = [0; WIDTH];
-    let Some(start) =
-        pin!(start.localized(host, &mut guard, heap, options, &mut first, left)).await?
+    let Some(start) = pin!(start.localized(host, budget, heap, options, &mut first, left)).await?
     else {
-        release(storage, &mut guard)?;
-        return Ok(TYPE_ERROR);
+        return Ok(Err(ErrorKind::Type));
     };
     let other;
     let pattern = if let Some(end) = end {
         let Some(value) =
-            pin!(end.localized(host, &mut guard, heap, options, &mut last, right)).await?
+            pin!(end.localized(host, budget, heap, options, &mut last, right)).await?
         else {
-            release(storage, &mut guard)?;
-            return Ok(TYPE_ERROR);
+            return Ok(Err(ErrorKind::Type));
         };
         other = value;
         if start.is_nan() || other.is_nan() {
-            release(storage, &mut guard)?;
-            return Ok(BuiltinStep::Error(ErrorKind::Range));
+            return Ok(Err(ErrorKind::Range));
         }
-        if start.same_display(&other, || guard.charge(host, Resource::Fuel, 1))? {
+        if start.same_display(&other, || budget.charge(host, Resource::Fuel, 1))? {
             Pattern::Approximate(&start)
         } else {
             Pattern::Range(&start, &other)
@@ -335,14 +365,11 @@ where
     } else {
         Pattern::Single(&start)
     };
-    let (batch, value) = match output {
+    let staged = match output {
         Output::Plural(rules) => {
             let category =
-                pattern.category(rules, |cost| guard.charge(host, Resource::Fuel, cost))?;
-            pin!(heap.reserve(host, &mut guard, 1, category.len())).await?;
-            let mut batch = heap.batch();
-            let value = Value::String(batch.intern_str(host, &mut guard, category)?);
-            (batch, value)
+                pattern.category(rules, |cost| budget.charge(host, Resource::Fuel, cost))?;
+            pin!(Staged::label(host, budget, heap, category)).await?
         }
         Output::Text | Output::Parts => {
             let mode = if matches!(output, Output::Parts) {
@@ -351,14 +378,12 @@ where
                 jillclimb_intl_render::Output::Text
             };
             pin!(jillclimb_intl_render::stage(
-                host, &mut guard, heap, &pattern, mode
+                host, budget, heap, &pattern, mode
             ))
             .await?
         }
     };
-    release(storage, &mut guard)?;
-    batch.commit();
-    Ok(BuiltinStep::Return(value))
+    Ok(Ok(staged))
 }
 
 fn amount<'a, H>(

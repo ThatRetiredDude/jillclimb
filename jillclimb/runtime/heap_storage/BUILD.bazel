@@ -7,6 +7,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode/errors",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/shared_binding",
+        "//lib/runtime/byte_location",
         "//lib/runtime/credit",
     ],
     visibility = [
@@ -16,12 +17,18 @@ interpreter_library(
         "//jillclimb/runtime/builtins/regexp/regexp_stack:__pkg__",
         "//jillclimb/runtime/collection:__pkg__",
         "//jillclimb/runtime/environment:__pkg__",
+        "//jillclimb/runtime/frames:__pkg__",
         "//jillclimb/runtime/heap:__pkg__",
         "//jillclimb/runtime/jobs:__pkg__",
         "//jillclimb/runtime/module_graph:__pkg__",
+        "//jillclimb/runtime/module_graph/table:__pkg__",
         "//jillclimb/runtime/module_state:__pkg__",
         "//jillclimb/runtime/programs:__pkg__",
         "//jillclimb/runtime/suspension:__pkg__",
+        "//tests/suites/policy:__pkg__",
     ],
-    deps = ["//jillclimb/runtime/policy"],
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//lib/runtime/byte_location",
+    ],
 )

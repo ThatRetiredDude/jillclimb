@@ -1,0 +1,7 @@
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "lane_test",
+    src = "lane.rs",
+    deps = ["//willclimb/runtime/numeric/simd/lane"],
+)

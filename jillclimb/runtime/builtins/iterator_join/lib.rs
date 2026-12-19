@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_iterator_record::{Progress, Record};
+use jillclimb_iterator_record::{Acquisition, Progress, Record};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
@@ -46,6 +46,11 @@ impl Resume {
                 .await
             }
             Stage::Store(value) => return join.store(host, budget, heap, registers, result, value),
+            Stage::Close(next) => return Ok(join.closing(next.resume(host, budget, heap, result)?)),
+            Stage::Open(next) => {
+                let first = next.resume(host, budget, heap, result)?;
+                return join.request(host, budget, heap, first);
+            }
             Stage::Read(next) => match next.resume(host, budget, heap, result)? {
                 Progress::Done => {
                     let Some(sep) = join.separator else {
@@ -71,9 +76,7 @@ impl Resume {
                         pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await
                     }
                 }
-                item @ (Progress::Opened(_) | Progress::Step(_)) => {
-                    return join.request(host, budget, heap, item);
-                }
+                Progress::Step(step) => return Ok(join.reading(step)),
             },
         }?;
         pin!(join.text(host, budget, heap, step)).await
@@ -129,8 +132,15 @@ impl Join {
         } else {
             completion
         };
-        let item = self.record.close(host, budget, heap, error)?;
-        self.request(host, budget, heap, item)
+        let step = self.record.close(host, budget, heap, error)?;
+        Ok(self.closing(step))
+    }
+
+    fn closing(self, step: CallStep<jillclimb_iterator_record::Closing>) -> Step {
+        Step::Run(step.map_resume(|next| Resume {
+            join: self,
+            stage: Stage::Close(next),
+        }))
     }
 
     fn accept<H>(
@@ -181,8 +191,7 @@ impl Join {
             return Err(Fault::InvalidState);
         }
         *registers.last_mut().ok_or(Fault::Capacity)? = value;
-        let item = self.record.step(host, budget, heap)?;
-        self.request(host, budget, heap, item)
+        Ok(self.reading(self.record.step(host, budget, heap)?))
     }
 
     fn request<H>(
@@ -190,22 +199,28 @@ impl Join {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        mut item: Progress,
+        item: Acquisition,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if let Progress::Opened(record) = item {
-            self.record = record;
-            item = record.step(host, budget, heap)?;
+        match item {
+            Acquisition::Opened(record) => {
+                self.record = record;
+                Ok(self.reading(record.step(host, budget, heap)?))
+            }
+            Acquisition::Step(step) => Ok(Step::Run(step.map_resume(|r| Resume {
+                join: self,
+                stage: Stage::Open(r),
+            }))),
         }
-        let Progress::Step(step) = item else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(Step::Run(step.map_resume(|next| Resume {
+    }
+
+    fn reading(self, step: CallStep<jillclimb_iterator_record::Resume>) -> Step {
+        Step::Run(step.map_resume(|next| Resume {
             join: self,
             stage: Stage::Read(next),
-        })))
+        }))
     }
 }
 
@@ -219,6 +234,8 @@ struct Part {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
+    Open(jillclimb_iterator_record::Opening),
+    Close(jillclimb_iterator_record::Closing),
     Text(jillclimb_text_primitive::Resume),
     Read(jillclimb_iterator_record::Resume),
     Store(Value),

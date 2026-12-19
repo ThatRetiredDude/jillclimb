@@ -1,4 +1,16 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/key_scope",
+        "//lib/runtime/identity",
+    ],
+)
 
 host_test(
     name = "key_scope_test",
@@ -12,5 +24,14 @@ host_test(
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "builder_clients",
+    src = "builder_clients.rs",
+    deps = [
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/key_scope",
     ],
 )

@@ -8,9 +8,9 @@ use jillclimb_errors::BytecodeError;
 use jillclimb_patches::{PendingWrites, RecordWrites, Site};
 use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{Limbs, Text};
-use jillclimb_sections::{Layout, Sections};
+use jillclimb_sections::{CompileOptions, Goal, Layout, Sections};
 use jillclimb_syntax::{Id, Kind, Node};
-use jillclimb_utf16::{SourceEncoding, SourceText};
+use jillclimb_utf16::SourceText;
 
 pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
@@ -32,18 +32,111 @@ impl<W> Emitter for W where
 {
 }
 
+/// Normal completion, handler depth and abrupt exits must agree on the
+/// scopes carried by a suspended operation.
+pub trait Frame: Copy {
+    fn scope_exit(self) -> Option<ScopeExit>;
+}
+
 /// Each language construct can extend the compiler's task stack with its own steps.
-pub trait Slot<T>: Copy {
+pub trait Slot<T>: Frame {
     fn make(dst: Register, step: T) -> Self;
-    fn extract(self) -> Option<(Register, T)>;
+    fn select(&mut self) -> Option<(Register, &mut T)>;
+}
+
+/// A single immutable host view for both lowering passes. The links form
+/// one tree with contiguous subtrees in postorder. Grammar-specific roles
+/// still have to be checked by the lowering steps.
+#[derive(Clone, Copy)]
+pub struct Postorder<'a> {
+    root: &'a Node,
+    children: &'a [Node],
+    source: SourceText<'a>,
+    options: CompileOptions,
+}
+
+impl<'a> Postorder<'a> {
+    pub async fn read(
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        source: SourceText<'a>,
+        options: CompileOptions,
+        nodes: &'a [Node],
+    ) -> Result<Self, Fault<Infallible>> {
+        let (root, children) = nodes.split_last().ok_or(Fault::InvalidState)?;
+        if !matches!(
+            (root.kind, options.goal),
+            (Kind::Script, Goal::Script | Goal::Eval) | (Kind::Module, Goal::Module)
+        ) || root.parent.is_some()
+            || root.next.is_some()
+            || root.subtree_start != 0
+        {
+            return Err(Fault::InvalidState);
+        }
+
+        // Each first child starts at its parent's left edge. Siblings
+        // tile the rest of that interval, ending just before the parent.
+        // Leaves cover themselves, so the root covers every node once.
+        for index in 0..nodes.len() {
+            let node = nodes.get(index).ok_or(Fault::InvalidState)?;
+            if index < children.len() {
+                budget.guest_step(host).await.map_err(Stop::fault)?;
+                budget
+                    .spend(host, Resource::CompileWork, 1)
+                    .map_err(Stop::fault)?;
+                let parent = node.parent.ok_or(Fault::InvalidState)?.index();
+                if parent <= index || parent >= nodes.len() {
+                    return Err(Fault::InvalidState);
+                }
+                let end = index.checked_add(1).ok_or(Fault::Overflow)?;
+                if let Some(next) = node.next {
+                    let sibling = nodes.get(next.index()).ok_or(Fault::InvalidState)?;
+                    if next.index() < end
+                        || next.index() >= parent
+                        || sibling.parent != node.parent
+                        || usize::try_from(sibling.subtree_start).ok() != Some(end)
+                    {
+                        return Err(Fault::InvalidState);
+                    }
+                } else if end != parent {
+                    return Err(Fault::InvalidState);
+                }
+            }
+            if let Some(first) = node.first_child {
+                let child = nodes.get(first.index()).ok_or(Fault::InvalidState)?;
+                if first.index() >= index
+                    || child.parent.map(Id::index) != Some(index)
+                    || child.subtree_start != node.subtree_start
+                {
+                    return Err(Fault::InvalidState);
+                }
+            } else if usize::try_from(node.subtree_start).ok() != Some(index) {
+                return Err(Fault::InvalidState);
+            }
+        }
+
+        Ok(Self {
+            root,
+            children,
+            source,
+            options,
+        })
+    }
+
+    pub const fn source(self) -> SourceText<'a> {
+        self.source
+    }
+
+    pub const fn options(self) -> CompileOptions {
+        self.options
+    }
 }
 
 /// The sizing pass performs the same traversal as emission, without a builder.
 pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
     host: &'a W::Host,
     budget: &'a mut Budget,
-    source: SourceText<'a>,
-    nodes: &'a [Node],
+    tree: Postorder<'a>,
     remaining: usize,
     frames: &'a mut [F],
     depth: usize,
@@ -51,7 +144,6 @@ pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
     sections: Sections,
     completed: u32,
     function_registers: Option<u32>,
-    strict_program: bool,
     active_cursors: u32,
     reserved_cursors: u32,
     builder: Option<&'a mut W>,
@@ -61,24 +153,20 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
     pub fn new(
         host: &'a W::Host,
         budget: &'a mut Budget,
-        source: SourceText<'a>,
-        strict_program: bool,
-        nodes: &'a [Node],
+        tree: Postorder<'a>,
         frames: &'a mut [F],
         builder: Option<&'a mut W>,
     ) -> Self {
         Self {
             host,
             budget,
-            source,
-            nodes,
-            remaining: nodes.len(),
+            tree,
+            remaining: tree.children.len(),
             frames,
             depth: 0,
             sections: Sections::default(),
             completed: 0,
             function_registers: None,
-            strict_program,
             active_cursors: 0,
             reserved_cursors: 0,
             layout: Layout {
@@ -89,7 +177,7 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         }
     }
 
-    pub const fn finish(self) -> Result<(Layout, Sections), Fault<Infallible>> {
+    const fn finish(self) -> Result<(Layout, Sections), Fault<Infallible>> {
         if self.remaining != 0 || self.depth != 0 || self.completed != self.sections.functions {
             return Err(Fault::InvalidState);
         }
@@ -112,40 +200,32 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
             .map_err(Stop::fault)
     }
 
-    pub fn node(&self, id: Id) -> Result<Node, Fault<Infallible>> {
-        let node = self
-            .nodes
-            .get(id.index())
-            .copied()
-            .ok_or(Fault::InvalidState)?;
-        if node.first_child.is_some_and(|child| child >= id)
-            || node.parent.is_some_and(|parent| parent <= id)
-            || node.next.is_some_and(|next| next <= id)
-        {
-            return Err(Fault::InvalidState);
-        }
-        if let Some(child) = node.first_child {
-            let child = self.nodes.get(child.index()).ok_or(Fault::InvalidState)?;
-            if child.parent != Some(id) {
-                return Err(Fault::InvalidState);
-            }
-        }
-        if let Some(next) = node.next {
-            let sibling = self.nodes.get(next.index()).ok_or(Fault::InvalidState)?;
-            if sibling.parent != node.parent {
-                return Err(Fault::InvalidState);
-            }
-        }
-        Ok(node)
+    pub const fn root(&self) -> &'a Node {
+        self.tree.root
     }
 
-    pub const fn encoding(&self) -> SourceEncoding {
-        self.source.encoding
+    pub fn node(&self, id: Id) -> Result<Node, Fault<Infallible>> {
+        self.tree
+            .children
+            .get(id.index())
+            .copied()
+            .ok_or(Fault::InvalidState)
+    }
+
+    pub fn regexp_literal(
+        &self,
+        node: Node,
+    ) -> Result<jillclimb_regexp_text::Literal<'a>, Fault<Infallible>> {
+        jillclimb_regexp_text::Literal::read(self.source_token(node)?).ok_or(Fault::InvalidState)
+    }
+
+    fn source_token(&self, node: Node) -> Result<SourceText<'a>, Fault<Infallible>> {
+        Ok(self.tree.source.encoding.text(self.token(node)?))
     }
 
     pub fn token(&self, node: Node) -> Result<&'a str, Fault<Infallible>> {
         node.token
-            .text(self.source.spelling)
+            .text(self.tree.source.spelling)
             .ok_or(Fault::InvalidState)
     }
 
@@ -191,12 +271,26 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         Ok(())
     }
 
-    /// The same explicit task stack is valid across a guest fuel wait.
-    pub async fn guest_step(&mut self) -> Result<(), Fault<Infallible>> {
-        self.budget.guest_step(self.host).await.map_err(Stop::fault)
+    /// Only the driver can pop frames. A resumed operation may schedule
+    /// more work, but cannot consume another operation's continuation.
+    /// Checked by `//tests/suites/lower:postorder_clients`.
+    pub async fn run(
+        mut self,
+        resume: impl Fn(&mut Self, F) -> Result<(), Fault<Infallible>>,
+    ) -> Result<(Layout, Sections), Fault<Infallible>> {
+        loop {
+            self.budget
+                .guest_step(self.host)
+                .await
+                .map_err(Stop::fault)?;
+            let Some(frame) = self.pop()? else {
+                return self.finish();
+            };
+            resume(&mut self, frame)?;
+        }
     }
 
-    pub fn pop(&mut self) -> Result<Option<F>, Fault<Infallible>> {
+    fn pop(&mut self) -> Result<Option<F>, Fault<Infallible>> {
         let index = if let Some(top) = self.depth.checked_sub(1) {
             self.depth = top;
             top
@@ -271,47 +365,50 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         self.depth
     }
 
+    /// Issue the scope exit at the instruction which creates the environment.
+    pub fn enter_scope(&mut self, entry: ScopeEntry) -> Result<ScopeExit, Fault<Infallible>> {
+        self.emit(match entry {
+            ScopeEntry::Lexical => Instruction::EnterScope,
+            ScopeEntry::Catch => Instruction::EnterCatchScope,
+            ScopeEntry::With(object) => Instruction::EnterWith { object },
+            ScopeEntry::ParameterBody => Instruction::EnterBody {
+                parameter_expressions: true,
+            },
+        })?;
+        Ok(ScopeExit(()))
+    }
+
     /// Each active lexical scope has one pending exit on the task stack.
     pub fn scopes(&mut self) -> Result<u32, Fault<Infallible>> {
         let mut scopes = 0u32;
         for index in 0..self.depth() {
-            if matches!(
-                self.frame::<Task>(index)?,
-                Some((_, Task::Emit(Instruction::LeaveScope)))
-            ) {
+            if self.frame(index)?.scope_exit().is_some() {
                 scopes = scopes.checked_add(1).ok_or(Fault::Overflow)?;
             }
         }
         Ok(scopes)
     }
 
-    pub fn frame<T>(&mut self, index: usize) -> Result<Option<(Register, T)>, Fault<Infallible>>
-    where
-        F: Slot<T>,
-    {
+    pub fn frame(&mut self, index: usize) -> Result<F, Fault<Infallible>> {
         self.charge(1)?;
         if index >= self.depth {
             return Err(Fault::InvalidState);
         }
-        Ok(self.frames.get(index).ok_or(Fault::InvalidState)?.extract())
+        self.frames.get(index).copied().ok_or(Fault::InvalidState)
     }
 
-    /// Update a pending continuation, for example to link a finally exit.
-    pub fn replace<T>(
+    /// Expose only the step of this frame for editing. Neither the
+    /// destination nor the frame kind can change. Work on a copy so the
+    /// editor can emit instructions while it links a pending exit.
+    pub fn edit<R>(
         &mut self,
         index: usize,
-        dst: Register,
-        step: T,
-    ) -> Result<(), Fault<Infallible>>
-    where
-        F: Slot<T>,
-    {
-        if index >= self.depth {
-            return Err(Fault::InvalidState);
-        }
-        let slot = self.frames.get_mut(index).ok_or(Fault::InvalidState)?;
-        *slot = F::make(dst, step);
-        Ok(())
+        apply: impl FnOnce(&mut Self, FrameEdit<'_, F>) -> Result<R, Fault<Infallible>>,
+    ) -> Result<R, Fault<Infallible>> {
+        let mut frame = self.frame(index)?;
+        let result = apply(self, FrameEdit(&mut frame))?;
+        *self.frames.get_mut(index).ok_or(Fault::InvalidState)? = frame;
+        Ok(result)
     }
 
     /// Public registers grow up from zero. Private cursor indices grow
@@ -382,7 +479,7 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
     /// Strict programs already require strict reads at every site. Keeping
     /// their selectors zero preserves the packed identity of reloaded modules.
     pub const fn strict_read(&self, site: bool) -> bool {
-        site && !self.strict_program
+        site && !self.tree.options.strict && !matches!(self.tree.options.goal, Goal::Module)
     }
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
@@ -425,6 +522,11 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         Ok(Jump { target, site })
     }
 
+    pub fn exhausted(&mut self, test: Register) -> Result<Exhausted, Fault<Infallible>> {
+        let site = self.reserve(Exhausted::branch(test))?;
+        Ok(Exhausted { test, site })
+    }
+
     pub fn handler(&mut self, dst: Register, scopes: u32) -> Result<Handler, Fault<Infallible>> {
         let site = self.reserve(Forward::Handler { dst, scopes })?;
         Ok(Handler { site, dst, scopes })
@@ -452,19 +554,24 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         Ok(constant)
     }
 
+    /// Keep the source encoding attached to both cooked and raw values.
+    pub fn literal(
+        &mut self,
+        node: Node,
+    ) -> Result<jillclimb_literal::Token<'a>, Fault<Infallible>> {
+        let text = self.source_token(node)?;
+        self.charge(text.spelling.len())?;
+        jillclimb_literal::scan(text).map_err(|_| Fault::InvalidState)
+    }
+
     /// Decode identifier or string escapes during compilation.
     pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<Infallible>> {
         let raw = self.token(node)?;
-        self.charge(raw.len())?;
         if node.kind == Kind::TemplatePart || raw.starts_with(['\'', '"']) {
-            let scanned = jillclimb_literal::scan(raw).map_err(|_| Fault::InvalidState)?;
-            return self.string(
-                scanned
-                    .cooked()
-                    .ok_or(Fault::InvalidState)?
-                    .with_encoding(self.encoding()),
-            );
+            let scanned = self.literal(node)?;
+            return self.string(scanned.cooked().ok_or(Fault::InvalidState)?);
         }
+        self.charge(raw.len())?;
         let units = jillclimb_lexer::identifier_chars(raw).flat_map(|ch| {
             let mut pair = [0; 2];
             let len = ch.encode_utf16(&mut pair).len();
@@ -513,8 +620,8 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         self.sections.text_units = start.checked_add(units).ok_or(Fault::Overflow)?;
         let limbs = if let Some(builder) = &mut self.builder {
             let host = self.host;
-            builder.write_limbs(host, self.budget, capacity, |bytes, budget| {
-                let mut tick = || budget.spend(host, Resource::CompileWork, 1);
+            builder.write_limbs(host, self.budget, capacity, |bytes, mut work| {
+                let mut tick = || work.step();
                 match jillclimb_bigint_convert::encode_literal(token.as_bytes(), bytes, &mut tick) {
                     Ok(len) => Ok(len),
                     Err(BigIntError::Interrupted(stop)) => Err(stop.fault()),
@@ -523,9 +630,7 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
                     Err(
                         BigIntError::ZeroDivisor
                         | BigIntError::NegativeExponent
-                        | BigIntError::InvalidRadix
-                        | BigIntError::InvalidSyntax
-                        | BigIntError::NonIntegral,
+                        | BigIntError::InvalidSyntax,
                     ) => Err(Fault::InvalidState),
                 }
             })?
@@ -533,6 +638,22 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
             Limbs { start, len: 0 }
         };
         self.constant(Constant::BigInt(limbs))
+    }
+}
+
+/// Mutable access to a suspended operation, preserving its stack slot.
+pub struct FrameEdit<'a, F>(&'a mut F);
+
+impl<F: Frame> FrameEdit<'_, F> {
+    pub fn scope_exit(&self) -> Option<ScopeExit> {
+        self.0.scope_exit()
+    }
+
+    pub fn step<T>(&mut self) -> Option<(Register, &mut T)>
+    where
+        F: Slot<T>,
+    {
+        self.0.select()
     }
 }
 
@@ -562,6 +683,32 @@ impl From<Jump> for Pending {
         Self {
             site: jump.site,
             edge: Forward::Jump,
+        }
+    }
+}
+
+/// A successful iterator step with a truthy done property bypasses close.
+/// Retain only its test and patch site on the lowering stack.
+#[derive(Clone, Copy, Debug)]
+pub struct Exhausted {
+    test: Register,
+    site: Option<Site>,
+}
+
+impl Exhausted {
+    const fn branch(test: Register) -> Forward {
+        Forward::Branch {
+            test,
+            when: Condition::Truthy,
+        }
+    }
+}
+
+impl From<Exhausted> for Pending {
+    fn from(done: Exhausted) -> Self {
+        Self {
+            site: done.site,
+            edge: Exhausted::branch(done.test),
         }
     }
 }
@@ -602,11 +749,10 @@ pub enum Task {
     Named(Id, ConstantId),
     Computed(Id, Register),
     Pattern(Id, PatternMode),
-    Abrupt(Exit),
-    /// Cleanup marker consumed by the for-of compiler after its body.
-    Iteration(Cleanup),
+    Return,
     /// Current item and the first resource declaration still to be reached.
     Statements(Id, Option<Id>),
+    Leave(ScopeExit),
     Emit(Instruction),
     Patch(Pending),
 }
@@ -619,16 +765,25 @@ pub enum PatternMode {
 }
 
 #[derive(Clone, Copy)]
-pub enum Exit {
-    Jump { destination: usize, target: Target },
-    Return,
+pub enum ScopeEntry {
+    Lexical,
+    Catch,
+    With(Register),
+    ParameterBody,
 }
 
-/// Shared cleanup outside the exited exception regions. An outward jump
-/// stores its path, enters cleanup, then resumes through a static branch.
+/// A scope can have several abrupt exits in addition to its normal exit.
 #[derive(Clone, Copy)]
-pub struct Cleanup {
-    pub entry: Jump,
-    pub dispatch: Option<Target>,
-    pub path: Register,
+#[must_use]
+pub struct ScopeExit(());
+
+impl ScopeExit {
+    pub fn emit<W, F>(self, pass: &mut Pass<'_, W, F>) -> Result<(), Fault<Infallible>>
+    where
+        W: Emitter,
+        F: Slot<Task>,
+    {
+        pass.emit(Instruction::LeaveScope)?;
+        Ok(())
+    }
 }

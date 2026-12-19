@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/descriptor_value:__pkg__",
+        "//tests/suites/proxy_trap:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/access",
@@ -13,7 +14,6 @@ interpreter_library(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/heap",
-        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",

@@ -5,11 +5,11 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_iterator_record::{Progress as Item, Record};
+use jillclimb_iterator_record::{Acquisition, Progress as Item, Record};
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_value::Value;
+use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Progress {
@@ -18,15 +18,12 @@ pub enum Progress {
     Step(WorkStep<Resume>),
 }
 
-/// Retain the collection policy across guest calls and frame growth.
+/// A standalone toArray call owns its final array allocation. A list
+/// collected for another builtin must return its registers to that builtin.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    elements: Elements,
-    count: usize,
-    stage: Stage,
-}
+pub struct ToArray(Resume);
 
-impl Resume {
+impl ToArray {
     /// Finish an `Iterator.prototype.toArray` call in the current realm.
     pub async fn resume_array<H>(
         self,
@@ -39,8 +36,8 @@ impl Resume {
     where
         H: HeapHost,
     {
-        match self.resume(host, budget, heap, registers, result)? {
-            Progress::Step(step) => Ok(step),
+        match self.0.resume(host, budget, heap, registers, result)? {
+            Progress::Step(step) => Ok(step.map_resume(Self)),
             Progress::Done => {
                 let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
                 let array = pin!(jillclimb_array_species::array_from_values(
@@ -51,7 +48,17 @@ impl Resume {
             }
         }
     }
+}
 
+/// Retain the collection policy across guest calls and frame growth.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    elements: PendingGetter<Elements>,
+    count: usize,
+    stage: Stage,
+}
+
+impl Resume {
     /// Resume after a guest call or after the VM grows the register window.
     pub fn resume<H>(
         self,
@@ -64,11 +71,22 @@ impl Resume {
     where
         H: HeapHost,
     {
+        self.elements.enter(heap)?;
+        heap.check_payer(budget)?;
         budget.charge(host, Resource::Fuel, 1)?;
         if self.count != registers.len() {
             return Err(Fault::Capacity);
         }
         match self.stage {
+            Stage::Close(next) => {
+                let step = next.resume(host, budget, heap, result)?;
+                budget.charge(host, Resource::Fuel, 1)?;
+                Ok(closing(self.elements, self.count, step))
+            }
+            Stage::Open(next) => {
+                let first = next.resume(host, budget, heap, result)?;
+                acquire(host, budget, heap, self.elements, first).map(Progress::Step)
+            }
             Stage::Read(record, next) => {
                 let item = next.resume(host, budget, heap, result)?;
                 advance(host, budget, heap, self.elements, self.count, record, item)
@@ -84,8 +102,8 @@ impl Resume {
                     heap,
                     self.elements,
                     self.count,
-                    Some(record),
-                    item,
+                    record,
+                    Item::Step(item),
                 )?;
                 budget.check(host)?;
                 *registers.last_mut().ok_or(Fault::Capacity)? = value;
@@ -96,14 +114,52 @@ impl Resume {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Elements {
+pub enum Elements {
     All,
     Strings,
 }
 
+/// Keep acquisition and the first call under the same heap borrow.
+/// The heap is released across guest calls and register window growth.
+impl Elements {
+    pub fn direct<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        object: ObjectId,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_payer(budget)?;
+        let owner = heap.suspend_getter(self)?;
+        let first = Record::direct(host, budget, heap, object)?;
+        acquire(host, budget, heap, owner, first)
+    }
+
+    pub async fn open<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_payer(budget)?;
+        let owner = heap.suspend_getter(self)?;
+        let first = pin!(Record::open(host, budget, heap, value)).await?;
+        acquire(host, budget, heap, owner, first)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Read(Option<Record>, jillclimb_iterator_record::Resume),
+    Close(jillclimb_iterator_record::Closing),
+    Open(jillclimb_iterator_record::Opening),
+    Read(Record, jillclimb_iterator_record::Resume),
     Append(Record, Value),
 }
 
@@ -111,9 +167,9 @@ enum Stage {
 pub fn to_array<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     call: Call<'_>,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+) -> Result<WorkStep<ToArray>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -122,95 +178,111 @@ where
             ErrorKind::Type,
         ))));
     };
-    let first = Record::direct(host, budget, heap, object)?;
-    // Acquiring the record must request a next or a getter call before
-    // any result can indicate exhaustion.
-    let Progress::Step(step) = begin(host, budget, heap, first)? else {
-        return Err(Fault::InvalidState);
+    Elements::All
+        .direct(host, budget, heap, object)
+        .map(|step| step.map_resume(ToArray))
+}
+
+pub fn from_method<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+    method: Value,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    let owner = heap.suspend_getter(Elements::All)?;
+    let first = Record::from_method(host, budget, heap, value, method)?;
+    acquire(host, budget, heap, owner, Acquisition::Step(first))
+}
+
+fn acquire<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    elements: PendingGetter<Elements>,
+    first: Acquisition,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let step = match first {
+        Acquisition::Step(step) => step.map_resume(|r| Resume {
+            elements,
+            count: 0,
+            stage: Stage::Open(r),
+        }),
+        Acquisition::Opened(record) => {
+            let step = record.step(host, budget, heap)?;
+            budget.charge(host, Resource::Fuel, 1)?;
+            step.map_resume(|r| Resume {
+                elements,
+                count: 0,
+                stage: Stage::Read(record, r),
+            })
+        }
     };
-    Ok(step)
-}
-
-/// Begin with a fresh frame and the result of acquiring the iterator.
-pub fn begin<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    first: Item,
-) -> Result<Progress, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    advance(host, budget, heap, Elements::All, 0, None, first)
-}
-
-/// Collect only strings. The caller handles an undefined iterable before
-/// acquiring the iterator. A non-string result closes it without coercion.
-pub fn strings<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    first: Item,
-) -> Result<Progress, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    advance(host, budget, heap, Elements::Strings, 0, None, first)
+    Ok(WorkStep::Run(step))
 }
 
 fn advance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    elements: Elements,
+    elements: PendingGetter<Elements>,
     count: usize,
-    mut record: Option<Record>,
-    mut item: Item,
+    record: Record,
+    item: Item,
 ) -> Result<Progress, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    loop {
-        budget.charge(host, Resource::Fuel, 1)?;
-        match item {
-            Item::Opened(iterator) => {
-                if record.is_some() {
-                    return Err(Fault::InvalidState);
-                }
-                item = iterator.step(host, budget, heap)?;
-                record = Some(iterator);
+    budget.charge(host, Resource::Fuel, 1)?;
+    match item {
+        Item::Value(value) => {
+            heap.check_value(value)?;
+            let iterator = record;
+            if matches!(elements.enter(heap)?, Elements::Strings)
+                && !matches!(value, Value::String(_))
+            {
+                let step =
+                    iterator.close(host, budget, heap, BuiltinStep::Error(ErrorKind::Type))?;
+                budget.charge(host, Resource::Fuel, 1)?;
+                return Ok(closing(elements, count, step));
             }
-            Item::Value(value) => {
-                heap.check_value(value)?;
-                let iterator = record.ok_or(Fault::InvalidState)?;
-                if matches!(elements, Elements::Strings) && !matches!(value, Value::String(_)) {
-                    item =
-                        iterator.close(host, budget, heap, BuiltinStep::Error(ErrorKind::Type))?;
-                    continue;
-                }
-                let slots = count.checked_add(1).ok_or(Fault::Overflow)?;
-                let resume = Resume {
-                    elements,
-                    count: slots,
-                    stage: Stage::Append(iterator, value),
-                };
-                return Ok(Progress::Step(WorkStep::Prepare { slots, resume }));
-            }
-            Item::Done => {
-                if record.is_none() {
-                    return Err(Fault::InvalidState);
-                }
-                return Ok(Progress::Done);
-            }
-            // IteratorStepValue propagates its own failures directly.
-            Item::Step(step) => {
-                let step = step.map_resume(|next| Resume {
-                    elements,
-                    count,
-                    stage: Stage::Read(record, next),
-                });
-                return Ok(Progress::Step(WorkStep::Run(step)));
-            }
+            let slots = count.checked_add(1).ok_or(Fault::Overflow)?;
+            let resume = Resume {
+                elements,
+                count: slots,
+                stage: Stage::Append(iterator, value),
+            };
+            Ok(Progress::Step(WorkStep::Prepare { slots, resume }))
+        }
+        Item::Done => Ok(Progress::Done),
+        // IteratorStepValue propagates its own failures directly.
+        Item::Step(step) => {
+            let step = step.map_resume(|next| Resume {
+                elements,
+                count,
+                stage: Stage::Read(record, next),
+            });
+            Ok(Progress::Step(WorkStep::Run(step)))
         }
     }
+}
+
+fn closing(
+    elements: PendingGetter<Elements>,
+    count: usize,
+    step: CallStep<jillclimb_iterator_record::Closing>,
+) -> Progress {
+    Progress::Step(WorkStep::Run(step.map_resume(|next| Resume {
+        elements,
+        count,
+        stage: Stage::Close(next),
+    })))
 }

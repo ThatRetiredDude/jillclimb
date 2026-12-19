@@ -13,9 +13,10 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, CollectionMethod, Intrinsic};
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_value::{ObjectId, Value};
+use jillclimb_weak_cell::Target;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Stage);
+pub struct Resume(jillclimb_heap::PendingGetter<Stage>);
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
@@ -23,26 +24,60 @@ enum Stage {
     Weak(jillclimb_weak_builtin::Constructor),
     Group(jillclimb_map_group::Resume),
     SetLike(jillclimb_set_operation::Resume),
-    ForEach(CollectionIterator, ObjectId),
-    Insert(CollectionId, Value),
+    ForEach(CollectionIterator, Visitor),
+    Insert(CollectionId, ObjectId, MapKey),
 }
 
-enum Work {
+/// The entries remain live while the callback and its receivers stay fixed.
+#[derive(Clone, Copy, Debug)]
+struct Visitor {
+    callee: ObjectId,
+    owner: ObjectId,
+    receiver: Value,
+}
+
+/// Retain the original map brand through a guest callback. A weak
+/// insertion cannot carry a primitive other than a symbol.
+#[derive(Clone, Copy, Debug)]
+enum MapKey {
+    Strong(Value),
+    Weak(Target),
+}
+
+impl MapKey {
+    const fn value(self) -> Value {
+        match self {
+            Self::Strong(value) => value,
+            Self::Weak(target) => target.value(),
+        }
+    }
+
+    const fn admit<E>(self, kind: Kind) -> Result<Value, Fault<E>> {
+        match (self, kind) {
+            (Self::Strong(key), Kind::Map) => Ok(key),
+            (Self::Weak(target), Kind::WeakMap) => Ok(target.value()),
+            _ => Err(Fault::InvalidState),
+        }
+    }
+}
+
+enum Work<'tables> {
     Construct(Kind, ObjectId),
     Weak(jillclimb_weak_builtin::Method),
     Group,
     SetLike(jillclimb_set_operation::Method, CollectionId),
-    Allocate(Allocation),
+    Iterator(CollectionId, Mode, ObjectId),
+    Advance(jillclimb_heap::CollectionStep<'tables>),
     Store(CollectionId, Value),
     Delete(CollectionId),
     Clear(CollectionId),
-    Compute(CollectionId, Value, ObjectId),
-    Each(CollectionId, ObjectId),
+    Compute(CollectionId, ObjectId, MapKey, ObjectId),
+    Each(CollectionId, Visitor),
     Return(Value),
     Reject(Rejection),
 }
 
-impl Work {
+impl Work<'_> {
     const fn constructor(kind: Kind, new_target: Option<ObjectId>) -> Self {
         match new_target {
             Some(target) => Self::Construct(kind, target),
@@ -62,17 +97,13 @@ impl Work {
     }
 }
 
-enum Allocation {
-    Iterator(CollectionIterator, ObjectId),
-    Result(ObjectId, CollectionIterator, Option<(Value, Value)>),
-}
-
 /// A branded receiver for a single synchronous dispatch. Each subsequent
 /// table access must still check the provider's current view.
 struct Receiver<'a, B, E> {
     tables: &'a KeyedTables<B, E>,
     id: CollectionId,
     kind: Kind,
+    owner: ObjectId,
 }
 
 enum Operation {
@@ -147,12 +178,14 @@ pub async fn begin<H>(
 where
     H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
+    heap.check_collections(tables)?;
     let work = prepare(host, budget, heap, tables, method, call)?;
     budget.check(host)?;
-    match work {
+    let step = match work {
         Work::Weak(method) => pin!(method.begin(host, budget, heap, call))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
+            .map(|s| s.map_resume(Stage::Weak)),
         Work::Construct(kind, target) => pin!(jillclimb_collection_constructor::begin(
             host,
             budget,
@@ -163,14 +196,21 @@ where
             call.arg(0)
         ))
         .await
-        .map(|s| s.map_resume(|r| Resume(Stage::Construct(r)))),
+        .map(|s| s.map_resume(Stage::Construct)),
         Work::Group => pin!(jillclimb_map_group::begin(host, budget, heap, call))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::Group(r)))),
+            .map(|s| s.map_resume(Stage::Group)),
         Work::SetLike(op, id) => pin!(op.begin(host, budget, heap, tables, id, call.arg(0)))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::SetLike(r)))),
-        Work::Allocate(plan) => pin!(allocate(host, budget, heap, plan))
+            .map(|s| s.map_resume(Stage::SetLike)),
+        Work::Iterator(id, mode, prototype) => {
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
+            heap.batch()
+                .collections(tables)?
+                .iterator(host, budget, id, mode, prototype)
+                .map(|id| returned(Value::Object(id)))
+        }
+        Work::Advance(step) => pin!(advance(host, budget, heap, step))
             .await
             .map(|id| returned(Value::Object(id))),
         Work::Delete(id) => tables
@@ -179,39 +219,42 @@ where
         Work::Clear(id) => tables
             .clear(host, budget, id)
             .map(|()| returned(Value::Undefined)),
-        Work::Store(id, value) => pin!(tables.set(host, budget, id, call.arg(0), call.arg(1)))
-            .await
-            .map(|()| returned(value)),
-        Work::Compute(id, key, callee) => Ok(CallStep::Call {
+        Work::Store(id, value) => pin!(
+            heap.collection_insertion(tables, id, call.arg(0), call.arg(1))?
+                .put(host, budget)
+        )
+        .await
+        .map(|()| returned(value)),
+        Work::Compute(id, owner, key, callee) => Ok(CallStep::Call {
             callee,
             receiver: Value::Undefined,
-            args: Arguments::One(key),
-            resume: Resume(Stage::Insert(id, key)),
+            args: Arguments::One(key.value()),
+            resume: Stage::Insert(id, owner, key),
         }),
-        Work::Each(id, callee) => for_each(
+        Work::Each(id, visitor) => for_each(
             host,
             budget,
             tables,
-            CollectionIterator::new(id, Mode::Entries),
-            callee,
-            call,
+            tables.iterator(id, Mode::Entries)?.1,
+            visitor,
         ),
         Work::Return(value) => Ok(returned(value)),
         Work::Reject(reason) => {
             let error = pin!(reason.diagnostic().create(host, budget, heap)).await?;
             Ok(CallStep::Complete(BuiltinStep::Throw(Value::Object(error))))
         }
-    }
+    }?;
+    suspend(heap, step)
 }
 
-fn prepare<H, B>(
+fn prepare<'tables, H, B>(
     cancel: &impl Cancellation,
     budget: &mut Budget,
     heap: &Heap<H>,
-    tables: &KeyedTables<B, H::Error>,
+    tables: &'tables KeyedTables<B, H::Error>,
     method: CollectionMethod,
     call: Call<'_>,
-) -> Result<Work, Fault<H::Error>>
+) -> Result<Work<'tables>, Fault<H::Error>>
 where
     H: HeapHost,
     B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
@@ -318,26 +361,41 @@ where
     if jillclimb_collection_constructor::prototype(kind) != prototype {
         return Work::wrong_receiver(prototype);
     }
-    let receiver = Receiver { tables, id, kind };
+    let receiver = Receiver {
+        tables,
+        id,
+        kind,
+        owner,
+    };
     prepare_table(cancel, budget, heap, &receiver, op, call)
 }
 
-fn prepare_table<H, B>(
+fn prepare_table<'tables, H, B>(
     cancel: &impl Cancellation,
     budget: &mut Budget,
     heap: &Heap<H>,
-    receiver: &Receiver<'_, B, H::Error>,
+    receiver: &Receiver<'tables, B, H::Error>,
     op: Operation,
     call: Call<'_>,
-) -> Result<Work, Fault<H::Error>>
+) -> Result<Work<'tables>, Fault<H::Error>>
 where
     H: HeapHost,
     B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
-    let Receiver { tables, id, kind } = *receiver;
+    let Receiver {
+        tables,
+        id,
+        kind,
+        owner,
+    } = *receiver;
     let key = call.arg(0);
     let value = call.arg(1);
-    if kind.is_weak() && heap.weak_target(key)?.is_none() {
+    let weak = if kind.is_weak() {
+        heap.weak_target(key)?
+    } else {
+        None
+    };
+    if kind.is_weak() && weak.is_none() {
         if matches!(op, Operation::Get) {
             return Ok(Work::Return(Value::Undefined));
         }
@@ -364,10 +422,6 @@ where
             if upsert && let Some(old) = tables.get(cancel, budget, id, key)? {
                 return Ok(Work::Return(old));
             }
-            heap.check_value(key)?;
-            if !kind.is_set() {
-                heap.check_value(value)?;
-            }
             Ok(Work::Store(id, if upsert { value } else { call.receiver }))
         }
         Operation::Callback(role) => {
@@ -380,14 +434,25 @@ where
                 return Ok(Work::Reject(Rejection::Callback(role)));
             };
             if !computed {
-                return Ok(Work::Each(id, callee));
+                return Ok(Work::Each(
+                    id,
+                    Visitor {
+                        callee,
+                        owner,
+                        receiver: value,
+                    },
+                ));
             }
             let key = canonical_key(key);
             if let Some(value) = tables.get(cancel, budget, id, key)? {
                 return Ok(Work::Return(value));
             }
             heap.check_value(key)?;
-            Ok(Work::Compute(id, key, callee))
+            let key = match weak {
+                Some(target) => MapKey::Weak(target),
+                None => MapKey::Strong(key),
+            };
+            Ok(Work::Compute(id, owner, key, callee))
         }
         Operation::Iterator(mode) => {
             let proto = if kind.is_set() {
@@ -396,8 +461,7 @@ where
                 Intrinsic::MapIteratorPrototype
             };
             let prototype = heap.intrinsic(proto)?;
-            let iter = CollectionIterator::new(id, mode);
-            Ok(Work::Allocate(Allocation::Iterator(iter, prototype)))
+            Ok(Work::Iterator(id, mode, prototype))
         }
         Operation::SetLike(method) => Ok(Work::SetLike(method, id)),
     }
@@ -409,41 +473,53 @@ pub async fn resume<H>(
     heap: &mut Heap<H>,
     tables: &mut Collections<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
+    heap.check_collections(tables)?;
+    let stage = resume.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
-    match resume.0 {
-        Stage::Weak(r) => pin!(r.resume(host, budget, heap, call, result))
+    let step = match stage {
+        Stage::Weak(r) => pin!(r.resume(host, budget, heap, result))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
-        Stage::Construct(r) => pin!(r.resume(host, budget, heap, tables, call, result))
+            .map(|s| s.map_resume(Stage::Weak)),
+        Stage::Construct(r) => pin!(r.resume(host, budget, heap, tables, result))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::Construct(r)))),
+            .map(|s| s.map_resume(Stage::Construct)),
         Stage::Group(r) => pin!(r.resume(host, budget, heap, tables, result))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::Group(r)))),
+            .map(|s| s.map_resume(Stage::Group)),
         Stage::SetLike(r) => pin!(r.resume(host, budget, heap, tables, result))
             .await
-            .map(|s| s.map_resume(|r| Resume(Stage::SetLike(r)))),
-        Stage::ForEach(iter, callee) => match result {
-            Ok(_) => for_each(host, budget, tables, iter, callee, call),
+            .map(|s| s.map_resume(Stage::SetLike)),
+        Stage::ForEach(iter, visitor) => match result {
+            Ok(_) => for_each(host, budget, tables, iter, visitor),
             Err(e) => Ok(CallStep::Complete(BuiltinStep::Throw(e))),
         },
-        Stage::Insert(id, key) => match result {
+        Stage::Insert(id, owner, key) => match result {
             Ok(value) => {
-                heap.check_value(value)?;
+                // Numeric handles can be stale after suspension. Check both
+                // directions of the receiver link before changing the table.
+                if tables.owner(id)? != owner {
+                    return Err(Fault::InvalidState);
+                }
+                let key = key.admit(tables.kind(id)?)?;
                 // The callback may already have inserted this key. Recheck
                 // the live table and preserve the new entry's position.
-                pin!(tables.set(host, budget, id, key, value)).await?;
+                pin!(
+                    heap.collection_insertion(tables, id, key, value)?
+                        .put(host, budget)
+                )
+                .await?;
                 Ok(returned(value))
             }
             Err(e) => Ok(CallStep::Complete(BuiltinStep::Throw(e))),
         },
-    }
+    }?;
+    suspend(heap, step)
 }
 
 fn for_each<B, E>(
@@ -451,9 +527,8 @@ fn for_each<B, E>(
     budget: &mut Budget,
     tables: &KeyedTables<B, E>,
     mut iter: CollectionIterator,
-    callee: ObjectId,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<E>>
+    visitor: Visitor,
+) -> Result<CallStep<Stage>, Fault<E>>
 where
     B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
@@ -461,21 +536,21 @@ where
         return Ok(returned(Value::Undefined));
     };
     Ok(CallStep::Call {
-        callee,
-        receiver: call.arg(1),
-        args: Arguments::Three([value, key, call.receiver]),
-        resume: Resume(Stage::ForEach(iter, callee)),
+        callee: visitor.callee,
+        receiver: visitor.receiver,
+        args: Arguments::Three([value, key, Value::Object(visitor.owner)]),
+        resume: Stage::ForEach(iter, visitor),
     })
 }
 
-fn next<H, B>(
+fn next<'tables, H, B>(
     cancel: &impl Cancellation,
     budget: &mut Budget,
     heap: &Heap<H>,
-    tables: &KeyedTables<B, H::Error>,
+    tables: &'tables KeyedTables<B, H::Error>,
     kind: Kind,
     receiver: Value,
-) -> Result<Work, Fault<H::Error>>
+) -> Result<Work<'tables>, Fault<H::Error>>
 where
     H: HeapHost,
     B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
@@ -483,74 +558,58 @@ where
     let Value::Object(object) = receiver else {
         return Ok(Work::Reject(Rejection::IteratorReceiver));
     };
-    let ObjectKind::CollectionIterator(mut cursor) = heap.kind(object)? else {
+    let Some(step) = heap.collection_step(cancel, budget, tables, object, kind)? else {
         return Ok(Work::Reject(Rejection::IteratorReceiver));
     };
-    if tables.kind(cursor.collection())? != kind {
-        return Ok(Work::Reject(Rejection::IteratorReceiver));
-    }
-    let item = tables.next(cancel, budget, &mut cursor)?;
-    Ok(Work::Allocate(Allocation::Result(object, cursor, item)))
+    Ok(Work::Advance(step))
 }
 
-async fn allocate<H>(
+async fn advance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    plan: Allocation,
+    step: jillclimb_heap::CollectionStep<'_>,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
-    let (slots, units) = match plan {
-        Allocation::Iterator(..) => (1, 0),
-        Allocation::Result(_, cursor, Some(_)) if cursor.mode() == Mode::Entries => {
-            let (slots, units) = jillclimb_array_like::list_capacity(2).ok_or(Fault::Overflow)?;
-            (
-                slots
-                    .checked_add(jillclimb_iterator_result::SLOTS)
-                    .ok_or(Fault::Overflow)?,
-                units
-                    .checked_add(jillclimb_iterator_result::UNITS)
-                    .ok_or(Fault::Overflow)?,
-            )
-        }
-        Allocation::Result(..) => (
+    let (slots, units) = if step.item().is_some() && step.mode() == Mode::Entries {
+        let (slots, units) = jillclimb_array_like::list_capacity(2).ok_or(Fault::Overflow)?;
+        (
+            slots
+                .checked_add(jillclimb_iterator_result::SLOTS)
+                .ok_or(Fault::Overflow)?,
+            units
+                .checked_add(jillclimb_iterator_result::UNITS)
+                .ok_or(Fault::Overflow)?,
+        )
+    } else {
+        (
             jillclimb_iterator_result::SLOTS,
             jillclimb_iterator_result::UNITS,
-        ),
+        )
     };
     pin!(heap.reserve(host, budget, slots, units)).await?;
-    match plan {
-        Allocation::Iterator(iter, prototype) => {
-            let mut batch = heap.batch();
-            let object = batch.create_object(
+    let mut batch = heap.batch();
+    let mut context = jillclimb_iterator_result::Resumption::new(batch.realm());
+    let value = if let Some((key, value)) = step.item() {
+        context.enter(&mut batch, step.iterator())?;
+        match step.mode() {
+            Mode::Keys => key,
+            Mode::Values => value,
+            Mode::Entries => Value::Object(jillclimb_array_like::array_from_list(
                 host,
                 budget,
-                ObjectKind::CollectionIterator(iter),
-                Some(prototype),
-            )?;
-            budget.check(host)?;
-            batch.commit();
-            Ok(object)
+                &mut batch,
+                &[key, value],
+            )?),
         }
-        Allocation::Result(object, cursor, item) => jillclimb_iterator_result::advance(
-            host,
-            budget,
-            heap,
-            object,
-            ObjectKind::CollectionIterator(cursor),
-            item,
-            |host, budget, heap, (key, value)| match cursor.mode() {
-                Mode::Keys => Ok(key),
-                Mode::Values => Ok(value),
-                Mode::Entries => {
-                    jillclimb_array_like::array_from_list(host, budget, heap, &[key, value])
-                        .map(Value::Object)
-                }
-            },
-        ),
-    }
+    } else {
+        Value::Undefined
+    };
+    let result = context.create(host, budget, &mut batch, value, step.item().is_none())?;
+    batch.commit_collection_step(host, budget, step)?;
+    Ok(result)
 }
 
 fn callable<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>
@@ -566,6 +625,22 @@ where
     }
 }
 
-const fn returned(value: Value) -> CallStep<Resume> {
+/// The reentrant caller may return with different stores at matching indices.
+fn suspend<H>(
+    heap: &mut Heap<H>,
+    step: CallStep<Stage>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let stage = match step {
+        CallStep::Complete(result) => return Ok(CallStep::Complete(result)),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    let pending = heap.suspend_getter(stage)?;
+    Ok(step.map_resume(|_| Resume(pending)))
+}
+
+const fn returned(value: Value) -> CallStep<Stage> {
     CallStep::Complete(BuiltinStep::Return(value))
 }

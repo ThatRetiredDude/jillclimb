@@ -72,7 +72,7 @@ impl Method {
             Hint::Number
         ))
         .await?;
-        pin!(range.advance(views, call, None, step)).await
+        pin!(range.advance(views, Bound::Start { end: call.arg(1) }, step)).await
     }
 }
 
@@ -83,14 +83,13 @@ impl Resume {
     pub async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         match self.0 {
-            Phase::Bound(range, first, next) => {
+            Phase::Bound(range, bound, next) => {
                 let step = pin!(jillclimb_primitive::resume(
                     views.host,
                     views.budget,
@@ -99,7 +98,7 @@ impl Resume {
                     result
                 ))
                 .await?;
-                pin!(range.advance(views, call, first, step)).await
+                pin!(range.advance(views, bound, step)).await
             }
             Phase::Construct(copy, next) => {
                 let step = pin!(next.resume(views, result)).await?;
@@ -111,8 +110,15 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Bound(Capture, Option<usize>, jillclimb_primitive::Resume),
+    Bound(Capture, Bound, jillclimb_primitive::Resume),
     Construct(Option<CopyRange>, jillclimb_typed_species::Resume),
+}
+
+/// Keep the unconverted end argument only until the start has converted.
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    Start { end: Value },
+    End { first: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,8 +132,7 @@ impl Capture {
     async fn advance<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
-        mut first: Option<usize>,
+        mut bound: Bound,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -136,20 +141,20 @@ impl Capture {
         let (first, end) = loop {
             views.budget.charge_fuel(views.host, 1).await?;
             let Complete(Return(value)) = step else {
-                return Ok(step.map_resume(|next| Resume(Phase::Bound(self, first, next))));
+                return Ok(step.map_resume(|next| Resume(Phase::Bound(self, bound, next))));
             };
             let index = match views.inputs().integer(value) {
                 Ok(index) => self.length.clamped_index(index),
                 Err(error) => return error.completion().map(Complete),
             };
-            if let Some(first) = first {
-                break (first, Some(index));
-            }
-            let end = call.arg(1);
+            let end = match bound {
+                Bound::Start { end } => end,
+                Bound::End { first } => break (first, Some(index)),
+            };
             if matches!(end, Value::Undefined) {
                 break (index, None);
             }
-            first = Some(index);
+            bound = Bound::End { first: index };
             step = pin!(jillclimb_primitive::begin(
                 views.host,
                 views.budget,

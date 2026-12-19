@@ -1,0 +1,12 @@
+load("//lib:rust.bzl", "shared_library")
+
+shared_library(
+    name = "byte_location",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/bytecode/image_storage:__pkg__",
+        "//jillclimb/runtime/heap_storage:__pkg__",
+        "//tests/suites/wasm_module:__pkg__",
+        "//willclimb/module/sections:__pkg__",
+    ],
+)

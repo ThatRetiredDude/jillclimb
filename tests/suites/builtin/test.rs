@@ -26,6 +26,34 @@ impl jillclimb_policy::Host for Cancelled {
     }
 }
 
+/// A stopped realm cannot dispatch even an immediate builtin against a peer.
+#[test]
+fn builtin_requires_the_heap_payer() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let mut peer = Budget::new(&Policy::default());
+    let builtin = Builtin::Function(FunctionMethod::Prototype);
+    let call = Call {
+        new_target: None,
+        receiver: Value::Object(heap.intrinsic(Intrinsic::FunctionPrototype).unwrap()),
+        args: &[],
+    };
+    assert_eq!(
+        ready(dispatch(&Local, &mut budget, &mut heap, builtin, call)).unwrap(),
+        BuiltinStep::Return(Value::Undefined)
+    );
+    assert!(matches!(budget.check(&Cancelled), Err(Fault::Cancelled)));
+    assert!(matches!(
+        ready(dispatch(&Local, &mut peer, &mut heap, builtin, call)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(peer.used(Resource::Fuel), 0);
+    assert!(matches!(
+        ready(dispatch(&Local, &mut budget, &mut heap, builtin, call)),
+        Err(Fault::Cancelled)
+    ));
+}
+
 /// Replacing the property and renaming a function cannot change its internal operation.
 #[test]
 fn captured_json_function() {
@@ -140,9 +168,9 @@ fn invalid_argument() {
 fn random_admission_order() {
     let random = Builtin::Math(MathMethod::Random);
     for mut policy in [Policy::default(), Policy::permissive()] {
-        let mut heap = ready(initialize(&Local, &mut Budget::new(&policy))).unwrap();
         policy.set(Resource::Fuel, Limit::Finite(4));
         let mut budget = Budget::new(&policy);
+        let mut heap = ready(initialize(&Local, budget.host_setup().budget())).unwrap();
         let construct = Call {
             receiver: Value::Null,
             new_target: Some(heap.intrinsic(Intrinsic::Object).unwrap()),
@@ -244,6 +272,33 @@ fn unicode_methods() {
     );
 }
 
+/// The ordinary adapter must not start guest coercion for a register-backed operation.
+#[test]
+fn replacement_needs_work_registers() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let call = Call {
+        new_target: None,
+        receiver: Value::Object(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap()),
+        args: &[],
+    };
+    for method in [StringMethod::Replace, StringMethod::ReplaceAll] {
+        let fuel = budget.used(Resource::Fuel);
+        assert!(matches!(
+            ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                Builtin::String(method),
+                call,
+            )),
+            Err(Fault::Unsupported)
+        ));
+        // Only the initial call admission may charge the host.
+        assert_eq!(budget.used(Resource::Fuel), fuel + 1);
+    }
+}
+
 /// URI decoding preserves the full scalar for subsequent String and Object calls.
 #[test]
 fn string_methods() {
@@ -330,8 +385,11 @@ fn scalar_methods() {
 /// guest completion through Function.prototype.call, with fuel checked again.
 #[test]
 fn forwarded_calls() {
-    let mut budget = Budget::new(&Policy::default());
-    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    const FUEL: usize = 4096;
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(FUEL));
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(initialize(&Local, budget.host_setup().budget())).unwrap();
     let target = heap.intrinsic(Intrinsic::ArrayValues).unwrap();
     let call = Call {
         receiver: Value::Object(target),
@@ -371,29 +429,29 @@ fn forwarded_calls() {
         (Err(value), BuiltinStep::Throw(value)),
     ] {
         let CallStep::Complete(done) =
-            ready(resume(&Local, &mut budget, &mut heap, then, call, result)).unwrap()
+            ready(resume(&Local, &mut budget, &mut heap, then, result)).unwrap()
         else {
             panic!("missing completion");
         };
         assert_eq!(done, expected);
     }
+    // A template copy has the same payer and object numbers, not the pending call.
+    let mut peer = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+    let spent = budget.used(Resource::Fuel);
+    for result in [Ok(value), Err(value)] {
+        let wrong = ready(resume(&Local, &mut budget, &mut peer, then, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        assert_eq!(budget.used(Resource::Fuel), spent);
+    }
     let bad = Err(Value::Object(ObjectId::new(u32::MAX)));
     assert!(matches!(
-        ready(resume(&Local, &mut budget, &mut heap, then, call, bad)),
+        ready(resume(&Local, &mut budget, &mut heap, then, bad)),
         Err(Fault::InvalidState)
     ));
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    let mut empty = Budget::new(&policy);
+    let left = FUEL - budget.used(Resource::Fuel);
+    budget.charge(&Local, Resource::Fuel, left).unwrap();
     assert!(matches!(
-        ready(resume(
-            &Local,
-            &mut empty,
-            &mut heap,
-            then,
-            call,
-            Err(value)
-        )),
+        ready(resume(&Local, &mut budget, &mut heap, then, Err(value))),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
@@ -428,7 +486,7 @@ fn callback_sequence() {
         assert_eq!(receiver, Value::Null);
         assert_eq!(args.as_ref().get(1), Some(&Value::Number(index)));
         let result = Ok(Value::Boolean(index > 0.0));
-        step = ready(resume(&Local, &mut budget, &mut heap, then, call, result)).unwrap();
+        step = ready(resume(&Local, &mut budget, &mut heap, then, result)).unwrap();
     }
     assert!(matches!(
         step,
@@ -472,28 +530,35 @@ fn nested_conversions() {
         panic!("missing toString call");
     };
     assert_eq!(receiver, boxed);
+    // Fixed and variadic conversions and the nested toString call have
+    // separate state. A copy with matching slots cannot spend their fuel.
+    let aggregate = Builtin::Math(MathMethod::Max);
+    let CallStep::Call { resume: many, .. } =
+        ready(begin(&Local, &mut budget, &mut heap, aggregate, outer)).unwrap()
+    else {
+        panic!("missing variadic conversion");
+    };
+    let mut peer = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
     let value = Value::Number(-8.0);
-    let CallStep::Complete(BuiltinStep::Return(converted)) = ready(resume(
-        &Local,
-        &mut budget,
-        &mut heap,
-        object,
-        inner,
-        Ok(value),
-    ))
-    .unwrap() else {
+    let spent = budget.used(Resource::Fuel);
+    for pending in [math, many, object] {
+        for result in [Ok(value), Err(value)] {
+            let wrong = ready(resume(&Local, &mut budget, &mut peer, pending, result));
+            assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+            assert_eq!(budget.used(Resource::Fuel), spent);
+        }
+    }
+    let max = ready(resume(&Local, &mut budget, &mut heap, many, Ok(value))).unwrap();
+    assert!(matches!(max, CallStep::Complete(BuiltinStep::Return(v)) if v == value));
+    let CallStep::Complete(BuiltinStep::Return(converted)) =
+        ready(resume(&Local, &mut budget, &mut heap, object, Ok(value))).unwrap()
+    else {
         panic!("missing Object result");
     };
     assert_eq!(converted, value);
-    let CallStep::Complete(BuiltinStep::Return(abs)) = ready(resume(
-        &Local,
-        &mut budget,
-        &mut heap,
-        math,
-        outer,
-        Ok(converted),
-    ))
-    .unwrap() else {
+    let CallStep::Complete(BuiltinStep::Return(abs)) =
+        ready(resume(&Local, &mut budget, &mut heap, math, Ok(converted))).unwrap()
+    else {
         panic!("missing Math result");
     };
     assert_eq!(abs, Value::Number(8.0));
@@ -527,15 +592,9 @@ fn reflect_throw() {
     };
     assert_eq!(receiver, Value::Null);
     assert_eq!(callee, heap.intrinsic(Intrinsic::ThrowTypeError).unwrap());
-    let CallStep::Complete(outcome) = ready(resume(
-        &Local,
-        &mut budget,
-        &mut heap,
-        then,
-        call,
-        Err(target),
-    ))
-    .unwrap() else {
+    let CallStep::Complete(outcome) =
+        ready(resume(&Local, &mut budget, &mut heap, then, Err(target))).unwrap()
+    else {
         panic!("missing exception");
     };
     assert_eq!(outcome, BuiltinStep::Throw(target));
@@ -588,7 +647,7 @@ fn converted_error() {
     };
     assert_eq!(heap.string(id).unwrap(), &b"TypeError: 42".map(u16::from));
     let CallStep::Complete(result) =
-        ready(resume(&Local, &mut budget, &mut heap, then, call, Ok(text))).unwrap()
+        ready(resume(&Local, &mut budget, &mut heap, then, Ok(text))).unwrap()
     else {
         panic!("conversion still suspended")
     };
@@ -669,33 +728,53 @@ fn abandoned_property_lists() {
                 let outer = waiting(ready(begin(&Local, budget, heap, values, ordinary)).unwrap());
                 assert!(heap.has_work());
                 let outer_only = budget.used(Resource::MemoryBytes);
+                // A wrong payer cannot abandon the list, even before polling.
+                let mut peer = Budget::new(&policy);
+                let attempt = resume(&Local, &mut peer, heap, outer, ok);
+                if unpolled {
+                    drop(attempt);
+                } else {
+                    assert!(matches!(ready(attempt), Err(Fault::InvalidState)));
+                }
+                peer.check(&Local).unwrap();
+                assert_eq!(peer.used(Resource::Fuel), 0);
+                assert!(heap.has_work());
+                assert_eq!(budget.used(Resource::MemoryBytes), outer_only);
                 let mut inner =
                     waiting(ready(begin(&Local, budget, heap, keys, reflected)).unwrap());
                 // Trap result and its length. The first index is suspended.
                 for result in [Value::Object(target), Value::Number(2.0)] {
-                    inner = waiting(
-                        ready(resume(&Local, budget, heap, inner, reflected, Ok(result))).unwrap(),
-                    );
+                    inner =
+                        waiting(ready(resume(&Local, budget, heap, inner, Ok(result))).unwrap());
                 }
+                // Only the innermost list can transfer cleanup to a future.
+                let fuel = budget.used(Resource::Fuel);
+                let stale = resume(&Local, budget, heap, outer, ok);
                 if unpolled {
-                    drop(resume(&Local, budget, heap, inner, reflected, ok));
+                    drop(stale);
+                } else {
+                    assert!(matches!(ready(stale), Err(Fault::InvalidState)));
+                }
+                budget.check(&Local).unwrap();
+                assert_eq!(budget.used(Resource::Fuel), fuel);
+                if unpolled {
+                    drop(resume(&Local, budget, heap, inner, ok));
                 } else {
                     assert!(matches!(
-                        ready(resume(&Local, budget, heap, inner, reflected, Err(bad))),
+                        ready(resume(&Local, budget, heap, inner, Err(bad))),
                         Err(Fault::InvalidState)
                     ));
                 }
+                // Replaying the popped inner frame cannot poison its parent.
+                drop(resume(&Local, budget, heap, inner, ok));
+                budget.check(&Local).unwrap();
                 assert_eq!(budget.used(Resource::MemoryBytes), outer_only);
                 assert!(heap.has_work());
                 if unpolled {
-                    drop(resume(&Local, budget, heap, outer, ordinary, ok));
+                    drop(resume(&Local, budget, heap, outer, ok));
                 } else {
-                    let invalid = Call {
-                        receiver: bad,
-                        ..ordinary
-                    };
                     assert!(matches!(
-                        ready(resume(&Local, budget, heap, outer, invalid, ok)),
+                        ready(resume(&Local, budget, heap, outer, Ok(bad))),
                         Err(Fault::InvalidState)
                     ));
                 }
@@ -706,15 +785,14 @@ fn abandoned_property_lists() {
             if cancel {
                 assert!(matches!(budget.check(&Cancelled), Err(Fault::Cancelled)));
                 assert!(matches!(
-                    ready(resume(&Local, budget, heap, next, ordinary, ok)),
+                    ready(resume(&Local, budget, heap, next, ok)),
                     Err(Fault::Cancelled)
                 ));
             } else if let Limit::Finite(limit) = policy.limit(Resource::Fuel) {
-                budget
-                    .charge(&Local, Resource::Fuel, limit - budget.used(Resource::Fuel))
-                    .unwrap();
+                let charge = limit - budget.used(Resource::Fuel);
+                budget.charge(&Local, Resource::Fuel, charge).unwrap();
                 assert!(matches!(
-                    ready(resume(&Local, budget, heap, next, ordinary, ok)),
+                    ready(resume(&Local, budget, heap, next, ok)),
                     Err(Fault::Exhausted(Resource::Fuel))
                 ));
             } else {
@@ -723,5 +801,255 @@ fn abandoned_property_lists() {
             assert!(!heap.has_work());
             assert_eq!(budget.used(Resource::MemoryBytes), before);
         }
+    }
+}
+
+/// Equal arity does not make the remaining arguments of nested conversions interchangeable.
+#[test]
+fn nested_variadic_conversions() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let boxed = Value::Object(heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    let method = Builtin::Math(MathMethod::Min);
+    let outer = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &[boxed, Value::Number(7.0), Value::Number(3.0)],
+    };
+    let inner = Call {
+        args: &[boxed, Value::Number(11.0), Value::Number(13.0)],
+        ..outer
+    };
+    let CallStep::Call { resume: first, .. } =
+        ready(begin(&Local, &mut budget, &mut heap, method, outer)).unwrap()
+    else {
+        panic!("missing first conversion")
+    };
+    let CallStep::Call { resume: second, .. } =
+        ready(begin(&Local, &mut budget, &mut heap, method, inner)).unwrap()
+    else {
+        panic!("missing nested conversion")
+    };
+    for (next, expected) in [(second, 11.0), (first, 3.0)] {
+        let step = ready(resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            next,
+            Ok(Value::Number(50.0)),
+        ))
+        .unwrap();
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            panic!("missing minimum")
+        };
+        assert_eq!(value, Value::Number(expected));
+    }
+}
+
+/// Two live argument windows with the same shape are not interchangeable.
+/// Growing the stack during the guest call must not invalidate the caller.
+#[test]
+fn borrowed_minimum_rejoins_its_caller() {
+    use jillclimb_frames::{Arguments, Stack};
+    use jillclimb_limited_host::Limited;
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let boxed = Value::Object(heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    let mut stack = Stack::<Limited, ()>::new(&mut budget);
+    let first = [boxed, Value::Number(7.0), Value::Number(3.0)];
+    let second = [boxed, Value::Number(11.0), Value::Number(13.0)];
+    ready(stack.push(&Limited, (), 0, Arguments::Values(&first))).unwrap();
+    let view = stack.top().unwrap();
+    let call = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: view.arguments.values(),
+    };
+    let CallStep::Call { resume: next, .. } = ready(begin(
+        &Local,
+        view.budget,
+        &mut heap,
+        Builtin::Math(MathMethod::Min),
+        call,
+    ))
+    .unwrap() else {
+        panic!("missing minimum conversion")
+    };
+    let next = next.park(view.arguments).unwrap();
+    ready(stack.push(&Limited, (), 32, Arguments::Values(&second))).unwrap();
+    let view = stack.top().unwrap();
+    assert!(next.in_frame(view.arguments).is_none());
+    stack.pop().unwrap();
+    let view = stack.top().unwrap();
+    let original = next.in_frame(view.arguments).unwrap();
+    let result = ready(resume(
+        &Local,
+        view.budget,
+        &mut heap,
+        original,
+        Ok(Value::Number(50.0)),
+    ))
+    .unwrap();
+    let CallStep::Complete(BuiltinStep::Return(value)) = result else {
+        panic!("missing minimum")
+    };
+    assert_eq!(value, Value::Number(3.0));
+
+    // Replacement reuses the caller's depth and can reuse its storage.
+    ready(stack.replace(&Limited, (), 0, Arguments::Values(&second))).unwrap();
+    assert!(next.in_frame(stack.top().unwrap().arguments).is_none());
+}
+
+/// A copied heap must not consume either unit needed to forward a wrapped result.
+#[test]
+fn wrapped_iterator_reply_preserves_retry_fuel() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    const FUEL: usize = 4096;
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(FUEL));
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(initialize(&Local, budget.host_setup().budget())).unwrap();
+    let method = heap.intrinsic(Intrinsic::ArrayValues).unwrap();
+    let capture = jillclimb_heap::IteratorCapture::Wrapped(Some(method));
+    let iterator = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
+    let dead = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let wrapped = heap
+        .create_iterator_capture(&Local, &mut budget, iterator, capture)
+        .unwrap();
+    let call = Call {
+        receiver: Value::Object(wrapped),
+        new_target: None,
+        args: &[],
+    };
+    let op = Builtin::Iterator(jillclimb_intrinsic::IteratorMethod::WrapNext);
+    let CallStep::Call { resume: stale, .. } =
+        ready(begin(&Local, &mut budget, &mut heap, op, call)).unwrap()
+    else {
+        panic!("expected wrapped next")
+    };
+    // Compact between calls. The live wrapper reuses the earlier object's
+    // slot. Only a new call on the relocated wrapper may forward the reply.
+    let count = heap.slot_count().unwrap() as usize;
+    let mut slots = vec![GcSlot::default(); count];
+    let mut gc = Gc::new(&mut slots, [count, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    let trace = heap.gc_roots(&mut gc).unwrap();
+    gc.index(Space::Heap, wrapped.index()).unwrap();
+    while let Some((space, index)) = gc.pop().unwrap() {
+        assert!(space == Space::Heap);
+        trace.visit(index, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(gc.mapped(Space::Heap, dead.index()).unwrap(), None);
+    assert_eq!(
+        gc.mapped(Space::Heap, wrapped.index()).unwrap(),
+        Some(dead.index())
+    );
+    let relocated = Call {
+        receiver: Value::Object(dead),
+        ..call
+    };
+    let CallStep::Call { resume: next, .. } =
+        ready(begin(&Local, &mut budget, &mut heap, op, relocated)).unwrap()
+    else {
+        panic!("expected relocated wrapper")
+    };
+    // Trimming without moving local IDs must preserve this suspension.
+    ready(heap.collect(&Local, budget.host_setup().budget())).unwrap();
+    let mut peer = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+    let excess = FUEL - budget.used(Resource::Fuel) - 2;
+    budget.charge(&Local, Resource::Fuel, excess).unwrap();
+    let value = relocated.receiver;
+    for result in [Ok(value), Err(value)] {
+        let old = ready(resume(&Local, &mut budget, &mut heap, stale, result));
+        assert!(matches!(old, Err(Fault::InvalidState)), "{old:?}");
+        let wrong = ready(resume(&Local, &mut budget, &mut peer, next, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    }
+    let missing = Value::Object(ObjectId::new(u32::MAX));
+    for result in [Ok(missing), Err(missing)] {
+        let wrong = ready(resume(&Local, &mut budget, &mut heap, next, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    }
+    let valid = ready(resume(&Local, &mut budget, &mut heap, next, Ok(value)));
+    assert!(
+        matches!(valid, Ok(CallStep::Complete(BuiltinStep::Return(v))) if v == value),
+        "{valid:?}"
+    );
+    assert_eq!(budget.used(Resource::Fuel), FUEL);
+}
+
+/// Property, tag, prototype and iterable traps must charge only their own call.
+/// A rejected peer throw must leave the original trap's exception untouched.
+#[test]
+fn object_traps_charge_only_the_issuing_heap() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 16, 64)).unwrap();
+    let target = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let handler = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: jillclimb_heap::ProxyKind::Object,
+                slots: Some(jillclimb_heap::ProxySlots { target, handler }),
+            },
+            None,
+        )
+        .unwrap();
+    let trap = heap.intrinsic(Intrinsic::Object).unwrap();
+    for name in ["get", "getPrototypeOf", "getOwnPropertyDescriptor"] {
+        let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, name).unwrap());
+        let data = jillclimb_property::Descriptor::data(Value::Object(trap));
+        assert!(
+            heap.define(&Local, &mut budget, handler, key, data.into())
+                .unwrap()
+        );
+    }
+    let value = Value::Object(proxy);
+    let call = Call {
+        receiver: value,
+        args: &[value, Value::Number(0.0)],
+        new_target: None,
+    };
+    for method in [
+        ObjectMethod::GetOwnPropertyDescriptor,
+        ObjectMethod::ToString,
+        ObjectMethod::GetPrototypeOf,
+        ObjectMethod::FromEntries,
+    ] {
+        let step = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            Builtin::Object(method),
+            call,
+        ))
+        .unwrap();
+        let (CallStep::Call { resume: next, .. } | CallStep::Forward { resume: next, .. }) = step
+        else {
+            panic!("{method:?}: {step:?}")
+        };
+        let mut peer = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+        let spent = budget.used(Resource::Fuel);
+        let refused = ready(resume(&Local, &mut budget, &mut peer, next, Err(value)));
+        assert!(
+            matches!(refused, Err(Fault::InvalidState)),
+            "{method:?}: {refused:?}"
+        );
+        assert_eq!(budget.used(Resource::Fuel), spent, "{method:?}");
+        let valid = ready(resume(&Local, &mut budget, &mut heap, next, Err(value))).unwrap();
+        assert!(matches!(valid, CallStep::Complete(BuiltinStep::Throw(v)) if v == value));
     }
 }

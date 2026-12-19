@@ -1,0 +1,5 @@
+//@ check-pass
+use willclimb::{Error, ExceptionId, HostException, TagId};
+pub fn throw(_tag: TagId, _id: ExceptionId, ex: HostException) -> Error {
+    Error::Exception(ex)
+}

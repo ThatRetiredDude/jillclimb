@@ -13,10 +13,10 @@ use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
-use jillclimb_view_reference::Assignment;
+use jillclimb_view_reference::{Assignment, Pending, Success};
 
-/// The caller validates the initial extent and supplies the same list
-/// and mapping function on every resumption. No buffer witness is retained.
+/// The caller supplies the same list across suspensions. Retain the
+/// mapping function and its receiver, but never a buffer witness.
 #[derive(Clone, Copy, Debug)]
 pub struct Items {
     target: ObjectId,
@@ -46,6 +46,7 @@ impl Items {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        views.heap.check_payer(views.budget)?;
         self.check(list)?;
         pin!(self.run(views, list, mapper, Input::Next)).await
     }
@@ -74,7 +75,15 @@ impl Items {
                 Input::Next => {
                     let step = pin!(self.read(views, list)).await?;
                     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                        return Ok(step.map_resume(|()| Resume(self, Phase::Read)));
+                        if let CallStep::Complete(done) = step {
+                            return Ok(CallStep::Complete(done));
+                        }
+                        let owner = Pending::new(views, ())?;
+                        return Ok(step.map_resume(|()| Resume {
+                            items: self,
+                            mapper,
+                            phase: Phase::Read(owner),
+                        }));
                     };
                     value
                 }
@@ -94,7 +103,11 @@ impl Items {
                     callee,
                     receiver,
                     args,
-                    resume: Resume(self, Phase::Map),
+                    resume: Resume {
+                        items: self,
+                        mapper,
+                        phase: Phase::Map(Pending::new(views, ())?),
+                    },
                 });
             }
             let index = self.offset.checked_add(self.index).ok_or(Fault::Overflow)?;
@@ -104,11 +117,19 @@ impl Items {
                 self.target,
                 Index::At(index),
                 value,
-                Value::Undefined
+                Success::Undefined
             ))
             .await?;
-            if !matches!(step, CallStep::Complete(BuiltinStep::Return(_))) {
-                return Ok(step.map_resume(|next| Resume(self, Phase::Write(next))));
+            match step {
+                CallStep::Complete(BuiltinStep::Return(_)) => (),
+                CallStep::Complete(done) => return Ok(CallStep::Complete(done)),
+                CallStep::Call { .. } | CallStep::Forward { .. } => {
+                    return Ok(step.map_resume(|next| Resume {
+                        items: self,
+                        mapper,
+                        phase: Phase::Write(next),
+                    }));
+                }
             }
             input = Input::Next;
         }
@@ -149,21 +170,36 @@ pub enum Source {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Items, Phase);
+pub struct Resume {
+    items: Items,
+    mapper: Option<(ObjectId, Value)>,
+    phase: Phase,
+}
 
 impl Resume {
+    /// Admit a reply before the enclosing method charges or propagates a throw.
+    pub fn check_stores<H>(&self, views: &Views<'_, H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        match self.phase {
+            Phase::Read(owner) | Phase::Map(owner) => owner.enter(views),
+            Phase::Write(next) => next.check_stores(views),
+        }
+    }
+
     pub async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
         list: &[Value],
-        mapper: Option<(ObjectId, Value)>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        self.check_stores(views)?;
         views.budget.check(views.host)?;
-        self.0.check(list)?;
+        self.items.check(list)?;
         let value = match result {
             Ok(value) => value,
             Err(value) => {
@@ -172,25 +208,28 @@ impl Resume {
             }
         };
         views.heap.check_value(value)?;
-        let input = match self.1 {
-            Phase::Read => Input::Read(value),
-            Phase::Map => Input::Mapped(value),
+        let input = match self.phase {
+            Phase::Read(_) => Input::Read(value),
+            Phase::Map(_) => Input::Mapped(value),
             Phase::Write(next) => {
                 let step = pin!(next.resume(views, Ok(value))).await?;
                 if !matches!(step, CallStep::Complete(BuiltinStep::Return(_))) {
-                    return Ok(step.map_resume(|next| Self(self.0, Phase::Write(next))));
+                    return Ok(step.map_resume(|next| Self {
+                        phase: Phase::Write(next),
+                        ..self
+                    }));
                 }
                 Input::Next
             }
         };
-        pin!(self.0.run(views, list, mapper, input)).await
+        pin!(self.items.run(views, list, self.mapper, input)).await
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Read,
-    Map,
+    Read(Pending<()>),
+    Map(Pending<()>),
     Write(Assignment),
 }
 

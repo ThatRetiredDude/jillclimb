@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    ExtensionHost, HostArguments, HostCall, HostResult, HostResume, ObjectId, OutputError, Value,
+    ExtensionHost, HostArguments, HostResume, NativeCall, NativeResult, ObjectId, OutputError,
+    Value,
 };
 use jillclimb_extension_operands::{MODULE_BRAND, arg, brand, field};
 
@@ -19,7 +20,56 @@ const MODULE: u32 = 2;
 const INSTANCE: u32 = 3;
 const PROMISE: u32 = 4;
 
-pub async fn install<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<ObjectId, OutputError>
+enum Constructor {
+    Module,
+    Instance,
+}
+
+/// A constructor and the promise helpers must return objects. A guest
+/// exception, on the other hand, may carry any value.
+enum Next {
+    Resolve(ObjectId),
+    Enqueue(ObjectId),
+    Pair(ObjectId),
+    Promise(ObjectId),
+    Reject(Value),
+    Throw(Value),
+}
+
+/// A successful construction may run a guest then getter or enqueue a job.
+pub enum Reply {
+    Publish(NativeResult),
+    Forward(NativeResult),
+}
+
+const fn accept(
+    method: u32,
+    resume: HostResume,
+    result: Result<Value, Value>,
+) -> Result<Next, OutputError> {
+    if !matches!(resume.state, Value::Undefined) {
+        return Err(OutputError);
+    }
+    match (method, resume.step, result) {
+        (COMPILE, MODULE, Ok(Value::Object(value)))
+        | (INSTANTIATE, INSTANCE, Ok(Value::Object(value))) => Ok(Next::Resolve(value)),
+        (INSTANTIATE, MODULE, Ok(Value::Object(value))) => Ok(Next::Enqueue(value)),
+        (JOB, INSTANCE, Ok(Value::Object(value))) => Ok(Next::Pair(value)),
+        (COMPILE | INSTANTIATE, PROMISE, Ok(Value::Object(value))) => Ok(Next::Promise(value)),
+        (COMPILE, MODULE, Err(reason)) | (INSTANTIATE, MODULE | INSTANCE, Err(reason)) => {
+            Ok(Next::Reject(reason))
+        }
+        (JOB, INSTANCE, Err(reason)) | (COMPILE | INSTANTIATE, PROMISE, Err(reason)) => {
+            Ok(Next::Throw(reason))
+        }
+        _ => Err(OutputError),
+    }
+}
+
+pub async fn install<J>(
+    call: &mut NativeCall<'_, J>,
+    ctx: ObjectId,
+) -> Result<ObjectId, OutputError>
 where
     J: ExtensionHost,
 {
@@ -38,7 +88,7 @@ where
     Ok(methods)
 }
 
-pub async fn dispatch<J>(call: &mut HostCall<'_, J>) -> Result<HostResult, OutputError>
+pub async fn dispatch<J>(call: &mut NativeCall<'_, J>) -> Result<Reply, OutputError>
 where
     J: ExtensionHost,
 {
@@ -48,75 +98,81 @@ where
     let second = arg(call, 1);
     let Some((resume, result)) = call.resumed() else {
         return match method {
-            JSTAG => Ok(HostResult::Return(call.own_data(ctx, "jsTag").await?)),
-            COMPILE => construct(call, ctx, "Module", source, second, MODULE).await,
+            JSTAG => Ok(NativeResult::Return(call.own_data(ctx, "jsTag").await?)),
+            COMPILE => construct(call, ctx, Constructor::Module, source, second).await,
             INSTANTIATE => {
                 if let Value::Object(slot) = brand(call, ctx, source).await?
                     && call.own_data(slot, "kind").await? == MODULE_BRAND
                 {
-                    return construct(call, ctx, "Instance", source, second, INSTANCE).await;
+                    construct(call, ctx, Constructor::Instance, source, second).await
+                } else {
+                    let options = arg(call, 2);
+                    construct(call, ctx, Constructor::Module, source, options).await
                 }
-                let options = arg(call, 2);
-                construct(call, ctx, "Module", source, options, MODULE).await
             }
             JOB => {
                 let intrinsics = field(call, ctx, "intrinsics").await?;
                 let module = call.own_data(ctx, "module").await?;
                 let imports = call.own_data(ctx, "imports").await?;
-                construct(call, intrinsics, "Instance", module, imports, INSTANCE).await
+                construct(call, intrinsics, Constructor::Instance, module, imports).await
             }
             _ => Err(OutputError),
-        };
-    };
-    // A thrown reaction already rejects its promise. Only the synchronous
-    // part of a public method needs an explicit rejection.
-    let value = match result {
-        Ok(value) => value,
-        Err(reason) if method == JOB || resume.step == PROMISE => {
-            return Ok(HostResult::Throw(reason));
         }
-        Err(reason) => return promise(call, ctx, "reject", reason).await,
+        .map(Reply::Forward);
     };
-    match resume.step {
-        MODULE if method == INSTANTIATE => {
+    // Only valid construction replies can enqueue a job or touch guest
+    // then getters. A thrown reaction already rejects its promise.
+    match accept(method, resume, result)? {
+        Next::Throw(reason) => return Ok(Reply::Forward(NativeResult::Throw(reason))),
+        Next::Reject(reason) => {
+            return promise(call, ctx, "reject", reason)
+                .await
+                .map(Reply::Forward);
+        }
+        Next::Enqueue(module) => {
             // Copy and validate the bytes now. Touch imports on the next
             // turn. The queue owns the method and its snapshotable context.
             let saved = call
                 .record(&[
                     ("intrinsics", Value::Object(ctx)),
-                    ("module", value),
+                    ("module", Value::Object(module)),
                     ("imports", second),
                 ])
                 .await?;
             let job = call.method("", 0, saved, JOB, false).await?;
             promise(call, ctx, "enqueue", Value::Object(job)).await
         }
-        INSTANCE if method == JOB => {
+        Next::Pair(instance) => {
             let module = call.own_data(ctx, "module").await?;
             let pair = call
-                .record(&[("module", module), ("instance", value)])
+                .record(&[("module", module), ("instance", Value::Object(instance))])
                 .await?;
-            Ok(HostResult::Return(Value::Object(pair)))
+            Ok(NativeResult::Return(Value::Object(pair)))
         }
-        MODULE | INSTANCE => promise(call, ctx, "resolve", value).await,
-        PROMISE => Ok(HostResult::Return(value)),
-        _ => Err(OutputError),
+        Next::Resolve(value) => promise(call, ctx, "resolve", Value::Object(value)).await,
+        Next::Promise(value) => {
+            return Ok(Reply::Forward(NativeResult::Return(Value::Object(value))));
+        }
     }
+    .map(Reply::Publish)
 }
 
 async fn construct<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
-    name: &str,
+    constructor: Constructor,
     first: Value,
     second: Value,
-    step: u32,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
+    let (name, step) = match constructor {
+        Constructor::Module => ("Module", MODULE),
+        Constructor::Instance => ("Instance", INSTANCE),
+    };
     let ctor = field(call, ctx, name).await?;
-    Ok(HostResult::Call {
+    Ok(NativeResult::Call {
         callee: ctor,
         receiver: Value::Undefined,
         new_target: Some(ctor),
@@ -129,11 +185,11 @@ where
 }
 
 async fn promise<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     name: &str,
     value: Value,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -147,7 +203,7 @@ where
             },
         )
         .await?;
-    Ok(HostResult::Call {
+    Ok(NativeResult::Call {
         callee: field(call, ctx, name).await?,
         receiver,
         new_target: None,

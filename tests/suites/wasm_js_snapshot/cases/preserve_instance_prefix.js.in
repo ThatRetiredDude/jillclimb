@@ -1,0 +1,1 @@
+let b = new Uint8Array({tag:?}); for (let i = 0; i < 2; i++) new WebAssembly.Instance(new WebAssembly.Module(b))

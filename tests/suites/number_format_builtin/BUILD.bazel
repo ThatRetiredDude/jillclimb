@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "number_format_builtin_test",
@@ -36,5 +37,18 @@ host_test(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "constructor_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/number_format_call",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

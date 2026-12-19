@@ -1,8 +1,18 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "binary_test",
     size = "small",
     src = "test.rs",
     deps = ["//jillclimb/runtime/binary"],
+)
+
+compile_fail_test(
+    name = "binary_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//lib/runtime/float",
+    ],
 )

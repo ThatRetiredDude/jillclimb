@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_binary::from_int64;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_clock::ClockHost;
@@ -18,7 +18,28 @@ use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance};
 use jillclimb_value::Value;
 
 #[derive(Clone, Copy, Debug)]
-pub enum Resume {
+pub struct Resume(PendingIntegers<Next>);
+
+impl Resume {
+    fn bind<H, R>(
+        cx: &mut Context<'_, H>,
+        result: Result<CallStep<R>, Error<H::Error>>,
+        next: impl FnOnce(R) -> Next,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+        R: Copy,
+    {
+        let step = match result {
+            Ok(step) => step,
+            Err(error) => return error.finish(),
+        };
+        step.try_map_resume(|state| cx.integers.suspend(next(state)).map(Self))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
     Construct(jillclimb_temporal_construct::Resume),
     Method(jillclimb_temporal_method::Resume),
     DurationFormat(jillclimb_duration_format_builtin::Resume),
@@ -44,6 +65,8 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     let mut cx = Context {
         host,
@@ -55,14 +78,11 @@ where
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
     if jillclimb_duration_format_builtin::handles(builtin) {
-        return match pin!(jillclimb_duration_format_builtin::begin(
+        let result = pin!(jillclimb_duration_format_builtin::begin(
             &mut cx, builtin, call
         ))
-        .await
-        {
-            Ok(step) => Ok(step.map_resume(Resume::DurationFormat)),
-            Err(error) => error.finish(),
-        };
+        .await;
+        return Resume::bind(&mut cx, result, Next::DurationFormat);
     }
     if builtin.is_constructor()
         || matches!(
@@ -72,20 +92,16 @@ where
             )
         )
     {
-        return match pin!(jillclimb_temporal_construct::begin(&mut cx, builtin, call)).await {
-            Ok(step) => Ok(step.map_resume(Resume::Construct)),
-            Err(error) => error.finish(),
-        };
+        let result = pin!(jillclimb_temporal_construct::begin(&mut cx, builtin, call)).await;
+        return Resume::bind(&mut cx, result, Next::Construct);
     }
     if !matches!(
         builtin,
         Builtin::TemporalNow(_) | Builtin::Instant(InstantMethod::ToTemporalInstant)
     ) && builtin.definition().role != Role::Getter
     {
-        return match pin!(jillclimb_temporal_method::begin(&mut cx, builtin, call)).await {
-            Ok(step) => Ok(step.map_resume(Resume::Method)),
-            Err(error) => error.finish(),
-        };
+        let result = pin!(jillclimb_temporal_method::begin(&mut cx, builtin, call)).await;
+        return Resume::bind(&mut cx, result, Next::Method);
     }
     match pin!(direct(&mut cx, builtin, call)).await {
         Ok(value) => Ok(CallStep::Complete(BuiltinStep::Return(value))),
@@ -93,18 +109,29 @@ where
     }
 }
 
+/// Only a multi-field constructor can read further positional arguments
+/// from the VM frame. Conversions cannot redirect the receiver or new target.
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    // A method or formatter callback can also throw a BigInt. Its local
+    // index may name a different integer even under the original payer.
+    let next = next.0.enter(integers)?;
+    match next {
+        Next::Construct(read) => read.check_heap(heap)?,
+        Next::DurationFormat(read) => read.check_heap(heap)?,
+        Next::Method(read) => read.check_heap(heap)?,
+    }
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     let mut cx = Context {
         host,
@@ -113,35 +140,20 @@ where
         integers,
     };
     match next {
-        Resume::DurationFormat(next) => {
-            match pin!(jillclimb_duration_format_builtin::resume(
-                &mut cx, next, call, result
+        Next::DurationFormat(next) => {
+            let result = pin!(jillclimb_duration_format_builtin::resume(
+                &mut cx, next, result
             ))
-            .await
-            {
-                Ok(step) => Ok(step.map_resume(Resume::DurationFormat)),
-                Err(error) => error.finish(),
-            }
+            .await;
+            Resume::bind(&mut cx, result, Next::DurationFormat)
         }
-        Resume::Construct(next) => {
-            match pin!(jillclimb_temporal_construct::resume(
-                &mut cx, next, call, result
-            ))
-            .await
-            {
-                Ok(step) => Ok(step.map_resume(Resume::Construct)),
-                Err(error) => error.finish(),
-            }
+        Next::Construct(next) => {
+            let result = pin!(jillclimb_temporal_construct::resume(&mut cx, next, result)).await;
+            Resume::bind(&mut cx, result, Next::Construct)
         }
-        Resume::Method(next) => {
-            match pin!(jillclimb_temporal_method::resume(
-                &mut cx, next, call, result
-            ))
-            .await
-            {
-                Ok(step) => Ok(step.map_resume(Resume::Method)),
-                Err(error) => error.finish(),
-            }
+        Next::Method(next) => {
+            let result = pin!(jillclimb_temporal_method::resume(&mut cx, next, result)).await;
+            Resume::bind(&mut cx, result, Next::Method)
         }
     }
 }
@@ -161,11 +173,11 @@ where
         let Value::Object(id) = call.receiver else {
             return Err(ErrorKind::Type.into());
         };
-        let ObjectKind::Date(ms) = cx.heap.kind(id)? else {
+        let ObjectKind::Date(date) = cx.heap.kind(id)? else {
             return Err(ErrorKind::Type.into());
         };
-        let time = jillclimb_date::Time::clip(ms).ok_or(ErrorKind::Range)?;
-        let value = Instance::new(Slots::Instant(instant(time).ok_or(ErrorKind::Range)?))?;
+        let time = date.time().ok_or(ErrorKind::Range)?;
+        let value = Instance::new(Slots::Instant(Instant::from(time)))?;
         return Ok(pin!(cx.create(value, None)).await?);
     }
     let class = Class::of(builtin).ok_or(Fault::InvalidState)?;
@@ -178,10 +190,6 @@ where
         .filter(|v| v.class() == class)
         .ok_or(ErrorKind::Type)?;
     pin!(get(cx, receiver, key)).await
-}
-
-fn instant(time: jillclimb_date::Time) -> Option<Instant> {
-    Instant::new(i128::from(time.as_millis()).checked_mul(1_000_000)?)
 }
 
 async fn now<H>(
@@ -201,7 +209,7 @@ where
         cx.zone(arg, Identifier::Like)?
     };
     let now = pin!(jillclimb_clock::now(cx.host, cx.budget)).await?;
-    let instant = instant(now).ok_or(Fault::InvalidState)?;
+    let instant = Instant::from(now);
     let local = zone.local(instant).ok_or(Fault::InvalidState)?;
     let slots = match method {
         TemporalNowMethod::Instant => Slots::Instant(instant),
@@ -266,7 +274,11 @@ where
                 return Ok(pin!(cx.name(name)).await?);
             }
             if key == "offsetNanoseconds" {
-                return Ok(Value::Number(from_int64(zone.offset_at(instant))));
+                return Ok(Value::Number(from_int64(
+                    zone.offset_at(instant)
+                        .ok_or(Fault::InvalidState)?
+                        .nanoseconds(),
+                )));
             }
             if key == "hoursInDay" {
                 let tomorrow = Date::from_epoch_days(
@@ -285,8 +297,10 @@ where
                 return Ok(Value::Number(from_int64(day) / from_int64(NS_PER_HOUR)));
             }
             if matches!(key, "timeZoneId" | "offset") {
-                let offset = jillclimb_temporal_format::Offset::new(zone.offset_at(instant))
-                    .ok_or(Fault::InvalidState)?;
+                let offset = jillclimb_temporal_format::Offset::new(
+                    zone.offset_at(instant).ok_or(Fault::InvalidState)?,
+                )
+                .ok_or(Fault::InvalidState)?;
                 return Ok(pin!(cx.label(offset)).await?);
             }
             (Some(dt.date), Some(dt.time))

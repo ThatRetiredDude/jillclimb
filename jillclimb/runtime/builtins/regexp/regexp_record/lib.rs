@@ -3,6 +3,7 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::ops::Range;
 
 use jillclimb_policy::{Fault, Host};
@@ -22,7 +23,15 @@ pub enum Field {
     LastParen,
     LeftContext,
     RightContext,
-    Capture(u8),
+    Capture1,
+    Capture2,
+    Capture3,
+    Capture4,
+    Capture5,
+    Capture6,
+    Capture7,
+    Capture8,
+    Capture9,
 }
 
 /// Two records keep the inline subject and eleven ranges out of every
@@ -35,10 +44,7 @@ pub struct History {
 
 impl History {
     pub fn empty() -> Self {
-        let subject = Subject::Inline {
-            bytes: [0; INLINE],
-            len: 0,
-        };
+        let subject = Subject::Inline(InlineSubject::default());
         let mut result = Self::invalid();
         result.head.subject = Some(subject);
         result
@@ -64,24 +70,18 @@ impl History {
     pub fn matched<E>(
         subject: Subject,
         count: u32,
-        get: impl Fn(u32) -> Option<Range<usize>>,
+        get: impl Fn(u32) -> Result<Option<Range<usize>>, Fault<Infallible>>,
     ) -> Result<Self, Fault<E>> {
         let mut record = Self::invalid();
         record.head.subject = Some(subject);
-        record.head.whole = Span::new(get(0).ok_or(Fault::InvalidState)?)?;
-        for index in 1..=count.min(9) {
-            let range = Span::new(get(index).unwrap_or_default())?;
-            if index == 1 {
-                record.head.first = range;
-            } else {
-                let at = usize::try_from(index.checked_sub(2).ok_or(Fault::Overflow)?)
-                    .map_err(|_| Fault::Overflow)?;
-                *record.tail.0.get_mut(at).ok_or(Fault::InvalidState)? = range;
-            }
-            record.head.last = range;
+        record.head.whole = Span::new(get(0).map_err(Fault::widen)?.ok_or(Fault::InvalidState)?)?;
+        let captures = core::iter::once(&mut record.head.first).chain(&mut record.tail.0);
+        for (index, capture) in (1..=count).zip(captures) {
+            *capture = Span::new(get(index).map_err(Fault::widen)?.unwrap_or_default())?;
+            record.head.last = *capture;
         }
         if count > 9 {
-            record.head.last = Span::new(get(count).unwrap_or_default())?;
+            record.head.last = Span::new(get(count).map_err(Fault::widen)?.unwrap_or_default())?;
         }
         Ok(record)
     }
@@ -110,21 +110,12 @@ impl History {
         let size = match self.subject() {
             None => 0,
             Some(Subject::String(id)) => length(*id)?,
-            Some(Subject::Inline { bytes, len }) => {
-                let len = usize::from(*len);
-                let Some(prefix) = bytes.get(..len) else {
-                    return Ok(false);
-                };
-                if !prefix.is_ascii() {
-                    return Ok(false);
-                }
-                len
-            }
+            Some(Subject::Inline(subject)) => usize::from(subject.len),
         };
         let size = u32::try_from(size).map_err(|_| Fault::Overflow)?;
         let first = [self.head.whole, self.head.last, self.head.first];
         for span in first.iter().chain(&self.tail.0) {
-            if span.start > span.end || span.end > size {
+            if span.end > size {
                 return Ok(false);
             }
         }
@@ -132,21 +123,22 @@ impl History {
     }
 
     pub fn span<E>(&self, field: Field, size: usize) -> Result<Range<usize>, Fault<E>> {
+        let [c2, c3, c4, c5, c6, c7, c8, c9] = &self.tail.0;
         let range = match field {
             Field::Input => 0..size,
             Field::LastMatch => self.head.whole.range()?,
             Field::LastParen => self.head.last.range()?,
             Field::LeftContext => 0..self.head.whole.range()?.start,
             Field::RightContext => self.head.whole.range()?.end..size,
-            Field::Capture(1) => self.head.first.range()?,
-            Field::Capture(n) => {
-                let index = n.checked_sub(2).ok_or(Fault::InvalidState)?;
-                self.tail
-                    .0
-                    .get(usize::from(index))
-                    .ok_or(Fault::InvalidState)?
-                    .range()?
-            }
+            Field::Capture1 => self.head.first.range()?,
+            Field::Capture2 => c2.range()?,
+            Field::Capture3 => c3.range()?,
+            Field::Capture4 => c4.range()?,
+            Field::Capture5 => c5.range()?,
+            Field::Capture6 => c6.range()?,
+            Field::Capture7 => c7.range()?,
+            Field::Capture8 => c8.range()?,
+            Field::Capture9 => c9.range()?,
         };
         if range.start > range.end || range.end > size {
             return Err(Fault::InvalidState);
@@ -160,7 +152,7 @@ impl History {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subject {
     String(StringId),
-    Inline { bytes: [u8; INLINE], len: u8 },
+    Inline(InlineSubject),
 }
 
 impl Subject {
@@ -174,7 +166,20 @@ impl Subject {
                 return Err(Fault::InvalidState);
             }
         }
-        Ok(Self::Inline { bytes, len })
+        Ok(Self::Inline(InlineSubject { bytes, len }))
+    }
+}
+
+/// A bounded ASCII prefix, checked at primitive conversion or snapshot decoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineSubject {
+    bytes: [u8; INLINE],
+    len: u8,
+}
+
+impl InlineSubject {
+    pub fn units(self) -> ([u16; INLINE], usize) {
+        (self.bytes.map(u16::from), usize::from(self.len))
     }
 }
 
@@ -189,15 +194,21 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
-        if let Some(Subject::String(id)) = &mut self.subject {
-            *id = gc.string(*id)?;
-        }
-        if let Some(id) = &mut self.input {
-            *id = gc.string(*id)?;
-        }
-        Ok(())
+    /// Return both references in one index space. A failed lookup leaves
+    /// the match and its input override available to retry unchanged.
+    pub fn traced(&self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result<Self> {
+        let subject = match self.subject {
+            Some(Subject::String(id)) => Some(Subject::String(gc.string(id)?)),
+            subject => subject,
+        };
+        let input = self.input.map(|id| gc.string(id)).transpose()?;
+        Ok(Self {
+            subject,
+            input,
+            ..*self
+        })
     }
+
     pub fn write<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
@@ -212,7 +223,7 @@ impl Head {
                 out.named_u8("subject_kind", 1)?;
                 out.named_u32("subject_id", id.index())?;
             }
-            Some(Subject::Inline { bytes, len }) => {
+            Some(Subject::Inline(InlineSubject { bytes, len })) => {
                 out.named_u8("subject_kind", 2)?;
                 out.named_u8("subject_length", *len)?;
                 for &byte in bytes
@@ -256,7 +267,7 @@ impl Head {
                         return Err(SnapshotError::Invalid);
                     }
                 }
-                Some(Subject::Inline { bytes, len })
+                Some(Subject::Inline(InlineSubject { bytes, len }))
             }
             _ => return Err(SnapshotError::Invalid),
         };

@@ -1,0 +1,1 @@
+var images = Array.from([1,2,3], () => new WebAssembly.Module(new Uint8Array({bytes:?})));

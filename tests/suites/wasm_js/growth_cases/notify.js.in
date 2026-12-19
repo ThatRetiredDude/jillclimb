@@ -1,0 +1,5 @@
+const mem = new WebAssembly.Memory({{initial: 1, maximum: 2, shared: true}});
+const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const {{notify}} = new WebAssembly.Instance(mod, {{m: {{mem}}}}).exports;
+const view = new Int32Array(mem.buffer);
+const waiter = Atomics.waitAsync(view, 0, 0);

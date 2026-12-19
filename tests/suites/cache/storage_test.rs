@@ -15,7 +15,7 @@ use std::thread;
 use jillclimb::{
     Budget, CacheError, CacheReader, CacheRecord, Cancellation, CodeHost, CompileOptions, Fault,
     ImageHost, Limit, PatternHost, PatternSlot, Policy, Program, Resource, VerificationHost,
-    VerificationSlot, compile, export_cache, import_cache,
+    VerificationSlot, compile, export_cache, import_cache, live,
 };
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
@@ -27,6 +27,7 @@ struct Storage {
     action: Mutex<Option<(Request, Action)>>,
     cancelled: AtomicBool,
     shift_code: Arc<AtomicBool>,
+    rewrite: bool,
     live: Arc<AtomicUsize>,
     calls: AtomicUsize,
     pattern_slots: AtomicUsize,
@@ -54,6 +55,7 @@ impl Storage {
             count,
             shift: code.then(|| Arc::clone(&self.shift_code)),
             written: false,
+            rewrite: code && self.rewrite,
             live: Arc::clone(&self.live),
         };
         // A partially fulfilled request must release its allocation even
@@ -118,6 +120,7 @@ struct Buffer<T> {
     count: usize,
     shift: Option<Arc<AtomicBool>>,
     written: bool,
+    rewrite: bool,
     live: Arc<AtomicUsize>,
 }
 
@@ -133,8 +136,11 @@ impl<T> AsRef<[T]> for Buffer<T> {
     }
 }
 
-impl<T> AsMut<[T]> for Buffer<T> {
+impl<T: Default> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
+        if self.written && self.rewrite {
+            self.slots[0] = T::default();
+        }
         self.written = true;
         &mut self.slots[..self.count]
     }
@@ -226,12 +232,13 @@ fn retry(host: &Storage, budget: &mut Budget, original: &Program<Vec<u8>>) {
     .unwrap();
     assert_eq!(host.calls.load(Ordering::Relaxed) - before, 3);
     assert_eq!(host.live.load(Ordering::Relaxed), 1);
+    assert_eq!(imported.source(), original.source());
     let bytes = imported.byte_len();
     assert_eq!(bytes, original.byte_len());
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
     drop(imported);
     budget
-        .release::<Infallible>(Resource::MemoryBytes, bytes)
+        .release::<Infallible>(live::MemoryBytes, bytes)
         .unwrap();
     host.check_cleanup(budget);
 }
@@ -344,7 +351,7 @@ fn suspension() {
                         1 + SOURCE.len() + original.verify_work()
                     );
                     budget
-                        .release::<Infallible>(Resource::MemoryBytes, original.byte_len())
+                        .release::<Infallible>(live::MemoryBytes, original.byte_len())
                         .unwrap();
                 }
                 host.check_cleanup(&budget);
@@ -411,11 +418,10 @@ fn shifted_retained_view() {
         host.check_cleanup(&budget);
         assert_eq!(budget.used(Resource::Fuel), original.byte_len());
         host.shift_code.store(false, Ordering::Relaxed);
-        let (copy, guard) = run(original.duplicate(&host, &mut budget)).unwrap();
-        assert_eq!(copy.source(), Some(SOURCE));
-        assert_eq!(copy.verify_work(), original.verify_work());
+        let copy = run(original.duplicate(&host, &mut budget)).unwrap();
+        assert_eq!(copy.program().source(), Some(SOURCE));
+        assert_eq!(copy.program().verify_work(), original.verify_work());
         drop(copy);
-        drop(guard);
         host.check_cleanup(&budget);
         assert_eq!(budget.used(Resource::Fuel), 2 * original.byte_len());
     }
@@ -573,4 +579,21 @@ fn unpolled_imports() {
         host.check_cleanup(&budget);
         retry(&host, &mut budget, &original);
     }
+}
+
+/// Reopening the writable image would let a faulty provider replace the
+/// authenticated source without changing the address or length of the view.
+#[test]
+fn writes_and_verification_borrow_one_image() {
+    let original = program();
+    let host = Storage {
+        rewrite: true,
+        ..Storage::default()
+    };
+    let mut budget = Budget::new(&Policy::default());
+    retry(&host, &mut budget, &original);
+    assert_eq!(
+        budget.used(Resource::VerifyWork),
+        1 + SOURCE.len() + original.verify_work()
+    );
 }

@@ -4,7 +4,7 @@
 
 use std::{env, fs};
 
-use jillclimb::{CompileOptions, HostBinding, Policy, Realm, Value, compile};
+use jillclimb::{CompileOptions, HostBinding, Policy, Realm, ValueHandle, compile};
 use jillclimb_host::run;
 use jillclimb_limited_host::{GC, Limited};
 
@@ -12,7 +12,7 @@ fn source(name: &str) -> String {
     fs::read_to_string(env::var_os(name).unwrap()).unwrap()
 }
 
-fn execute(realm: &Realm<'_, Limited>, source: &str) -> Value {
+fn execute(realm: &Realm<'_, Limited>, source: &str) -> ValueHandle {
     let code = run(compile(
         &Limited,
         source,
@@ -20,13 +20,13 @@ fn execute(realm: &Realm<'_, Limited>, source: &str) -> Value {
         &Policy::permissive(),
     ))
     .unwrap();
-    run(realm.execute(&code)).unwrap()
+    run(realm.execute_value(&code)).unwrap()
 }
 
 fn transcript(realm: &Realm<'_, Limited>, source: &str) -> String {
     execute(realm, include_str!("cases/transcript.js"));
     execute(realm, source);
-    let Value::String(id) = execute(realm, include_str!("cases/transcript_2.js")) else {
+    let ValueHandle::String(id) = execute(realm, include_str!("cases/transcript_2.js")) else {
         panic!("missing print transcript")
     };
     realm.with_string(id, String::from_utf16).unwrap().unwrap()
@@ -49,7 +49,7 @@ fn test262_recursion() {
     execute(&realm, &source("RECURSION"));
     assert_eq!(
         execute(&realm, include_str!("cases/test262_recursion_2.js")),
-        Value::Boolean(true)
+        ValueHandle::Boolean(true)
     );
 }
 
@@ -60,7 +60,7 @@ fn jsc_grammar_depth() {
     execute(&realm, &source("PATTERNS"));
     assert_eq!(
         execute(&realm, include_str!("cases/jsc_grammar_depth.raw.js")),
-        Value::Number(42.0)
+        ValueHandle::Number(42.0)
     );
 }
 
@@ -85,7 +85,7 @@ fn duktape_json_depth() {
         assert_eq!(transcript(&realm, &source), expected, "{name}");
         assert_eq!(
             execute(&realm, include_str!("cases/duktape_json_depth.js")),
-            Value::Number(42.0),
+            ValueHandle::Number(42.0),
             "{name}"
         );
     }

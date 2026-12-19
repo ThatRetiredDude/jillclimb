@@ -215,3 +215,23 @@ fn mixed_run_visits() {
         );
     }
 }
+
+/// A short buffer still pays the final scatter step before its failed write.
+#[test]
+fn short_mark_keeps_its_debit() {
+    let input = [0x301];
+    let mut visits = 0;
+    Form::Nfd
+        .length(&input, || {
+            visits += 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    let mut attempted = 0;
+    let result = Form::Nfd.write(&input, &mut [], || {
+        attempted += 1;
+        if attempted == visits { Err(()) } else { Ok(()) }
+    });
+    assert_eq!(result, Err(Error::Step(())));
+    assert_eq!(run(Form::Nfd, &input), input);
+}

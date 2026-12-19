@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "bigint_store_test",
@@ -6,6 +7,7 @@ host_test(
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
@@ -20,6 +22,7 @@ host_test(
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/builtins/bigint",
         "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
@@ -35,5 +38,17 @@ host_test(
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/policy",
     ],
 )

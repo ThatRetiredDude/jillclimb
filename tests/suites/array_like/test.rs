@@ -3,17 +3,17 @@
 
 use jillclimb_access::{Get, indexed};
 use jillclimb_array_like::{
-    array_from_list, create_index, index_key, length_key, length_of, list_capacity,
+    ArrayIndex, array_from_list, create_index, index_key, length_key, length_of, list_capacity,
 };
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-fn realm() -> (Budget, Heap<Local>, ObjectId) {
+fn realm() -> (OwnedBudget, OwnedHeap<Local>, ObjectId) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
     ready(heap.reserve(
@@ -185,7 +185,7 @@ fn last_array_index() {
         &mut budget,
         &mut batch,
         array,
-        u32::MAX - 1,
+        ArrayIndex::new(u32::MAX - 1).unwrap(),
         Value::Null,
     )
     .unwrap();
@@ -196,17 +196,7 @@ fn last_array_index() {
             writable: true
         }
     );
-    assert!(matches!(
-        create_index(
-            &Local,
-            &mut budget,
-            &mut batch,
-            array,
-            u32::MAX,
-            Value::Null
-        ),
-        Err(Fault::Overflow)
-    ));
+    assert_eq!(ArrayIndex::new(u32::MAX), None);
     assert!(
         batch
             .find_index(&Local, &mut budget, u32::MAX)
@@ -234,17 +224,22 @@ fn nested_array_proxies() {
             None,
         )
         .unwrap();
-    let mut first = None;
-    for _ in 0..2048 {
+    let (inner, revoker) = heap
+        .create_revocable_proxy(
+            &Local,
+            &mut budget,
+            ProxyKind::Object,
+            ProxySlots { target, handler },
+            None,
+        )
+        .unwrap();
+    target = inner;
+    for _ in 1..2048 {
         let kind = ObjectKind::Proxy {
             kind: ProxyKind::Object,
             slots: Some(ProxySlots { target, handler }),
         };
         target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
-        if first.is_none() {
-            let kind = ObjectKind::ProxyRevoker(Some(target));
-            first = Some(heap.create_object(&Local, &mut budget, kind, None).unwrap());
-        }
     }
     let value = Value::Object(target);
     let test = |fuel| {
@@ -255,7 +250,6 @@ fn nested_array_proxies() {
     assert!(matches!(test(0), Err(Fault::Exhausted(Resource::Fuel))));
     assert!(matches!(test(2048), Err(Fault::Exhausted(Resource::Fuel))));
     assert_eq!(test(2049).unwrap(), Some(true));
-    let revoker = first.unwrap();
     heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
     assert_eq!(
         jillclimb_array_like::is_array(&Local, &mut budget, &heap, value).unwrap(),

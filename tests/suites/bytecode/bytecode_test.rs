@@ -7,9 +7,10 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant, ConstantId, Cursor,
-    Declaration, Function, FunctionId, FunctionKind, ImageHost, ImportPhase, Instruction, Layout,
-    Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp, VerificationHost,
+    AssemblyLayout, BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant,
+    ConstantId, Cursor, Declaration, Function, FunctionId, FunctionKind, ImageHost, ImportPhase,
+    Instruction, Layout, Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp,
+    VerificationHost,
 };
 use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program, SourceEncoding};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -131,6 +132,48 @@ fn module(
             .unwrap();
     }
     ready(builder.finish(&Storage, &mut memory))
+}
+
+/// A verified eval image still needs the caller's lexical environment.
+/// Reject it before committing its storage, then retry on the same meter.
+#[test]
+fn top_level_publication() {
+    let mut budget = Budget::new(&Policy::default());
+    for goal in [Goal::Eval, Goal::Script] {
+        let layout = Layout {
+            registers: 1,
+            constants: 0,
+            instructions: 1,
+        };
+        let assembly = ready(Builder::assemble(
+            &Storage,
+            AssemblyLayout::current(&mut budget, layout),
+            "",
+            CompileOptions {
+                goal,
+                strict: false,
+            },
+            Sections::default(),
+            async |_, builder| {
+                builder
+                    .emit(Instruction::Return { src: Register(0) })
+                    .map(|_| ())
+            },
+        ))
+        .unwrap();
+        let result = assembly.finish_top_level();
+        if goal == Goal::Eval {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        } else {
+            let root = result.unwrap();
+            assert_eq!(
+                root.options().goal,
+                jillclimb_bytecode::TopLevelGoal::Script
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), root.byte_len());
+        }
+    }
 }
 
 /// Forward local references, re-exported imports, function bindings and
@@ -986,8 +1029,9 @@ fn retain_verified_code() {
     }
     let mut realm = Budget::new(&exact);
     let borrowed = original.borrowed().unwrap();
-    let (copy, guard) = ready(borrowed.duplicate(&Storage, &mut realm)).unwrap();
-    guard.keep();
+    let copy = ready(borrowed.duplicate(&Storage, &mut realm))
+        .unwrap()
+        .keep();
     drop(original);
     assert_eq!(realm.used(Resource::MemoryBytes), bytes);
     assert_eq!(realm.used(Resource::Fuel), bytes);
@@ -1042,7 +1086,10 @@ fn bigint_pool() {
         } else {
             let program = result.unwrap();
             assert_eq!(program.constant(constant), Some(Constant::BigInt(limbs)));
-            assert!(program.limbs(limbs).unwrap().eq([0, high]));
+            assert_eq!(
+                program.limbs(limbs).unwrap(),
+                [0, high].map(u32::to_le_bytes)
+            );
             assert!(program.text(Text { start: 5, len: 2 }).unwrap().eq([0, 0]));
             assert!(
                 program

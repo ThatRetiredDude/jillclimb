@@ -1,0 +1,19 @@
+const W = WebAssembly;
+const a = new W.Instance(new W.Module(new Uint8Array({producer:?}))).exports;
+const consumer = new W.Module(new Uint8Array({consumer:?}));
+try {{ new W.Instance(consumer, {{a: {{...a, t: a.m}}}}); throw 1; }}
+catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
+const b = new W.Instance(consumer, {{a}}).exports;
+b.t.set(0, a.f);
+b.g.value = a.t.get(0)();
+// Constructors and exports share one cache per Wasm address space.
+const made = {{
+  f: a.f,
+  g: new W.Global({{value: "i32", mutable: true}}, 7),
+  m: new W.Memory({{initial: 1}}),
+  t: new W.Table({{element: "anyfunc", initial: 1}}),
+  e: new W.Tag({{parameters: []}})
+}};
+const c = new W.Instance(consumer, {{a: made}}).exports;
+a.g.value === 42 && c.g.value === 7
+  && Object.keys(a).every(k => b[k] === a[k] && c[k] === made[k])

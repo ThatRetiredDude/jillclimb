@@ -1,0 +1,1 @@
+(table $t 1 (ref null $s)) (elem (table $t) (i32.const 0) (ref $s) (item {constructor}))

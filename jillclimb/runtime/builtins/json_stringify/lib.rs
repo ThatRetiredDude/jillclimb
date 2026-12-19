@@ -2,13 +2,16 @@
 //! and write the resulting immutable text with a fallible sink.
 #![no_std]
 
+use core::ops::ControlFlow;
 use core::pin::pin;
 
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Request};
 use jillclimb_heap::{Heap, HeapHost, Render, Strings};
-use jillclimb_json_output::{Children, Content, Frame, Member, Output, Part, Scalar, Walk};
+use jillclimb_json_output::{
+    Children, Content, Frame, FrameCursor, FrameIndex, Member, Output, Part, Scalar, Walk,
+};
 use jillclimb_json_value::Item;
-use jillclimb_json_work::{Context, Entry, JsonHost, JsonRecord, Work};
+use jillclimb_json_work::{Context, Edit, Entries, Entry, JsonHost, SavedWalk, Work};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -20,7 +23,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        if let Next::Open(_, next) = self.0 {
+        if let Next::Open(_, _, next) = self.0 {
             next.abandon(budget, heap)?;
         }
         Ok(())
@@ -31,7 +34,12 @@ impl Resume {
 enum Next {
     Options(jillclimb_json_options::Resume),
     Member(jillclimb_json_value::Resume),
-    Open(ObjectId, jillclimb_json_children::Resume),
+    Open(ObjectId, SavedWalk, jillclimb_json_children::Resume),
+}
+
+enum Start<'a> {
+    Options(Request<'a, jillclimb_json_options::Resume>),
+    Walk(Walk, Input),
 }
 
 enum Input {
@@ -54,7 +62,7 @@ impl<H: JsonHost> Plan<'_, H> {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         mut input: Input,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+    ) -> Result<ControlFlow<CallStep<Resume>>, Fault<H::Error>> {
         let host = context.host();
         loop {
             budget.charge_fuel(host, 1).await?;
@@ -68,37 +76,61 @@ impl<H: JsonHost> Plan<'_, H> {
                     match step {
                         jillclimb_json_value::Step::Emit(item) => (item, None),
                         jillclimb_json_value::Step::Invoke(step) => {
-                            return Ok(step.map_resume(|r| Resume(Next::Member(r))));
+                            return Ok(ControlFlow::Break(
+                                step.map_resume(|r| Resume(Next::Member(r))),
+                            ));
                         }
                     }
                 }
             };
-            if let Some(step) = pin!(self.append(host, budget, heap, item, cursor)).await? {
-                return Ok(step);
-            }
-            if !pin!(self.next(host, budget, heap)).await? {
-                return Ok(CallStep::Complete(
-                    pin!(self.output(host, budget, heap)).await?,
-                ));
+            let next = match pin!(self.append(host, budget, heap, item, cursor)).await? {
+                ControlFlow::Break(step) => return Ok(ControlFlow::Break(step)),
+                ControlFlow::Continue(cursor) => cursor,
+            };
+            if !pin!(self.next(host, budget, heap, next)).await? {
+                return Ok(ControlFlow::Continue(()));
             }
             input = Input::Read(None);
         }
     }
 
-    fn parts(&self) -> Result<&[JsonRecord], Fault<H::Error>> {
+    fn parts(&self) -> Result<Entries<'_>, Fault<H::Error>> {
         let options = &self.walk.options;
-        self.work
-            .records(options.list.unwrap_or(options.base)..self.work.end())
+        self.work.entries(options.parts()..self.work.end())
     }
 
-    fn frame(&self, position: usize) -> Result<(Part, Frame), Fault<H::Error>> {
+    fn frame(&self, index: FrameIndex) -> Result<(Part, Frame), Fault<H::Error>> {
+        let position = index.get();
         let Entry::Part(part) = self.work.read(position)? else {
             return Err(Fault::InvalidState);
         };
         let Content::Open(frame) = part.content else {
             return Err(Fault::InvalidState);
         };
-        if position < self.walk.options.base || frame.parent.is_some_and(|p| p >= position) {
+        if position < self.walk.options.base()
+            || frame.parent.is_some_and(|p| p.index().get() >= position)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok((part, frame))
+    }
+
+    fn current(&self, parent: FrameIndex) -> Result<(usize, FrameCursor), Fault<H::Error>> {
+        let (part, frame) = self.frame(parent)?;
+        if !frame.admits(self.walk.member) {
+            return Err(Fault::InvalidState);
+        }
+        Ok((
+            part.depth.checked_add(1).ok_or(Fault::Overflow)?,
+            frame.at(parent).ok_or(Fault::Overflow)?,
+        ))
+    }
+
+    /// An earlier version of an opener still belongs to the same
+    /// invocation and slot. Check its saved cursor when reading it back.
+    fn restore(&self, expected: FrameCursor) -> Result<(Part, Frame), Fault<H::Error>> {
+        let (part, frame) = self.frame(expected.index())?;
+        if !expected.admits(&frame) {
             return Err(Fault::InvalidState);
         }
         Ok((part, frame))
@@ -109,11 +141,11 @@ impl<H: JsonHost> Plan<'_, H> {
         host: &H,
         budget: &mut Budget,
         object: ObjectId,
+        mut ancestor: Option<FrameCursor>,
     ) -> Result<bool, Fault<H::Error>> {
-        let mut ancestor = self.walk.parent;
         while let Some(position) = ancestor {
             budget.charge(host, Resource::Fuel, 1)?;
-            let (_, frame) = self.frame(position)?;
+            let (_, frame) = self.restore(position)?;
             if frame.object == object {
                 return Ok(true);
             }
@@ -129,26 +161,34 @@ impl<H: JsonHost> Plan<'_, H> {
         heap: &mut Heap<H>,
         item: Item,
         cursor: Option<Children>,
-    ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>> {
-        let key = if let Member::Property(_, key) = self.walk.member {
+    ) -> Result<Appended, Fault<H::Error>> {
+        let key = if let Member::Property(_, key, _) = self.walk.member {
             Some(key)
         } else {
             None
         };
+        let (depth, parent) = if let Some(index) = self.walk.parent {
+            let (depth, selected) = self.current(index)?;
+            (depth, Some(selected))
+        } else {
+            (0, None)
+        };
         let content = match item {
             Item::Omit if self.walk.parent.is_none() => {
-                return Ok(Some(CallStep::Complete(BuiltinStep::Return(
+                return Ok(ControlFlow::Break(CallStep::Complete(BuiltinStep::Return(
                     Value::Undefined,
                 ))));
             }
-            Item::Omit if key.is_some() => return Ok(None),
+            Item::Omit if key.is_some() => {
+                return Ok(ControlFlow::Continue(parent));
+            }
             Item::Omit => Content::Scalar(Scalar::Null),
             Item::Scalar(scalar) => Content::Scalar(scalar),
             Item::Object(object) => {
                 let cursor = if let Some(children) = cursor {
                     children
                 } else {
-                    if self.cyclic(host, budget, object)? {
+                    if self.cyclic(host, budget, object, parent)? {
                         let result = if self.work.callbacks() {
                             let error = pin!(
                                 jillclimb_error_object::Diagnostic::Type(
@@ -161,24 +201,15 @@ impl<H: JsonHost> Plan<'_, H> {
                         } else {
                             BuiltinStep::Error(ErrorKind::Type)
                         };
-                        return Ok(Some(CallStep::Complete(result)));
+                        return Ok(ControlFlow::Break(CallStep::Complete(result)));
                     }
-                    let depth = match self.walk.parent {
-                        None => 0,
-                        Some(parent) => self
-                            .frame(parent)?
-                            .0
-                            .depth
-                            .checked_add(1)
-                            .ok_or(Fault::Overflow)?,
-                    };
                     if depth >= host.max_json_depth() {
-                        return Ok(Some(CallStep::Complete(BuiltinStep::Error(
+                        return Ok(ControlFlow::Break(CallStep::Complete(BuiltinStep::Error(
                             ErrorKind::Range,
                         ))));
                     }
                     let options = self.walk.options;
-                    let list = options.list.map(|end| options.base..end);
+                    let list = options.list();
                     let step = pin!(jillclimb_json_children::begin(
                         host, budget, heap, self.work, object, list
                     ))
@@ -186,42 +217,36 @@ impl<H: JsonHost> Plan<'_, H> {
                     match step {
                         jillclimb_json_children::Step::Ready(children) => children,
                         jillclimb_json_children::Step::Invoke(step) => {
-                            if !matches!(step, CallStep::Complete(_)) {
-                                pin!(self.work.save_walk(host, budget, &self.walk)).await?;
+                            if let CallStep::Complete(result) = step {
+                                return Ok(ControlFlow::Break(CallStep::Complete(result)));
                             }
-                            return Ok(Some(step.map_resume(|r| Resume(Next::Open(object, r)))));
+                            let saved = pin!(self.work.save_walk(host, budget, &self.walk)).await?;
+                            return Ok(ControlFlow::Break(
+                                step.map_resume(|r| Resume(Next::Open(object, saved, r))),
+                            ));
                         }
                     }
                 };
                 Content::Open(Frame {
-                    parent: self.walk.parent,
+                    parent,
                     object,
                     cursor,
-                    populated: false,
                 })
             }
-        };
-        let (depth, comma) = if let Some(parent) = self.walk.parent {
-            let (mut part, mut frame) = self.frame(parent)?;
-            let comma = frame.populated;
-            frame.populated = true;
-            part.content = Content::Open(frame);
-            self.work.set(host, budget, parent, Entry::Part(part))?;
-            (part.depth.checked_add(1).ok_or(Fault::Overflow)?, comma)
-        } else {
-            (0, false)
         };
         let part = Part {
             depth,
             key,
-            comma,
             content,
         };
-        let position = pin!(self.work.push(host, budget, Entry::Part(part))).await?;
-        if matches!(content, Content::Open(_)) {
-            self.walk.parent = Some(position);
-        }
-        Ok(None)
+        let position = pin!(self.work.push(host, budget, Edit::Part(part))).await?;
+        let next = if let Content::Open(frame) = content {
+            let index = FrameIndex::new(position).ok_or(Fault::Overflow)?;
+            Some(frame.at(index).ok_or(Fault::Overflow)?)
+        } else {
+            parent
+        };
+        Ok(ControlFlow::Continue(next))
     }
 
     /// Advance through recorded keys, closing finished ancestors until
@@ -231,66 +256,41 @@ impl<H: JsonHost> Plan<'_, H> {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
+        mut next: Option<FrameCursor>,
     ) -> Result<bool, Fault<H::Error>> {
-        while let Some(position) = self.walk.parent {
+        while let Some(expected) = next {
+            let position = expected.index();
             budget.charge_fuel(host, 1).await?;
-            let (mut part, mut frame) = self.frame(position)?;
-            let member = jillclimb_json_children::member(
-                host,
-                budget,
-                heap,
-                self.work,
-                frame.object,
-                &mut frame.cursor,
-            )?;
+            let (mut part, mut frame) = self.restore(expected)?;
+            let member =
+                jillclimb_json_children::member(host, budget, heap, self.work, &mut frame.cursor)?;
             if let Some(member) = member {
                 part.content = Content::Open(frame);
-                self.work.set(host, budget, position, Entry::Part(part))?;
-                self.walk.member = member;
+                self.work
+                    .set(host, budget, position.get(), Edit::Part(part))?;
+                self.walk.parent = Some(position);
+                self.walk.member = member.of(&frame).ok_or(Fault::InvalidState)?;
                 return Ok(true);
             }
             let close = Part {
                 depth: part.depth,
                 key: None,
-                comma: false,
                 content: Content::Close {
                     array: frame.array(),
-                    populated: frame.populated,
                 },
             };
-            pin!(self.work.push(host, budget, Entry::Part(close))).await?;
-            self.walk.parent = frame.parent;
+            pin!(self.work.push(host, budget, Edit::Part(close))).await?;
+            next = frame.parent;
         }
         Ok(false)
     }
-
-    async fn output(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<BuiltinStep, Fault<H::Error>> {
-        let document = Document {
-            parts: self.parts()?,
-            gap: self.walk.options.gap.units()?,
-        };
-        let len = pin!(document.render(host, budget, heap.strings()?, None)).await?;
-        if u32::try_from(len).is_err() {
-            return Ok(BuiltinStep::Error(ErrorKind::Range));
-        }
-        pin!(heap.reserve(host, budget, 1, len)).await?;
-        let mut batch = heap.batch();
-        let result = pin!(batch.create_string_async(host, budget, len, document)).await?;
-        self.work.truncate(budget, self.walk.options.base)?;
-        budget.check(host)?;
-        batch.commit();
-        Ok(BuiltinStep::Return(Value::String(result)))
-    }
 }
+
+type Appended = ControlFlow<CallStep<Resume>, Option<FrameCursor>>;
 
 #[derive(Clone, Copy)]
 struct Document<'a> {
-    parts: &'a [JsonRecord],
+    parts: Entries<'a>,
     gap: &'a [u16],
 }
 
@@ -306,12 +306,18 @@ where
         output: Option<&mut [u16]>,
     ) -> Result<usize, Fault<H::Error>> {
         let mut out = Output::new(host, budget, output);
-        for record in self.parts {
+        for record in self.parts.iter() {
             out.step().await?;
-            match record.entry() {
-                Entry::Key(_) | Entry::Listed(..) => {}
+            match record? {
+                Entry::Key(_) => {}
                 Entry::Part(part) => pin!(part.write(self.gap, strings, &mut out)).await?,
-                Entry::Empty | Entry::Parsed(_) | Entry::Visit(_) | Entry::Walk(_) => {
+                Entry::Empty
+                | Entry::Parsed(_)
+                | Entry::Original(_)
+                | Entry::Enumerating(_)
+                | Entry::Visit(_)
+                | Entry::Parked(_)
+                | Entry::Walk(_) => {
                     return Err(Fault::InvalidState);
                 }
             }
@@ -322,57 +328,102 @@ where
 
 pub async fn stringify<H>(
     context: &Context<'_, H>,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    work: &mut Work<H>,
-    call: Call<'_>,
-    pending: Option<(Resume, Result<Value, Value>)>,
+    guard: &mut jillclimb_json_work::Guard<'_, H>,
+    request: Request<'_, Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
+    // Release the traversal poll frames before validating and rendering raw JSON.
+    let (walk, input) = match pin!(prepare(context, guard, request)).await {
+        Ok(ControlFlow::Break(step)) => return Ok(step),
+        Ok(ControlFlow::Continue(ready)) => ready,
+        Err(error) => return Err(error),
+    };
     let host = context.host();
-    let (walk, input) = if let Some((Resume(Next::Open(object, next)), result)) = pending {
-        // Keep the saved walk in place until all descriptor traps finish.
-        let step = pin!(jillclimb_json_children::resume(
-            host, budget, heap, next, result
-        ))
-        .await?;
-        match step {
-            jillclimb_json_children::Step::Ready(cursor) => {
-                (work.pop_walk()?, Input::Opened(object, cursor))
-            }
-            jillclimb_json_children::Step::Invoke(step) => {
-                return Ok(step.map_resume(|r| Resume(Next::Open(object, r))));
+    let (budget, heap, work) = guard.split();
+    let mut plan = Plan { work, walk };
+    if let ControlFlow::Break(step) = pin!(plan.advance(context, budget, heap, input)).await? {
+        return Ok(step);
+    }
+    let document = Document {
+        parts: plan.parts()?,
+        gap: plan.walk.options.gap.units()?,
+    };
+    let len = pin!(document.render(host, budget, heap.strings()?, None)).await?;
+    if u32::try_from(len).is_err() {
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
+    }
+    pin!(heap.reserve(host, budget, 1, len)).await?;
+    let mut batch = heap.batch();
+    let result = pin!(batch.create_string_async(host, budget, len, document)).await?;
+    plan.work.truncate(budget, plan.walk.options.base())?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::String(
+        result,
+    ))))
+}
+
+async fn prepare<H>(
+    context: &Context<'_, H>,
+    guard: &mut jillclimb_json_work::Guard<'_, H>,
+    request: Request<'_, Resume>,
+) -> Result<ControlFlow<CallStep<Resume>, (Walk, Input)>, Fault<H::Error>>
+where
+    H: JsonHost,
+{
+    guard.check_context(context)?;
+    let (budget, heap, work) = guard.split();
+    let host = context.host();
+    let start = match request {
+        Request::Begin(call) => Start::Options(Request::Begin(call)),
+        Request::Resume(Resume(Next::Options(next)), result) => {
+            Start::Options(Request::Resume(next, result))
+        }
+        Request::Resume(Resume(Next::Open(object, saved, next)), result) => {
+            // Keep the saved walk in place until all descriptor traps finish.
+            let step = pin!(jillclimb_json_children::resume(
+                host, budget, heap, next, result
+            ))
+            .await?;
+            match step {
+                jillclimb_json_children::Step::Ready(cursor) => {
+                    Start::Walk(work.pop_walk(saved)?, Input::Opened(object, cursor))
+                }
+                jillclimb_json_children::Step::Invoke(step) => {
+                    return Ok(ControlFlow::Break(
+                        step.map_resume(|r| Resume(Next::Open(object, saved, r))),
+                    ));
+                }
             }
         }
-    } else if let Some((Resume(Next::Member(next)), result)) = pending {
-        (work.pop_walk()?, Input::Read(Some((next, result))))
-    } else {
-        let args = if let Some((Resume(Next::Options(next)), result)) = pending {
-            Some((next, result))
-        } else {
-            None
-        };
-        let prepared = pin!(jillclimb_json_options::prepare(
-            context, budget, heap, work, call, args
-        ))
-        .await?;
-        let options = match prepared {
-            jillclimb_json_options::Step::Ready(options) => options,
-            jillclimb_json_options::Step::Invoke(step) => {
-                return Ok(step.map_resume(|r| Resume(Next::Options(r))));
-            }
-        };
-        (
-            Walk {
-                options,
-                parent: None,
-                member: Member::Root(call.arg(0)),
-            },
-            Input::Read(None),
-        )
+        Request::Resume(Resume(Next::Member(next)), result) => Start::Walk(
+            work.pop_walk(next.saved())?,
+            Input::Read(Some((next, result))),
+        ),
     };
-    let mut plan = Plan { work, walk };
-    pin!(plan.advance(context, budget, heap, input)).await
+    let (walk, input) = match start {
+        Start::Walk(walk, input) => (walk, input),
+        Start::Options(options) => {
+            let prepared = pin!(jillclimb_json_options::prepare(context, guard, options)).await?;
+            let (options, root) = match prepared {
+                jillclimb_json_options::Step::Ready(options, root) => (options, root),
+                jillclimb_json_options::Step::Invoke(step) => {
+                    return Ok(ControlFlow::Break(
+                        step.map_resume(|r| Resume(Next::Options(r))),
+                    ));
+                }
+            };
+            (
+                Walk {
+                    options,
+                    parent: None,
+                    member: Member::Root(root),
+                },
+                Input::Read(None),
+            )
+        }
+    };
+    Ok(ControlFlow::Continue((walk, input)))
 }

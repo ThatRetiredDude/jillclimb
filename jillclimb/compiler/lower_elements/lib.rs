@@ -5,18 +5,17 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    Condition, Constant, Emitter, Forward, Handler, Instruction, Pass, Pending, Register, Slot,
-    Task, UnaryOp,
+    Condition, Constant, Emitter, Exhausted, Forward, Handler, Instruction, Pass, Pending,
+    Register, Slot, Task, UnaryOp,
 };
-use jillclimb_lower_iterator::Protocol;
+use jillclimb_lower_iterator::Pattern;
 use jillclimb_policy::Fault;
 
 /// The iterator, its cached next method and its [[Done]] flag stay live
 /// below all member references, nested patterns and default expressions.
 #[derive(Clone, Copy)]
 pub struct Elements {
-    iterator: Register,
-    done: Register,
+    slots: Pattern,
     handler: Handler,
     start: u32,
     end: u32,
@@ -33,18 +32,14 @@ impl Elements {
         W: Emitter,
         F: Slot<Task>,
     {
-        let iterator = pass.after(src)?;
-        let next = pass.after(iterator)?;
-        let done = pass.after(next)?;
+        let slots = Pattern::open(pass, src)?;
+        let done = slots.done();
         let scratch = pass.after(done)?;
-        pass.emit(Instruction::Move { dst: iterator, src })?;
-        Protocol::new(pass, iterator, scratch)?.pattern().open()?;
         pass.load(done, Constant::Boolean(false))?;
         let scopes = pass.scopes()?;
         let handler = pass.handler(scratch, scopes)?;
         Ok(Self {
-            iterator,
-            done,
+            slots,
             handler,
             start,
             end,
@@ -121,17 +116,14 @@ impl Elements {
         let normal = pass.forward(Forward::Jump)?;
         pass.patch(self.handler, pass.current())?;
         let rethrow = self.if_done(pass)?;
-        let callee = pass.after(self.scratch())?;
-        Protocol::new(pass, self.iterator, callee)?.close_on_throw(self.scratch())?;
+        self.slots.close_on_throw(pass)?;
         pass.patch(rethrow, pass.current())?;
         pass.emit(Instruction::Throw {
             src: self.scratch(),
         })?;
         pass.patch(normal, pass.current())?;
         let skip = self.if_done(pass)?;
-        Protocol::new(pass, self.iterator, self.scratch())?
-            .pattern()
-            .close()?;
+        self.slots.close(pass)?;
         pass.patch(skip, pass.current())
     }
 
@@ -148,11 +140,8 @@ impl Elements {
         F: Slot<Task>,
     {
         let skip = self.if_done(pass)?;
-        pass.load(self.done, Constant::Boolean(true))?;
-        let callee = pass.after(pending)?;
-        Protocol::new(pass, self.iterator, callee)?
-            .pattern()
-            .close()?;
+        pass.load(self.slots.done(), Constant::Boolean(true))?;
+        self.slots.close_on_return(pass, pending)?;
         pass.patch(skip, pass.current())
     }
 
@@ -162,28 +151,16 @@ impl Elements {
         self,
         pass: &mut Pass<'_, W, F>,
         value: Option<Register>,
-    ) -> Result<Pending, Fault<Infallible>>
+    ) -> Result<Exhausted, Fault<Infallible>>
     where
         W: Emitter,
         F: Slot<Task>,
     {
-        let result = value.unwrap_or_else(|| self.scratch());
-        let callee = pass.after(result)?;
-        pass.load(self.done, Constant::Boolean(true))?;
+        pass.load(self.slots.done(), Constant::Boolean(true))?;
         // Empty patterns acquire and close without checking next. After
         // this point a failed step must not close the iterator again.
-        let src = pass.after(self.iterator)?;
-        pass.emit(Instruction::PatternNext {
-            src,
-            start: self.start,
-            end: self.end,
-        })?;
-        let mut protocol = Protocol::new(pass, self.iterator, callee)?.pattern();
-        let exhausted = protocol.advance(result)?;
-        if value.is_some() {
-            protocol.value(result)?;
-        }
-        pass.load(self.done, Constant::Boolean(false))?;
+        let exhausted = self.slots.advance(pass, value, self.start, self.end)?;
+        pass.load(self.slots.done(), Constant::Boolean(false))?;
         Ok(exhausted)
     }
 
@@ -193,7 +170,7 @@ impl Elements {
         F: Slot<Task>,
     {
         pass.forward(Forward::Branch {
-            test: self.done,
+            test: self.slots.done(),
             when: Condition::Truthy,
         })
     }

@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb::bytecode::{Goal, Instruction, Target};
+use jillclimb::bytecode::{Instruction, Target};
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value, compile,
-    export_cache, import_cache,
+    CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Program, Realm, Resource, Value,
+    compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};

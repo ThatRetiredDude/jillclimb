@@ -13,7 +13,6 @@ interpreter_library(
         "//jillclimb/runtime/builtins/proxy_trap",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
-        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",

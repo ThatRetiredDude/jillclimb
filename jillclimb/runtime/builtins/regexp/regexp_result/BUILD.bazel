@@ -10,7 +10,9 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/builtins/regexp",
         "//jillclimb/runtime/builtins/regexp/regexp_history",
+        "//jillclimb/runtime/builtins/regexp/regexp_instance",
         "//jillclimb/runtime/builtins/regexp/regexp_match",
+        "//jillclimb/runtime/builtins/regexp/regexp_stack",
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

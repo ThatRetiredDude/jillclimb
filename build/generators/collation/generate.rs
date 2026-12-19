@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use jillclimb_collator_style::Tailoring;
 use jillclimb_ldml::{Ideographs, hex, operand, pattern_space, rules};
-use jillclimb_normalize::{Form, combining_class};
+use jillclimb_normalize::Form;
 use jillclimb_wide_primary::{HAN, JIS_LEAD, Wide};
 
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
@@ -778,6 +778,11 @@ struct Node {
     digit: u8,
     extends: bool,
     repeats: bool,
+}
+
+fn combining_class(value: u32) -> u8 {
+    let scalar = char::from_u32(value).expect("invalid collation scalar");
+    jillclimb_normalize::combining_class(scalar.into())
 }
 
 fn main() {

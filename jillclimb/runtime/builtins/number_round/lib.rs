@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_number_data::{Compact, Table};
+use jillclimb_number_data::{Compact, CompactScale, Table};
 use jillclimb_number_style::{
     CompactDisplay, Notation, Options, Precision, Range, Style, TrailingZero,
 };
@@ -99,16 +99,16 @@ where
         if options.style == Style::Percent && self.digits != [D::from(b'0')] {
             scaled.exponent = scaled.exponent.saturating_add(2);
         }
-        let mut power = exponent_for(options, scaled.exponent);
+        let mut scale = Scale::new(options, scaled.exponent);
         let mut base = scaled;
-        base.exponent = scaled.exponent.saturating_sub(power);
+        base.exponent = scaled.exponent.saturating_sub(scale.power());
         if options.notation != Notation::Standard {
             // ComputeExponent first rounds the absolute value. A carry can
             // require a larger power, e.g. 999.9 rounded to "1K".
             let probe = base.precision(false, options, output, &mut tick)?;
             if !probe.is_zero() && probe.exponent != base.exponent {
-                power = exponent_for(options, scaled.exponent.saturating_add(1));
-                base.exponent = scaled.exponent.saturating_sub(power);
+                scale = Scale::new(options, scaled.exponent.saturating_add(1));
+                base.exponent = scaled.exponent.saturating_sub(scale.power());
             }
         }
         let span = base.precision(negative, options, output, &mut tick)?;
@@ -125,7 +125,7 @@ where
         let places = count.saturating_sub(span.exponent).saturating_sub(1).max(0);
         let fraction = if places == 0 && options.trailing == TrailingZero::StripIfInteger {
             0
-        } else if power > 0
+        } else if scale.power() > 0
             && base.exponent < 0
             && span.exponent == 0
             && options.style == Style::Percent
@@ -141,7 +141,7 @@ where
         Ok(Rounded {
             digits,
             exponent: span.exponent,
-            power,
+            suffix: scale.finish(&span),
             fraction: u16::try_from(fraction).map_err(|_| Fault::Overflow)?,
         })
     }
@@ -338,10 +338,83 @@ where
 /// The notation power is rendered separately as an exponent or suffix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rounded<'a, D = u8> {
-    pub digits: &'a [D],
-    pub exponent: i32,
-    pub power: i32,
-    pub fraction: u16,
+    digits: &'a [D],
+    exponent: i32,
+    suffix: Suffix,
+    fraction: u16,
+}
+
+impl<'a, D> Rounded<'a, D> {
+    pub const fn digits(&self) -> &'a [D] {
+        self.digits
+    }
+
+    pub const fn exponent(&self) -> i32 {
+        self.exponent
+    }
+
+    pub const fn suffix(&self) -> Suffix {
+        self.suffix
+    }
+
+    pub const fn power(&self) -> i32 {
+        match self.suffix {
+            Suffix::Plain => 0,
+            Suffix::Exponent(power) => power,
+            Suffix::Compact(row) => row.power,
+        }
+    }
+
+    pub const fn fraction(&self) -> u16 {
+        self.fraction
+    }
+}
+
+/// The pattern for the final signed coefficient, shared by both output passes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Suffix {
+    Plain,
+    Exponent(i32),
+    Compact(&'static Compact),
+}
+
+enum Scale {
+    Plain,
+    Exponent(i32),
+    Compact(CompactScale),
+}
+
+impl Scale {
+    fn new(options: Options, magnitude: i32) -> Self {
+        match options.notation {
+            Notation::Standard => Self::Plain,
+            Notation::Scientific => Self::Exponent(magnitude),
+            Notation::Engineering => Self::Exponent(magnitude.div_euclid(3).saturating_mul(3)),
+            Notation::Compact(display) => {
+                match Table::get(options.locale).compact(magnitude, display == CompactDisplay::Long)
+                {
+                    Some(scale) if scale.power() != 0 => Self::Compact(scale),
+                    _ => Self::Plain,
+                }
+            }
+        }
+    }
+
+    const fn power(&self) -> i32 {
+        match self {
+            Self::Plain => 0,
+            Self::Exponent(power) => *power,
+            Self::Compact(scale) => scale.power(),
+        }
+    }
+
+    fn finish(self, span: &Span) -> Suffix {
+        match self {
+            Self::Plain => Suffix::Plain,
+            Self::Exponent(power) => Suffix::Exponent(power),
+            Self::Compact(scale) => Suffix::Compact(scale.rounded(span.exponent)),
+        }
+    }
 }
 
 struct Span {
@@ -380,35 +453,6 @@ pub fn integer_capacity<E>(digits: usize) -> Result<usize, Fault<E>> {
         .ok_or(Fault::Overflow)?;
     i32::try_from(width).map_err(|_| Fault::Overflow)?;
     Ok(width)
-}
-
-/// Look up the scale for the absolute value used by `ComputeExponent`.
-pub fn compact(options: Options, magnitude: i32) -> Option<&'static Compact> {
-    Table::get(options.locale).compact(magnitude, compact_width(options)?)
-}
-
-/// Equal rounded numbers must select the same pattern, even across a
-/// signed carry. Spanish starts the billion scale at ten billion.
-pub fn compact_label(options: Options, power: i32, exponent: i32) -> Option<&'static Compact> {
-    let magnitude = exponent.saturating_add(power);
-    Table::get(options.locale).compact_label(power, magnitude, compact_width(options)?)
-}
-
-// GetNotationSubPattern selects the display width independently of style.
-fn compact_width(options: Options) -> Option<bool> {
-    let Notation::Compact(display) = options.notation else {
-        return None;
-    };
-    Some(display == CompactDisplay::Long)
-}
-
-fn exponent_for(options: Options, magnitude: i32) -> i32 {
-    match options.notation {
-        Notation::Standard => 0,
-        Notation::Scientific => magnitude,
-        Notation::Engineering => magnitude.div_euclid(3).saturating_mul(3),
-        Notation::Compact(_) => compact(options, magnitude).map_or(0, |row| row.power),
-    }
 }
 
 fn ascii(total: i32) -> Result<u8, Invalid> {

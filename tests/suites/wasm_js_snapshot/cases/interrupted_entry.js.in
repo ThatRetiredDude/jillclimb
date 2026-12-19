@@ -1,0 +1,3 @@
+var w = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module:?}))).exports;
+var a = w.a.buffer;
+var b = w.b.buffer;

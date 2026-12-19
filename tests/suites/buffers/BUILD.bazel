@@ -10,14 +10,40 @@ host_test(
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/buffer_span",
         "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//lib/runtime/buffer_bytes",
+        "//lib/runtime/mirror",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
     ],
 )
 
 compile_fail_test(
+    name = "buffer_copy_clients",
+    src = "copy_clients.rs",
+    deps = [
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/buffer_span",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
     name = "transfer_clients",
-    src = "clients.rs",
+    src = "transfer_clients.rs",
     deps = [
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/buffer_span",

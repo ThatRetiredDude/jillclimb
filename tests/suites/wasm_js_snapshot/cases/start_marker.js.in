@@ -1,0 +1,3 @@
+const image = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const marker = {{}};
+marker;

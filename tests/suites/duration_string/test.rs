@@ -17,6 +17,8 @@ fn read(s: &str) -> Option<Duration> {
 }
 
 fn write(d: Duration, precision: Option<u8>) -> String {
+    let precision =
+        precision.map(|d| jillclimb_temporal::FractionDigits::from_number(f64::from(d)).unwrap());
     String::from_utf16(format(d, precision, &mut [0; MAX_UNITS]).unwrap()).unwrap()
 }
 
@@ -115,8 +117,6 @@ fn precision_and_carries() {
     let large =
         Duration::new([0., 0., 0., 0., 1., 1., 1., 1., 1., 9_007_199_254_740_992.0]).unwrap();
     assert_eq!(write(large, None), "PT1H1M9007200.255741992S");
-    let mut buf = [0; MAX_UNITS];
-    assert_eq!(format(zero, Some(10), &mut buf), None);
 }
 
 /// Arbitrarily many leading zeros are legal, metered and cancellable;

@@ -49,14 +49,12 @@ fn boolean_operations() {
                 (Bitwise::Or, a | b),
                 (Bitwise::Xor, a ^ b),
             ] {
-                let mut buffer = vec![17; op.capacity(left, right).unwrap()];
-                check(
-                    run(op.apply(left, right, &mut buffer, &mut tick)).unwrap(),
-                    value,
-                );
+                let plan = op.plan(left, right).unwrap();
+                let mut buffer = vec![17; plan.capacity()];
+                check(run(plan.apply(&mut buffer, &mut tick)).unwrap(), value);
                 if buffer.pop().is_some() {
                     assert_eq!(
-                        run(op.apply(left, right, &mut buffer, &mut tick)).unwrap_err(),
+                        run(plan.apply(&mut buffer, &mut tick)).unwrap_err(),
                         Error::Capacity
                     );
                 }
@@ -92,12 +90,16 @@ fn widths() {
                 unsigned
             };
             for (op, expected) in [(Width::Unsigned(n), unsigned), (Width::Signed(n), signed)] {
-                let mut buf = vec![17; op.capacity(input)];
-                check(run(op.apply(input, &mut buf, &mut tick)).unwrap(), expected);
+                let plan = op.plan(input);
+                let mut buf = vec![17; plan.capacity()];
+                check(run(plan.apply(&mut buf, &mut tick)).unwrap(), expected);
             }
         }
         check(
-            run(Width::Signed(usize::MAX).apply(input, &mut [17; 4], &mut tick)).unwrap(),
+            run(Width::Signed(usize::MAX)
+                .plan(input)
+                .apply(&mut [17; 4], &mut tick))
+            .unwrap(),
             value,
         );
     }
@@ -110,16 +112,19 @@ fn unsigned_negative() {
     let mut tick = || Ok::<_, Infallible>(());
     let op = Width::Unsigned(257);
     let mut buf = [17; 9];
-    let value = run(op.apply(BigInt::NEG_ONE, &mut buf, &mut tick)).unwrap();
+    let value = run(op.plan(BigInt::NEG_ONE).apply(&mut buf, &mut tick)).unwrap();
     assert!(!value.negative());
     assert_eq!(value.limbs().last(), Some(&1));
     assert_eq!(&value.limbs()[..8], &[u32::MAX; 8]);
     assert_eq!(
-        run(Width::Unsigned(usize::MAX).apply(BigInt::NEG_ONE, &mut buf, &mut tick)).unwrap_err(),
+        run(Width::Unsigned(usize::MAX)
+            .plan(BigInt::NEG_ONE)
+            .apply(&mut buf, &mut tick))
+        .unwrap_err(),
         Error::Capacity
     );
     assert_eq!(
-        run(op.apply(BigInt::NEG_ONE, &mut buf, &mut || Err(7))).unwrap_err(),
+        run(op.plan(BigInt::NEG_ONE).apply(&mut buf, &mut || Err(7))).unwrap_err(),
         Error::Interrupted(7)
     );
 }
@@ -142,11 +147,9 @@ fn shift_directions() {
                 } else {
                     value >> -distance
                 };
-                let mut buf = vec![17; op.capacity(input, amount).unwrap()];
-                check(
-                    run(op.apply(input, amount, &mut buf, &mut tick)).unwrap(),
-                    expected,
-                );
+                let plan = op.plan(input, amount).unwrap();
+                let mut buf = vec![17; plan.capacity()];
+                check(run(plan.apply(&mut buf, &mut tick)).unwrap(), expected);
             }
         }
     }
@@ -161,26 +164,42 @@ fn shifts_beyond_machine_count() {
     let mut buf = [17; 1];
     for (op, count) in [(Shift::Right, amount), (Shift::Left, amount.negated())] {
         check(
-            run(op.apply(BigInt::NEG_ONE, count, &mut buf, &mut tick)).unwrap(),
+            run(op
+                .plan(BigInt::NEG_ONE, count)
+                .unwrap()
+                .apply(&mut buf, &mut tick))
+            .unwrap(),
             -1,
         );
         check(
-            run(op.apply(BigInt::ONE, count, &mut buf, &mut tick)).unwrap(),
+            run(op
+                .plan(BigInt::ONE, count)
+                .unwrap()
+                .apply(&mut buf, &mut tick))
+            .unwrap(),
             0,
         );
         check(
-            run(op.apply(BigInt::ZERO, count.negated(), &mut buf, &mut tick)).unwrap(),
+            run(op
+                .plan(BigInt::ZERO, count.negated())
+                .unwrap()
+                .apply(&mut buf, &mut tick))
+            .unwrap(),
             0,
         );
         assert_eq!(
-            op.capacity(BigInt::ONE, count.negated()),
-            Err(Error::SizeOverflow)
+            op.plan(BigInt::ONE, count.negated()).err(),
+            Some(Error::SizeOverflow)
         );
     }
     let negative = BigInt::new(true, &[1, u32::MAX]).unwrap();
     let count = BigInt::new(false, &[32]).unwrap();
     check(
-        run(Shift::Right.apply(negative, count, &mut [17; 2], &mut tick)).unwrap(),
+        run(Shift::Right
+            .plan(negative, count)
+            .unwrap()
+            .apply(&mut [17; 2], &mut tick))
+        .unwrap(),
         -(1 << 32),
     );
 }

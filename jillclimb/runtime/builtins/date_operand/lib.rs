@@ -68,7 +68,10 @@ impl Selection {
         let (kind, day, nanos) = match slots {
             Slots::Instant(instant) => return Self::instant(instant, options.instant(None)),
             Slots::ZonedDateTime(instant, zone, _) => {
-                let zone = formatter_zone(zone).ok_or(ErrorKind::Range)?;
+                let zone = match zone {
+                    Zone::Named(name) => TimeZone::named(name),
+                    Zone::Offset(minutes) => TimeZone::Offset(minutes),
+                };
                 return Self::instant(instant, options.instant(Some(zone)));
             }
             Slots::PlainDate(date, _) => (Plain::Date, date.epoch_days(), noon),
@@ -98,12 +101,4 @@ impl Selection {
             options,
         })
     }
-}
-
-// Temporal and the formatter share the same Zone and Link token space.
-fn formatter_zone(zone: Zone) -> Option<TimeZone> {
-    if let Some(minutes) = zone.minutes() {
-        return TimeZone::from_minutes(minutes);
-    }
-    TimeZone::from_token(Zone::VERSION, zone.token()?)
 }

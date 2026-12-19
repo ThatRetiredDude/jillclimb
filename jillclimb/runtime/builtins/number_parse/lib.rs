@@ -5,7 +5,9 @@
 #![no_std]
 
 use jillclimb_binary_round::Magnitude;
-use jillclimb_character::{LiteralRadix, is_line_terminator, is_white_space};
+use jillclimb_character::{is_line_terminator, is_white_space};
+
+pub use jillclimb_character::{LiteralRadix, Radix};
 
 // Every positive binary64 rounding boundary has the form m * 2^e with
 // m < 2^54 and e >= -1075. For negative e its terminating decimal has at
@@ -119,7 +121,7 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         Ok(digits.magnitude(mode))
     }
 
-    fn integer(&mut self, radix: u8, words: &mut [u64; 16]) -> Result<Option<f64>, E> {
+    fn integer(&mut self, radix: Radix, words: &mut [u64; 16]) -> Result<Option<f64>, E> {
         let mut integer = Integer::new(radix);
         while let Some(byte) = self.byte() {
             if !integer.accept(byte, words) {
@@ -132,13 +134,13 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
 }
 
 struct Integer {
-    radix: u8,
+    radix: Radix,
     any_digit: bool,
     overflow: bool,
 }
 
 impl Integer {
-    const fn new(radix: u8) -> Self {
+    const fn new(radix: Radix) -> Self {
         Self {
             radix,
             any_digit: false,
@@ -152,12 +154,13 @@ impl Integer {
             letter @ b'a'..=b'z' => letter.saturating_sub(b'a').saturating_add(10),
             _ => return false,
         };
-        if digit >= self.radix {
+        if digit >= self.radix.base() {
             return false;
         }
         self.any_digit = true;
         if !self.overflow {
-            self.overflow = multiply_add(words, u64::from(self.radix), u64::from(digit)).is_none();
+            self.overflow =
+                multiply_add(words, u64::from(self.radix.base()), u64::from(digit)).is_none();
         }
         true
     }
@@ -254,7 +257,7 @@ impl StringNumber {
                     if matches!(self.phase, NumberPhase::Zero)
                         && let Some(radix) = LiteralRadix::prefix(char::from(byte))
                     {
-                        self.phase = NumberPhase::Integer(Integer::new(radix.base()));
+                        self.phase = NumberPhase::Integer(Integer::new(radix.into()));
                         return true;
                     }
                     if self.digits.accept(byte) {
@@ -634,7 +637,7 @@ where
 /// and checks separator placement. This conversion ignores underscores.
 pub fn literal<T, E>(
     input: &[T],
-    radix: u8,
+    radix: LiteralRadix,
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<f64>, E>
 where
@@ -642,9 +645,10 @@ where
 {
     let mut cursor = Cursor::new(input, true, charge)?;
     let value = match radix {
-        10 => cursor.decimal(DecimalMode::Whole, &mut Decimal::new())?,
-        2 | 8 | 16 => cursor.integer(radix, &mut [0; 16])?,
-        _ => return Ok(None),
+        LiteralRadix::Decimal => cursor.decimal(DecimalMode::Whole, &mut Decimal::new())?,
+        LiteralRadix::Binary | LiteralRadix::Octal | LiteralRadix::Hexadecimal => {
+            cursor.integer(radix.into(), &mut [0; 16])?
+        }
     };
     if cursor.current.is_some() {
         return Ok(None);
@@ -686,25 +690,37 @@ pub fn parse_int<E>(
     radix: i32,
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<f64, E> {
-    let Ok(mut radix @ (0 | 2..=36)) = u8::try_from(radix) else {
+    let base = if radix == 0 {
+        None
+    } else if let Some(base) = Radix::new(i64::from(radix)) {
+        Some(base)
+    } else {
         return Ok(f64::NAN);
     };
+    parse_int_prefix(input, base, charge)
+}
+
+/// Scan with an admitted base. An absent base allows a hexadecimal prefix
+/// and otherwise selects decimal.
+pub fn parse_int_prefix<E>(
+    input: &[u16],
+    mut radix: Option<Radix>,
+    charge: impl FnMut() -> Result<(), E>,
+) -> Result<f64, E> {
     let mut cursor = Cursor::new(input, false, charge)?;
     cursor.trim()?;
     let negative = cursor.negative()?;
     let mut leading_zero = false;
-    if matches!(radix, 0 | 16) && cursor.byte() == Some(b'0') {
+    if matches!(radix, None | Some(Radix::HEXADECIMAL)) && cursor.byte() == Some(b'0') {
         cursor.advance()?;
         if matches!(cursor.byte(), Some(b'x' | b'X')) {
-            radix = 16;
+            radix = Some(Radix::HEXADECIMAL);
             cursor.advance()?;
         } else {
             leading_zero = true;
         }
     }
-    if radix == 0 {
-        radix = 10;
-    }
+    let radix = radix.unwrap_or(Radix::DECIMAL);
     let value = match cursor.integer(radix, &mut [0; 16])? {
         Some(value) => value,
         None if leading_zero => 0.0,

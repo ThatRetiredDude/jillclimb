@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_species::check_inert;
 use jillclimb_regexp_split_call::{Resume, begin, resume};
@@ -14,8 +14,8 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     registers: Vec<Value>,
     rx: ObjectId,
     splitter: ObjectId,
@@ -479,14 +479,13 @@ fn constructor_check_before_flags() {
     let mut f = Realm::new("y");
     let bound = f
         .heap
-        .create_object(
+        .create_bound_function(
             &Local,
             &mut f.budget,
-            ObjectKind::BoundFunction {
-                target: f.constructor,
-                count: 0,
-            },
+            f.constructor,
             None,
+            Value::Undefined,
+            &[],
         )
         .unwrap();
     let species = PropertyKey::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
@@ -530,4 +529,46 @@ fn constructor_check_before_flags() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Only the issuing heap may use the returned splitter and reset its index.
+#[test]
+fn peer_split() {
+    let pair = || {
+        let mut f = Realm::new("y");
+        f.set(f.splitter, "lastIndex", Value::Number(7.0));
+        let input = f.text("ab");
+        let WorkStep::Run(CallStep::Forward { resume, .. }) = f.start(input, Value::Undefined)
+        else {
+            panic!()
+        };
+        (f, resume)
+    };
+    let (mut a, after) = pair();
+    let (mut b, own) = pair();
+    assert_eq!(a.splitter, b.splitter);
+    let splitter = Value::Object(b.splitter);
+    for value in [Ok(splitter), Err(Value::Null)] {
+        let spent = b.budget.used(Resource::Fuel);
+        let result = ready(resume(
+            &Local,
+            &mut b.budget,
+            &mut b.heap,
+            &mut b.registers,
+            after,
+            value,
+            check_inert,
+        ));
+        let charged = b.budget.used(Resource::Fuel);
+        assert_eq!(b.get(b.splitter, "lastIndex"), Value::Number(7.0));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(charged, spent);
+    }
+    for (r, pending) in [(&mut a, after), (&mut b, own)] {
+        assert!(matches!(
+            r.pass(pending, splitter),
+            WorkStep::Run(CallStep::Call { .. })
+        ));
+        assert_eq!(r.get(r.splitter, "lastIndex"), Value::Number(0.0));
+    }
 }

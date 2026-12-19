@@ -17,12 +17,36 @@ pub trait Storage: Sync {
     }
 }
 
-/// Exclusive, stable initialized elements. Only reserve may allocate. On
+/// Exclusive, stable initialized elements. Only `reserve` and
+/// `grow_vacant` may allocate. On
 /// failure the previous contents and capacity must remain intact.
 pub trait Buffer<T>: AsRef<[T]> + AsMut<[T]> + Send + Sync {
     /// Reserve an absolute element count. The host bounds allocator overhead.
     fn reserve(&mut self, capacity: usize) -> Result<(), Allocation>;
-    fn push(&mut self, item: T) -> Result<(), Allocation>;
+    /// Check capacity before transferring ownership. The returned
+    /// operation appends without allocation. Dropping it changes nothing.
+    fn vacant(&mut self) -> Result<impl FnOnce(T), Allocation>;
+
+    /// Optionally prepare an atomic extension to an absolute length.
+    /// Return `None` for staged growth. Neither `None` nor refusal may
+    /// change the allocation or any initialized element. On success the
+    /// engine checks the prefix before calling the writer. It must extend to the
+    /// requested length without altering the prefix, allocating or failing,
+    /// then lend the complete writable allocation. Even when the prefix
+    /// is empty, its post-reservation view must start at the base of
+    /// that allocation. Otherwise return `None`. The core sets the
+    /// suffix to the guest initializer before issuing a written extent.
+    fn grow_vacant(&mut self, _len: usize) -> Option<Result<SuffixWriter<Self, T>, Allocation>>
+    where
+        T: Copy,
+    {
+        None
+    }
+
+    fn push(&mut self, item: T) -> Result<(), Allocation> {
+        self.vacant()?(item);
+        Ok(())
+    }
     fn fill(&mut self, n: usize, value: T) -> Result<(), Allocation>
     where
         T: Copy,
@@ -32,8 +56,82 @@ pub trait Buffer<T>: AsRef<[T]> + AsMut<[T]> + Send + Sync {
         }
         Ok(())
     }
-    fn pop(&mut self) -> Option<T>;
+    /// Remove only the initialized suffix. The engine selects the value itself.
     fn truncate(&mut self, len: usize);
+}
+
+/// A host supplies the initializer, never the buffer or the extent it
+/// authorizes. Only the requesting buffer can receive the writer.
+pub struct SuffixWriter<B: ?Sized, T>(fn(&mut B, usize, T) -> &mut [T]);
+
+impl<B: ?Sized, T> SuffixWriter<B, T> {
+    pub const fn new(writer: fn(&mut B, usize, T) -> &mut [T]) -> Self {
+        Self(writer)
+    }
+}
+
+/// The reservation and its writer share one exclusive buffer. The host
+/// cannot redirect this borrow to a nested buffer of the same Rust type.
+pub struct VacantSuffix<'a, B: ?Sized, T> {
+    buffer: &'a mut B,
+    end: usize,
+    writer: SuffixWriter<B, T>,
+}
+
+impl<'a, B: Buffer<T> + ?Sized, T: Copy> VacantSuffix<'a, B, T> {
+    pub fn request(buffer: &'a mut B, end: usize) -> Option<Result<Self, Allocation>> {
+        Some(buffer.grow_vacant(end)?.map(|writer| Self {
+            buffer,
+            end,
+            writer,
+        }))
+    }
+
+    /// No writer runs if the reservation changed the published extent.
+    pub fn fill(self, range: core::ops::Range<usize>, value: T) -> Option<()> {
+        self.writer(range)?(value)?.valid().then_some(())
+    }
+
+    /// Keep the validated borrow exclusive through the final stop check.
+    pub fn writer(
+        self,
+        range: core::ops::Range<usize>,
+    ) -> Option<impl FnOnce(T) -> Option<WrittenExtent<'a, B, T>>> {
+        if range.start > range.end || range.end != self.end {
+            return None;
+        }
+        let prefix = self.buffer.as_ref();
+        if prefix.len() != range.start {
+            return None;
+        }
+        let base = prefix.as_ptr().addr();
+        Some(move |value| {
+            let buffer = self.buffer;
+            let cells = (self.writer.0)(buffer, self.end, value);
+            // Reservation may relocate the base. Its writer may not.
+            if cells.len() != self.end || (self.end != 0 && cells.as_ptr().addr() != base) {
+                return None;
+            }
+            // A host may reuse any initialized cell from the old prefix.
+            // Only the initializer supplied to this grant can be published.
+            cells.get_mut(range)?.fill_with(|| value);
+            let allocation = core::ptr::from_ref(cells);
+            Some(WrittenExtent { allocation, buffer })
+        })
+    }
+}
+
+/// Keep the original allocation borrowed through the shared validation.
+/// The pointer retains both address and length and is never dereferenced.
+pub struct WrittenExtent<'a, B: ?Sized, T> {
+    buffer: &'a B,
+    allocation: *const [T],
+}
+
+impl<B: Buffer<T> + ?Sized, T> WrittenExtent<'_, B, T> {
+    pub fn valid(self) -> bool {
+        core::ptr::eq(self.allocation, self.buffer.as_ref())
+    }
 }
 
 /// Inclusive bounds in addition to Core validation and metered storage.
@@ -102,3 +200,112 @@ impl Default for EmbeddingLimits {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Allocation;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppendError {
+    Extent,
+    Allocation,
+}
+
+/// Publish one initialized element within already metered capacity.
+/// Calling a single-use writer does not prove the host extended its view.
+pub fn append<T>(buffer: &mut impl Buffer<T>, capacity: usize, item: T) -> Result<(), AppendError> {
+    let before = buffer.as_ref().len();
+    append_one(buffer, capacity, before, item, || Ok(()))
+}
+
+/// Record storage already has a published prefix. Never let a second
+/// host read select a rollback point before its end.
+///
+/// Check the requester between loans. The vacancy cannot receive its
+/// payload until the issuing host has accepted both the extent and the loan.
+pub fn try_append_at<T, E>(
+    buffer: &mut impl Buffer<T>,
+    capacity: usize,
+    index: usize,
+    item: T,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<AppendError>,
+{
+    check()?;
+    if buffer.as_ref().len() != index {
+        return Err(AppendError::Extent.into());
+    }
+    check()?;
+    append_one(buffer, capacity, index, item, check)
+}
+
+fn append_one<T, E>(
+    buffer: &mut impl Buffer<T>,
+    capacity: usize,
+    before: usize,
+    item: T,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<AppendError>,
+{
+    let next = before
+        .checked_add(1)
+        .filter(|&n| n <= capacity)
+        .ok_or(AppendError::Extent)?;
+    let result = match buffer.vacant() {
+        Ok(write) => {
+            check()?;
+            write(item);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    // Reading the new extent may clear a stop raised by the writer.
+    let pending = check();
+    let expected = if result.is_ok() { next } else { before };
+    let actual = buffer.as_ref().len();
+    if actual != expected {
+        if actual > before {
+            buffer.truncate(before);
+        }
+        return Err(AppendError::Extent.into());
+    }
+    result.map_err(|_| E::from(AppendError::Allocation))?;
+    if let Err(stop) = pending.and_then(|()| check()) {
+        buffer.truncate(before);
+        return Err(stop);
+    }
+    Ok(())
+}
+
+/// A host may implement the two view traits independently. Compare them
+/// at each writable borrow, so moving or growing storage stays valid.
+pub fn writable<T>(
+    buffer: &mut impl Buffer<T>,
+    extent: core::ops::RangeInclusive<usize>,
+) -> Option<&mut [T]> {
+    prepare_write(buffer, extent)?()
+}
+
+/// Read the host extent, then let the caller check its payer before
+/// requesting the mutable view. Dropping the probe requests no write.
+pub fn prepare_write<'a, T>(
+    buffer: &'a mut impl Buffer<T>,
+    extent: core::ops::RangeInclusive<usize>,
+) -> Option<impl FnOnce() -> Option<&'a mut [T]>>
+where
+    T: 'a,
+{
+    let items = buffer.as_ref();
+    let (len, start) = (items.len(), items.as_ptr());
+    if !extent.contains(&len) {
+        return None;
+    }
+    Some(move || {
+        let source = buffer;
+        let target = source.as_mut();
+        if len != target.len() || (len != 0 && target.as_ptr() != start) {
+            return None;
+        }
+        Some(target)
+    })
+}

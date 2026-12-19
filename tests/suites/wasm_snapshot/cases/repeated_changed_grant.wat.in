@@ -1,0 +1,4 @@
+(module (import "" "n" (global $n i32))
+        (global $g i32 global.get $n {additions})
+        (elem eqref (item i32.const 0 {additions} global.get $g i32.add ref.i31))
+        (func (export "read") (result i32) global.get $g))

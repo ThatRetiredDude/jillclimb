@@ -162,7 +162,6 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
@@ -173,12 +172,12 @@ impl Resume {
             Self::Collator(next) => invoke!(
                 output,
                 Collator,
-                jillclimb_collator_builtin::resume(host, budget, heap, next, call, result)
+                jillclimb_collator_builtin::resume(host, budget, heap, next, result)
             ),
             Self::DateTimeFormat(next) => invoke!(
                 output,
                 DateTimeFormat,
-                jillclimb_date_format_call::resume(host, budget, heap, next, call, result)
+                jillclimb_date_format_call::resume(host, budget, heap, next, result)
             ),
             Self::DisplayNames(next) => invoke!(
                 output,
@@ -188,7 +187,7 @@ impl Resume {
             Self::Intl(next) => invoke!(
                 output,
                 Intl,
-                jillclimb_intl_builtin::resume(host, budget, heap, next, call, result)
+                jillclimb_intl_builtin::resume(host, budget, heap, next, result)
             ),
             Self::Locale(next) => invoke!(
                 output,
@@ -198,7 +197,7 @@ impl Resume {
             Self::RelativeTimeFormat(next) => invoke!(
                 output,
                 RelativeTimeFormat,
-                jillclimb_relative_call::resume(host, budget, heap, next, call, result)
+                jillclimb_relative_call::resume(host, budget, heap, next, result)
             ),
         }
         output

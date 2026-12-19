@@ -8,19 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn storage_does_not_imply_ambient_authority() {
     check(
-        r#"
-        use jillclimb_environment::EnvironmentHost;
-        use jillclimb_policy::Host;
-
-        fn storage<T: EnvironmentHost>(_: &T) {}
-        fn services<T: Host>(_: &T) {}
-        fn client<T: EnvironmentHost>(provider: &T) {
-            storage(provider);
-        }
-        "#,
-        "storage(provider)",
-        "services(provider)",
-        "E0277",
+        include_str!("clients_cases/storage_does_not_imply_ambient_authority.pass.rs"),
+        include_str!("clients_cases/storage_does_not_imply_ambient_authority.fail.rs"),
     );
 }
 
@@ -29,23 +18,8 @@ fn storage_does_not_imply_ambient_authority() {
 #[test]
 fn cancellation_cannot_select_storage() {
     check(
-        r#"
-        use jillclimb_environment::{EnvironmentAccess, EnvironmentId, Environments};
-        use jillclimb_policy::{Budget, Cancellation};
-
-        fn client<T: EnvironmentAccess>(
-            scopes: &mut Environments<T>,
-            signal: &impl Cancellation,
-            services: &T,
-            budget: &mut Budget,
-        ) {
-            let _ = scopes.nest_checked(signal, budget, EnvironmentId::GLOBAL);
-            let _ = services.environment_provider();
-        }
-        "#,
-        "services.environment_provider()",
-        "signal.environment_provider()",
-        "E0599",
+        include_str!("clients_cases/cancellation_cannot_select_storage.pass.rs"),
+        include_str!("clients_cases/cancellation_cannot_select_storage.fail.rs"),
     );
 }
 
@@ -54,32 +28,8 @@ fn cancellation_cannot_select_storage() {
 #[test]
 fn pending_scope_requests_must_be_send() {
     check(
-        r#"
-        use std::convert::Infallible;
-        use std::pin::Pin;
-        use std::task::{Context, Poll};
-        use jillclimb_environment::{EnvironmentHost, EnvironmentSlot};
-
-        struct Request<T>(T);
-        impl<T> Future for Request<T> {
-            type Output = Result<[EnvironmentSlot; 1], Infallible>;
-            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-                Poll::Ready(Ok([EnvironmentSlot::default()]))
-            }
-        }
-
-        struct Slots;
-        impl EnvironmentHost for Slots {
-            type Error = Infallible;
-            type EnvironmentBuffer = [EnvironmentSlot; 1];
-            fn environment_buffer(&self, _: usize) -> Request<std::sync::Arc<()>> {
-                Request(Default::default())
-            }
-        }
-        "#,
-        "Request<std::sync::Arc<()>>",
-        "Request<std::rc::Rc<()>>",
-        "E0277",
+        include_str!("clients_cases/pending_scope_requests_must_be_send.pass.rs"),
+        include_str!("clients_cases/pending_scope_requests_must_be_send.fail.rs"),
     );
 }
 
@@ -87,16 +37,59 @@ fn pending_scope_requests_must_be_send() {
 #[test]
 fn a_shared_slice_cannot_back_the_arena() {
     check(
-        r#"
-        use jillclimb_environment::{EnvironmentSlot, ScopeBuffer};
+        include_str!("clients_cases/a_shared_slice_cannot_back_the_arena.pass.rs"),
+        include_str!("clients_cases/a_shared_slice_cannot_back_the_arena.fail.rs"),
+    );
+}
 
-        fn admit<B: ScopeBuffer>(_: B) {}
-        fn client(slots: &mut [EnvironmentSlot]) {
-            admit(slots);
-        }
-        "#,
-        "admit(slots)",
-        "admit(&*slots)",
-        "E0277",
+/// A module receiver lookup has no callee and cannot be stored as a function scope.
+#[test]
+fn receiver_lookup_cannot_replace_a_function_scope() {
+    check(
+        include_str!("clients_cases/receiver_lookup_cannot_replace_a_function_scope.pass.rs"),
+        include_str!("clients_cases/receiver_lookup_cannot_replace_a_function_scope.fail.rs"),
+    );
+}
+
+/// Aborting a prologue releases its slots. Neither name space issues
+/// identities that could alias a later declaration in one of those slots.
+#[test]
+fn staged_names_cannot_be_used_as_live_ids() {
+    check(
+        include_str!("clients_cases/staged_names_cannot_be_used_as_live_ids.pass.rs"),
+        include_str!("clients_cases/staged_names_cannot_be_used_as_live_ids.fail.rs"),
+    );
+    check(
+        include_str!("clients_cases/staged_names_cannot_be_used_as_live_ids.pass.rs"),
+        include_str!("clients_cases/staged_names_cannot_be_used_as_live_ids_2.fail.rs"),
+    );
+}
+
+/// Related publication cannot replace the arena's own check with a callback.
+#[test]
+fn related_publication_requires_the_host_and_payer() {
+    check(
+        include_str!("clients_cases/related_publication_requires_the_host_and_payer.pass.rs"),
+        include_str!("clients_cases/related_publication_requires_the_host_and_payer.fail.rs"),
+    );
+}
+
+#[test]
+fn a_trace_borrows_one_arena_and_can_relocate_it_only_once() {
+    check(
+        include_str!(
+            "clients_cases/a_trace_borrows_one_arena_and_can_relocate_it_only_once.pass.rs"
+        ),
+        include_str!(
+            "clients_cases/a_trace_borrows_one_arena_and_can_relocate_it_only_once.fail.rs"
+        ),
+    );
+    check(
+        include_str!(
+            "clients_cases/a_trace_borrows_one_arena_and_can_relocate_it_only_once.pass.rs"
+        ),
+        include_str!(
+            "clients_cases/a_trace_borrows_one_arena_and_can_relocate_it_only_once_2.fail.rs"
+        ),
     );
 }

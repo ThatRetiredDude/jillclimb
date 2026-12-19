@@ -7,12 +7,13 @@ use core::pin::pin;
 
 use jillclimb_parser::ParseError;
 
-pub use climb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError};
+pub use climb_fuel_pump::{FuelLock, FuelPump, FuelTicket, GrantError};
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
-    BindError, BindingError, BufferHost, BufferSlot, MemoryId, MirrorId, MirrorTransfer,
-    SharedError, SharedId, SharedMemory, SharedPrefix, SharedToken,
+    BindError, BindingError, BoundMirror, BufferHost, BufferSlot, LocalWrite, MemoryId, Mirror,
+    MirrorId, MirrorTransfer, ObsoleteMirror, SharedBlocks, SharedError, SharedEscrow, SharedId,
+    SharedMemory, SharedPrefix, SharedToken,
 };
 pub use jillclimb_builtin::{
     Clock, ClockHost, Entropy, EntropyHost, JsonHost, JsonRecord, MatchAccess, MatchFrame,
@@ -20,8 +21,8 @@ pub use jillclimb_builtin::{
 };
 pub use jillclimb_bytecode as bytecode;
 pub use jillclimb_bytecode::{
-    CodeHost, CodeVerifier, CompileOptions, Goal, ImageAccess, ImageHost, Program,
-    VerificationAccess, VerificationHost, VerificationSlot,
+    CodeHost, CodeVerifier, ImageAccess, ImageHost, TopLevel as Program, TopLevelGoal as Goal,
+    TopLevelOptions as CompileOptions, VerificationAccess, VerificationHost, VerificationSlot,
 };
 pub use jillclimb_cache::{
     CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
@@ -36,50 +37,55 @@ pub use jillclimb_cursor::Cursor;
 pub use jillclimb_dynamic::{DynamicHost, SourceAccess};
 pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentSlot};
 pub use jillclimb_extension::{
-    BigInt, ExtensionHost, ExtensionId, HostArguments, HostAttributes, HostBinding, HostBuiltin,
-    HostCall, HostFunctionKey, HostKey, HostResult, HostResume, IsolatedShared, OrdinaryProperty,
-    OutputError, OwnValue, PendingPromise, RealmIntrinsic, RealmSetup, SharedArgument,
+    BigInt, BufferDetachment, ExtensionHost, ExtensionId, ExtensionOwner, ExtensionOwners,
+    Forwarded, HostArguments, HostAttributes, HostBinding, HostBuiltin, HostCall, HostDispatch,
+    HostFunctionKey, HostInput, HostKey, HostResult, HostResume, Immediate, IntrinsicRequest,
+    IsolatedShared, LocalAlias, MirrorRetirement, NativeCall, NativeInstallation, NativeResult,
+    OrdinaryProperty, OutputArray, OutputError, OwnValue, PendingMirror, PendingPromise,
+    PromiseKeys, RealmIntrinsic, RealmSetup, RetainedInput, ScriptEvaluation, SharedArgument,
     SharedRequest,
 };
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
 };
 pub use jillclimb_gc::GcSlot;
-pub use jillclimb_heap::{HeapHost, HeapSlot};
-pub use jillclimb_host_roots::{HandleId, OwnedValue, RootHost, RootSlot};
-pub use jillclimb_import_permission::{ImportHost, ImportPermission, NoImports};
-pub use jillclimb_jobs::{JobHost, JobSlot};
+pub use jillclimb_heap::{HeapHost, HeapSlot, KeyFrames, RequestOwner};
+pub use jillclimb_host_roots::{HandleId, OwnedValue, RootHost, RootSlot, ServiceRoot};
+pub use jillclimb_import_permission::{ImportAttributes, ImportHost, ImportPermission, NoImports};
+pub use jillclimb_jobs::{JobHost, JobSlot, RequestArenas};
 pub use jillclimb_json_module::{JsonModule, JsonModuleError, JsonModuleSlot, JsonModuleStorage};
-pub use jillclimb_lower::{LowerAccess, LowerFrame, LowerHost};
 pub use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot,
     ReferrerId, module_specifier,
 };
 pub use jillclimb_module_state::{ModuleStateHost, ModuleStateSlot};
+pub use jillclimb_parsed::{LowerAccess, LowerFrame, LowerHost};
 pub use jillclimb_parser::{
     GrammarAccess, GrammarSyntax, Kind, LiteralSyntax, Node, NodeHost, ParseFrame, ParseFrameHost,
     ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, Tree,
 };
 pub use jillclimb_policy::{
-    Budget, Cancellation, Capability, Fault, Host, Limit, Policy, PumpError, Request, Resource,
-    Stop,
+    Budget, Cancellation, Capability, ExcessGrant, Fault, Host, Limit, OwnedBudget, Policy,
+    PumpError, Refillable, Request, Resource, Stop, live,
 };
-pub use jillclimb_programs::{ProgramHost, ProgramSlot};
+pub use jillclimb_programs::{AdapterSource, ProgramHost, ProgramSlot};
 pub use jillclimb_realm_permission::{
     NoSecondaryRealms, SecondaryRealmHost, SecondaryRealmPermission,
 };
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
-    Atom, Checkpoint, FieldKind as SnapshotFieldKind, OLDEST_SNAPSHOT_VERSION,
-    Reader as SnapshotReader, SNAPSHOT_VERSION, SnapshotError, SnapshotRecordError,
-    Structure as SnapshotStructure, Writer as SnapshotWriter,
+    Atom, CapturedCheckpoint, Checkpoint, FieldKind as SnapshotFieldKind, OLDEST_SNAPSHOT_VERSION,
+    Reader as SnapshotReader, RootKey, SNAPSHOT_VERSION, SavedObject, SnapshotError,
+    SnapshotRecordError, StoredCheckpoint, Structure as SnapshotStructure,
+    StructureCallback as SnapshotStructureCallback, Writer as SnapshotWriter,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, SuspensionHost};
 pub use jillclimb_text_module::TextModule;
 pub use jillclimb_value::{BigIntId, ModuleIdentity, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
-    ErrorLabel, ExecutionError, GlobalBinding, Lock, ModuleError, ObjectHandle, ObjectPreview,
-    Realm, Runtime, Timeout, UnhandledRejections,
+    BigIntHandle, ErrorLabel, ExecutionError, GlobalBinding, Lock, ModuleError, ObjectHandle,
+    ObjectPreview, OwnedObject, PeerCapture, Realm, Runtime, StringHandle, SymbolHandle, Timeout,
+    UnhandledRejections, ValueHandle,
 };
 pub use jillclimb_vm_call::Activation;
 
@@ -194,19 +200,12 @@ where
     H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
 {
     let mut budget = Budget::new(policy);
-    let tree = pin!(checked_parse(host, &mut budget, source, options)).await?;
-    let nodes = tree.nodes().ok_or(Fault::Capacity)?;
-    let program = pin!(jillclimb_lower::lower(
-        host,
-        &mut budget,
-        source,
-        options,
-        nodes
-    ))
-    .await?;
+    let mut tree = pin!(jillclimb_parsed::parse(host, &mut budget, source, options)).await?;
+    let input = tree.input().map_err(Fault::widen)?;
+    let program = pin!(input.lower()).await?;
     drop(tree);
     budget.poll(host).map_err(Stop::fault)?;
-    Ok(program)
+    Ok(program.into_top_level().ok_or(Fault::InvalidState)?)
 }
 
 /// Parse and check early errors for tools that inspect syntax without execution.
@@ -220,35 +219,9 @@ where
     H: ParseHost,
 {
     let mut budget = Budget::new(policy);
-    pin!(checked_parse(host, &mut budget, source, options)).await
-}
-
-// A scratch buffer may signal cancellation during destruction. Check after
-// the parser releases its storage and before exposing either guest outcome.
-async fn checked_parse<H>(
-    host: &H,
-    budget: &mut Budget,
-    source: &str,
-    options: CompileOptions,
-) -> Result<Tree<H::ParseNodes>, CompileError<H::GrammarError>>
-where
-    H: ParseHost,
-{
-    let module = match options.goal {
-        Goal::Script => false,
-        Goal::Module => true,
-        Goal::Eval => return Err(Fault::InvalidState.into()),
-    };
-    let result = pin!(jillclimb_parser::parse(
-        host,
-        budget,
-        source,
-        module,
-        options.strict,
-    ))
-    .await;
-    if !matches!(result, Err(ParseError::Fault(_))) {
-        budget.poll(host).map_err(Stop::fault)?;
-    }
-    Ok(result?)
+    Ok(
+        pin!(jillclimb_parsed::parse(host, &mut budget, source, options))
+            .await?
+            .detach(),
+    )
 }

@@ -4,7 +4,7 @@
 
 use core::pin::pin;
 
-use jillclimb_array_like::{array_from_list, create_index, list_capacity};
+use jillclimb_array_like::{ArrayIndex, array_from_list, create_index, list_capacity};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intl_record::{Data, Size, record, strings};
 use jillclimb_intrinsic::LocaleMethod;
@@ -173,7 +173,10 @@ impl Answer {
                 let list = array_from_list(host, budget, heap, &[])?;
                 for (index, &day) in week.weekend().iter().enumerate() {
                     budget.charge(host, Resource::Fuel, 1)?;
-                    let index = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+                    let index = u32::try_from(index)
+                        .ok()
+                        .and_then(ArrayIndex::new)
+                        .ok_or(Fault::Overflow)?;
                     create_index(
                         host,
                         budget,
@@ -190,14 +193,14 @@ impl Answer {
                 length,
                 list,
             } => {
-                let id = heap.create_string(host, budget, length, |strings, dest, budget| {
-                    let mut step = || budget.charge(host, Resource::Fuel, 1);
-                    let raw = strings.get(id).ok_or(Fault::InvalidState)?;
-                    let tag = LanguageTag::parse(raw, &mut step)?.ok_or(Fault::InvalidState)?;
-                    let text = field.get(raw, tag, step)?.ok_or(Fault::InvalidState)?;
-                    jillclimb_heap::copy(host, budget, text, dest)?;
-                    Ok(text.len())
-                })?;
+                let id =
+                    heap.create_exact_string(host, budget, length, |strings, dest, budget| {
+                        let mut step = || budget.charge(host, Resource::Fuel, 1);
+                        let raw = strings.get(id).ok_or(Fault::InvalidState)?;
+                        let tag = LanguageTag::parse(raw, &mut step)?.ok_or(Fault::InvalidState)?;
+                        let text = field.get(raw, tag, step)?.ok_or(Fault::InvalidState)?;
+                        dest.copy(host, budget, text)
+                    })?;
                 let value = Value::String(id);
                 if list {
                     let list = array_from_list(host, budget, heap, &[value])?;

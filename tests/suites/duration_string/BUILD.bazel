@@ -7,5 +7,6 @@ host_test(
     deps = [
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/duration_string",
+        "//jillclimb/runtime/builtins/temporal",
     ],
 )

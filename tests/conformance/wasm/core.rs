@@ -15,7 +15,7 @@ use wast::core::{
 use wast::token::{F32, F64, Id};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, parser};
 use willclimb::{
-    Error, Extern, Instance, Limits, Module, ParseError, Policy, Reference, SnapshotError, Store,
+    EqRef, Error, Instance, Limits, Module, ParseError, Policy, Reference, SnapshotError, Store,
     Trap, Value, export_cache, import_cache, parse,
 };
 
@@ -61,7 +61,7 @@ impl<'a> Script<'a> {
     fn instantiate(&mut self, module: &'a Module<Local>) -> Result<Instance, Error> {
         let imports = &self.imports;
         let linked = run(self.store.instantiate(module, |store, namespace, field| {
-            store.export(*imports.get(namespace)?, field)
+            store.grant_export(*imports.get(namespace)?, field)
         }));
         // A trapped start can leave references in an imported table.
         if linked != Err(Error::Unlinkable) {
@@ -85,6 +85,9 @@ impl<'a> Script<'a> {
         if restored.snapshot(&mut expected)? != checkpoint || !expected.0.is_empty() {
             return Err(SnapshotError::Identity);
         }
+        for id in self.instances.values_mut().chain(self.imports.values_mut()) {
+            *id = restored.instance(id.index())?;
+        }
         self.store = restored;
         Ok(())
     }
@@ -100,18 +103,34 @@ impl<'a> Script<'a> {
         Ok(())
     }
 
-    fn export(&self, module: Option<Id<'_>>, name: &str) -> Result<Extern, Error> {
+    fn global(&self, module: Option<Id<'_>>, name: &str) -> Result<Value, Error> {
         let instance = self
             .instances
             .get(module.map_or("", |id| id.name()))
             .ok_or(Error::Argument)?;
-        self.store.export(*instance, name).ok_or(Error::Argument)
+        let entry = self
+            .store
+            .global_entry(*instance, name)
+            .ok_or(Error::Argument)?;
+        self.store
+            .global(entry)
+            .map(|v| v.map_ref(willclimb::HostRef::raw))
     }
 
     fn invoke(&mut self, call: &WastInvoke<'_>) -> Result<Vec<Value>, Error> {
-        let export = self.export(call.module, call.name)?;
+        let instance = self
+            .instances
+            .get(call.module.map_or("", |id| id.name()))
+            .ok_or(Error::Argument)?;
+        let export = self
+            .store
+            .entry(*instance, call.name)
+            .ok_or(Error::Argument)?;
         let args = call.args.iter().map(argument).collect::<Vec<_>>();
-        Ok(run(self.store.invoke(export, &args))?.to_vec())
+        Ok(run(self.store.invoke(export, &args))?
+            .raw()
+            .iter()
+            .collect())
     }
 
     fn execute(
@@ -121,9 +140,7 @@ impl<'a> Script<'a> {
     ) -> Result<Vec<Value>, Error> {
         match exec {
             WastExecute::Invoke(call) => self.invoke(call),
-            WastExecute::Get { module, global, .. } => {
-                Ok(vec![self.store.global(self.export(*module, global)?)?])
-            }
+            WastExecute::Get { module, global, .. } => Ok(vec![self.global(*module, global)?]),
             WastExecute::Wat(_) => self.instantiate(module.unwrap()).map(|_| vec![]),
         }
     }
@@ -276,7 +293,8 @@ fn prepare(
     };
     match (parse(host, &bytes, Limits::default()), expected) {
         (Ok(module), None) if counts.cached => {
-            let cached = import_cache(host, &bytes, &export_cache(&module), Limits::default())
+            let metadata = module.metadata().ok_or("incomplete module storage")?;
+            let cached = import_cache(host, &bytes, &export_cache(&metadata), Limits::default())
                 .map_err(|e| format!("cache: {e:?}"))?;
             counts.imports += 1;
             Ok(Some(cached))
@@ -312,7 +330,7 @@ fn trap(message: &str) -> Trap {
     }
 }
 
-fn argument(arg: &WastArg<'_>) -> Value {
+fn argument(arg: &WastArg<'_>) -> willclimb::HostValue {
     let WastArg::Core(arg) = arg else {
         panic!("unexpected argument {arg:?}")
     };
@@ -322,9 +340,9 @@ fn argument(arg: &WastArg<'_>) -> Value {
         WastArgCore::F32(x) => Value::F32(x.bits),
         WastArgCore::F64(x) => Value::F64(x.bits),
         WastArgCore::V128(x) => Value::V128(x.to_le_bytes()),
-        WastArgCore::RefHost(x) => Value::Ref(Reference::Host(*x)),
-        WastArgCore::RefExtern(x) => Value::Ref(Reference::Extern(*x)),
-        WastArgCore::RefNull(_) => Value::Ref(Reference::Null),
+        WastArgCore::RefHost(x) => Value::Ref(willclimb::HostRef::host(*x)),
+        WastArgCore::RefExtern(x) => Value::Ref(willclimb::HostRef::external(*x)),
+        WastArgCore::RefNull(_) => Value::Ref(willclimb::HostRef::NULL),
     }
 }
 
@@ -345,15 +363,15 @@ fn matches_value(value: Value, pattern: &WastRetCore<'_>) -> bool {
         )
         | (Value::Ref(Reference::Host(_)), WastRetCore::RefAny)
         | (
-            Value::Ref(Reference::I31(_)),
+            Value::Ref(Reference::Eq(EqRef::I31(_))),
             WastRetCore::RefI31 | WastRetCore::RefAny | WastRetCore::RefEq,
         )
         | (
-            Value::Ref(Reference::Array(_)),
+            Value::Ref(Reference::Eq(EqRef::Array(_))),
             WastRetCore::RefArray | WastRetCore::RefAny | WastRetCore::RefEq,
         )
         | (
-            Value::Ref(Reference::Struct(_)),
+            Value::Ref(Reference::Eq(EqRef::Struct(_))),
             WastRetCore::RefStruct | WastRetCore::RefAny | WastRetCore::RefEq,
         ) => true,
         (v, WastRetCore::Either(options)) => options.iter().any(|p| matches_value(v, p)),

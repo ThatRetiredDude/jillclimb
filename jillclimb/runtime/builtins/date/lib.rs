@@ -8,15 +8,62 @@ use jillclimb_gregorian::Date;
 use jillclimb_math::trunc;
 
 const DAY: u32 = 86_400_000;
-const LIMIT: i64 = 8_640_000_000_000_000;
+
+/// The `[[DateValue]]` slot holds a clipped instant or NaN. The latter
+/// retains its payload for bit-exact snapshot round trips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DateValue(Slot);
+
+impl DateValue {
+    pub const fn new(time: Option<Time>) -> Self {
+        match time {
+            Some(time) => Self(Slot::Valid(time)),
+            None => Self(Slot::Invalid(f64::NAN)),
+        }
+    }
+
+    /// Decode an already-clipped snapshot value. Fractions and negative
+    /// zero are malformed here even though `TimeClip` accepts them as input.
+    pub fn from_bits(bits: u64) -> Option<Self> {
+        let number = f64::from_bits(bits);
+        if number.is_nan() {
+            return Some(Self(Slot::Invalid(number)));
+        }
+        let time = Time::clip(number)?;
+        (time.number().to_bits() == bits).then_some(Self(Slot::Valid(time)))
+    }
+
+    pub const fn time(self) -> Option<Time> {
+        match self.0 {
+            Slot::Valid(time) => Some(time),
+            Slot::Invalid(_) => None,
+        }
+    }
+
+    pub fn to_bits(self) -> u64 {
+        match self.0 {
+            Slot::Valid(time) => time.number().to_bits(),
+            Slot::Invalid(nan) => nan.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Valid(Time),
+    Invalid(f64),
+}
 
 /// A finite time value. The day uses floor division even before the epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Time(WallTime);
 
 impl Time {
+    /// Inclusive magnitude limit for ECMAScript instants.
+    pub const MAX_MILLIS: i64 = 8_640_000_000_000_000;
+
     pub fn from_millis(value: i64) -> Option<Self> {
-        if !(-LIMIT..=LIMIT).contains(&value) {
+        if !(-Self::MAX_MILLIS..=Self::MAX_MILLIS).contains(&value) {
             return None;
         }
         Some(Self(WallTime::from_millis(value)?))
@@ -24,7 +71,7 @@ impl Time {
 
     /// Applies `TimeClip`, including converting negative zero to positive zero.
     pub fn clip(value: f64) -> Option<Self> {
-        if !value.is_finite() || value.abs() > from_int64(LIMIT) {
+        if !value.is_finite() || value.abs() > from_int64(Self::MAX_MILLIS) {
             return None;
         }
         Self::from_millis(to_int64(value))
@@ -58,8 +105,13 @@ impl Time {
         Self::clip(days * f64::from(DAY) + time)
     }
 
+    /// UTC date and nonnegative milliseconds since its midnight.
+    pub const fn utc_parts(self) -> (Date, u32) {
+        (self.0.date, self.0.millis)
+    }
+
     pub fn as_millis(self) -> i64 {
-        // The private fields bound the result to ±LIMIT and the product to
+        // The private fields bound the result to ±MAX_MILLIS and the product to
         // ±100,000,000 days, so neither operation can saturate.
         i64::from(self.0.date.epoch_days())
             .saturating_mul(i64::from(DAY))

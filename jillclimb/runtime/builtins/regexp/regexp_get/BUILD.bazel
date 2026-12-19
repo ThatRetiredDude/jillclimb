@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/regexp/regexp_get:__pkg__",
+        "//tests/suites/regexp/regexp_steps:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/access",

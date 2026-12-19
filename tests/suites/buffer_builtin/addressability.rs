@@ -145,7 +145,7 @@ fn restore_on_smaller_host() {
         let program = script(source);
         for policy in [Policy::default(), Policy::permissive()] {
             let live = Realm::new(&Local, &policy);
-            let _block = run(live.execute_object(&program)).unwrap().unwrap();
+            let _block = run(live.execute_owned_object(&program)).unwrap().unwrap();
             for encoding in [Encoding::Fixed, Encoding::Varint] {
                 let mut stream = Output::new(encoding);
                 let checkpoint = live.snapshot(&mut stream).unwrap();

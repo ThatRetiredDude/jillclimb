@@ -1,7 +1,14 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "time_zone_test",
     src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/time_zone"],
+)
+
+compile_fail_test(
+    name = "zone_table_clients",
+    src = "clients.rs",
     deps = ["//jillclimb/runtime/builtins/time_zone"],
 )

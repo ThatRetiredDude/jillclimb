@@ -1,0 +1,1 @@
+i32.const 1 {adds} i32.const 2 ref.func $f struct.new $s

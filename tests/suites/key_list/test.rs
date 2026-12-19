@@ -44,7 +44,7 @@ fn identity_and_order() {
         heap.prototype(array).unwrap(),
         Some(heap.intrinsic(Intrinsic::ArrayPrototype).unwrap())
     );
-    let mut cursor = Array::new(&heap, Value::Object(array)).unwrap();
+    let mut cursor = Array::new(&mut heap, Value::Object(array)).unwrap();
     assert_eq!(cursor.length(), 4);
     let excluded = [second.value(), Value::String(name)];
     let mut captured = ready(cursor.capture(&Local, &mut budget, &mut heap, &excluded)).unwrap();
@@ -88,12 +88,12 @@ fn invalid_internal_elements() {
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     assert!(PropertyKey::from_value(Value::Number(1.0)).is_none());
     assert!(matches!(
-        Array::new(&heap, Value::Undefined),
+        Array::new(&mut heap, Value::Undefined),
         Err(Fault::InvalidState)
     ));
     let func = heap.intrinsic(Intrinsic::Object).unwrap();
     assert!(matches!(
-        Array::new(&heap, Value::Object(func)),
+        Array::new(&mut heap, Value::Object(func)),
         Err(Fault::InvalidState)
     ));
     ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
@@ -108,7 +108,7 @@ fn invalid_internal_elements() {
             None,
         )
         .unwrap();
-    let mut cursor = Array::new(&heap, Value::Object(id)).unwrap();
+    let mut cursor = Array::new(&mut heap, Value::Object(id)).unwrap();
     assert!(matches!(
         ready(cursor.capture(&Local, &mut budget, &mut heap, &[])),
         Err(Fault::InvalidState)
@@ -151,4 +151,101 @@ fn invalid_internal_elements() {
         .unwrap()
     );
     assert_eq!(cursor.next(&Local, &mut budget, &heap).unwrap(), Some(key));
+}
+
+/// Equal array slots in two heaps convey no authority to switch cursors
+/// or payers. Rejection leaves the first key available for retry.
+#[test]
+fn captured_array_owner() {
+    fn peer(
+        text: &str,
+    ) -> (
+        jillclimb_heap::OwnedHeap<Local>,
+        jillclimb_policy::OwnedBudget,
+        Value,
+        PropertyKey,
+    ) {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 4, text.len())).unwrap();
+        let id = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Array {
+                    length: 1,
+                    writable: true,
+                },
+                None,
+            )
+            .unwrap();
+        let index = heap.intern_str(&Local, &mut budget, "0").unwrap();
+        let key = heap.intern_str(&Local, &mut budget, text).unwrap();
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                id,
+                PropertyKey::String(index),
+                Descriptor::data(Value::String(key)).into()
+            )
+            .unwrap()
+        );
+        (heap, budget, Value::Object(id), PropertyKey::String(key))
+    }
+
+    let (mut heap, mut budget, id, key) = peer("left");
+    let (mut other, mut meter, same, theirs) = peer("right");
+    assert_eq!(id, same);
+    let mut cursor = Array::new(&mut heap, id).unwrap();
+    let before = meter.used(jillclimb_policy::Resource::Fuel);
+    assert_eq!(
+        cursor.next(&Local, &mut meter, &other),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        cursor.next(&Local, &mut meter, &heap),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(
+        ready(cursor.capture(&Local, &mut meter, &mut other, &[theirs.value()])),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(meter.used(jillclimb_policy::Resource::Fuel), before);
+    assert!(!other.has_work());
+    ready(heap.collect(&Local, &mut budget)).unwrap();
+    assert_eq!(cursor.next(&Local, &mut budget, &heap).unwrap(), Some(key));
+}
+
+/// An unpublished array slot can be reused on rollback. A live cursor
+/// may still read a published result inside the for-in transaction.
+#[test]
+fn key_array_publication() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let empty = ObjectKind::Array {
+        length: 0,
+        writable: true,
+    };
+    let id = {
+        let mut batch = heap.batch();
+        let id = batch
+            .create_object(&Local, &mut budget, empty, None)
+            .unwrap();
+        assert!(matches!(
+            Array::new(&mut batch, Value::Object(id)),
+            Err(Fault::InvalidState)
+        ));
+        id
+    };
+    let live = heap
+        .create_object(&Local, &mut budget, empty, None)
+        .unwrap();
+    assert_eq!(id, live);
+    let mut cursor = Array::new(&mut heap, Value::Object(live)).unwrap();
+    assert_eq!(
+        cursor.next(&Local, &mut budget, &heap.batch()).unwrap(),
+        None
+    );
 }

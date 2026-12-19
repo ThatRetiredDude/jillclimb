@@ -7,7 +7,7 @@ use std::path::Path;
 use std::task::Poll;
 use std::{env, fs};
 
-use jillclimb::{CompileOptions, Program, Value, compile};
+use jillclimb::{CompileOptions, Program, ValueHandle, compile};
 use jillclimb_host::{Local, conformance_policy, poll, run};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb::Limits;
@@ -88,7 +88,7 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
                 .map_err(|e| format!("compilation: {e:?}"))?;
             cache.insert(source.clone(), program);
         }
-        let Poll::Ready(result) = poll(realm.execute(&cache[&source])) else {
+        let Poll::Ready(result) = poll(realm.execute_value(&cache[&source])) else {
             return Err("execution exhausted test host credit".to_owned());
         };
         result.map_err(|e| format!("execution: {e:?}"))
@@ -127,7 +127,7 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
     // The WPT shell environment detects registration completion in its first
     // promise job, so only begin draining jobs after loading the final script.
     while run(realm.run_next_job()).map_err(|e| format!("promise job: {e:?}"))? {}
-    let Value::String(id) = execute(include_str!("api_cases/read_result.js").into())? else {
+    let ValueHandle::String(id) = execute(include_str!("api_cases/read_result.js").into())? else {
         return Err("WPT completion callback did not run".into());
     };
     let result = realm.with_string(id, String::from_utf16_lossy).unwrap();

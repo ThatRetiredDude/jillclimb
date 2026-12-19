@@ -1,0 +1,4 @@
+(module (table 1 funcref)
+          (elem (i32.const {offset}) func 0)
+          (elem (i32.const 2) func 0)
+          (func (export "retire") elem.drop 0))

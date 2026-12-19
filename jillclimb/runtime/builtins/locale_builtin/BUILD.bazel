@@ -15,7 +15,6 @@ interpreter_library(
         "//jillclimb/runtime/builtins/locale_list",
         "//jillclimb/runtime/builtins/locale_options",
         "//jillclimb/runtime/call",
-        "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/constructor_prototype",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

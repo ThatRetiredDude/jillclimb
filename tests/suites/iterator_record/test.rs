@@ -3,17 +3,19 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use jillclimb_iterator_record::{Await, Closing, Progress, Protocol, Record, Resume, Strings};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_iterator_record::{
+    Acquisition, Closing, Opening, Progress, Protocol, Record, Resume, Strings,
+};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Test {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     iterator: PropertyKey,
 }
 
@@ -33,8 +35,9 @@ impl Test {
         ))
         .unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
-        let sym = heap.create_symbol(&Local, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::Iterator, sym).unwrap();
+        let sym = heap
+            .create_well_known(&Local, &mut budget, WellKnownSymbol::Iterator)
+            .unwrap();
         Self {
             heap,
             budget,
@@ -85,21 +88,63 @@ impl Test {
         get
     }
 
+    fn closing(&mut self, r: Closing, result: Result<Value, Value>) -> CallStep<Closing> {
+        r.resume(&Local, &mut self.budget, &self.heap, result)
+            .unwrap()
+    }
+
+    fn opening(&mut self, r: Opening, result: Result<Value, Value>) -> Acquisition {
+        r.resume(&Local, &mut self.budget, &self.heap, result)
+            .unwrap()
+    }
+
     fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> Progress {
         r.resume(&Local, &mut self.budget, &self.heap, result)
             .unwrap()
     }
 }
 
-fn call(progress: Progress, expected: ObjectId, this: Value) -> Resume {
-    let Progress::Step(CallStep::Call {
+trait Pending<R: Copy> {
+    fn step(self) -> CallStep<R>;
+}
+
+impl<R: Copy> Pending<R> for CallStep<R> {
+    fn step(self) -> Self {
+        self
+    }
+}
+
+impl Pending<Opening> for Acquisition {
+    fn step(self) -> CallStep<Opening> {
+        let Self::Step(step) = self else {
+            panic!("{self:?}")
+        };
+        step
+    }
+}
+
+impl Pending<Resume> for Progress {
+    fn step(self) -> CallStep<Resume> {
+        let Self::Step(step) = self else {
+            panic!("{self:?}")
+        };
+        step
+    }
+}
+
+fn call<R>(progress: impl Pending<R>, expected: ObjectId, this: Value) -> R
+where
+    R: Copy + core::fmt::Debug,
+{
+    let step = progress.step();
+    let CallStep::Call {
         callee,
         receiver,
         args,
         resume,
-    }) = progress
+    } = step
     else {
-        panic!("{progress:?}")
+        panic!("{step:?}")
     };
     assert_eq!(callee, expected);
     assert_eq!(receiver, this);
@@ -107,11 +152,162 @@ fn call(progress: Progress, expected: ObjectId, this: Value) -> Resume {
     resume
 }
 
-fn complete(progress: Progress, expected: BuiltinStep) {
-    let Progress::Step(CallStep::Complete(actual)) = progress else {
-        panic!("{progress:?}")
+fn complete<R>(progress: impl Pending<R>, expected: BuiltinStep)
+where
+    R: Copy + core::fmt::Debug,
+{
+    let step = progress.step();
+    let CallStep::Complete(actual) = step else {
+        panic!("{step:?}")
     };
     assert_eq!(actual, expected);
+}
+
+fn suspend_find(
+    t: &mut Test,
+    object: ObjectId,
+) -> (jillclimb_iterator_builtin::Resume, [ObjectId; 2]) {
+    use jillclimb_iterator_builtin::{begin, resume as reply_to};
+
+    let key = t.key("next");
+    let next = t.getter(object, key);
+    let predicate = t.callable();
+    let row = t.object();
+    let key = t.key("value");
+    let get = t.getter(row, key);
+    let receiver = Value::Object(object);
+    let step = ready(begin(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        jillclimb_intrinsic::IteratorMethod::Find,
+        jillclimb_call::Call {
+            receiver,
+            new_target: None,
+            args: &[Value::Object(predicate)],
+        },
+    ))
+    .unwrap();
+    let opening = call(step, next, receiver);
+    let mut answer =
+        |r, value| ready(reply_to(&Local, &mut t.budget, &mut t.heap, r, Ok(value))).unwrap();
+    let read = call(answer(opening, Value::Object(next)), next, receiver);
+    let value = call(answer(read, Value::Object(row)), get, Value::Object(row));
+    let CallStep::Call { callee, resume, .. } = answer(value, receiver) else {
+        panic!("expected predicate")
+    };
+    assert_eq!(callee, predicate);
+    (resume, [predicate, row])
+}
+
+/// A find predicate cannot close a different heap's iterator, even when
+/// both heaps have the same object slots. The original call remains live.
+#[test]
+fn predicate_keeps_its_iterator() {
+    use jillclimb_iterator_builtin::resume as reply_to;
+
+    let mut t = Test::new();
+    let object = t.object();
+    let receiver = Value::Object(object);
+    let (resume, _) = suspend_find(&mut t, object);
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut other = ready(t.heap.duplicate(&Local, &mut budget)).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    for reply in [Ok(Value::Boolean(true)), Err(receiver)] {
+        let result = ready(reply_to(&Local, &mut budget, &mut other, resume, reply));
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+    }
+    complete(
+        ready(reply_to(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            resume,
+            Ok(Value::Boolean(true)),
+        ))
+        .unwrap(),
+        BuiltinStep::Return(receiver),
+    );
+}
+
+/// A host that collects the originating heap can reuse the iterator's
+/// slot for an unrelated object without changing the payer.
+#[test]
+fn find_rejects_relocated_slots() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    use jillclimb_iterator_builtin::resume as reply_to;
+
+    let mut t = Test::new();
+    let dead = t.object();
+    let object = t.object();
+    let other = t.object();
+    let (resume, [predicate, row]) = suspend_find(&mut t, object);
+    let count = t.heap.slot_count().unwrap() as usize;
+    let mut slots = vec![GcSlot::default(); count];
+    let mut gc = Gc::new(&mut slots, [count, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    let trace = t.heap.gc_roots(&mut gc).unwrap();
+    for id in [object, other, predicate, row] {
+        gc.index(Space::Heap, id.index()).unwrap();
+    }
+    while let Some((space, index)) = gc.pop().unwrap() {
+        assert!(space == Space::Heap);
+        trace.visit(index, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut t.budget).unwrap();
+    assert_eq!(gc.mapped(Space::Heap, dead.index()).unwrap(), None);
+    assert_eq!(
+        gc.mapped(Space::Heap, other.index()).unwrap(),
+        Some(object.index())
+    );
+    let fuel = t.budget.used(Resource::Fuel);
+    let result = ready(reply_to(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        resume,
+        Ok(Value::Boolean(true)),
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(t.budget.used(Resource::Fuel), fuel);
+}
+
+/// The return getter and the resulting dispose call keep the original
+/// receiver, even when a peer heap shares its payer and object slots.
+#[test]
+fn dispose_keeps_its_receiver() {
+    use jillclimb_iterator_builtin::{begin, resume};
+    let mut t = Test::new();
+    let object = t.object();
+    let receiver = Value::Object(object);
+    let key = t.key("return");
+    let get = t.getter(object, key);
+    let method = t.callable();
+    let mut peer = ready(t.heap.duplicate(&Local, &mut t.budget)).unwrap();
+    let step = ready(begin(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        jillclimb_intrinsic::IteratorMethod::Dispose,
+        jillclimb_call::Call {
+            receiver,
+            new_target: None,
+            args: &[],
+        },
+    ))
+    .unwrap();
+    let mut answer = |next, reply| {
+        let fuel = t.budget.used(Resource::Fuel);
+        let result = ready(resume(&Local, &mut t.budget, &mut peer, next, reply));
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(t.budget.used(Resource::Fuel), fuel);
+        ready(resume(&Local, &mut t.budget, &mut t.heap, next, reply)).unwrap()
+    };
+    let step = answer(call(step, get, receiver), Ok(Value::Object(method)));
+    let step = answer(call(step, method, receiver), Err(receiver));
+    complete(step, BuiltinStep::Throw(receiver));
 }
 
 /// Lookup can box a primitive. Getter and iterator method receive the
@@ -138,13 +334,13 @@ fn getter_order_and_receivers() {
 
     let first = ready(Record::open(&Local, &mut t.budget, &mut t.heap, source)).unwrap();
     let r = call(first, getter, source);
-    let r = call(t.resume(r, Ok(Value::Object(method))), method, source);
+    let r = call(t.opening(r, Ok(Value::Object(method))), method, source);
     let r = call(
-        t.resume(r, Ok(Value::Object(iterator))),
+        t.opening(r, Ok(Value::Object(iterator))),
         next_getter,
         Value::Object(iterator),
     );
-    let Progress::Opened(record) = t.resume(r, Ok(Value::Object(next))) else {
+    let Acquisition::Opened(record) = t.opening(r, Ok(Value::Object(next))) else {
         panic!()
     };
     assert!(
@@ -158,20 +354,20 @@ fn getter_order_and_receivers() {
             next,
             Value::Object(iterator),
         );
-        assert!(matches!(r.parked(), Some(Await::Next)));
+        assert!(r.can_park());
         let r = call(
             t.resume(r, Ok(Value::Object(result))),
             done,
             Value::Object(result),
         );
         assert!(!r.awaits_result());
-        assert!(r.parked().is_none());
+        assert!(!r.can_park());
         let progress = t.resume(r, Ok(Value::Boolean(finished)));
         if finished {
             assert!(matches!(progress, Progress::Done));
         } else {
             let r = call(progress, value, Value::Object(result));
-            assert!(r.parked().is_none());
+            assert!(!r.can_park());
             assert!(matches!(
                 t.resume(r, Ok(Value::Undefined)),
                 Progress::Value(Value::Undefined)
@@ -186,7 +382,7 @@ fn getter_order_and_receivers() {
 fn close_precedence() {
     let mut t = Test::new();
     let iterator = t.object();
-    let Progress::Opened(record) =
+    let Acquisition::Opened(record) =
         Record::direct(&Local, &mut t.budget, &t.heap, iterator).unwrap()
     else {
         panic!()
@@ -219,23 +415,29 @@ fn close_precedence() {
             getter,
             object,
         );
-        assert!(!r.awaits_result());
+
         assert!(r.parked().is_none());
-        complete(t.resume(r, Ok(Value::Null)), original);
+        complete(t.closing(r, Ok(Value::Null)), original);
         complete(
-            t.resume(r, Err(Value::Undefined)),
+            t.closing(r, Err(Value::Undefined)),
             preserve(BuiltinStep::Throw(Value::Undefined)),
         );
-        complete(t.resume(r, Ok(Value::Boolean(false))), preserve(type_error));
-        let r = call(t.resume(r, Ok(Value::Object(method))), method, object);
-        assert!(r.awaits_result());
-        let parked = r.parked().unwrap();
-        assert!(matches!(parked, Await::Close(saved) if saved == original));
-        complete(t.resume(parked.resume(), Ok(object)), original);
-        complete(t.resume(r, Ok(object)), original);
-        complete(t.resume(r, Ok(Value::Undefined)), preserve(type_error));
         complete(
-            t.resume(r, Err(Value::Boolean(true))),
+            t.closing(r, Ok(Value::Boolean(false))),
+            preserve(type_error),
+        );
+        let r = call(t.closing(r, Ok(Value::Object(method))), method, object);
+
+        let parked = r.parked().unwrap();
+        assert_eq!(parked, original);
+        complete(
+            t.closing(Closing::after_return(parked), Ok(object)),
+            original,
+        );
+        complete(t.closing(r, Ok(object)), original);
+        complete(t.closing(r, Ok(Value::Undefined)), preserve(type_error));
+        complete(
+            t.closing(r, Err(Value::Boolean(true))),
             preserve(BuiltinStep::Throw(Value::Boolean(true))),
         );
     }
@@ -310,12 +512,12 @@ fn invalid_result_and_exhaustion() {
     let first = ready(Record::open(&Local, &mut t.budget, &mut t.heap, receiver)).unwrap();
     let r = call(first, getter, receiver);
     complete(
-        t.resume(r, Err(Value::Null)),
+        t.opening(r, Err(Value::Null)),
         BuiltinStep::Throw(Value::Null),
     );
-    let r = call(t.resume(r, Ok(Value::Object(method))), method, receiver);
+    let r = call(t.opening(r, Ok(Value::Object(method))), method, receiver);
     complete(
-        t.resume(r, Ok(Value::Null)),
+        t.opening(r, Ok(Value::Null)),
         BuiltinStep::Error(ErrorKind::Type),
     );
     let mut policy = Policy::permissive();
@@ -345,14 +547,15 @@ fn wrapper_cleanup() {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut budget = Budget::new(&policy);
+        let mut copy = ready(t.heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
         let result = ready(Record::open(
             &Local,
             &mut budget,
-            &mut t.heap,
+            &mut copy,
             Value::Boolean(true),
         ));
         assert!(
-            matches!(t.heap.kind(expected), Err(Fault::InvalidState)),
+            matches!(copy.kind(expected), Err(Fault::InvalidState)),
             "hidden wrapper at fuel={fuel} result={result:?}"
         );
     }
@@ -417,8 +620,8 @@ fn flatten_bare_iterator() {
     .unwrap();
     let r = call(first, getter, receiver);
     for missing in [Value::Null, Value::Undefined] {
-        let opened = call(t.resume(r, Ok(missing)), next, receiver);
-        let Progress::Opened(record) = t.resume(opened, Ok(Value::Object(object))) else {
+        let opened = call(t.opening(r, Ok(missing)), next, receiver);
+        let Acquisition::Opened(record) = t.opening(opened, Ok(Value::Object(object))) else {
             panic!()
         };
         assert_eq!(record.iterator(), object);
@@ -428,9 +631,9 @@ fn flatten_bare_iterator() {
             BuiltinStep::Error(ErrorKind::Type),
         );
     }
-    complete(t.resume(r, Err(receiver)), BuiltinStep::Throw(receiver));
+    complete(t.opening(r, Err(receiver)), BuiltinStep::Throw(receiver));
     complete(
-        t.resume(r, Ok(Value::Boolean(false))),
+        t.opening(r, Ok(Value::Boolean(false))),
         BuiltinStep::Error(ErrorKind::Type),
     );
 }
@@ -472,10 +675,10 @@ fn flatten_string_policy() {
     ))
     .unwrap();
     let r = call(progress, getter, text);
-    complete(t.resume(r, Ok(Value::Null)), type_error);
+    complete(t.opening(r, Ok(Value::Null)), type_error);
     let method = t.callable();
-    let invoked = call(t.resume(r, Ok(Value::Object(method))), method, text);
-    complete(t.resume(invoked, Ok(text)), type_error);
+    let invoked = call(t.opening(r, Ok(Value::Object(method))), method, text);
+    complete(t.opening(invoked, Ok(text)), type_error);
 }
 
 /// `IteratorStep` skips the value getter even for a live result.
@@ -525,7 +728,7 @@ fn diagnostic_publication_is_atomic() {
             proto
         );
         match step {
-            Ok(Progress::Step(CallStep::Complete(BuiltinStep::Throw(Value::Object(error))))) => {
+            Ok(Acquisition::Step(CallStep::Complete(BuiltinStep::Throw(Value::Object(error))))) => {
                 assert_eq!(t.heap.prototype(error).unwrap(), Some(proto));
                 assert!(t.heap.slot_count().unwrap() > slots);
                 (true, start, end)
@@ -555,4 +758,53 @@ fn diagnostic_publication_is_atomic() {
         }
         assert_eq!(previous, end);
     }
+}
+
+/// Wrapped next forwards a guest result unchanged, but a missing heap
+/// slot cannot be returned or thrown and must not spend the retry's fuel.
+#[test]
+fn wrapped_next_rejects_missing_slots() {
+    use jillclimb_iterator_builtin::{begin, resume};
+
+    let mut t = Test::new();
+    let proto = t.object();
+    t.heap
+        .install_intrinsic(Intrinsic::WrapForValidIteratorPrototype, proto)
+        .unwrap();
+    let iterator = t.object();
+    let next = t.callable();
+    let wrapper = t
+        .heap
+        .create_iterator_capture(
+            &Local,
+            &mut t.budget,
+            iterator,
+            jillclimb_heap::IteratorCapture::Wrapped(Some(next)),
+        )
+        .unwrap();
+    let step = ready(begin(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        jillclimb_intrinsic::IteratorMethod::WrapNext,
+        jillclimb_call::Call {
+            receiver: Value::Object(wrapper),
+            new_target: None,
+            args: &[],
+        },
+    ))
+    .unwrap();
+    let pending = call(step, next, Value::Object(iterator));
+    let fuel = t.budget.used(Resource::Fuel);
+    let missing = Value::Object(ObjectId::new(u32::MAX));
+    let wrong_kind = Value::Symbol(jillclimb_value::SymbolId::new(iterator.index()));
+    for reply in [Ok(missing), Err(missing), Ok(wrong_kind), Err(wrong_kind)] {
+        let step = ready(resume(&Local, &mut t.budget, &mut t.heap, pending, reply));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+        assert_eq!(t.budget.used(Resource::Fuel), fuel);
+    }
+    let reply = Ok(Value::Object(iterator));
+    let step = ready(resume(&Local, &mut t.budget, &mut t.heap, pending, reply)).unwrap();
+    complete(step, BuiltinStep::Return(Value::Object(iterator)));
+    assert_eq!(t.budget.used(Resource::Fuel), fuel + 1);
 }

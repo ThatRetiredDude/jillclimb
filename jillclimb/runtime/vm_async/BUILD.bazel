@@ -10,9 +10,9 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/activation_site",
-        "//jillclimb/runtime/await_pair",
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/environment",
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/jobs",

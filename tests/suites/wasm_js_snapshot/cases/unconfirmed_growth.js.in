@@ -1,0 +1,9 @@
+var shared = SHARED;
+var mem = new WebAssembly.Memory({ initial: 1, maximum: 2, shared });
+if (shared) new Uint8Array(mem.buffer)[0] = 42;
+try {
+  mem.grow(1);
+  false;
+} catch (e) {
+  e === null;
+}

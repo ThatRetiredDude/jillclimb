@@ -213,3 +213,12 @@ fn successful_delete_and_hidden_own_property() {
         None,
     );
 }
+
+/// Fixed, missing and unexpected symbol keys must not disclose descriptions.
+#[test]
+fn symbol_key_mismatches() {
+    check(
+        &[include_str!("proxy_cases/symbol_key_mismatches.js")],
+        None,
+    );
+}

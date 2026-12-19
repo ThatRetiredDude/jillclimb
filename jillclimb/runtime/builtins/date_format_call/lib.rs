@@ -12,8 +12,8 @@ use jillclimb_date_locale::Mode;
 use jillclimb_date_operand::{Operand, Selection};
 use jillclimb_date_parts::Request;
 use jillclimb_date_style::Options;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intl_legacy::{Access, Formatter, Request as Legacy};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_intl_legacy::{Access, ChainReceiver, Formatter, Request as Legacy};
 use jillclimb_intrinsic::{DateTimeFormatMethod, Intrinsic};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_primitive::Hint;
@@ -25,19 +25,45 @@ pub use jillclimb_temporal_object::Class as TemporalClass;
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
+
+impl Resume {
+    fn bind<H, R>(
+        heap: &mut Heap<H>,
+        step: CallStep<R>,
+        next: impl FnOnce(R) -> Next,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        let state = match step {
+            CallStep::Complete(result) => return Ok(CallStep::Complete(result)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+        };
+        let pending = heap.suspend_getter(next(state))?;
+        Ok(step.map_resume(|_| Self(pending)))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Legacy(jillclimb_intl_legacy::Resume),
-    Prototype(ObjectId),
+    Prototype(jillclimb_constructor_prototype::Lookup, RequestInputs),
     Options(Target, jillclimb_date_locale::Resume),
     Number(Display, jillclimb_primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
+struct RequestInputs {
+    chain: ChainReceiver,
+    locales: Value,
+    options: Value,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Target {
-    Construct(ObjectId),
+    Construct(ObjectId, ChainReceiver),
     Locale(ObjectId),
 }
 
@@ -60,9 +86,9 @@ impl Display {
         H: HeapHost + ClockHost<<H as Host>::Error>,
     {
         let mut value = call.arg(0);
-        if matches!(self.endpoint, Endpoint::Start) {
+        if let Endpoint::Start(end) = self.endpoint {
             // Both arguments are required before either conversion.
-            if matches!(value, Value::Undefined) || matches!(call.arg(1), Value::Undefined) {
+            if matches!(value, Value::Undefined) || matches!(end, Value::Undefined) {
                 return Ok(TYPE);
             }
         } else if matches!(value, Value::Undefined) {
@@ -71,7 +97,7 @@ impl Display {
             value = Value::Number(pin!(jillclimb_clock::now(host, budget)).await?.number());
         }
         let step = pin!(Input::begin(host, budget, heap, value)).await?;
-        pin!(self.advance(host, budget, heap, call, step)).await
+        pin!(self.advance(host, budget, heap, step)).await
     }
 
     async fn advance<H>(
@@ -79,7 +105,6 @@ impl Display {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         mut step: Input,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -95,15 +120,15 @@ impl Display {
                     Operand::Number(number)
                 }
                 Input::Number(step) => {
-                    return Ok(step.map_resume(|next| Resume(Next::Number(self, next))));
+                    return Resume::bind(heap, step, |next| Next::Number(self, next));
                 }
             };
             match self.endpoint {
                 Endpoint::Single => break (operand, None),
-                Endpoint::Start => {
+                Endpoint::Start(end) => {
                     // Both conversions precede brand, calendar and TimeClip checks.
                     self.endpoint = Endpoint::End(operand);
-                    step = pin!(Input::begin(host, budget, heap, call.arg(1))).await?;
+                    step = pin!(Input::begin(host, budget, heap, end)).await?;
                 }
                 Endpoint::End(first) => {
                     if !first.same_type(operand) {
@@ -172,7 +197,7 @@ impl Input {
 #[derive(Clone, Copy, Debug)]
 enum Endpoint {
     Single,
-    Start,
+    Start(Value),
     End(Operand),
 }
 
@@ -194,8 +219,14 @@ pub async fn begin<H>(
 where
     H: HeapHost + ClockHost<<H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if method == DateTimeFormatMethod::Constructor {
+        let inputs = RequestInputs {
+            chain: ChainReceiver::new(call),
+            locales: call.arg(0),
+            options: call.arg(1),
+        };
         let target = match call.new_target {
             Some(target) => target,
             None => heap.intrinsic(Intrinsic::DateTimeFormat)?,
@@ -209,8 +240,10 @@ where
         ))
         .await?;
         return match prototype {
-            Prototype::Ready(id) => pin!(options(host, budget, heap, id, call)).await,
-            Prototype::Invoke(step) => Ok(step.map_resume(|()| Resume(Next::Prototype(target)))),
+            Prototype::Ready(id) => pin!(options(host, budget, heap, id, inputs)).await,
+            Prototype::Invoke(step) => {
+                Resume::bind(heap, step, |lookup| Next::Prototype(lookup, inputs))
+            }
         };
     }
     if call.new_target.is_some() {
@@ -245,15 +278,14 @@ where
                 budget,
                 heap,
                 Formatter::DateTime,
-                call,
-                Legacy::Unwrap(access),
+                Legacy::Unwrap(access, call.receiver),
             ))
             .await?;
             return pin!(legacy(host, budget, heap, step)).await;
         }
         DateTimeFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
-        DateTimeFormatMethod::FormatRange => (Endpoint::Start, Output::Text),
-        DateTimeFormatMethod::FormatRangeToParts => (Endpoint::Start, Output::Parts),
+        DateTimeFormatMethod::FormatRange => (Endpoint::Start(call.arg(1)), Output::Text),
+        DateTimeFormatMethod::FormatRangeToParts => (Endpoint::Start(call.arg(1)), Output::Parts),
         DateTimeFormatMethod::Constructor | DateTimeFormatMethod::SupportedLocalesOf => {
             return Err(Fault::InvalidState);
         }
@@ -283,6 +315,7 @@ pub async fn invoke<H>(
 where
     H: HeapHost + ClockHost<<H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE);
@@ -309,6 +342,7 @@ pub async fn locale<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE);
@@ -337,7 +371,7 @@ where
         mode
     ))
     .await?;
-    pin!(resolved(host, budget, heap, Target::Locale(id), call, step)).await
+    pin!(resolved(host, budget, heap, Target::Locale(id), step)).await
 }
 
 pub async fn resume<H>(
@@ -345,18 +379,19 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let next = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    match resume.0 {
+    match next {
         Next::Legacy(next) => {
             let step = pin!(jillclimb_intl_legacy::resume(
                 host, budget, heap, next, value
@@ -364,19 +399,11 @@ where
             .await?;
             pin!(legacy(host, budget, heap, step)).await
         }
-        Next::Prototype(target) => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                target,
-                value,
-                Intrinsic::DateTimeFormatPrototype,
-            )?
-            else {
+        Next::Prototype(lookup, inputs) => {
+            let Some(id) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE);
             };
-            pin!(options(host, budget, heap, id, call)).await
+            pin!(options(host, budget, heap, id, inputs)).await
         }
         Next::Options(target, next) => {
             let step = pin!(jillclimb_date_locale::resume(
@@ -387,7 +414,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(resolved(host, budget, heap, target, call, step)).await
+            pin!(resolved(host, budget, heap, target, step)).await
         }
         Next::Number(display, next) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -398,7 +425,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(display.advance(host, budget, heap, call, Input::Number(step))).await
+            pin!(display.advance(host, budget, heap, Input::Number(step))).await
         }
     }
 }
@@ -414,11 +441,7 @@ where
 {
     let (access, id) = match step {
         jillclimb_intl_legacy::Step::Invoke(call) => {
-            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
-        }
-        jillclimb_intl_legacy::Step::Define(fallback) => {
-            let call = pin!(fallback.define(host, budget, heap)).await?;
-            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+            return Resume::bind(heap, call, Next::Legacy);
         }
         jillclimb_intl_legacy::Step::Receiver(access, id) => (access, id),
     };
@@ -447,7 +470,7 @@ async fn options<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     prototype: ObjectId,
-    call: Call<'_>,
+    inputs: RequestInputs,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
@@ -456,8 +479,8 @@ where
         host,
         budget,
         heap,
-        call.arg(0),
-        call.arg(1),
+        inputs.locales,
+        inputs.options,
         Mode::Constructor
     ))
     .await?;
@@ -465,8 +488,7 @@ where
         host,
         budget,
         heap,
-        Target::Construct(prototype),
-        call,
+        Target::Construct(prototype, inputs.chain),
         step
     ))
     .await
@@ -477,7 +499,6 @@ async fn resolved<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: Target,
-    call: Call<'_>,
     step: jillclimb_date_locale::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -485,14 +506,15 @@ where
 {
     let resolved = match step {
         jillclimb_date_locale::Step::Invoke(step) => {
-            return Ok(step.map_resume(|next| Resume(Next::Options(target, next))));
+            return Resume::bind(heap, step, |next| Next::Options(target, next));
         }
         jillclimb_date_locale::Step::Ready(resolved) => resolved,
     };
     match target {
-        Target::Construct(prototype) => {
+        Target::Construct(prototype, chain) => {
+            let request = resolved.constructor().ok_or(Fault::InvalidState)?;
             let id = pin!(jillclimb_date_format_builtin::construct(
-                host, budget, heap, prototype, resolved
+                host, budget, heap, prototype, request
             ))
             .await?;
             let step = pin!(jillclimb_intl_legacy::begin(
@@ -500,8 +522,7 @@ where
                 budget,
                 heap,
                 Formatter::DateTime,
-                call,
-                Legacy::Chain(id),
+                Legacy::Chain(chain, id),
             ))
             .await?;
             pin!(legacy(host, budget, heap, step)).await
@@ -510,7 +531,7 @@ where
             let ObjectKind::Temporal(data) = heap.kind(id)? else {
                 return Err(Fault::InvalidState);
             };
-            let selected = match Selection::locale(data, resolved.options) {
+            let selected = match Selection::locale(data, resolved.options()) {
                 Ok(selected) => selected,
                 Err(kind) => return Ok(CallStep::Complete(BuiltinStep::Error(kind))),
             };

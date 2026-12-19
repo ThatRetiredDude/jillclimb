@@ -8,7 +8,7 @@ use core::convert::Infallible;
 use jillclimb_lexer::identifier_chars;
 use jillclimb_lower_core::{
     Constant, ConstantId, Declaration, Emitter, Function, FunctionId, FunctionKind, Instruction,
-    Pass, PatternMode, Register, Slot, Target, Task,
+    Pass, PatternMode, Register, ScopeEntry, Slot, Target, Task,
 };
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
@@ -129,8 +129,8 @@ impl Body {
         if has_expressions && !function.strict {
             // A sloppy direct eval in a parameter expression creates vars
             // outside the parameter bindings (§10.2.11).
-            pass.emit(Instruction::EnterScope)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            let exit = pass.enter_scope(ScopeEntry::Lexical)?;
+            pass.push(dst, Task::Leave(exit))?;
         }
         if has_expressions || pass.node(body)?.kind == Kind::Block {
             pass.push(dst, Step(Operation::EnterBody(body, has_expressions)))?;
@@ -381,13 +381,15 @@ where
     match step.0 {
         Operation::Begin(body) => body.begin(pass, dst),
         Operation::EnterBody(id, parameter_expressions) => {
-            pass.emit(Instruction::EnterBody {
-                parameter_expressions,
-            })?;
             if parameter_expressions {
+                let exit = pass.enter_scope(ScopeEntry::ParameterBody)?;
                 // Closures created by parameters cannot see body variables,
                 // including those introduced by eval in a concise arrow.
-                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+                pass.push(dst, Task::Leave(exit))?;
+            } else {
+                pass.emit(Instruction::EnterBody {
+                    parameter_expressions: false,
+                })?;
             }
             let body = if pass.node(id)?.kind == Kind::Block {
                 Task::FunctionBody(id, parameter_expressions)
@@ -422,8 +424,7 @@ where
         if matches!(name, Name::Inferred(_)) {
             let local = pass.name(identifier)?;
             name = Name::Binding(local);
-            binding = Some(local);
-            pass.emit(Instruction::EnterScope)?;
+            binding = Some((local, pass.enter_scope(ScopeEntry::Lexical)?));
             pass.emit(Instruction::Declare {
                 name: local,
                 kind: Declaration::FunctionName,
@@ -442,9 +443,9 @@ where
         Instruction::Closure { dst, function }
     };
     pass.emit(closure)?;
-    if let Some(name) = binding {
+    if let Some((name, exit)) = binding {
         pass.emit(Instruction::Initialize { name, src: dst })?;
-        pass.emit(Instruction::LeaveScope)?;
+        exit.emit(pass)?;
     }
     Ok(())
 }

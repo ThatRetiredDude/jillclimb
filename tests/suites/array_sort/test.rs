@@ -4,10 +4,10 @@
 use jillclimb_array_sort::{Resume, begin, resume};
 use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_intrinsic::{Intrinsic, SortMethod, WellKnownSymbol};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -15,9 +15,9 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 type Step = CallStep<Resume>;
 
 struct Fixture {
-    heap: Heap<Local>,
+    heap: OwnedHeap<Local>,
     integers: BigInts<Local>,
-    budget: Budget,
+    budget: OwnedBudget,
     registers: Vec<Value>,
     receiver: ObjectId,
     function: ObjectId,
@@ -119,7 +119,7 @@ impl Fixture {
         Some(value)
     }
 
-    fn start(&mut self, method: ArrayMethod, args: &[Value]) -> WorkStep<Resume> {
+    fn start(&mut self, method: SortMethod, args: &[Value]) -> WorkStep<Resume> {
         self.registers.clear();
         ready(begin(
             &Local,
@@ -162,7 +162,7 @@ impl Fixture {
         step
     }
 
-    fn run(&mut self, method: ArrayMethod, args: &[Value]) -> Step {
+    fn run(&mut self, method: SortMethod, args: &[Value]) -> Step {
         let step = self.start(method, args);
         self.step(step)
     }
@@ -224,7 +224,7 @@ fn done(step: Step) -> BuiltinStep {
 #[test]
 fn sparse_and_dense() {
     use Value::{Number as N, Undefined as U};
-    for method in [ArrayMethod::Sort, ArrayMethod::ToSorted] {
+    for method in [SortMethod::Sort, SortMethod::ToSorted] {
         let mut test = Fixture::new(7);
         let src = test.receiver;
         let input = [
@@ -245,7 +245,7 @@ fn sparse_and_dense() {
         let BuiltinStep::Return(Value::Object(output)) = done(test.run(method, &[])) else {
             panic!()
         };
-        let copy = method == ArrayMethod::ToSorted;
+        let copy = method == SortMethod::ToSorted;
         assert_eq!(output != src, copy);
         if copy {
             assert_eq!(
@@ -286,7 +286,7 @@ fn live_accessors() {
     test.property(parent, "0", test.accessor());
     let compare = test.function;
     let result = test.primitive();
-    let step = test.run(ArrayMethod::Sort, &[Value::Object(compare)]);
+    let step = test.run(SortMethod::Sort, &[Value::Object(compare)]);
     let next = test.request(step, receiver, &[]);
     assert!(test.registers.is_empty());
     let step = test.reply(next, Ok(N(3.0)));
@@ -321,11 +321,11 @@ fn object_keys() {
     let b = test.primitive();
     test.write(0, a);
     test.write(1, b);
-    let step = test.run(ArrayMethod::Sort, &[]);
+    let step = test.run(SortMethod::Sort, &[]);
     let next = test.hint(step, a, "string");
     let sym = Value::Symbol(test.heap.well_known(WellKnownSymbol::Species).unwrap());
     assert_eq!(done(test.reply(next, Ok(sym))), TYPE_ERROR);
-    let step = test.run(ArrayMethod::Sort, &[]);
+    let step = test.run(SortMethod::Sort, &[]);
     let next = test.hint(step, a, "string");
     let step = test.reply(next, Ok(Value::Number(1.0)));
     let next = test.hint(step, b, "string");
@@ -345,17 +345,17 @@ fn invalid_inputs() {
     let mut test = Fixture::new(0);
     let empty = test.receiver;
     assert_eq!(
-        done(test.run(ArrayMethod::Sort, &[])),
+        done(test.run(SortMethod::Sort, &[])),
         BuiltinStep::Return(Value::Object(empty))
     );
     test.receiver = test.object(None);
     test.property(test.receiver, "length", test.accessor());
     test.property(test.receiver, "0", test.accessor());
     assert_eq!(
-        done(test.run(ArrayMethod::ToSorted, &[Value::Null])),
+        done(test.run(SortMethod::ToSorted, &[Value::Null])),
         TYPE_ERROR
     );
-    let step = test.run(ArrayMethod::ToSorted, &[]);
+    let step = test.run(SortMethod::ToSorted, &[]);
     let next = test.request(step, Value::Object(test.receiver), &[]);
     assert_eq!(
         done(test.reply(next, Ok(Value::Number(4_294_967_296.0)))),
@@ -366,7 +366,7 @@ fn invalid_inputs() {
     let WorkStep::Prepare {
         slots,
         resume: next,
-    } = test.start(ArrayMethod::Sort, &[])
+    } = test.start(SortMethod::Sort, &[])
     else {
         panic!()
     };
@@ -399,14 +399,14 @@ fn abrupt_comparison() {
     test.write(1, N(2.0));
     test.write(2, N(1.0));
     let compare = [Value::Object(test.function)];
-    let step = test.run(ArrayMethod::Sort, &compare);
+    let step = test.run(SortMethod::Sort, &compare);
     let next = test.request(step, U, &[N(1.0), N(2.0)]);
     assert_eq!(
         done(test.reply(next, Err(N(7.0)))),
         BuiltinStep::Throw(N(7.0))
     );
     assert_eq!(test.own(src, 0), Some(U));
-    let step = test.run(ArrayMethod::Sort, &compare);
+    let step = test.run(SortMethod::Sort, &compare);
     let next = test.request(step, U, &[N(1.0), N(2.0)]);
     assert_eq!(
         done(test.reply(next, Ok(N(f64::NAN)))),
@@ -426,7 +426,7 @@ fn blocked_delete() {
     let mut desc = Descriptor::data(Value::Null);
     desc.configurable = false;
     test.property(src, "2", desc);
-    assert_eq!(done(test.run(ArrayMethod::Sort, &[])), TYPE_ERROR);
+    assert_eq!(done(test.run(SortMethod::Sort, &[])), TYPE_ERROR);
     assert_eq!(test.own(src, 0), Some(Value::Null));
     assert_eq!(test.own(src, 1), None);
     assert_eq!(test.own(src, 2), Some(Value::Null));
@@ -450,7 +450,7 @@ fn bigint_spelling() {
     let obj = test.primitive();
     test.write(0, a);
     test.write(1, obj);
-    let step = test.run(ArrayMethod::Sort, &[]);
+    let step = test.run(SortMethod::Sort, &[]);
     let next = test.hint(step, obj, "string");
     assert_eq!(
         done(test.reply(next, Ok(b))),
@@ -467,4 +467,157 @@ fn bigint_spelling() {
                 .is_none()
         );
     }
+}
+
+/// A comparator reply cannot overwrite a same-numbered array in another heap.
+#[test]
+fn comparator_keeps_its_receiver() {
+    let mut source = Fixture::new(2);
+    let mut other = Fixture::new(2);
+    assert_eq!(source.receiver, other.receiver);
+    source.write(0, Value::Number(2.0));
+    source.write(1, Value::Number(1.0));
+    let Step::Call { resume: next, .. } =
+        source.run(SortMethod::Sort, &[Value::Object(source.function)])
+    else {
+        panic!("expected comparator")
+    };
+    let registers = source.registers.clone();
+    let reply = Ok(Value::Number(-1.0));
+    let fuel = other.budget.used(Resource::Fuel);
+    let memory = other.budget.used(Resource::MemoryBytes);
+    let result = ready(resume(
+        &Local,
+        &mut other.budget,
+        &mut other.heap,
+        &other.integers,
+        &mut source.registers,
+        next,
+        reply,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(other.budget.used(Resource::Fuel), fuel);
+    assert_eq!(other.budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(source.registers, registers);
+    assert_eq!(other.own(other.receiver, 0), None);
+    assert_eq!(
+        done(source.reply(next, reply)),
+        BuiltinStep::Return(Value::Object(source.receiver))
+    );
+    assert_eq!(source.own(source.receiver, 0), Some(Value::Number(1.0)));
+}
+
+/// A reply from a fresh payer cannot advance a stopped merge.
+#[test]
+fn comparator_keeps_its_payer() {
+    let mut source = Fixture::new(3);
+    for (index, number) in [3.0, 2.0, 1.0].into_iter().enumerate() {
+        source.write(index, Value::Number(number));
+    }
+    let Step::Call { resume: next, .. } =
+        source.run(SortMethod::Sort, &[Value::Object(source.function)])
+    else {
+        panic!("expected comparator")
+    };
+    source.budget.invalidate();
+    let mut other = Budget::new(&Policy::default());
+    let before = source.registers.clone();
+    let result = ready(resume(
+        &Local,
+        &mut other,
+        &mut source.heap,
+        &source.integers,
+        &mut source.registers,
+        next,
+        Ok(Value::Number(-1.0)),
+    ));
+    assert!(
+        matches!(result, Err(Fault::InvalidState)),
+        "{result:?} {:?} fuel {}",
+        source.registers,
+        other.used(Resource::Fuel)
+    );
+    assert_eq!(source.registers, before);
+    assert_eq!(other.used(Resource::Fuel), 0);
+}
+
+/// A second decimal table with the same handles cannot reverse the sort.
+#[test]
+fn bigint_comparison_keeps_its_payer() {
+    let mut source = Fixture::new(2);
+    let mut other = Fixture::new(2);
+    let mut items = [Value::Null; 2];
+    for (index, (a, b)) in [(23, 12), (12, 23)].into_iter().enumerate() {
+        let id = ready(source.integers.intern_i128(&Local, &mut source.budget, a)).unwrap();
+        assert_eq!(
+            ready(other.integers.intern_i128(&Local, &mut other.budget, b)).unwrap(),
+            id
+        );
+        items[index] = Value::BigInt(id);
+        source.write(index, items[index]);
+    }
+    let WorkStep::Prepare {
+        slots,
+        resume: next,
+    } = source.start(SortMethod::Sort, &[])
+    else {
+        panic!("expected sort workspace")
+    };
+    source.registers.resize(slots, Value::Undefined);
+    let fuel = source.budget.used(Resource::Fuel);
+    let result = ready(resume(
+        &Local,
+        &mut source.budget,
+        &mut source.heap,
+        &other.integers,
+        &mut source.registers,
+        next,
+        Ok(Value::Undefined),
+    ));
+    assert!(
+        matches!(result, Err(Fault::InvalidState)),
+        "{result:?} {:?}, actual first {:?}",
+        items,
+        source.own(source.receiver, 0)
+    );
+    assert_eq!(source.budget.used(Resource::Fuel), fuel);
+    assert_eq!(source.registers, vec![Value::Undefined; slots]);
+    assert_eq!(
+        done(source.reply(next, Ok(Value::Undefined))),
+        BuiltinStep::Return(Value::Object(source.receiver))
+    );
+    assert_eq!(source.own(source.receiver, 0), Some(items[1]));
+    assert_eq!(source.own(source.receiver, 1), Some(items[0]));
+}
+
+/// A rotated comparator workspace must not publish an unsorted receiver.
+#[test]
+fn exchanged_comparator_operands() {
+    let mut source = Fixture::new(2);
+    source.write(0, Value::Number(2.0));
+    source.write(1, Value::Number(1.0));
+    let Step::Call { resume: next, .. } =
+        source.run(SortMethod::Sort, &[Value::Object(source.function)])
+    else {
+        panic!("expected comparator")
+    };
+    let reply = Ok(Value::Number(-1.0));
+    let mut registers = source.registers.clone();
+    registers.swap(0, 1);
+    let result = ready(resume(
+        &Local,
+        &mut source.budget,
+        &mut source.heap,
+        &source.integers,
+        &mut registers,
+        next,
+        reply,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(source.own(source.receiver, 0), Some(Value::Number(2.0)));
+    assert_eq!(
+        done(source.reply(next, reply)),
+        BuiltinStep::Return(Value::Object(source.receiver))
+    );
+    assert_eq!(source.own(source.receiver, 0), Some(Value::Number(1.0)));
 }

@@ -57,10 +57,11 @@ impl<'a> Lexer<'a> {
                     || (ch == '}'
                         && matches!(goal, Goal::TemplateTail | Goal::RegExpOrTemplateTail)) =>
             {
-                let literal = jillclimb_literal::scan(input).map_err(|cause| Error::Literal {
-                    offset: start,
-                    cause,
-                })?;
+                let literal =
+                    jillclimb_literal::scan(input.into()).map_err(|cause| Error::Literal {
+                        offset: start,
+                        cause,
+                    })?;
                 self.remaining = input
                     .get(literal.raw().len()..)
                     .ok_or(Error::Syntax(start))?;
@@ -243,10 +244,10 @@ pub fn identifier_chars(raw: &str) -> impl Iterator<Item = char> + Clone {
 
 /// Radix and body of a previously scanned number or bigint. Removes the
 /// explicit base prefix and bigint suffix, preserving digit separators.
-pub fn numeric_parts(raw: &str) -> (u8, &str) {
+pub fn numeric_parts(raw: &str) -> (LiteralRadix, &str) {
     let raw = raw.strip_suffix('n').unwrap_or(raw);
     let (radix, body) = radix_prefix(raw);
-    (legacy_radix(raw).unwrap_or(radix).base(), body)
+    (legacy_radix(raw).unwrap_or(radix), body)
 }
 
 fn identifier(input: &str) -> Option<(&str, bool)> {
@@ -277,7 +278,7 @@ pub fn identifier_char(chars: &mut Chars<'_>) -> Option<char> {
     if chars.next()? != 'u' {
         return None;
     }
-    char::from_u32(jillclimb_literal::unicode_escape(chars)?)
+    jillclimb_literal::unicode_escape(chars)?.scalar()
 }
 
 // ECMA-262 §12.9.5 delimits a literal before the separate pattern grammar

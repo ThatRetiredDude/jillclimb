@@ -114,3 +114,37 @@ fn virtual_names() {
     }
     assert_eq!(take(&mut heap, &mut budget, array), [ten, length, name]);
 }
+
+/// A virtual key cannot be interned on a second heap funded by the same meter.
+#[test]
+fn cursor_owner() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 8, 16)).unwrap();
+    let text = heap.intern_str(&Local, &mut budget, "x").unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::String(text), None)
+        .unwrap();
+    let mut keys = heap.own_keys(&Local, &mut budget, object).unwrap();
+    let mut peer = ready(heap.duplicate(&Local, &mut budget)).unwrap();
+    let spent = budget.used(jillclimb_policy::Resource::Fuel);
+    assert_eq!(
+        keys.next(&Local, &mut budget, &mut peer),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        ready(keys.next_funded(&Local, &mut budget, &mut peer)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(budget.used(jillclimb_policy::Resource::Fuel), spent);
+    let mut other = Budget::new(&Policy::default());
+    assert_eq!(
+        keys.next(&Local, &mut other, &mut heap),
+        Err(Fault::InvalidState)
+    );
+    let index = heap.intern_index(&Local, &mut budget, 0).unwrap();
+    assert_eq!(
+        keys.next(&Local, &mut budget, &mut heap),
+        Ok(Some(PropertyKey::String(index)))
+    );
+}

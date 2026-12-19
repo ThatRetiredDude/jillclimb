@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_instance::LastIndex;
 use jillclimb_regexp_replace::Plan;
@@ -13,8 +13,8 @@ use jillclimb_regexp_replace_native::Resume;
 use jillclimb_value::{ObjectId, Value};
 
 struct Run {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     object: ObjectId,
     callee: ObjectId,
     registers: Vec<Value>,
@@ -33,18 +33,12 @@ impl Run {
             .unwrap();
         heap.install_intrinsic(Intrinsic::ArrayPrototype, proto)
             .unwrap();
+        let proto = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, proto)
             .unwrap();
-        let ctor = heap
-            .create_object(
-                &Local,
-                &mut budget,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
-                None,
-            )
-            .unwrap();
-        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
-        heap.initialize_regexp(&Local, &mut budget).unwrap();
+        heap.install_regexp(&Local, &mut budget, None).unwrap();
         let callee = heap
             .create_object(
                 &Local,
@@ -65,11 +59,8 @@ impl Run {
         .unwrap() else {
             panic!()
         };
-        let index = LastIndex::get(&Local, &mut budget, &heap, object).unwrap();
         assert!(
-            index
-                .set(&Local, &mut budget, &mut heap, object, Value::Number(77.0))
-                .unwrap()
+            LastIndex::set(&Local, &mut budget, &mut heap, object, Value::Number(77.0)).unwrap()
         );
         let input = Value::Number(121.0);
         let modes = Modes {
@@ -91,7 +82,7 @@ impl Run {
         let WorkStep::Prepare {
             slots,
             resume: first,
-        } = jillclimb_regexp_replace_native::begin::<()>(sequence, input, callee).unwrap()
+        } = jillclimb_regexp_replace_native::begin::<()>(sequence).unwrap()
         else {
             panic!()
         };
@@ -179,26 +170,21 @@ fn frozen_matches() {
             assert_eq!(index.value, Value::Number(0.0));
             let source = r.heap.intern_str(&Local, &mut r.budget, "never").unwrap();
             let flags = r.heap.intern_str(&Local, &mut r.budget, "").unwrap();
-            r.heap
-                .set_kind(
-                    r.object,
-                    ObjectKind::RegExp {
-                        source,
-                        flags,
-                        legacy: true,
-                    },
-                )
-                .unwrap();
             assert!(
-                index
-                    .set(
-                        &Local,
-                        &mut r.budget,
-                        &mut r.heap,
-                        r.object,
-                        Value::Number(24.0)
-                    )
+                r.heap
+                    .batch()
+                    .commit_recompile(&Local, &mut r.budget, r.object, source, flags)
                     .unwrap()
+            );
+            assert!(
+                LastIndex::set(
+                    &Local,
+                    &mut r.budget,
+                    &mut r.heap,
+                    r.object,
+                    Value::Number(24.0)
+                )
+                .unwrap()
             );
         }
         step = r.send(resume, Ok(offset)).unwrap();
@@ -293,4 +279,33 @@ fn first_callback_atomicity() {
             }
         }
     }
+}
+
+/// Equal receiver numbers cannot authorize the first write or a later callback.
+#[test]
+fn foreign_replacement() {
+    let mut a = Run::new(&Policy::default());
+    let mut b = Run::new(&Policy::default());
+    assert_eq!(a.object, b.object);
+    let first = a.first;
+    let spent = b.budget.used(Resource::Fuel);
+    let result = b.send(first, Ok(Value::Undefined));
+    assert_eq!(b.index().value, Value::Number(77.0));
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(b.budget.used(Resource::Fuel), spent);
+    let WorkStep::Run(CallStep::Forward { resume, .. }) =
+        a.send(first, Ok(Value::Undefined)).unwrap()
+    else {
+        panic!()
+    };
+    for result in [Ok(Value::Number(4.0)), Err(Value::Null)] {
+        assert!(matches!(b.send(resume, result), Err(Fault::InvalidState)));
+    }
+    assert!(b.registers.iter().all(|value| *value == Value::Undefined));
+    assert_eq!(b.budget.used(Resource::Fuel), spent);
+    assert!(matches!(
+        b.send(b.first, Ok(Value::Undefined)),
+        Ok(WorkStep::Run(CallStep::Forward { .. }))
+    ));
+    assert_eq!(b.index().value, Value::Number(0.0));
 }

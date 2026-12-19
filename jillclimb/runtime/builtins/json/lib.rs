@@ -393,6 +393,24 @@ impl<'a, E, F: Work<Error = E>> Reader<'a, F> {
     }
 }
 
+/// The immutable, unpadded primitive accepted by `JSON.rawJSON`.
+/// Number tokens keep their original spelling, even outside binary64 range.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Raw<'a>(&'a [u16]);
+
+impl<'a> Raw<'a> {
+    pub const fn units(&self) -> &'a [u16] {
+        self.0
+    }
+    /// Cache successful admission with the immutable string slot.
+    pub const fn syntax(self) -> RawSyntax {
+        RawSyntax(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RawSyntax(());
+
 // Compilation and snapshot validation pass only ready debits. Poll the
 // same grammar once: neither caller can wait for execution credit.
 fn synchronous<T, E>(
@@ -497,9 +515,10 @@ where
     pin!(Reader::new(source, charge).parse(records)).await
 }
 
-/// Check the primitive, unpadded JSON text required by `JSON.rawJSON`.
-/// Number tokens stay in their original spelling, even outside binary64 range.
-pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(), ParseError<E>> {
+pub fn raw<E>(
+    source: &[u16],
+    charge: impl FnMut() -> Result<(), E>,
+) -> Result<Raw<'_>, ParseError<E>> {
     synchronous(raw_with(source, charge))
 }
 
@@ -507,14 +526,14 @@ pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(
 pub async fn raw_with<E>(
     source: &[u16],
     charge: impl Work<Error = E>,
-) -> Result<(), ParseError<E>> {
+) -> Result<Raw<'_>, ParseError<E>> {
     let mut reader = Reader::new(source, charge);
     if matches!(pin!(reader.value()).await?, Kind::Object | Kind::Array(_))
         || reader.at != source.len()
     {
         return Err(reader.invalid());
     }
-    Ok(())
+    Ok(Raw(source))
 }
 
 /// ECMA-262 `QuoteJSONString`. Charge each output unit in the supplied sink.

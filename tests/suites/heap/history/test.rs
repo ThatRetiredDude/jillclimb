@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Decoder, Encoder};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -47,7 +47,7 @@ fn round_trip(
     budget: &Budget,
     policy: &Policy,
     encoding: Encoding,
-) -> (Heap<Local>, Budget) {
+) -> (OwnedHeap<Local>, OwnedBudget) {
     let mut output = Output::new(encoding);
     let mut encoder = Encoder::new(&Local, &mut output, budget, 1).unwrap();
     heap.write_snapshot(&mut encoder).unwrap();

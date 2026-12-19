@@ -2,17 +2,18 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_gc::{Gc, GcSlot};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ObjectMethod, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_get::{Resume, begin, begin_flags, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     id: ObjectId,
 }
 
@@ -139,7 +140,9 @@ fn ordered_boolean_getters() {
 fn raw_flags_and_throws() {
     let mut f = Realm::new();
     let callee = f.getter("flags");
-    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap();
+    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id))
+        .unwrap()
+        .map_resume(Resume::from);
     let state = call(step, callee, f.id);
     let step = f.delivered(state, Ok(Value::Object(f.id)));
     assert!(matches!(step,CallStep::Complete(BuiltinStep::Return(Value::Object(id))) if id==f.id));
@@ -230,10 +233,12 @@ fn aliased_source_getter() {
     let mut f = Realm::new();
     let getter = f.install_getter("flags", Builtin::RegExp(RegExpMethod::Source));
     assert!(matches!(
-        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id),
         Err(Fault::Unsupported)
     ));
-    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap();
+    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id))
+        .unwrap()
+        .map_resume(Resume::from);
     let state = call(step, getter, f.id);
     assert!(matches!(
         f.delivered(state, Err(Value::Null)),
@@ -254,7 +259,7 @@ fn aliased_flag_getters_check_the_receiver() {
     for getter in [RegExpMethod::Flags, RegExpMethod::Global] {
         f.install_getter("flags", Builtin::RegExp(getter));
         assert!(
-            jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+            jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
                 .unwrap()
                 .is_none()
         );
@@ -270,10 +275,10 @@ fn aliased_flag_getters_check_the_receiver() {
         raw,
         CallStep::Complete(BuiltinStep::Return(Value::Undefined))
     ));
-    let flags = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+    let flags = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
         .unwrap()
         .unwrap();
-    assert_eq!(flags.units(&f.heap).unwrap(), b"undefined".map(u16::from));
+    assert_eq!(flags.units().unwrap(), b"undefined".map(u16::from));
 }
 
 /// Replacing a flags override cannot change a previously captured spelling.
@@ -290,23 +295,23 @@ fn captured_override_survives_redefinition() {
             .define(&Local, &mut f.budget, f.id, key, desc.into())
             .unwrap()
     );
-    let spelling = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+    let spelling = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
         .unwrap()
         .unwrap();
-    f.getter("flags");
-    assert!(matches!(
-        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
-        Err(Fault::Unsupported)
-    ));
-    let slots = f.heap.slot_count().unwrap();
+    let slots = spelling.heap().slot_count().unwrap();
     let bytes = f.budget.used(Resource::MemoryBytes);
-    assert_eq!(spelling.units(&f.heap).unwrap(), units);
-    assert_eq!(
-        ready(spelling.intern(&Local, &mut f.budget, &mut f.heap)).unwrap(),
-        original
-    );
+    assert_eq!(spelling.units().unwrap(), units);
+    let (batch, captured) = ready(spelling.intern(&Local, &mut f.budget)).unwrap();
+    assert_eq!(captured, original);
+    drop(batch);
     assert_eq!(f.heap.slot_count().unwrap(), slots);
     assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
+    f.getter("flags");
+    assert!(matches!(
+        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(f.heap.string(captured).unwrap(), units);
 }
 
 /// Inert matching must not allocate a temporary canonical spelling.
@@ -322,26 +327,18 @@ fn inert_flags_allocate_nothing() {
     let flags = f.heap.intern_str(&Local, &mut f.budget, "ygsi").unwrap();
     f.id = f
         .heap
-        .create_object(
-            &Local,
-            &mut f.budget,
-            ObjectKind::RegExp {
-                source,
-                flags,
-                legacy: true,
-            },
-            Some(proto),
-        )
+        .batch()
+        .commit_matcher(&Local, &mut f.budget, Some(proto), source, flags, true)
         .unwrap();
     let before = f.heap.slot_count().unwrap();
-    let spelling = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+    let spelling = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
         .unwrap()
         .unwrap();
-    assert_eq!(spelling.units(&f.heap).unwrap(), b"gisy".map(u16::from));
+    assert_eq!(spelling.units().unwrap(), b"gisy".map(u16::from));
     assert_eq!(f.heap.slot_count().unwrap(), before);
     f.getter("global");
     assert!(matches!(
-        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id),
         Err(Fault::Unsupported)
     ));
 
@@ -359,7 +356,7 @@ fn inert_flags_allocate_nothing() {
             .unwrap()
     );
     assert!(
-        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+        jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
             .unwrap()
             .is_none()
     );
@@ -379,16 +376,8 @@ fn one_string_publication() {
             .unwrap();
         f.id = f
             .heap
-            .create_object(
-                &Local,
-                &mut f.budget,
-                ObjectKind::RegExp {
-                    source,
-                    flags,
-                    legacy: true,
-                },
-                Some(proto),
-            )
+            .batch()
+            .commit_matcher(&Local, &mut f.budget, Some(proto), source, flags, true)
             .unwrap();
         f
     };
@@ -434,9 +423,13 @@ fn foreign_getters_use_their_own_realm() {
             .unwrap();
         let (slots, units) = jillclimb_bootstrap::additional_capacity().unwrap();
         ready(f.heap.reserve(&Local, &mut f.budget, slots, units)).unwrap();
-        let mut batch = f.heap.batch();
-        jillclimb_bootstrap::populate(&Local, &mut f.budget, &mut batch, std::num::NonZeroU32::MIN)
-            .unwrap();
+        let batch = jillclimb_bootstrap::populate(
+            &Local,
+            &mut f.budget,
+            f.heap.batch(),
+            std::num::NonZeroU32::MIN,
+        )
+        .unwrap();
         batch.commit();
         assert_ne!(f.heap.realm(), owner);
         for (op, getter) in [
@@ -457,11 +450,135 @@ fn foreign_getters_use_their_own_realm() {
             );
         }
         assert!(matches!(
-            jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+            jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id),
             Err(Fault::Unsupported)
         ));
         f.heap.enter_realm(owner).unwrap();
         let step = f.start(RegExpMethod::ToString);
         assert_eq!(f.string(step), "/(?:)/");
     }
+}
+
+/// Equal string indices cannot redirect a stored override or charge the peer.
+#[test]
+fn flags_keep_the_issuing_heap_and_payer() {
+    let mut f = Realm::new();
+    let mut peer = Realm::new();
+    let mut original = None;
+    for (r, name) in [(&mut f, "ig"), (&mut peer, "mi")] {
+        let key = PropertyKey::String(r.heap.intern_str(&Local, &mut r.budget, "flags").unwrap());
+        let id = r.heap.intern_str(&Local, &mut r.budget, name).unwrap();
+        assert_eq!(*original.get_or_insert(id), id);
+        let desc = Descriptor::data(Value::String(id));
+        assert!(
+            r.heap
+                .define(&Local, &mut r.budget, r.id, key, desc.into())
+                .unwrap()
+        );
+    }
+    let fuel = peer.budget.used(Resource::Fuel);
+    assert!(matches!(
+        jillclimb_regexp_get::native_flags(&Local, &mut peer.budget, &mut f.heap, f.id),
+        Err(Fault::InvalidState)
+    ));
+    let flags = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(flags.units().unwrap(), b"ig".map(u16::from));
+    assert!(matches!(
+        ready(flags.intern(&Local, &mut peer.budget)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+    let flags = jillclimb_regexp_get::native_flags(&Local, &mut f.budget, &mut f.heap, f.id)
+        .unwrap()
+        .unwrap();
+    let (batch, id) = ready(flags.intern(&Local, &mut f.budget)).unwrap();
+    assert_eq!(Some(id), original);
+    assert_eq!(batch.string(id).unwrap(), b"ig".map(u16::from));
+}
+
+/// Collection may move another spelling into the old flags slot. Reacquire
+/// native flags from the traced receiver after releasing the original read.
+#[test]
+fn flags_after_collection_use_the_remapped_property() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&Local, &mut budget, 16, 32)).unwrap();
+    let receiver = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "flags").unwrap());
+    heap.intern_str(&Local, &mut budget, "unused").unwrap();
+    let original = heap.intern_str(&Local, &mut budget, "gi").unwrap();
+    let other = heap.intern_str(&Local, &mut budget, "is").unwrap();
+    let desc = Descriptor::data(Value::String(original));
+    assert!(
+        heap.define(&Local, &mut budget, receiver, key, desc.into())
+            .unwrap()
+    );
+    let flags = jillclimb_regexp_get::native_flags(&Local, &mut budget, &mut heap, receiver)
+        .unwrap()
+        .unwrap();
+    assert_eq!(flags.units().unwrap(), b"gi".map(u16::from));
+
+    let count = heap.slot_count().unwrap() as usize;
+    let mut slots = vec![GcSlot::default(); count];
+    let mut gc = Gc::new(&mut slots, [count, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    gc.object(receiver).unwrap();
+    gc.string(other).unwrap();
+    let trace = heap.gc_roots(&mut gc).unwrap();
+    while let Some((_, id)) = gc.pop().unwrap() {
+        trace.visit(id, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut budget).unwrap();
+
+    assert_eq!(gc.string(other).unwrap(), original);
+    let receiver = gc.object(receiver).unwrap();
+    let flags = jillclimb_regexp_get::native_flags(&Local, &mut budget, &mut heap, receiver)
+        .unwrap()
+        .unwrap();
+    assert_eq!(flags.units().unwrap(), b"gi".map(u16::from));
+    let (_batch, id) = ready(flags.intern(&Local, &mut budget)).unwrap();
+    assert_eq!(id, gc.string(original).unwrap());
+}
+
+/// Flag collection and raw property replies stay on their issuing heap.
+#[test]
+fn foreign_flags() {
+    let mut f = Realm::new();
+    let first = f.getter("hasIndices");
+    let second = f.getter("global");
+    let raw = f.getter("flags");
+    let collecting = call(f.start(RegExpMethod::Flags), first, f.id);
+    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id))
+        .unwrap()
+        .map_resume(Resume::from);
+    let reading = call(step, raw, f.id);
+    let mut copy = ready(f.heap.duplicate(&Local, &mut f.budget)).unwrap();
+    let fuel = f.budget.used(Resource::Fuel);
+    let value = Ok(Value::Boolean(true));
+    let mut other = Budget::new(&Policy::default());
+    let step = ready(begin_flags(&Local, &mut other, &mut f.heap, f.id));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    let step = ready(begin(
+        &Local,
+        &mut other,
+        &mut f.heap,
+        RegExpMethod::Flags,
+        Value::Object(f.id),
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    let reply = ready(resume(&Local, &mut other, &mut f.heap, reading, value));
+    assert!(matches!(reply, Err(Fault::InvalidState)));
+    assert_eq!(other.used(Resource::Fuel), 0);
+    for state in [collecting, reading] {
+        let reply = ready(resume(&Local, &mut f.budget, &mut copy, state, value));
+        assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+        assert_eq!(f.budget.used(Resource::Fuel), fuel);
+    }
+    let state = call(f.delivered(collecting, value), second, f.id);
+    let step = f.delivered(state, value);
+    assert_eq!(f.string(step), "dg");
 }

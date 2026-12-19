@@ -79,7 +79,13 @@ impl HeapHost for Local {
 }
 
 impl JobHost for Local {
+    type RequestOwner = jillclimb_heap::RequestOwner;
     type JobBuffer = Vec<JobSlot>;
+
+    fn request_arenas() -> &'static jillclimb_jobs::RequestArenas {
+        static ARENAS: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        &ARENAS
+    }
 
     async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
         slots(count)

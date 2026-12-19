@@ -79,46 +79,48 @@ fn boxed_boolean() {
     assert_eq!(heap.prototype(id).unwrap(), Some(prototype));
 }
 
-/// An inherited prototype getter observes the new target as receiver.
-/// A throw, forged handle or fuel fault must leave no partial wrapper.
-#[test]
-fn constructor_callback() {
-    let mut heap = Heap::new();
-    let mut budget = Budget::new(&Policy::default());
+fn prepare(
+    heap: &mut Heap<Local>,
+    budget: &mut Budget,
+) -> (ObjectId, ObjectId, ObjectId, ObjectId) {
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8;
-    ready(heap.reserve(&Local, &mut budget, slots, 9)).unwrap();
-    heap.initialize_roots(&Local, &mut budget).unwrap();
+    ready(heap.reserve(&Local, budget, slots, 9)).unwrap();
+    heap.initialize_roots(&Local, budget).unwrap();
     let default = heap
-        .create_object(&Local, &mut budget, ObjectKind::Boolean(false), None)
+        .create_object(&Local, budget, ObjectKind::Boolean(false), None)
         .unwrap();
     heap.install_intrinsic(Intrinsic::BooleanPrototype, default)
         .unwrap();
     let parent = heap
-        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .create_object(&Local, budget, ObjectKind::Ordinary, None)
         .unwrap();
     let ctor = ObjectKind::Builtin(Builtin::Boolean(BooleanMethod::Constructor));
-    let getter = heap.create_object(&Local, &mut budget, ctor, None).unwrap();
-    let key = heap.intern_str(&Local, &mut budget, "prototype").unwrap();
+    let getter = heap.create_object(&Local, budget, ctor, None).unwrap();
+    let key = heap.intern_str(&Local, budget, "prototype").unwrap();
     let descriptor = Partial {
-        change: Change::Accessor {
-            get: Some(Some(getter)),
-            set: None,
-        },
+        change: Change::Getter(Some(getter)),
         ..Partial::default()
     };
     assert!(
-        heap.define(
-            &Local,
-            &mut budget,
-            parent,
-            PropertyKey::String(key),
-            descriptor
-        )
-        .unwrap()
+        heap.define(&Local, budget, parent, PropertyKey::String(key), descriptor)
+            .unwrap()
     );
     let target = heap
-        .create_bound_function(&Local, &mut budget, getter, Some(parent), Value::Null, &[])
+        .create_bound_function(&Local, budget, getter, Some(parent), Value::Null, &[])
         .unwrap();
+    (default, parent, getter, target)
+}
+
+/// An inherited prototype getter observes the new target as receiver.
+/// A throw, forged handle or fuel fault must leave no partial wrapper.
+#[test]
+fn constructor_callback() {
+    const FUEL: usize = 4096;
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(FUEL));
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let (default, parent, getter, target) = prepare(&mut heap, &mut budget);
     let count = heap.slot_count().unwrap();
     let CallStep::Call {
         callee,
@@ -154,18 +156,61 @@ fn constructor_callback() {
             Err(Fault::InvalidState)
         ));
     }
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    assert!(matches!(
-        ready(resume(
-            &Local,
-            &mut Budget::new(&policy),
-            &mut heap,
-            next,
-            Ok(receiver)
-        )),
-        Err(Fault::Exhausted(Resource::Fuel))
-    ));
+    // Two heaps can share a payer and have identical target slots.
+    let mut peer = Heap::new();
+    let (_, _, _, alias) = prepare(&mut peer, &mut budget);
+    assert_eq!(alias, target);
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut peer,
+        BooleanMethod::Constructor,
+        Call {
+            receiver: Value::Undefined,
+            new_target: Some(alias),
+            args: &[],
+        },
+    ))
+    .unwrap();
+    assert!(matches!(step, CallStep::Call { .. }));
+    let fuel = budget.used(Resource::Fuel);
+    let memory = budget.used(Resource::MemoryBytes);
+    for result in [Ok(receiver), Ok(Value::Null), Err(receiver)] {
+        let step = ready(resume(&Local, &mut budget, &mut peer, next, result));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    }
+    assert_eq!(peer.slot_count().unwrap(), count);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+
+    // A foreign meter cannot supply credit or become exhausted by a reply.
+    for limit in [0, 1, usize::MAX] {
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let mut foreign = Budget::new(&policy);
+        let call = Call {
+            receiver: Value::Object(default),
+            new_target: None,
+            args: &[],
+        };
+        assert!(matches!(
+            ready(begin(
+                &Local,
+                &mut foreign,
+                &mut heap,
+                BooleanMethod::ValueOf,
+                call
+            )),
+            Err(Fault::InvalidState)
+        ));
+        for result in [Ok(receiver), Err(receiver)] {
+            assert!(matches!(
+                ready(resume(&Local, &mut foreign, &mut heap, next, result)),
+                Err(Fault::InvalidState)
+            ));
+        }
+        foreign.check(&Local).unwrap();
+        assert_eq!(foreign.used(Resource::Fuel), 0);
+    }
     assert_eq!(heap.slot_count().unwrap(), count);
     for (result, expected) in [(Value::Null, default), (Value::Object(parent), parent)] {
         let CallStep::Complete(BuiltinStep::Return(Value::Object(id))) =
@@ -176,4 +221,12 @@ fn constructor_callback() {
         assert_eq!(heap.prototype(id).unwrap(), Some(expected));
         assert!(matches!(heap.kind(id).unwrap(), ObjectKind::Boolean(true)));
     }
+    let count = heap.slot_count().unwrap();
+    let remaining = FUEL - budget.used(Resource::Fuel);
+    budget.charge(&Local, Resource::Fuel, remaining).unwrap();
+    assert!(matches!(
+        ready(resume(&Local, &mut budget, &mut heap, next, Ok(receiver))),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert_eq!(heap.slot_count().unwrap(), count);
 }

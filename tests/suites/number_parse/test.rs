@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_number_parse::{
-    Intl, decimal, intl, literal, parse_float, parse_int, string_to_number,
+    Intl, LiteralRadix, decimal, intl, literal, parse_float, parse_int, string_to_number,
 };
 
 const FREE: fn() -> Result<(), ()> = || Ok(());
@@ -135,30 +135,51 @@ fn decimal_rounding_matches_host() {
 #[test]
 fn radix_rounding() {
     for (text, radix, expected) in [
-        ("000111", 8, 73.0),
-        ("1_2.5e1_0", 10, 125_000_000_000.0),
-        ("F_f", 16, 255.0),
-        ("20_0000_0000_0001", 16, 9_007_199_254_740_992.0),
-        ("20_0000_0000_0003", 16, 9_007_199_254_740_996.0),
-        ("3f_ffff_ffff_ffff", 16, 18_014_398_509_481_984.0),
+        ("000111", LiteralRadix::Octal, 73.0),
+        ("1_2.5e1_0", LiteralRadix::Decimal, 125_000_000_000.0),
+        ("F_f", LiteralRadix::Hexadecimal, 255.0),
+        (
+            "20_0000_0000_0001",
+            LiteralRadix::Hexadecimal,
+            9_007_199_254_740_992.0,
+        ),
+        (
+            "20_0000_0000_0003",
+            LiteralRadix::Hexadecimal,
+            9_007_199_254_740_996.0,
+        ),
+        (
+            "3f_ffff_ffff_ffff",
+            LiteralRadix::Hexadecimal,
+            18_014_398_509_481_984.0,
+        ),
     ] {
         assert_eq!(literal(text.as_bytes(), radix, FREE), Ok(Some(expected)));
     }
     let overflow = "1".repeat(1025);
     assert_eq!(
-        literal(overflow.as_bytes(), 2, FREE),
+        literal(overflow.as_bytes(), LiteralRadix::Binary, FREE),
         Ok(Some(f64::INFINITY))
     );
     let below = format!("{}0{}", "1".repeat(53), "1".repeat(970));
-    assert_eq!(literal(below.as_bytes(), 2, FREE), Ok(Some(f64::MAX)));
+    assert_eq!(
+        literal(below.as_bytes(), LiteralRadix::Binary, FREE),
+        Ok(Some(f64::MAX))
+    );
     let at = format!("{}{}", "1".repeat(54), "0".repeat(970));
-    assert_eq!(literal(at.as_bytes(), 2, FREE), Ok(Some(f64::INFINITY)));
+    assert_eq!(
+        literal(at.as_bytes(), LiteralRadix::Binary, FREE),
+        Ok(Some(f64::INFINITY))
+    );
     let binade = f64::from_bits(2046 << 52);
     let tie = format!("1{}1{}", "0".repeat(52), "0".repeat(970));
     let above = format!("1{}1{}1", "0".repeat(52), "0".repeat(969));
-    assert_eq!(literal(tie.as_bytes(), 2, FREE), Ok(Some(binade)));
     assert_eq!(
-        literal(above.as_bytes(), 2, FREE),
+        literal(tie.as_bytes(), LiteralRadix::Binary, FREE),
+        Ok(Some(binade))
+    );
+    assert_eq!(
+        literal(above.as_bytes(), LiteralRadix::Binary, FREE),
         Ok(Some(binade.next_up()))
     );
 }
@@ -169,14 +190,16 @@ fn radix_rounding() {
 fn literal_and_integer_prefix_boundaries() {
     let digits = [u16::from(b'1'); 2];
     for (radix, expected) in [(0, 11.0), (3, 4.0), (36, 37.0)] {
-        assert_eq!(literal(&digits, radix, FREE), Ok(None));
-        assert_eq!(parse_int(&digits, i32::from(radix), FREE), Ok(expected));
+        assert_eq!(parse_int(&digits, radix, FREE), Ok(expected));
     }
     let mut digits = vec![u16::from(b'1'); 1100];
-    assert_eq!(literal(&digits, 2, FREE), Ok(Some(f64::INFINITY)));
+    assert_eq!(
+        literal(&digits, LiteralRadix::Binary, FREE),
+        Ok(Some(f64::INFINITY))
+    );
     // This unpaired surrogate has an ASCII digit in its low byte.
     digits.push(0xd831);
-    assert_eq!(literal(&digits, 2, FREE), Ok(None));
+    assert_eq!(literal(&digits, LiteralRadix::Binary, FREE), Ok(None));
     assert_eq!(parse_int(&digits, 2, FREE), Ok(f64::INFINITY));
 }
 
@@ -187,7 +210,7 @@ fn cancellation() {
     let input = b"1_000.5e+2";
     for limit in 0..=input.len() {
         let mut count = 0;
-        let result = literal(input, 10, || {
+        let result = literal(input, LiteralRadix::Decimal, || {
             if count == limit {
                 return Err(limit);
             }

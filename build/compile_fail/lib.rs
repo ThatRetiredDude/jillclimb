@@ -4,6 +4,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -14,45 +15,103 @@ enum Diagnostic<'a> {
     Message(&'a str),
 }
 
-/// Require a valid client, then one specific compiler error within a single-line edit.
-///
-/// # Panics
-/// Fails the test if the edit is ambiguous, compilation fails unexpectedly,
-/// or the diagnostic is missing, different or misplaced.
-#[track_caller]
-pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
-    check_edit(accepted, from, to, Diagnostic::Code(code), 1);
+struct Expectation<'a> {
+    line: usize,
+    span: Range<usize>,
+    error: Diagnostic<'a>,
+    count: usize,
 }
 
-/// Procedural macros report an exact message instead of a rustc error code.
-///
-/// # Panics
-/// Fails under the same conditions as [`check`].
-#[track_caller]
-pub fn check_message(accepted: &str, from: &str, to: &str, message: &str) {
-    check_edit(accepted, from, to, Diagnostic::Message(message), 1);
+impl<'a> Expectation<'a> {
+    #[track_caller]
+    fn parse(accepted: &str, rejected: &'a str) -> Self {
+        let mut pass = accepted.lines();
+        let mut fail = rejected.lines().enumerate();
+        assert_eq!(pass.next(), Some("//@ check-pass"));
+        assert_eq!(fail.next(), Some((0, "//@ check-fail")));
+        let (start, end) = fail
+            .next()
+            .and_then(|(_, line)| line.strip_prefix("//@ diagnostic-span: "))
+            .and_then(|range| range.split_once(".."))
+            .expect("missing diagnostic columns");
+        let span = start.parse::<usize>().unwrap()..end.parse::<usize>().unwrap();
+        assert!(span.start > 0 && span.start < span.end);
+
+        // Only the marked edit may differ from the control.
+        let mut edit = None;
+        let mut fail = fail.peekable();
+        while let Some((index, after)) = fail.next() {
+            let before = pass.next().expect("missing control line");
+            for line in [before, after] {
+                let line = line.trim_start();
+                assert!(
+                    !line.starts_with("//@") && !line.starts_with("//~"),
+                    "unexpected directive {line}"
+                );
+            }
+            if before == after {
+                continue;
+            }
+            assert!(edit.is_none(), "multiple edited lines");
+            // rustc columns count characters even when UTF-8 takes several bytes.
+            let before = before.chars().collect::<Vec<_>>();
+            let after = after.chars().collect::<Vec<_>>();
+            let prefix = span.start - 1;
+            let suffix = after
+                .len()
+                .checked_sub(span.end - 1)
+                .expect("span past line end");
+            assert!(before.len() >= prefix + suffix);
+            assert_eq!(before[..prefix], after[..prefix]);
+            assert_eq!(before[before.len() - suffix..], after[span.end - 1..]);
+
+            let kind = fail
+                .next()
+                .and_then(|(_, line)| line.trim_start().strip_prefix("//~^ ERROR "))
+                .filter(|kind| !kind.is_empty())
+                .expect("missing error annotation on the edited line");
+            let count = if fail
+                .next_if(|(_, line)| line.trim_start().strip_prefix("//~| ERROR ") == Some(kind))
+                .is_some()
+            {
+                2
+            } else {
+                1
+            };
+            let error = if kind.len() == 5
+                && kind.starts_with('E')
+                && kind.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+            {
+                Diagnostic::Code(kind)
+            } else {
+                Diagnostic::Message(kind)
+            };
+            edit = Some((index + 1, error, count));
+        }
+        assert!(pass.next().is_none(), "extra control lines");
+        let (line, error, count) = edit.expect("missing client edit");
+        Self {
+            line,
+            span,
+            error,
+            count,
+        }
+    }
 }
 
-/// Require two diagnostics of the same kind at distinct sites in a single
-/// edit. Mixing invariant lifetimes can fail in both directions.
+/// Compile both standalone clients and check the errors in the marked edit.
 ///
 /// # Panics
-/// Fails under the same conditions as [`check`], or if either site is missing.
+/// Fails on missing or inconsistent directives, an invalid control, or a
+/// diagnostic with the wrong kind, count or primary location.
 #[track_caller]
-pub fn check_pair(accepted: &str, from: &str, to: &str, code: &str) {
-    check_edit(accepted, from, to, Diagnostic::Code(code), 2);
-}
-
-#[track_caller]
-fn check_edit(accepted: &str, from: &str, to: &str, error: Diagnostic<'_>, count: usize) {
-    let (prefix, suffix) = accepted.split_once(from).expect("missing edit");
-    assert!(!from.is_empty() && accepted.rfind(from) == Some(prefix.len()));
-    assert!(!from.contains('\n') && !to.contains('\n'));
-    // compile inserts one crate attribute before the client.
-    let line = 2 + prefix.bytes().filter(|b| *b == b'\n').count();
-    let start = 1 + prefix.rsplit('\n').next().unwrap().chars().count();
-    let span = start..start + to.chars().count();
-
+pub fn check(accepted: &str, rejected: &str) {
+    let Expectation {
+        line,
+        span,
+        error,
+        count,
+    } = Expectation::parse(accepted, rejected);
     let config = fs::read_to_string(env::var_os("RUST_CLIENT_ARGS").unwrap()).unwrap();
     let mut rustc = compiler(&config);
     let dir = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
@@ -60,6 +119,7 @@ fn check_edit(accepted: &str, from: &str, to: &str, error: Diagnostic<'_>, count
     rustc
         .args([
             "--edition=2024",
+            "--forbid=unsafe_code",
             "--crate-name=jillclimb_typecheck_client",
             "--crate-type=lib",
             "--emit=metadata",
@@ -71,8 +131,7 @@ fn check_edit(accepted: &str, from: &str, to: &str, error: Diagnostic<'_>, count
     let valid = compile(&mut rustc, accepted);
     assert!(valid.status.success(), "invalid control: {valid:?}");
 
-    let rejected = format!("{prefix}{to}{suffix}");
-    let invalid = compile(&mut rustc, &rejected);
+    let invalid = compile(&mut rustc, rejected);
     assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
     let diagnostics = String::from_utf8(invalid.stderr).unwrap();
     let location = format!("<anon>:{line}:");
@@ -131,10 +190,11 @@ fn compile(rustc: &mut Command, source: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    write!(
-        child.stdin.take().unwrap(),
-        "#![forbid(unsafe_code)]\n{source}"
-    )
-    .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
     child.wait_with_output().unwrap()
 }

@@ -2,20 +2,21 @@
 
 #![no_std]
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, Render, Strings};
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{MatchFrame, MatchStack, RegExpAccess};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, fault};
-use jillclimb_regexp_match::{Match, Matcher, Outcome};
-use jillclimb_substitution::{Piece, Template};
+use jillclimb_regexp_match::{Expansion, Match, Matcher, Outcome};
+use jillclimb_substitution::{Piece, Reference, Template};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -29,15 +30,53 @@ pub enum Plan {
 /// Capture the original pattern before guest code can recompile it. The
 /// first callback publishes the final index and legacy match with its
 /// arguments. Only the final match's start crosses the work reservation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Sequence {
+    cursor: MatchCursor,
+    commit: FirstCallback,
+    subject: Value,
+    callee: ObjectId,
+}
+
+impl Sequence {
+    /// Consume the plan before starting callbacks. Unpacked cursor data
+    /// cannot issue a second plan or substitute another input or function.
+    pub const fn into_parts(self) -> (MatchCursor, Value, ObjectId, FirstCallback) {
+        (self.cursor, self.subject, self.callee, self.commit)
+    }
+}
+
+/// Replay position and fixed metadata retained by the VM continuation.
+#[derive(Clone, Copy, Debug)]
+pub struct MatchCursor {
+    pub first: usize,
+    pub count: NonZeroUsize,
+    pub arguments: usize,
+    matcher: PendingGetter<MatcherCapture>,
+}
+
+impl MatchCursor {
+    /// A callback can recompile the matcher. Keep the original spelling
+    /// while resolving its receiver only on the heap that issued the plan.
+    pub fn capture<H>(&self, heap: &Heap<H>) -> Result<MatcherCapture, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.matcher.enter(heap)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MatcherCapture {
+    pub object: ObjectId,
     pub source: StringId,
     pub flags: StringId,
-    pub first: usize,
     pub unicode: bool,
-    pub count: usize,
-    pub arguments: usize,
-    pub object: ObjectId,
+}
+
+/// Only the first callback can publish the final match and index.
+#[derive(Clone, Copy, Debug)]
+pub struct FirstCallback {
     pub last_match: u32,
     pub update: Option<(PropertyKey, u32)>,
 }
@@ -73,16 +112,14 @@ impl Instance {
         let original = PatternSource::original(heap, source, flags)?;
         let mut history = None;
         let (batch, result, next) = {
-            let (original, mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = match pin!(original.parse_original(host, &mut live, slots.as_mut())).await
-            {
-                Ok(pattern) => pattern,
-                Err(error) => return Err(error.widen()),
-            };
+            let mut slots = None;
+            let prepared = pin!(original.reserve(host, budget, &mut slots)).await?;
+            let (pattern, live) = pin!(prepared.parse_original(host))
+                .await
+                .map_err(Fault::widen)?;
             let update = modes.global || pattern.flags().global() || pattern.flags().sticky();
-            if update && !last.writable {
+            if update && !last.writable() {
                 drop(slots);
-                drop(live);
                 budget.check(host)?;
                 return Ok(Plan::Done(TYPE_ERROR));
             }
@@ -102,66 +139,81 @@ impl Instance {
                 modes,
                 first,
             };
-            let mut stack = MatchStack::empty();
+            let mut stack = MatchStack::new(host, live)?;
             let mut pass = replacement.start(heap.strings()?)?;
+            let (frames, live) = stack.frames(host).map_err(Fault::widen)?;
+            let mut progress = pin!(pass.run(host, live, frames, None, &mut history, None)).await?;
             let size = loop {
-                let frames = stack.frames(host, &mut live).map_err(Fault::widen)?;
-                let progress =
-                    pin!(pass.run(host, &mut live, frames, None, &mut history, None)).await?;
                 match progress {
-                    Progress::Grow(need) => {
-                        pin!(stack.grow(host, &mut live, need)).await?;
+                    Progress::Grow(expansion) => {
+                        let mut loan = pin!(stack.grow_search(host, expansion)).await?;
+                        let (frames, live) = loan.frames(host).map_err(Fault::widen)?;
+                        progress =
+                            pin!(pass.run(host, live, frames, None, &mut history, None)).await?;
                     }
                     Progress::Done(size) => break size,
                 }
             };
-            if size.matches != 0 && args.template.is_none() {
+            if let Some(count) = NonZeroUsize::new(size.matches)
+                && let Material::Function(callee) = args.material
+            {
                 let captures = usize::try_from(pattern.captures()).map_err(|_| Fault::Overflow)?;
                 let arguments = captures
                     .checked_add(if named { 4 } else { 3 })
                     .ok_or(Fault::Overflow)?;
                 let next = u32::try_from(size.next).map_err(|_| Fault::Overflow)?;
-                let sequence = Sequence {
-                    source,
-                    flags,
+                let cursor = MatchCursor {
                     first,
-                    unicode: modes.unicode,
-                    count: size.matches,
+                    count,
                     arguments,
-                    object: id,
+                    matcher: heap.suspend_getter(MatcherCapture {
+                        object: id,
+                        source,
+                        flags,
+                        unicode: modes.unicode,
+                    })?,
+                };
+                let commit = FirstCallback {
                     last_match: size.last_match,
-                    update: update.then_some((last.key, next)),
+                    update: update.then_some((last.key(), next)),
                 };
                 drop(stack);
                 drop(slots);
-                drop(live);
                 budget.check(host)?;
-                return Ok(Plan::Matches(sequence));
+                return Ok(Plan::Matches(Sequence {
+                    cursor,
+                    commit,
+                    subject: args.subject,
+                    callee,
+                }));
             }
             // A single string must fit the heap's u32 span. Executing
             // the regexp still updates lastIndex and the legacy captures.
             let fits = u32::try_from(size.len).is_ok();
             if fits && (size.matches != 0 || !matches!(args.subject, Value::String(_))) {
-                pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
+                pin!(heap.reserve(host, stack.budget(), 1, size.len)).await?;
             }
             let mut batch = heap.batch();
             let result = if fits && size.matches == 0 {
-                BuiltinStep::Return(Value::String(
-                    args.input.intern(host, &mut live, &mut batch)?,
-                ))
+                BuiltinStep::Return(Value::String(args.input.intern(
+                    host,
+                    stack.budget(),
+                    &mut batch,
+                )?))
             } else {
+                let (frames, live) = stack.frames(host).map_err(Fault::widen)?;
                 let replay = Replay {
                     replacement: &replacement,
-                    frames: stack.frames(host, &mut live).map_err(Fault::widen)?,
+                    frames,
                     history: &mut history,
                     size,
                 };
                 if fits {
                     let text =
-                        pin!(batch.create_string_async(host, &mut live, size.len, replay)).await?;
+                        pin!(batch.create_string_async(host, live, size.len, replay)).await?;
                     BuiltinStep::Return(Value::String(text))
                 } else {
-                    pin!(replay.render(host, &mut live, batch.strings()?, None)).await?;
+                    pin!(replay.render(host, live, batch.strings()?, None)).await?;
                     BuiltinStep::Error(ErrorKind::Range)
                 }
             };
@@ -171,7 +223,7 @@ impl Instance {
         budget.check(host)?;
         let write = if let Some(next) = next {
             let next = u32::try_from(next).map_err(|_| Fault::Overflow)?;
-            Some((id, last.key, Value::Number(f64::from(next))))
+            Some((id, last.key(), Value::Number(f64::from(next))))
         } else {
             None
         };
@@ -183,7 +235,7 @@ impl Instance {
 struct Arguments {
     input: Text,
     subject: Value,
-    template: Option<Text>,
+    material: Material,
 }
 
 impl Arguments {
@@ -201,22 +253,27 @@ impl Arguments {
             return Ok(None);
         };
         budget.charge(host, Resource::Fuel, 1)?;
-        let template = if let Value::Object(function) = replacement
+        let material = if let Value::Object(function) = replacement
             && heap.kind(function)?.is_callable()
         {
-            None
+            Material::Function(function)
         } else {
             let Some(text) = Text::new(replacement)? else {
                 return Ok(None);
             };
-            Some(text)
+            Material::Template(text)
         };
         Ok(Some(Self {
             input,
             subject,
-            template,
+            material,
         }))
     }
+}
+
+enum Material {
+    Function(ObjectId),
+    Template(Text),
 }
 
 struct Replacement<'a> {
@@ -231,10 +288,9 @@ struct Replacement<'a> {
 impl Replacement<'_> {
     fn start<'a, E>(&'a self, strings: Strings<'a>) -> Result<Pass<'a>, Fault<E>> {
         let input = self.args.input.units(strings)?;
-        let template = if let Some(text) = &self.args.template {
-            Some(text.units(strings)?)
-        } else {
-            None
+        let template = match &self.args.material {
+            Material::Template(text) => Some(text.units(strings)?),
+            Material::Function(_) => None,
         };
         Ok(Pass {
             replacement: self,
@@ -320,7 +376,7 @@ impl Pass<'_> {
                     budget.enter(host).await?;
                     continue;
                 }
-                Some(Outcome::NeedSpace(need)) => return Ok(Progress::Grow(need)),
+                Some(Outcome::NeedSpace(expansion)) => return Ok(Progress::Grow(expansion)),
                 Some(Outcome::NoMatch) => {
                     self.result.next = 0;
                     break;
@@ -328,7 +384,7 @@ impl Pass<'_> {
                 Some(Outcome::Matched(m)) => m,
             };
             self.result.matches = self.result.matches.checked_add(1).ok_or(Fault::Overflow)?;
-            let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+            let whole = matched.whole();
             self.result.last_match = u32::try_from(whole.start).map_err(|_| Fault::Overflow)?;
             if expected.is_some_and(|size| self.result.matches == size.matches) {
                 *history = replacement.tracking.matched(
@@ -338,8 +394,10 @@ impl Pass<'_> {
                     &matched,
                 )?;
             }
-            if self.template.is_some() && whole.start >= self.end {
-                pin!(self.emit(host, budget, &mut output, &matched, &whole)).await?;
+            if let Some(template) = self.template
+                && whole.start >= self.end
+            {
+                pin!(self.emit(host, budget, &mut output, &matched, &whole, template)).await?;
                 self.end = whole.end;
             }
             if flags.global() || flags.sticky() {
@@ -367,11 +425,11 @@ impl Pass<'_> {
         output: &mut Option<&mut [u16]>,
         matched: &Match<'_>,
         whole: &Range<usize>,
+        template: &[u16],
     ) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        let template = self.template.ok_or(Fault::InvalidState)?;
         let pattern = self.replacement.pattern;
         let count = usize::try_from(pattern.captures()).map_err(|_| Fault::Overflow)?;
         let mut scan = Template::new(count, self.replacement.named);
@@ -384,11 +442,13 @@ impl Pass<'_> {
                 Piece::Match => self.input.get(whole.clone()),
                 Piece::Prefix => self.input.get(..whole.start),
                 Piece::Suffix => self.input.get(whole.end..),
-                Piece::Capture(i) => {
-                    let i = u32::try_from(i).map_err(|_| Fault::Overflow)?;
-                    self.input.get(matched.capture(i).unwrap_or(0..0))
-                }
-                Piece::Named(range) => {
+                Piece::Capture(Reference::Numbered(i)) => self.input.get(
+                    matched
+                        .capture(i.ordinal())
+                        .map_err(|_| Fault::InvalidState)?
+                        .unwrap_or(0..0),
+                ),
+                Piece::Capture(Reference::Named(range)) => {
                     let name = template.get(range).ok_or(Fault::InvalidState)?;
                     self.input
                         .get(named(host, budget, pattern, matched, name).await?)
@@ -431,7 +491,7 @@ impl Size {
 }
 
 enum Progress {
-    Grow(usize),
+    Grow(Expansion),
     Done(Size),
 }
 
@@ -450,7 +510,10 @@ where
 {
     'capture: for i in 1..=pattern.captures() {
         budget.charge_fuel(host, 1).await?;
-        let (Some(range), Some(id)) = (matched.capture(i), pattern.name(i)) else {
+        let (Some(range), Some(id)) = (
+            matched.capture(i).map_err(|_| Fault::InvalidState)?,
+            pattern.name(i),
+        ) else {
             continue;
         };
         let mut chars = char::decode_utf16(name.iter().copied());
@@ -490,7 +553,7 @@ where
     let Some(observed) = jillclimb_regexp_get::native_flags(host, budget, heap, id)? else {
         return Ok(TYPE_ERROR);
     };
-    let modes = Modes::scan(host, budget, observed.units(heap)?)?;
+    let modes = Modes::scan(host, budget, observed.units()?)?;
     if !matches!(heap.kind(id)?, ObjectKind::RegExp { .. }) {
         if modes.global && !pin!(jillclimb_regexp_instance::reset(host, budget, heap, id)).await? {
             return Ok(TYPE_ERROR);
@@ -539,7 +602,7 @@ where
         return Ok(None);
     };
     let last = LastIndex::get(host, budget, heap, id)?;
-    if modes.global && !last.writable {
+    if modes.global && !last.writable() {
         return Ok(Some(Plan::Done(TYPE_ERROR)));
     }
     match jillclimb_regexp_exec::native_exec(host, budget, heap, id) {

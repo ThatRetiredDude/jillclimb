@@ -3,7 +3,11 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "module_graph",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/module_graph:__pkg__",
+        "//tests/suites/module_jobs:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/environment",
@@ -11,7 +15,6 @@ interpreter_library(
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/module_graph/link",
         "//jillclimb/runtime/module_graph/requests",
-        "//jillclimb/runtime/module_graph/resolver",
         "//jillclimb/runtime/module_graph/table",
         "//jillclimb/runtime/modules",
         "//jillclimb/runtime/policy",

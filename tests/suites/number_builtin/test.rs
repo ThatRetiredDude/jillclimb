@@ -6,16 +6,16 @@ use std::collections::TryReserveError;
 
 use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, NumberMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{BigIntId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -171,10 +171,7 @@ fn constructor_getter() {
         .unwrap();
     let key = heap.intern_str(&Local, &mut budget, "prototype").unwrap();
     let property = Partial {
-        change: Change::Accessor {
-            get: Some(Some(getter)),
-            set: None,
-        },
+        change: Change::Getter(Some(getter)),
         ..Partial::default()
     };
     assert!(
@@ -200,7 +197,7 @@ fn constructor_getter() {
         &Local,
         &mut budget,
         &mut heap,
-        &integers,
+        &mut integers,
         method,
         call,
     ))
@@ -217,7 +214,7 @@ fn constructor_getter() {
         &Local,
         &mut budget,
         &mut heap,
-        &integers,
+        &mut integers,
         method,
         call,
     ))
@@ -234,9 +231,67 @@ fn constructor_getter() {
     assert_eq!(callee, getter);
     assert_eq!(receiver, Value::Object(target));
     assert!(args.as_ref().is_empty());
-    let finish = |heap: &mut Heap<Local>, budget: &mut Budget, result| {
+    // A peer can hold the same IDs but must not receive this boxed number.
+    let mut peer = Realm::new(&Policy::default());
+    ready(peer.heap.reserve(&Local, &mut peer.budget, roots + 12, 9)).unwrap();
+    peer.heap
+        .initialize_roots(&Local, &mut peer.budget)
+        .unwrap();
+    peer.heap
+        .create_object(&Local, &mut peer.budget, ObjectKind::Number(0.0), None)
+        .unwrap();
+    let proto = peer
+        .heap
+        .create_object(&Local, &mut peer.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert_eq!(
+        target,
+        peer.heap
+            .create_object(&Local, &mut peer.budget, function, Some(proto))
+            .unwrap()
+    );
+    let mut other = BigInts::new();
+    assert_eq!(
+        integer,
+        ready(other.intern_i128(&Local, &mut peer.budget, 37)).unwrap()
+    );
+    let slots = peer.heap.slot_count().unwrap();
+    let fuel = peer.budget.used(Resource::Fuel);
+    let mixed = ready(jillclimb_number_builtin::resume(
+        &Local,
+        &mut peer.budget,
+        &mut peer.heap,
+        &mut other,
+        resume,
+        Ok(Value::Object(proto)),
+    ));
+    assert!(matches!(mixed, Err(Fault::InvalidState)), "{mixed:?}");
+    assert_eq!(peer.heap.slot_count().unwrap(), slots);
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+
+    // An unrelated integer store cannot provide the number at entry either.
+    let before = budget.used(Resource::Fuel);
+    let mixed = ready(jillclimb_number_builtin::begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut other,
+        method,
+        Call {
+            new_target: None,
+            ..call
+        },
+    ));
+    assert!(matches!(mixed, Err(Fault::InvalidState)), "{mixed:?}");
+    assert_eq!(budget.used(Resource::Fuel), before);
+    let mut finish = |heap: &mut Heap<Local>, budget: &mut Budget, result| {
         ready(jillclimb_number_builtin::resume(
-            &Local, budget, heap, &integers, resume, result,
+            &Local,
+            budget,
+            heap,
+            &mut integers,
+            resume,
+            result,
         ))
         .unwrap()
     };
@@ -279,7 +334,7 @@ fn parse_integer_text() {
             &Local,
             &mut budget,
             &mut heap,
-            &integers,
+            &mut integers,
             NumberMethod::ParseInt,
             call,
         ))
@@ -510,4 +565,94 @@ fn locale_strings() {
         realm.call(method, Value::Number(0.0), &[Value::Undefined, Value::Null]),
         BuiltinStep::Error(ErrorKind::Type)
     );
+}
+
+/// The radix hook cannot change the spelling of a `BigInt` that `parseInt`
+/// already converted. A different table can share the heap's payer.
+#[test]
+fn parse_retained_integer() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(
+        &Local,
+        &mut budget,
+        roots + 7,
+        WellKnownSymbol::ToPrimitive.description().len(),
+    ))
+    .unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let key = heap
+        .create_well_known(&Local, &mut budget, WellKnownSymbol::ToPrimitive)
+        .unwrap();
+    let hook = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Builtin(Builtin::Number(NumberMethod::ValueOf)),
+            None,
+        )
+        .unwrap();
+    let arg = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            arg,
+            PropertyKey::Symbol(key),
+            Partial::value(Value::Object(hook))
+        )
+        .unwrap()
+    );
+    let mut table = BigInts::new();
+    let mut peer = BigInts::new();
+    let id = ready(table.intern_i128(&Local, &mut budget, 123)).unwrap();
+    assert_eq!(
+        id,
+        ready(peer.intern_i128(&Local, &mut budget, 37)).unwrap()
+    );
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::BigInt(id), Value::Object(arg)],
+    };
+    let step = ready(jillclimb_number_builtin::begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut table,
+        NumberMethod::ParseInt,
+        call,
+    ))
+    .unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!("{step:?}");
+    };
+    let value = Ok(Value::Number(10.0));
+    let fuel = budget.used(Resource::Fuel);
+    let wrong = ready(jillclimb_number_builtin::resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut peer,
+        resume,
+        value,
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    let result = ready(jillclimb_number_builtin::resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut table,
+        resume,
+        value,
+    ))
+    .unwrap();
+    assert!(matches!(
+        result,
+        CallStep::Complete(BuiltinStep::Return(Value::Number(123.0)))
+    ));
 }

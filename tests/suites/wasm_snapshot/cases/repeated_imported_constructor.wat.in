@@ -1,0 +1,8 @@
+(module
+        (type $s (struct (field i32) (field f32)))
+        (import "host" "n" (global $n i32))
+        (import "host" "f" (global $f f32))
+        (global $s (ref $s) global.get $n {adds} global.get $f struct.new $s)
+        (func (export "read") (result i32 f32)
+            global.get $s struct.get $s 0
+            global.get $s struct.get $s 1))

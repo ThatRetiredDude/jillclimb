@@ -9,49 +9,66 @@ pub use jillclimb_segment_locale::Locale;
 
 static TABLES: Tables = include!("tables.in");
 
-/// An allocation-free cursor over one immutable ECMAScript string.
+/// Initial boundary rules shared by scans of different strings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Segments {
-    position: usize,
+pub struct Segmenter {
     state: State,
 }
 
-impl Segments {
+impl Segmenter {
     pub fn new(granularity: Granularity) -> Self {
         let state = match granularity {
             Granularity::Grapheme => State::Grapheme(Grapheme::default()),
             Granularity::Word => State::Word(Word::default()),
             Granularity::Sentence => State::Sentence(Sentence::default()),
         };
-        Self { position: 0, state }
+        Self { state }
     }
 
     /// Parse both stored slots before starting a localized boundary scan.
     pub fn from_slots(locale: &[u16], granularity: &[u16]) -> Option<Self> {
         let locale = Locale::lookup(locale)?;
-        let mut cursor = Self::new(Granularity::parse(granularity)?);
-        match &mut cursor.state {
+        let mut profile = Self::new(Granularity::parse(granularity)?);
+        match &mut profile.state {
             State::Grapheme(_) => {}
             State::Word(context) => context.japanese = locale == Locale::JAPANESE,
             State::Sentence(context) => context.greek = locale == Locale::GREEK,
         }
-        Some(cursor)
+        Some(profile)
     }
 
+    pub const fn scan(self, input: &[u16]) -> Segments<'_> {
+        Segments {
+            input,
+            position: 0,
+            state: self.state,
+        }
+    }
+}
+
+/// An allocation-free cursor whose boundary and lookbehind belong to one
+/// immutable ECMAScript string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Segments<'a> {
+    input: &'a [u16],
+    position: usize,
+    state: State,
+}
+
+impl Segments<'_> {
     /// Advance a cursor to a saved UTF-16 index, rejecting offsets
     /// inside a segment. Charge the caller for every replayed boundary scan.
     pub fn at_boundary<E>(
         mut self,
-        input: &[u16],
         index: usize,
         mut tick: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
         tick()?;
-        if index > input.len() {
+        if index > self.input.len() {
             return Ok(None);
         }
         while self.position < index {
-            if self.next_segment(input, &mut tick)?.is_none() {
+            if self.next_segment(&mut tick)?.is_none() {
                 return Ok(None);
             }
         }
@@ -71,17 +88,16 @@ impl Segments {
         }
     }
 
-    /// Pass the same string each time. `tick` checks cancellation and debits
+    /// `tick` checks cancellation and debits
     /// work before each code point read, including lookahead. An error leaves
     /// this cursor unchanged. It does not undo charges made by the caller.
     pub fn next_segment<E>(
         &mut self,
-        input: &[u16],
         mut tick: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Segment>, E> {
         let start = self.position;
         let mut cursor = Cursor {
-            input,
+            input: self.input,
             position: start,
         };
         let mut state = self.state;

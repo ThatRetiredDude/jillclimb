@@ -1,0 +1,5 @@
+WebAssembly.validate(
+  new Uint8Array({bytes:?}),
+  {{ strings: false, duplicate: false, namespace: null }},
+  () => WebAssembly.Module.prototype,
+)

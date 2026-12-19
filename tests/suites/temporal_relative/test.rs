@@ -10,7 +10,7 @@ use jillclimb_temporal::{
     Calendar, Date, DateTime, Disambiguation, Instant, NS_PER_DAY, Offset, Overflow, Slots, Time,
     Zone,
 };
-use jillclimb_temporal_math::{Rounding, RoundingMode};
+use jillclimb_temporal_math::{Increment, Rounding, RoundingMode};
 use jillclimb_temporal_relative::{add, compare, difference, round, round_duration, total};
 
 const ISO: Calendar = Calendar::Iso;
@@ -51,7 +51,7 @@ fn rounding(unit: Unit, mode: RoundingMode) -> Rounding {
     Rounding {
         unit,
         mode,
-        increment: 1,
+        increment: Increment::ONE,
     }
 }
 
@@ -336,7 +336,7 @@ fn backward_fold() {
     ] {
         let r = Rounding {
             unit: Unit::Day,
-            increment: 2,
+            increment: Increment::new(2).unwrap(),
             mode,
         };
         assert_eq!(
@@ -400,13 +400,21 @@ fn difference_options() {
     // Equal instants need no calendar window once the options are valid.
     let huge = Rounding {
         unit: Unit::Month,
-        increment: 1_000_000_000,
+        increment: Increment::new(1_000_000_000).unwrap(),
         ..r
     };
     assert_eq!(difference(utc, utc, Unit::Month, huge), Some(zero));
-    for increment in [0, 7, 1000, u32::MAX] {
+    for increment in [7, 1000] {
         assert_eq!(
-            difference(utc, utc, Unit::Day, Rounding { increment, ..r }),
+            difference(
+                utc,
+                utc,
+                Unit::Day,
+                Rounding {
+                    increment: Increment::new(increment).unwrap(),
+                    ..r
+                }
+            ),
             None
         );
     }
@@ -423,7 +431,7 @@ fn difference_options() {
             zero,
             Unit::Year,
             Rounding {
-                increment: 2,
+                increment: Increment::new(2).unwrap(),
                 ..month
             },
             Some(utc)
@@ -450,7 +458,7 @@ fn relative_limits() {
     assert_eq!(total(hour, Unit::Hour, Some(end)), Some(1.));
     let huge = Rounding {
         unit: Unit::Year,
-        increment: 1_000_000_000,
+        increment: Increment::new(1_000_000_000).unwrap(),
         ..r
     };
     assert_eq!(difference(next, end, Unit::Year, huge), None);

@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "script",
@@ -18,12 +19,32 @@ host_test(
     deps = [
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/builtins/async_dispose",
+        "//jillclimb/runtime/builtins/async_iterator_dispose",
+        "//jillclimb/runtime/builtins/disposable_builtin",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/disposal",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/async_dispose",
+        "//jillclimb/runtime/builtins/async_iterator_dispose",
+        "//jillclimb/runtime/builtins/disposable_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/disposal",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

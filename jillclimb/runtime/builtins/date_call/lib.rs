@@ -7,10 +7,10 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
-use jillclimb_date::Time;
+use jillclimb_date::{DateValue, Time};
 use jillclimb_date_fields::{Fields, Update};
 use jillclimb_date_string::parse;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{DateReceiver, Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
@@ -29,17 +29,17 @@ pub struct Resume(Next);
 enum Next {
     Convert(jillclimb_primitive::Resume, Conversion),
     Parse(jillclimb_text_primitive::Resume),
-    IsoGetter(ObjectId),
-    IsoMethod,
-    Prototype(f64),
+    IsoGetter(PendingGetter<ObjectId>),
+    IsoMethod(PendingGetter<()>),
+    Prototype(jillclimb_constructor_prototype::Lookup, Option<Time>),
 }
 
 /// Operations selected after validating the receiver and new target.
 pub enum Input {
-    Create(Time),
-    Construct,
+    Create(ObjectId, Time),
+    Construct(ObjectId),
     Utc,
-    Set(Setter, Option<Time>),
+    Set(Setter),
     Parse,
     Primitive,
     Json,
@@ -56,23 +56,33 @@ impl Input {
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
         let mut value = call.arg(0);
         let conversion = match self {
-            Self::Create(time) => {
-                return pin!(create(host, budget, heap, call, time.number())).await;
+            Self::Create(target, time) => {
+                return pin!(create(host, budget, heap, target, Some(time))).await;
             }
-            Self::Construct if call.args.len() == 1 => {
+            Self::Construct(target) if call.args.len() == 1 => {
                 if let Value::Object(id) = value
-                    && let ObjectKind::Date(number) = heap.kind(id)?
+                    && let ObjectKind::Date(date) = heap.kind(id)?
                 {
                     // Copying a Date never consults its user-defined properties.
-                    let number = Time::clip(number).map_or(f64::NAN, Time::number);
-                    return pin!(create(host, budget, heap, call, number)).await;
+                    let time = date.time();
+                    return pin!(create(host, budget, heap, target, time)).await;
                 }
-                Conversion::Single
+                Conversion::Single(target)
             }
-            Self::Construct | Self::Utc => Conversion::Numbers(Fields::construct()),
-            Self::Set(setter, time) => Conversion::Numbers(Fields::set(setter, time)),
+            Self::Construct(target) => Conversion::Numbers(Fields::construct(target, call.args)),
+            Self::Utc => Conversion::Numbers(Fields::utc(call.args)),
+            Self::Set(setter) => {
+                let Value::Object(id) = call.receiver else {
+                    return Ok(TYPE_ERROR);
+                };
+                let Some((receiver, date)) = heap.date_receiver(id)? else {
+                    return Ok(TYPE_ERROR);
+                };
+                Conversion::Numbers(Fields::set(receiver, setter, date.time(), call.args))
+            }
             Self::Parse => {
                 let step = pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?;
                 return parsed(heap, step);
@@ -104,7 +114,7 @@ impl Input {
                 Conversion::Json(object)
             }
         };
-        pin!(convert(host, budget, heap, call, conversion, value)).await
+        pin!(convert(host, budget, heap, conversion, value)).await
     }
 }
 
@@ -112,14 +122,14 @@ impl Input {
 enum Conversion {
     Primitive,
     Json(ObjectId),
-    Single,
-    Numbers(Fields),
+    Single(ObjectId),
+    Numbers(Fields<DateReceiver>),
 }
 
 impl Conversion {
     const fn hint(self) -> Hint {
         match self {
-            Self::Primitive | Self::Single => Hint::Default,
+            Self::Primitive | Self::Single(_) => Hint::Default,
             Self::Numbers(_) | Self::Json(_) => Hint::Number,
         }
     }
@@ -129,19 +139,28 @@ impl Conversion {
     }
 }
 
-/// Resume with `call` from the original frame, never from the nested
-/// guest invocation. Only guest throws are passed into this method.
+/// The pending conversion owns the remaining numeric arguments.
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let next = resume.0;
+    match next {
+        Next::Convert(read, _) => read.check_heap(heap)?,
+        Next::Parse(read) => read.check_heap(heap)?,
+        Next::IsoGetter(read) => {
+            read.enter(heap)?;
+        }
+        Next::IsoMethod(read) => read.enter(heap)?,
+        Next::Prototype(lookup, _) => lookup.check_heap(heap)?,
+    }
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -151,7 +170,7 @@ where
         }
     };
     heap.check_value(value)?;
-    match resume.0 {
+    match next {
         Next::Parse(next) => {
             let step = pin!(jillclimb_text_primitive::resume(
                 host,
@@ -163,22 +182,13 @@ where
             .await?;
             parsed(heap, step)
         }
-        Next::IsoMethod => Ok(returned(value)),
-        Next::IsoGetter(object) => invoke_iso(heap, object, value),
-        Next::Prototype(number) => {
-            let constructor = call.new_target.ok_or(Fault::InvalidState)?;
-            let Some(prototype) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                constructor,
-                value,
-                Intrinsic::DatePrototype,
-            )?
-            else {
+        Next::IsoMethod(_) => Ok(returned(value)),
+        Next::IsoGetter(read) => invoke_iso(heap, read.enter(heap)?, value),
+        Next::Prototype(lookup, time) => {
+            let Some(prototype) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE_ERROR);
             };
-            pin!(allocate(host, budget, heap, number, prototype)).await
+            pin!(allocate(host, budget, heap, time, prototype)).await
         }
         Next::Convert(next, conversion) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -192,7 +202,7 @@ where
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
                 return Ok(conversion.retain(step));
             };
-            pin!(convert(host, budget, heap, call, conversion, value)).await
+            pin!(convert(host, budget, heap, conversion, value)).await
         }
     }
 }
@@ -201,14 +211,13 @@ async fn convert<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
     mut conversion: Conversion,
     mut value: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let number = loop {
+    let (target, time) = loop {
         budget.check(host)?;
         if matches!(value, Value::Object(_)) {
             let step = pin!(jillclimb_primitive::begin(
@@ -239,11 +248,14 @@ where
                 ))
                 .await?;
                 let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                    return Ok(step.map_resume(|()| Resume(Next::IsoGetter(*object))));
+                    return step.try_map_resume(|()| {
+                        heap.suspend_getter(*object)
+                            .map(|read| Resume(Next::IsoGetter(read)))
+                    });
                 };
                 return invoke_iso(heap, *object, method);
             }
-            Conversion::Single => {
+            Conversion::Single(target) => {
                 let time = if let Value::String(id) = value {
                     parse(heap.string(id)?)
                 } else {
@@ -252,39 +264,31 @@ where
                     };
                     Time::clip(number)
                 };
-                break time.map_or(f64::NAN, Time::number);
+                break (*target, time);
             }
             Conversion::Numbers(fields) => {
                 let Some(number) = to_number(host, budget, heap, value)? else {
                     return Ok(TYPE_ERROR);
                 };
-                match fields
-                    .push(number, call.args.len())
-                    .ok_or(Fault::InvalidState)?
-                {
-                    Update::Next(i) => value = call.arg(i),
-                    Update::Construct(number) => {
-                        if call.new_target.is_none() {
-                            return Ok(returned(Value::Number(number)));
-                        }
-                        break number;
+                match fields.push(number) {
+                    Update::Next(next, arg) => {
+                        *fields = next;
+                        value = arg;
                     }
-                    Update::Unchanged => return Ok(returned(Value::Number(f64::NAN))),
-                    Update::Set(number) => {
-                        let Value::Object(id) = call.receiver else {
-                            return Err(Fault::InvalidState);
-                        };
-                        if !matches!(heap.kind(id)?, ObjectKind::Date(_)) {
-                            return Err(Fault::InvalidState);
-                        }
-                        heap.transition(host, budget, id, |_| Ok(ObjectKind::Date(number)))?;
-                        return Ok(returned(Value::Number(number)));
+                    Update::Construct(target, time) => break (target, time),
+                    Update::Return(time) => {
+                        return Ok(returned(Value::Number(time.map_or(f64::NAN, Time::number))));
+                    }
+                    Update::Set(receiver, time) => {
+                        heap.date_write(host, budget, receiver)?
+                            .set(DateValue::new(time))?;
+                        return Ok(returned(Value::Number(time.map_or(f64::NAN, Time::number))));
                     }
                 }
             }
         }
     };
-    pin!(create(host, budget, heap, call, number)).await
+    pin!(create(host, budget, heap, target, time)).await
 }
 
 fn parsed<H>(
@@ -305,7 +309,7 @@ where
 }
 
 fn invoke_iso<H>(
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     object: ObjectId,
     value: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -319,7 +323,7 @@ where
             callee,
             receiver: Value::Object(object),
             args: Arguments::None,
-            resume: Resume(Next::IsoMethod),
+            resume: Resume(Next::IsoMethod(heap.suspend_getter(())?)),
         });
     }
     Ok(TYPE_ERROR)
@@ -333,13 +337,12 @@ async fn create<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
-    number: f64,
+    constructor: ObjectId,
+    time: Option<Time>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let constructor = call.new_target.ok_or(Fault::InvalidState)?;
     let step = pin!(jillclimb_constructor_prototype::begin(
         host,
         budget,
@@ -350,10 +353,10 @@ where
     .await?;
     match step {
         jillclimb_constructor_prototype::Step::Ready(prototype) => {
-            pin!(allocate(host, budget, heap, number, prototype)).await
+            pin!(allocate(host, budget, heap, time, prototype)).await
         }
         jillclimb_constructor_prototype::Step::Invoke(step) => {
-            Ok(step.map_resume(|()| Resume(Next::Prototype(number))))
+            Ok(step.map_resume(|lookup| Resume(Next::Prototype(lookup, time))))
         }
     }
 }
@@ -362,13 +365,18 @@ async fn allocate<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    number: f64,
+    time: Option<Time>,
     prototype: ObjectId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let id = heap.create_object(host, budget, ObjectKind::Date(number), Some(prototype))?;
+    let id = heap.create_object(
+        host,
+        budget,
+        ObjectKind::Date(DateValue::new(time)),
+        Some(prototype),
+    )?;
     Ok(returned(Value::Object(id)))
 }

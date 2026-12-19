@@ -7,7 +7,6 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/builtins/iterator_result",
-        "//jillclimb/runtime/builtins/regexp",
         "//jillclimb/runtime/builtins/regexp/regexp_exec",
         "//jillclimb/runtime/builtins/regexp/regexp_history",
         "//jillclimb/runtime/builtins/regexp/regexp_index",

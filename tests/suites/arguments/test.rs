@@ -11,12 +11,12 @@ use jillclimb_bytecode::{
 };
 use jillclimb_environment::{EnvironmentId, Environments};
 use jillclimb_functions::{Closure, Invocation};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::{Access, Bindings};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
-use jillclimb_programs::CodeId;
+use jillclimb_policy::{Budget, Fault, Host, OwnedBudget, Policy, Resource};
+use jillclimb_programs::{CodeId, ProgramHost, ProgramSlot, Programs};
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -70,33 +70,53 @@ impl VerificationHost for Code {
     }
 }
 
+impl ProgramHost for Code {
+    type ProgramBuffer = Vec<ProgramSlot<Vec<u8>>>;
+
+    async fn program_buffer(&self, count: usize) -> Result<Self::ProgramBuffer, TryReserveError> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count)?;
+        slots.resize_with(count, ProgramSlot::default);
+        Ok(slots)
+    }
+}
+
 struct Realm {
-    heap: Heap<Local>,
+    heap: OwnedHeap<Local>,
     env: Environments<Local>,
-    budget: Budget,
+    budget: OwnedBudget,
     scope: EnvironmentId,
     callee: ObjectId,
 }
 
 impl Realm {
-    fn new(program: &Program<Vec<u8>>) -> Self {
+    fn new(program: &Program<Vec<u8>>) -> (Self, Programs<Code>) {
         let mut budget = Budget::new(&Policy::default());
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         let mut env = Environments::<Local>::new();
-        let closure = Closure {
-            code: CodeId(0),
-            function: FUNCTION,
-            environment: EnvironmentId::GLOBAL,
-        };
-        let meta = program.function(FUNCTION).unwrap();
-        let callee = ready(closure.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let mut programs = Programs::new();
+        assert_eq!(
+            ready(programs.retain(&Code, &mut budget, program)).unwrap(),
+            CodeId(0)
+        );
+        programs.link_heap(&budget, &mut heap).unwrap();
+        let closure = Closure::capture(
+            &programs,
+            &budget,
+            CodeId(0),
+            FUNCTION,
+            EnvironmentId::GLOBAL,
+        )
+        .unwrap();
+        let meta = closure.meta();
+        let callee = ready(closure.create(&Local, &mut budget, &mut heap, None)).unwrap();
         let call = Invocation {
             callee,
             receiver: Value::Undefined,
             new_target: None,
             destination: None,
         };
-        let cursor = ready(closure.enter(&Local, &mut budget, &mut heap, &mut env, meta, call))
+        let (cursor, _) = ready(call.enter(&Local, &mut budget, &mut heap, &mut env, &programs))
             .unwrap()
             .unwrap();
         let mut realm = Self {
@@ -111,7 +131,7 @@ impl Realm {
                 .unwrap()
                 .unwrap();
         }
-        realm
+        (realm, programs)
     }
 
     fn bindings(&mut self) -> Bindings<'_, Local> {
@@ -145,6 +165,10 @@ impl Realm {
 }
 
 fn program(params: &[&str], mapped: bool) -> Program<Vec<u8>> {
+    prologue(params, mapped, !mapped)
+}
+
+fn prologue(params: &[&str], mapped: bool, strict: bool) -> Program<Vec<u8>> {
     let mut budget = Budget::new(&Policy::default());
     let length = u32::try_from(params.len()).unwrap();
     let layout = Layout {
@@ -169,7 +193,7 @@ fn program(params: &[&str], mapped: bool) -> Program<Vec<u8>> {
     .unwrap();
     b.function(Function {
         kind: FunctionKind::Normal,
-        strict: !mapped,
+        strict,
         entry: Target(1),
         registers: 1,
         length,
@@ -204,6 +228,11 @@ fn program(params: &[&str], mapped: bool) -> Program<Vec<u8>> {
     ready(b.finish(&Code, &mut guard)).unwrap()
 }
 
+fn site(program: &Program<Vec<u8>>) -> Target {
+    let meta = program.function(FUNCTION).unwrap();
+    Target(meta.entry.0 + meta.length)
+}
+
 fn data(descriptor: Descriptor, enumerable: bool) -> Value {
     assert_eq!(descriptor.enumerable, enumerable);
     assert!(descriptor.configurable);
@@ -222,8 +251,7 @@ fn data(descriptor: Descriptor, enumerable: bool) -> Value {
 #[test]
 fn unmapped_attributes() {
     let code = program(&["x"], false);
-    let mut realm = Realm::new(&code);
-    let callee = realm.callee;
+    let (mut realm, programs) = Realm::new(&code);
     let proto = realm.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
     let values = realm.heap.intrinsic(Intrinsic::ArrayValues).unwrap();
     let key = PropertyKey::String(realm.name("values"));
@@ -235,11 +263,10 @@ fn unmapped_attributes() {
     );
     let args = ready(create(
         &mut realm.bindings(),
-        &code,
+        &programs,
         FUNCTION,
-        callee,
         &[Value::Null; 12],
-        false,
+        None,
     ))
     .unwrap();
     assert_eq!(
@@ -287,15 +314,14 @@ fn unmapped_attributes() {
 fn last_duplicate_only() {
     let code = program(&["𝛂", "𝛃", "𝛂"], true);
     for actual in [&[Value::Null; 2][..], &[Value::Null; 4][..]] {
-        let mut realm = Realm::new(&code);
+        let (mut realm, programs) = Realm::new(&code);
         let callee = realm.callee;
         let args = ready(create(
             &mut realm.bindings(),
-            &code,
+            &programs,
             FUNCTION,
-            callee,
             actual,
-            true,
+            Some(site(&code)),
         ))
         .unwrap();
         assert_eq!(
@@ -339,11 +365,10 @@ fn last_duplicate_only() {
         assert!(matches!(
             ready(create(
                 &mut realm.bindings(),
-                &code,
+                &programs,
                 FUNCTION,
-                callee,
                 actual,
-                true
+                Some(site(&code))
             )),
             Err(Fault::InvalidState)
         ));
@@ -361,8 +386,7 @@ fn mapped_arguments_growth() {
     let [small, large] = [128, 256].map(|size| {
         let names: Vec<_> = (0..size).map(|i| format!("arg{i:03}")).collect();
         let code = program(&names.iter().map(String::as_str).collect::<Vec<_>>(), true);
-        let mut realm = Realm::new(&code);
-        let callee = realm.callee;
+        let (mut realm, programs) = Realm::new(&code);
         // Do not charge a copy of the entire intrinsic graph if only one
         // of these calls crosses a heap capacity boundary.
         ready(
@@ -374,15 +398,146 @@ fn mapped_arguments_growth() {
         let before = realm.budget.used(Resource::Fuel);
         ready(create(
             &mut realm.bindings(),
-            &code,
+            &programs,
             FUNCTION,
-            callee,
             &vec![Value::Null; size],
-            true,
+            Some(site(&code)),
         ))
         .unwrap();
         assert_eq!(usize::try_from(realm.env.parameter_count()).unwrap(), size);
         realm.budget.used(Resource::Fuel) - before
     });
     assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
+/// Identical function metadata does not make two closures interchangeable.
+#[test]
+fn mapped_callee_is_the_invocation() {
+    let code = program(&["x"], true);
+    let (mut realm, programs) = Realm::new(&code);
+    // Mapped aliases cannot connect a callee to an owner in another
+    // realm. Restore requires equal realms. Refusal leaves a valid retry.
+    let original = realm.heap.realm();
+    let (slots, units) = jillclimb_bootstrap::additional_capacity().unwrap();
+    ready(realm.heap.reserve(&Local, &mut realm.budget, slots, units)).unwrap();
+    let batch = jillclimb_bootstrap::populate(
+        &Local,
+        &mut realm.budget,
+        realm.heap.batch(),
+        std::num::NonZeroU32::MIN,
+    )
+    .unwrap();
+    batch.commit();
+    let fuel = realm.budget.used(Resource::Fuel);
+    assert!(matches!(
+        ready(create(
+            &mut realm.bindings(),
+            &programs,
+            FUNCTION,
+            &[Value::Null],
+            Some(site(&code))
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(realm.env.parameter_count(), 0);
+    assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    realm.heap.enter_realm(original).unwrap();
+
+    let duplicate = Closure::capture(
+        &programs,
+        &realm.budget,
+        CodeId(0),
+        FUNCTION,
+        EnvironmentId::GLOBAL,
+    )
+    .unwrap();
+    let peer = ready(duplicate.create(&Local, &mut realm.budget, &mut realm.heap, None)).unwrap();
+    assert_ne!(peer, realm.callee);
+    let object = ready(create(
+        &mut realm.bindings(),
+        &programs,
+        FUNCTION,
+        &[Value::Null],
+        Some(site(&code)),
+    ))
+    .unwrap();
+    assert_eq!(
+        data(realm.property(object, "callee"), false),
+        Value::Object(realm.callee)
+    );
+}
+
+#[test]
+fn strict_callee_cannot_use_a_peer_prologue() {
+    // A sibling function index and a foreign table cannot authorize parameter aliases.
+    let strict = program(&["x"], false);
+    let sloppy = program(&["x"], true);
+    let (mut realm, mut programs) = Realm::new(&strict);
+    let (_peer, foreign) = Realm::new(&sloppy);
+    let mut second = Programs::new();
+    assert_eq!(
+        ready(second.retain(&Code, &mut realm.budget, &sloppy)).unwrap(),
+        CodeId(0)
+    );
+    ready(programs.retain(&Code, &mut realm.budget, &sloppy)).unwrap();
+    let values = [Value::Null];
+    let fuel = realm.budget.used(Resource::Fuel);
+    for table in [&foreign, &second, &programs] {
+        assert!(matches!(
+            ready(create(
+                &mut realm.bindings(),
+                table,
+                FUNCTION,
+                &values,
+                Some(site(&sloppy))
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(realm.env.parameter_count(), 0);
+    assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    // The original strict invocation can still create its restricted arguments.
+    let object = ready(create(
+        &mut realm.bindings(),
+        &programs,
+        FUNCTION,
+        &values,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        realm.heap.kind(object).unwrap(),
+        ObjectKind::Arguments { mapped: false }
+    );
+}
+
+#[test]
+fn aliases_require_the_mapped_instruction() {
+    // A sloppy invocation can still require unmapped arguments.
+    let code = prologue(&["x"], false, false);
+    let (mut realm, programs) = Realm::new(&code);
+    let values = [Value::Null];
+    let fuel = realm.budget.used(Resource::Fuel);
+    for pc in [Target(0), site(&code), Target(u32::MAX)] {
+        assert!(matches!(
+            ready(create(
+                &mut realm.bindings(),
+                &programs,
+                FUNCTION,
+                &values,
+                Some(pc)
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(realm.env.parameter_count(), 0);
+    assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    ready(create(
+        &mut realm.bindings(),
+        &programs,
+        FUNCTION,
+        &values,
+        None,
+    ))
+    .unwrap();
 }

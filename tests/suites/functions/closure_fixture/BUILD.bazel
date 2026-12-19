@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "closure_fixture",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = glob(["lib_cases/*.js"]),
+    visibility = [
+        "//tests/suites/functions:__pkg__",
+        "//tests/suites/method:__pkg__",
+    ],
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//tests/conformance/host",
+        "//tests/suites/heap_test_host",
+    ],
+)

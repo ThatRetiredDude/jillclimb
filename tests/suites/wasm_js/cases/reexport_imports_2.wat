@@ -1,0 +1,11 @@
+(module
+  (import "a" "f" (func (result i32)))
+  (import "a" "g" (global (mut i32)))
+  (import "a" "m" (memory 1))
+  (import "a" "t" (table 1 funcref))
+  (import "a" "e" (tag))
+  (export "f" (func 0))
+  (export "g" (global 0))
+  (export "m" (memory 0))
+  (export "t" (table 0))
+  (export "e" (tag 0)))

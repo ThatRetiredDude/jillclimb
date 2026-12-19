@@ -5,14 +5,15 @@
 use std::time::Duration;
 
 use jillclimb::{
-    CompileError, CompileOptions, ExecutionError, Fault, Policy, Pristine, Realm, Value, compile,
+    CompileError, CompileOptions, ExecutionError, Fault, Policy, Pristine, Realm, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_services::{AgentError, AgentGrant, Services, ShellGrant, Signal, with_agents};
 
 const AGENTS: AgentGrant = AgentGrant::Concurrent { can_block: true };
 
-fn test(source: &str) -> Result<Value, AgentError> {
+fn test(source: &str) -> Result<ValueHandle, AgentError> {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     with_agents(
@@ -34,7 +35,7 @@ fn test(source: &str) -> Result<Value, AgentError> {
 #[test]
 fn concurrent_updates() {
     let result = test(include_str!("cases/concurrent_updates.js"));
-    assert_eq!(result.unwrap(), Value::Boolean(true));
+    assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
 }
 
 /// Both broadcasts share live bytes across growth. A worker acknowledges
@@ -42,7 +43,7 @@ fn concurrent_updates() {
 #[test]
 fn repeated_broadcast() {
     let result = test(include_str!("cases/repeated_broadcast.js"));
-    assert_eq!(result.unwrap(), Value::Boolean(true));
+    assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
 }
 
 /// A report performs guest string conversion once, preserves exact UTF-16
@@ -50,7 +51,7 @@ fn repeated_broadcast() {
 #[test]
 fn reports_and_clock() {
     let result = test(include_str!("cases/reports_and_clock.js"));
-    assert_eq!(result.unwrap(), Value::Boolean(true));
+    assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
 }
 
 /// Joining catches worker syntax errors, early exit, and exceptions even
@@ -75,7 +76,7 @@ fn negative_controls() {
     ));
     assert_eq!(
         test(include_str!("cases/negative_controls_5.js")).unwrap(),
-        Value::Boolean(true)
+        ValueHandle::Boolean(true)
     );
 }
 
@@ -98,7 +99,7 @@ fn async_completion() {
                 "{result:?}"
             );
         } else {
-            assert_eq!(result.unwrap(), Value::Boolean(true));
+            assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
         }
     }
 }
@@ -150,7 +151,7 @@ fn scheduled_jobs() {
             execute(include_str!("cases/scheduled_jobs_2.js"))
         },
     );
-    assert_eq!(outcome.unwrap(), Value::Boolean(true));
+    assert_eq!(outcome.unwrap(), ValueHandle::Boolean(true));
     assert!(matches!(
         test(include_str!("cases/scheduled_jobs_3.js")),
         Err(AgentError::Execution(ExecutionError::Exception(_)))
@@ -185,7 +186,7 @@ fn suspended_agent_deadline() {
     assert!(matches!(result, Err(AgentError::Timeout)), "{result:?}");
     assert_eq!(
         test(include_str!("cases/suspended_agent_deadline_2.js")).unwrap(),
-        Value::Boolean(true)
+        ValueHandle::Boolean(true)
     );
 }
 
@@ -201,7 +202,7 @@ fn hidden_pending_promise() {
 #[test]
 fn synchronous_notification() {
     let result = test(include_str!("cases/synchronous_notification.js"));
-    assert_eq!(result.unwrap(), Value::Boolean(true));
+    assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
 }
 
 /// An async waiter in a child can wake from a different-width view.
@@ -209,7 +210,7 @@ fn synchronous_notification() {
 #[test]
 fn asynchronous_notification() {
     let result = test(include_str!("cases/asynchronous_notification.js"));
-    assert_eq!(result.unwrap(), Value::Boolean(true));
+    assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
 }
 
 /// Bound the requesting native stack while it installs a worker, suspends
@@ -220,7 +221,7 @@ fn bounded_request_stack() {
         .stack_size(256 * 1024)
         .spawn(|| {
             let result = test(include_str!("cases/bounded_request_stack.js"));
-            assert_eq!(result.unwrap(), Value::Boolean(true));
+            assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
         })
         .unwrap()
         .join()
@@ -239,7 +240,7 @@ fn worker_script_completion() {
     };
     assert_eq!(
         result(include_str!("cases/worker_script_completion.js")).unwrap(),
-        Value::Boolean(true)
+        ValueHandle::Boolean(true)
     );
     assert!(matches!(
         result(include_str!("cases/worker_script_completion_2.js")),
@@ -278,7 +279,7 @@ fn detached_worker_scripts() {
         include_str!("cases/detached_worker_scripts_7.js"),
         include_str!("cases/detached_worker_scripts_8.js"),
     ] {
-        assert_eq!(worker(source).unwrap(), Value::Boolean(true));
+        assert_eq!(worker(source).unwrap(), ValueHandle::Boolean(true));
     }
 }
 
@@ -302,7 +303,10 @@ fn worker_signals_stay_local() {
         AGENTS,
         Deadline::new(Duration::from_secs(5)),
         |host, realm, _| {
-            assert_eq!(host.execute(realm, &program).unwrap(), Value::Boolean(true));
+            assert_eq!(
+                host.execute(realm, &program).unwrap(),
+                ValueHandle::Boolean(true)
+            );
             host.drain(realm).unwrap();
             host.signal()
         },
@@ -336,7 +340,7 @@ fn overlapping_requests_keep_waiters_and_faults_separate() {
     let finish = script(include_str!(
         "cases/overlapping_requests_keep_waiters_and_faults_separate_3.js"
     ));
-    let ready = Value::Boolean(true);
+    let ready = ValueHandle::Boolean(true);
     let timeout = Duration::from_secs(5);
     let (failed, answer) = with_agents(
         &policy,
@@ -416,7 +420,7 @@ fn request_deadlines() {
     .unwrap();
     assert_eq!(
         services.execute(&realm, &code).unwrap(),
-        Value::Number(42.0)
+        ValueHandle::Number(42.0)
     );
     assert_eq!(services.deadline().remaining(), None);
 }
@@ -436,13 +440,13 @@ fn guest_timers() {
         };
         assert_eq!(
             eval(include_str!("cases/guest_timers.js")),
-            Value::Number(120.0)
+            ValueHandle::Number(120.0)
         );
         let remaining = services.deadline().remaining().unwrap();
         assert!(remaining <= timeout.unwrap_or(Duration::from_secs(120)));
         assert_eq!(
             eval(include_str!("cases/guest_timers_2.js")),
-            Value::Number(-1.0)
+            ValueHandle::Number(-1.0)
         );
         assert_eq!(services.deadline().remaining().is_some(), timeout.is_some());
     }

@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "regexp_get_test",
@@ -8,11 +9,24 @@ host_test(
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/builtins/regexp/regexp_get",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "regexp_get_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_get",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

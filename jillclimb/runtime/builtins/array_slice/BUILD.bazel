@@ -4,7 +4,7 @@ interpreter_library(
     name = "array_slice",
     src = "lib.rs",
     visibility = [
-        "//jillclimb:__subpackages__",
+        "//jillclimb/runtime/builtins/array_builtin:__pkg__",
         "//tests/suites/array_slice:__pkg__",
     ],
     deps = [

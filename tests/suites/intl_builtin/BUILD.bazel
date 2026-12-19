@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "intl_builtin_test",
@@ -7,6 +8,7 @@ host_test(
         "//jillclimb/runtime/builtins/intl_builtin",
         "//jillclimb/runtime/builtins/locale_list",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
@@ -29,5 +31,17 @@ host_test(
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/intl_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

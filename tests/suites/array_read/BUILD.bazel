@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "array_read_test",
@@ -16,5 +17,18 @@ host_test(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "array_read_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/array_read",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/object_receiver",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

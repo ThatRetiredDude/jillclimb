@@ -6,10 +6,10 @@ use core::error::Error;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Stop, live};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_host::{PatternAccess, fault};
-use jillclimb_regexp_match::{Matcher, Outcome};
+use jillclimb_regexp_match::{Expansion, Matcher, Outcome, Progress, Work, advance_in};
 
 pub use jillclimb_regexp_match::{Frame as MatchFrame, Match};
 
@@ -52,140 +52,308 @@ impl<H> RegExpAccess for H where
 {
 }
 
-/// Reusable scratch under a single live pattern reservation. Every host
+/// Reusable scratch owns its charge until its buffer is destroyed. Every host
 /// view must expose exactly the extent accepted at the last growth.
-pub struct MatchStack<B> {
-    storage: Storage<B>,
+pub struct MatchStack<'a, B> {
+    slots: Slots<B>,
+    guard: Reservation<'a>,
 }
 
-impl<B> MatchStack<B>
+impl<'a, B> MatchStack<'a, B>
 where
     B: AsRef<[MatchFrame]> + AsMut<[MatchFrame]> + Send,
 {
-    pub const fn empty() -> Self {
-        Self {
-            storage: Storage::empty(),
-        }
+    pub fn new<H>(host: &H, budget: &'a mut Budget) -> Result<Self, Fault<H::MatchError>>
+    where
+        H: MatchAccess<MatchBuffer = B>,
+    {
+        Ok(Self {
+            slots: Slots {
+                first: Storage::empty(),
+                second: Storage::empty(),
+                flipped: false,
+            },
+            guard: budget
+                .reserve_live(host, live::MemoryBytes, 0)
+                .map_err(Stop::fault)?,
+        })
+    }
+
+    pub fn budget(&mut self) -> &mut Budget {
+        &mut self.guard
+    }
+
+    pub const fn storage_bytes(&self) -> usize {
+        self.guard.storage_bytes()
     }
 
     pub fn frames(
         &mut self,
         host: &impl Cancellation,
-        budget: &mut Budget,
-    ) -> Result<&mut [MatchFrame], Fault<Infallible>> {
-        let frames = self.storage.write();
-        budget.poll(host).map_err(Stop::fault)?;
-        frames
+    ) -> Result<(&mut [MatchFrame], &mut Budget), Fault<Infallible>> {
+        let (storage, _, _) = self.slots.split();
+        let frames = storage.write_reserved(host, &mut self.guard)?;
+        Ok((frames, &mut self.guard))
     }
 
     /// A successful match borrows the saved captures until the next search.
     pub async fn run<H>(
         &mut self,
         host: &H,
-        guard: &mut Reservation<'_>,
         input: &[u16],
         pattern: Pattern<'_>,
         index: usize,
-    ) -> Result<Option<Match<'_>>, Fault<H::MatchError>>
+    ) -> Result<(Option<Match<'_>>, &mut Budget), Fault<H::MatchError>>
     where
         H: MatchAccess<MatchBuffer = B>,
     {
         let mut matcher = Matcher::new(pattern, input, index);
-        let found = loop {
-            let frames = self.frames(host, guard).map_err(Fault::widen)?;
-            match resume(host, guard, &mut matcher, frames).map_err(Fault::widen)? {
-                None => pin!(guard.admit_fuel(host, 1)).await.map_err(Stop::fault)?,
-                Some(Outcome::NeedSpace(need)) => pin!(self.grow(host, guard, need)).await?,
-                Some(Outcome::NoMatch) => return Ok(None),
-                Some(Outcome::Matched(matched)) => break matched.descriptor(),
-            }
+        let mut loan = SearchLoan {
+            stack: Some(self),
+            transfer: Transfer::Current,
         };
-        let frames = self.storage.read();
-        guard.poll(host).map_err(Stop::fault)?;
-        Ok(Some(found.bind(frames?).ok_or(Fault::Capacity)?))
+        loop {
+            let progress = pin!(advance_in(
+                &mut matcher,
+                loan,
+                |loan| loan.frames(host),
+                Fuel(host),
+                |loan| {
+                    let stack = loan.finish()?;
+                    let (storage, _, _) = stack.slots.split();
+                    let frames = storage.read();
+                    stack.guard.poll(host).map_err(Stop::fault)?;
+                    Ok((frames?, &mut *stack.guard))
+                },
+            ))
+            .await
+            .map_err(fault)
+            .map_err(Fault::widen)?;
+            match progress {
+                Progress::NeedSpace(done, expansion) => {
+                    let stack = done.finish().map_err(Fault::widen)?;
+                    loan = pin!(stack.grow_search(host, expansion)).await?;
+                }
+                Progress::NoMatch(done) => {
+                    return Ok((None, done.finish().map_err(Fault::widen)?.budget()));
+                }
+                Progress::Matched(found, live) => return Ok((Some(found), live)),
+            }
+        }
     }
 
-    /// Charge both buffers during transfer. On a failed view or copy, the
-    /// nested reservation drops with the replacement, preserving the prefix.
-    pub async fn grow<H>(
-        &mut self,
-        host: &H,
-        guard: &mut Reservation<'_>,
-        need: usize,
-    ) -> Result<(), Fault<H::MatchError>>
+    /// Charge both buffers until the prefix has been transferred.
+    pub async fn grow<H>(&mut self, host: &H, need: usize) -> Result<(), Fault<H::MatchError>>
     where
         H: MatchAccess<MatchBuffer = B>,
     {
-        let growth = self.plan(guard, need).map_err(Fault::widen)?;
-        pin!(guard.fuel(host, growth.count))
-            .await
-            .map_err(Stop::fault)?;
-        let (buffer, mut live) = pin!(guard.storage(host, growth.count, || {
-            host.match_provider().regexp_match(growth.count)
-        }))
-        .await
-        .map_err(|fault| fault.map_host(Into::into))?;
-        let mut fresh = Storage::accepted(buffer, growth.count);
-        let bytes = self
-            .prepare(host, &mut live, &mut fresh)
-            .map_err(Fault::widen)?;
-        live.keep();
-        growth
-            .commit(host, guard, &mut self.storage, fresh, bytes)
-            .map_err(Fault::widen)
+        let mut loan = self.stage(host, Growth::Reserve(need)).await?;
+        loan.frames(host).map_err(Fault::widen)?;
+        Ok(())
     }
 
-    fn plan(&self, guard: &mut Reservation<'_>, need: usize) -> Result<Growth, Fault<Infallible>> {
-        let previous = self.storage.capacity();
-        let old_bytes = previous
-            .checked_mul(size_of::<MatchFrame>())
-            .ok_or(Fault::Overflow)?;
-        if need <= previous || guard.storage_bytes().ok_or(Fault::InvalidState)? < old_bytes {
+    /// Stage growth for a separately driven search. Its next frame loan
+    /// performs the copy and lends that same writable view to the caller.
+    pub async fn grow_search<H>(
+        &mut self,
+        host: &H,
+        expansion: Expansion,
+    ) -> Result<SearchLoan<'_, 'a, B>, Fault<H::MatchError>>
+    where
+        H: MatchAccess<MatchBuffer = B>,
+    {
+        self.stage(host, Growth::Continue(expansion)).await
+    }
+
+    async fn stage<H>(
+        &mut self,
+        host: &H,
+        growth: Growth,
+    ) -> Result<SearchLoan<'_, 'a, B>, Fault<H::MatchError>>
+    where
+        H: MatchAccess<MatchBuffer = B>,
+    {
+        let (old, fresh, _) = self.slots.split();
+        // A forgotten search loan still owns its buffer and charge.
+        if fresh.capacity() != 0 {
+            return Err(Fault::InvalidState);
+        }
+        let guard = &mut self.guard;
+        let previous = old.capacity();
+        let need = match &growth {
+            Growth::Reserve(need) => *need,
+            Growth::Continue(expansion) => expansion.need(previous).ok_or(Fault::InvalidState)?,
+        };
+        if need <= previous {
             return Err(Fault::InvalidState);
         }
         let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
-        Ok(Growth { count, old_bytes })
-    }
-
-    fn prepare(
-        &self,
-        cancel: &impl Cancellation,
-        live: &mut Reservation<'_>,
-        fresh: &mut Storage<B>,
-    ) -> Result<usize, Fault<Infallible>> {
-        if self.storage.capacity() != 0 {
-            let source = self.storage.read();
-            live.poll(cancel).map_err(Stop::fault)?;
-            let source = source?;
-            let target = fresh.write();
-            live.poll(cancel).map_err(Stop::fault)?;
-            jillclimb_heap_storage::copy(cancel, live, source, target?)?;
-        }
-        live.poll(cancel).map_err(Stop::fault)?;
-        live.storage_bytes().ok_or(Fault::InvalidState)
-    }
-}
-
-/// Frame count admitted for this request and charge retired at publication.
-struct Growth {
-    count: usize,
-    old_bytes: usize,
-}
-
-impl Growth {
-    fn commit<B>(
-        self,
-        cancel: &impl Cancellation,
-        guard: &mut Reservation<'_>,
-        current: &mut Storage<B>,
-        fresh: Storage<B>,
-        bytes: usize,
-    ) -> Result<(), Fault<Infallible>> {
+        pin!(guard.fuel(host, count)).await.map_err(Stop::fault)?;
+        let (buffer, live) = pin!(guard.storage(host, count, || {
+            host.match_provider().regexp_match(count)
+        }))
+        .await
+        .map_err(|fault| fault.map_host(Into::into))?;
+        let bytes = live.storage_bytes();
+        live.keep();
+        let retiring = guard.storage_bytes();
         guard.reclaim_storage(bytes)?;
-        *current = fresh;
-        guard.shrink(self.old_bytes)?;
-        // Destruction of the old view can request cancellation.
-        guard.poll(cancel).map_err(Stop::fault)
+        *fresh = Storage::accepted(buffer, count);
+        Ok(SearchLoan {
+            stack: Some(self),
+            transfer: Transfer::Staged {
+                growth,
+                bytes,
+                retiring,
+            },
+        })
+    }
+}
+
+/// Both host buffers stay at fixed addresses during transfer, even for
+/// inline storage. Dropping an unused or failed loan discards only the spare.
+#[must_use]
+pub struct SearchLoan<'s, 'a, B> {
+    stack: Option<&'s mut MatchStack<'a, B>>,
+    transfer: Transfer,
+}
+
+impl<'s, 'a, B> SearchLoan<'s, 'a, B>
+where
+    B: AsRef<[MatchFrame]> + AsMut<[MatchFrame]> + Send,
+{
+    pub fn frames(
+        &mut self,
+        host: &impl Cancellation,
+    ) -> Result<(&mut [MatchFrame], &mut Budget), Fault<Infallible>> {
+        let stack = self.stack.as_deref_mut().ok_or(Fault::InvalidState)?;
+        let transfer = core::mem::replace(&mut self.transfer, Transfer::Lent);
+        let (growth, bytes, retiring) = match transfer {
+            Transfer::Current => return stack.frames(host),
+            Transfer::Staged {
+                growth,
+                bytes,
+                retiring,
+            } => (growth, bytes, retiring),
+            Transfer::Lent | Transfer::Copying(_) => {
+                self.transfer = transfer;
+                return Err(Fault::InvalidState);
+            }
+        };
+        self.transfer = Transfer::Copying(bytes);
+        let (old, fresh, flipped) = stack.slots.split();
+        let guard = &mut stack.guard;
+        let source = old.read();
+        guard.poll(host).map_err(Stop::fault)?;
+        let reserve = matches!(growth, Growth::Reserve(_));
+        let source = match growth {
+            Growth::Reserve(_) => source?,
+            Growth::Continue(expansion) => expansion.source(source?).ok_or(Fault::InvalidState)?,
+        };
+        let target = if source.is_empty() && reserve {
+            &mut []
+        } else {
+            let target = fresh.write_reserved(host, guard)?;
+            jillclimb_heap_storage::copy(host, guard, source, target)?;
+            target
+        };
+        guard.poll(host).map_err(Stop::fault)?;
+        self.transfer = Transfer::Lent;
+        *flipped = !*flipped;
+        {
+            let _refund = RetiredCharge {
+                guard,
+                bytes: retiring,
+            };
+            drop(core::mem::replace(old, Storage::empty()));
+        }
+        guard.poll(host).map_err(Stop::fault)?;
+        Ok((target, guard))
+    }
+
+    fn finish(mut self) -> Result<&'s mut MatchStack<'a, B>, Fault<Infallible>> {
+        if !matches!(self.transfer, Transfer::Lent) {
+            return Err(Fault::InvalidState);
+        }
+        self.stack.take().ok_or(Fault::InvalidState)
+    }
+}
+
+impl<B> Drop for SearchLoan<'_, '_, B> {
+    fn drop(&mut self) {
+        let bytes = match self.transfer {
+            Transfer::Staged { bytes, .. } | Transfer::Copying(bytes) => bytes,
+            Transfer::Lent | Transfer::Current => return,
+        };
+        if let Some(stack) = self.stack.take() {
+            let _refund = RetiredCharge {
+                guard: &mut stack.guard,
+                bytes,
+            };
+            let (_, fresh, _) = stack.slots.split();
+            drop(core::mem::replace(fresh, Storage::empty()));
+        }
+    }
+}
+
+struct Slots<B> {
+    first: Storage<B>,
+    second: Storage<B>,
+    flipped: bool,
+}
+
+impl<B> Slots<B> {
+    const fn split(&mut self) -> (&mut Storage<B>, &mut Storage<B>, &mut bool) {
+        if self.flipped {
+            (&mut self.second, &mut self.first, &mut self.flipped)
+        } else {
+            (&mut self.first, &mut self.second, &mut self.flipped)
+        }
+    }
+}
+
+enum Transfer {
+    Current,
+    Staged {
+        growth: Growth,
+        bytes: usize,
+        retiring: usize,
+    },
+    Copying(usize),
+    Lent,
+}
+
+enum Growth {
+    Reserve(usize),
+    Continue(Expansion),
+}
+
+/// Keep the old frames protected through their destructor, including unwind.
+struct RetiredCharge<'s, 'a> {
+    guard: &'s mut Reservation<'a>,
+    bytes: usize,
+}
+
+impl Drop for RetiredCharge<'_, '_> {
+    fn drop(&mut self) {
+        // A failed refund stops the budget. Growth polls it after retirement.
+        let _refund = self.guard.shrink::<Infallible>(self.bytes);
+    }
+}
+
+struct Fuel<'a, H>(&'a H);
+
+impl<H: Cancellation> Work<Budget> for Fuel<'_, H> {
+    type Error = Fault<Infallible>;
+
+    fn step(&self, budget: &mut Budget) -> Result<bool, Self::Error> {
+        budget.try_fuel(self.0).map_err(Stop::fault)
+    }
+
+    async fn refill(&self, budget: &mut Budget) -> Result<(), Self::Error> {
+        pin!(budget.admit_fuel(self.0, 1))
+            .await
+            .map_err(Stop::fault)
     }
 }
 
@@ -198,6 +366,6 @@ pub fn resume<'a>(
     frames: &'a mut [MatchFrame],
 ) -> Result<Option<Outcome<'a>>, Fault<Infallible>> {
     matcher
-        .advance(frames, || budget.try_fuel(host).map_err(Stop::fault))
+        .advance(frames, || Fuel(host).step(budget))
         .map_err(fault)
 }

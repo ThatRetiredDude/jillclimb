@@ -8,6 +8,7 @@ host_test(
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/builtins/array_species",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

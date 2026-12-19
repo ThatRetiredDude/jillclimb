@@ -4,12 +4,13 @@ interpreter_library(
     name = "array_deque",
     src = "lib.rs",
     visibility = [
-        "//jillclimb:__subpackages__",
+        "//jillclimb/runtime/builtins/array_builtin:__pkg__",
         "//tests/suites/array_deque:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/builtins/array_copy",
         "//jillclimb/runtime/builtins/array_length",
+        "//jillclimb/runtime/builtins/array_like",
         "//jillclimb/runtime/builtins/array_read",
         "//jillclimb/runtime/builtins/array_write",
         "//jillclimb/runtime/call",

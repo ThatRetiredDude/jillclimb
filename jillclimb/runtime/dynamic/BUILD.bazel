@@ -6,9 +6,10 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/dynamic:__pkg__",
+        "//tests/suites/module_import:__pkg__",
     ],
     deps = [
-        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/parsed",
         "//jillclimb/compiler/parser",
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/coerce",

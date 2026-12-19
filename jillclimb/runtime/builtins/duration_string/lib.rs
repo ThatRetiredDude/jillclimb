@@ -7,7 +7,7 @@ use core::fmt::Write;
 use jillclimb_binary::{from_int64, to_int64};
 use jillclimb_decimal::write_unsigned;
 use jillclimb_duration::{Duration, Unit};
-use jillclimb_temporal::NS_PER_SECOND;
+use jillclimb_temporal::{FractionDigits, NS_PER_SECOND};
 use jillclimb_temporal_format::Fraction;
 use jillclimb_temporal_parse::fraction;
 use jillclimb_utf16::Writer;
@@ -141,7 +141,7 @@ pub fn parse<E>(
 /// nanoseconds exactly. The caller applies any requested rounding first.
 pub fn format(
     duration: Duration,
-    precision: Option<u8>,
+    precision: Option<FractionDigits>,
     scratch: &mut [u16; MAX_UNITS],
 ) -> Option<&[u16]> {
     let sign = duration.sign();

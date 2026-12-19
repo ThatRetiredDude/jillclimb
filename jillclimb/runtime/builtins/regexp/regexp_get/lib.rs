@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_access::{Get, Selection, named as lookup};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Builtin, Intrinsic, Key, RegExpMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_regexp_display::Part;
@@ -29,45 +29,49 @@ const FLAGS: [(RegExpMethod, u8); 8] = [
 
 /// An inert flags spelling. Intrinsic flags stay in eight inline units;
 /// an overridden string refers to the original, immutable guest value.
-pub struct FlagText(Spelling);
+pub struct FlagText<'h, H: HeapHost> {
+    heap: &'h mut Heap<H>,
+    spelling: Spelling,
+}
 
-impl FlagText {
-    pub fn units<'a, H>(&'a self, heap: &'a Heap<H>) -> Result<&'a [u16], Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        match &self.0 {
+impl<'h, H: HeapHost> FlagText<'h, H> {
+    pub const fn heap(&self) -> &Heap<H> {
+        self.heap
+    }
+
+    pub fn units(&self) -> Result<&[u16], Fault<H::Error>> {
+        match &self.spelling {
             Spelling::Intrinsic { units, len } => {
                 units.get(..usize::from(*len)).ok_or(Fault::InvalidState)
             }
-            Spelling::Primitive(value) => value.units(heap.strings()?),
+            Spelling::Primitive(value) => value.units(self.heap.strings()?),
         }
     }
 
-    /// Only a new matcher needs to keep intrinsic flags on the heap.
-    /// A stored override can refer to the same immutable string.
-    pub async fn intern<H>(
-        &self,
+    /// Start the matcher's batch on the issuing heap. The captured string
+    /// index cannot move or be resolved on a peer before the batch opens.
+    pub async fn intern(
+        self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<StringId, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let text = match &self.0 {
+    ) -> Result<(Batch<'h, H>, StringId), Fault<H::Error>> {
+        self.heap.check_payer(budget)?;
+        let mut batch = self.heap.batch();
+        let text = match &self.spelling {
             Spelling::Intrinsic { units, len } => {
                 units.get(..usize::from(*len)).ok_or(Fault::InvalidState)?
             }
             Spelling::Primitive(text) => {
                 let Some(inline) = text.inline() else {
-                    return text.intern(host, budget, heap);
+                    let id = text.intern(host, budget, &mut batch)?;
+                    return Ok((batch, id));
                 };
                 inline
             }
         };
-        pin!(heap.reserve(host, budget, 1, text.len())).await?;
-        heap.intern(host, budget, text)
+        pin!(batch.reserve(host, budget, 1, text.len())).await?;
+        let id = batch.intern(host, budget, text)?;
+        Ok((batch, id))
     }
 }
 
@@ -84,6 +88,33 @@ pub struct Resume {
     after: After,
 }
 
+impl Resume {
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.after {
+            After::Get(get) => get.enter(heap),
+            After::Flag(flags) => flags.enter(heap).map(|_| ()),
+            After::Primitive(state) => state.check_heap(heap),
+        }
+    }
+}
+
+/// A raw flags read returns the property itself. It never parks a source
+/// spelling from RegExp.prototype.toString in an enclosing protocol.
+#[derive(Clone, Copy, Debug)]
+pub struct FlagsResume(After);
+
+impl From<FlagsResume> for Resume {
+    fn from(state: FlagsResume) -> Self {
+        Self {
+            next: Next::Return,
+            after: state.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Return,
@@ -93,8 +124,8 @@ enum Next {
 
 #[derive(Clone, Copy, Debug)]
 enum After {
-    Get,
-    Flag(Flags),
+    Get(PendingGetter<()>),
+    Flag(PendingGetter<Flags>),
     Primitive(jillclimb_text_primitive::Resume),
 }
 
@@ -272,15 +303,16 @@ where
 /// Read and convert observable flags for a native symbol method. A caller
 /// that needs a JS-visible value or a guest getter uses `begin_flags`.
 /// `None` requests a guest `TypeError`.
-pub fn native_flags<H>(
+pub fn native_flags<'h, H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &'h mut Heap<H>,
     id: ObjectId,
-) -> Result<Option<FlagText>, Fault<H::Error>>
+) -> Result<Option<FlagText<'h, H>>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge(host, Resource::Fuel, 1)?;
     let raw = match lookup(host, budget, heap, id, &b"flags".map(u16::from))? {
         Get::Value(value) => value,
@@ -292,10 +324,13 @@ where
                 let read = Flags::new(id).collect(host, budget, heap)?;
                 budget.check(host)?;
                 return match read {
-                    Collected::Ready(flags) => Ok(Some(FlagText(Spelling::Intrinsic {
-                        units: flags.letters.map(u16::from),
-                        len: flags.count,
-                    }))),
+                    Collected::Ready(flags) => Ok(Some(FlagText {
+                        heap,
+                        spelling: Spelling::Intrinsic {
+                            units: flags.letters.map(u16::from),
+                            len: flags.count,
+                        },
+                    })),
                     Collected::Getter(..) | Collected::Intercepted(..) => Err(Fault::Unsupported),
                     Collected::Incompatible => Ok(None),
                 };
@@ -312,7 +347,10 @@ where
         }
     };
     budget.check(host)?;
-    Ok(jillclimb_coerce::Text::new(raw)?.map(|text| FlagText(Spelling::Primitive(text))))
+    Ok(jillclimb_coerce::Text::new(raw)?.map(|text| FlagText {
+        heap,
+        spelling: Spelling::Primitive(text),
+    }))
 }
 
 /// Get the possibly overridden flags value without applying `ToString`.
@@ -321,18 +359,34 @@ pub async fn begin_flags<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     id: ObjectId,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<FlagsResume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    pin!(drive(
+    heap.check_payer(budget)?;
+    let step = pin!(drive(
         host,
         budget,
         heap,
         Next::Return,
         Input::Read(id, RegExpMethod::Flags)
     ))
-    .await
+    .await?;
+    Ok(step.map_resume(|state| FlagsResume(state.after)))
+}
+
+pub async fn resume_flags<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: FlagsResume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<FlagsResume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(resume(host, budget, heap, state.into(), result)).await?;
+    Ok(step.map_resume(|state| FlagsResume(state.after)))
 }
 
 /// Start the flags getter or `RegExp.prototype.toString`.
@@ -346,6 +400,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = receiver else {
         return Ok(CallStep::Complete(TYPE_ERROR));
@@ -370,6 +425,8 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    resume.check_heap(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -378,8 +435,9 @@ where
     heap.check_value(value)?;
     let next = resume.next;
     let input = match resume.after {
-        After::Get => Input::Value(value),
-        After::Flag(mut flags) => {
+        After::Get(_) => Input::Value(value),
+        After::Flag(flags) => {
+            let mut flags = flags.enter(heap)?;
             flags.push(heap, value)?;
             Input::Flags(flags)
         }
@@ -461,10 +519,12 @@ where
                         Part::Primitive(value)
                     }
                     _ => {
-                        return Ok(step.map_resume(|()| Resume {
-                            next,
-                            after: After::Get,
-                        }));
+                        return step.try_map_resume(|()| {
+                            Ok(Resume {
+                                next,
+                                after: After::Get(heap.suspend_getter(())?),
+                            })
+                        });
                     }
                 }
             }
@@ -477,7 +537,7 @@ where
                         args: Arguments::None,
                         resume: Resume {
                             next,
-                            after: After::Flag(flags),
+                            after: After::Flag(heap.suspend_getter(flags)?),
                         },
                     });
                 }
@@ -489,10 +549,12 @@ where
                     ))
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                        return Ok(step.map_resume(|()| Resume {
-                            next,
-                            after: After::Flag(flags),
-                        }));
+                        return step.try_map_resume(|()| {
+                            Ok(Resume {
+                                next,
+                                after: After::Flag(heap.suspend_getter(flags)?),
+                            })
+                        });
                     };
                     flags.push(heap, value)?;
                     input = Input::Flags(flags);

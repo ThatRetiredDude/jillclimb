@@ -42,21 +42,24 @@ fn captures_and_repeats() {
     let Some(Node::Sequence(prefix, tail)) = p.node(p.root()) else {
         panic!()
     };
-    assert!(matches!(p.node(tail), Some(Node::Capture(3, _))));
+    assert!(matches!(p.node(tail), Some(Node::Capture(n, _)) if n.get() == 3));
     let Some(Node::Sequence(reference, repeated)) = p.node(prefix) else {
         panic!()
     };
-    assert!(matches!(p.node(reference), Some(Node::Backref(3, _))));
+    assert!(matches!(p.node(reference), Some(Node::Backref(n, _)) if n.get() == 3));
+    let Some(Node::Repeat(repeat)) = p.node(repeated) else {
+        panic!("missing repetition")
+    };
     assert!(matches!(
-        p.node(repeated),
-        Some(Node::Repeat {
+        p.repeat(repeat),
+        Some(jillclimb_regexp::Repeat {
             min: 1,
             max: None,
             lazy: true,
-            first: 1,
-            end: 3,
+            first,
+            end,
             ..
-        })
+        }) if first.get() == 1 && end.get() == 3
     ));
 }
 
@@ -531,7 +534,7 @@ fn arena_entry_kinds() {
     let mut slots = [Slot::default(); 32];
     assert_eq!(Slot::default().letter(), None);
     let p = parse_literal(r"/(?<\u006E>[\q{\u{1F320}y}])/v", &mut slots, STEP).unwrap();
-    let Some(Node::Capture(1, body)) = p.node(p.root()) else {
+    let Some(Node::Capture(jillclimb_regexp::CaptureNumber::FIRST, body)) = p.node(p.root()) else {
         panic!("missing capture");
     };
     let Some(Node::Class(set, _)) = p.node(body) else {
@@ -541,21 +544,24 @@ fn arena_entry_kinds() {
         panic!("missing class string");
     };
     let name = p.name(1).unwrap();
-    for (id, expected) in [(name, "n"), (text, "🌠y")] {
-        let letters = p.letters(id).unwrap();
+    for (letters, expected) in [
+        (p.letters(name).unwrap(), "n"),
+        (p.string(text).unwrap(), "🌠y"),
+    ] {
         assert_eq!(letters.len(), expected.chars().count());
         for (slot, ch) in letters.iter().zip(expected.chars()) {
             assert_eq!(slot.letter(), Some(u32::from(ch)));
         }
-        assert!(p.node(id).is_none());
-        assert!(p.set(id).is_none());
     }
     assert!(p.may_contain_strings(set));
-    assert!(p.node(set).is_none());
-    assert!(p.letters(set).is_none());
-    assert!(p.letters(body).is_none());
-    assert!(p.max_units(body).is_none());
-    assert!(!p.may_contain_strings(body));
+
+    // IDs encode the entry kind, but an unrelated arena still needs checks.
+    let mut other = [Slot::default(); 32];
+    let q = parse_literal("/a/", &mut other, STEP).unwrap();
+    assert!(p.node(q.root()).is_none());
+    assert!(q.set(set).is_none());
+    assert!(q.letters(name).is_none());
+    assert!(q.string(text).is_none());
 }
 
 /// Decoded name continuations and the delimiters of Unicode property escapes
@@ -584,7 +590,7 @@ fn resumable_names() {
 
     struct Bounded(usize);
 
-    impl jillclimb_regexp::Work for Bounded {
+    impl jillclimb_regexp::Tick for Bounded {
         type Error = Infallible;
 
         fn tick(&mut self) -> Result<(), Infallible> {
@@ -592,7 +598,9 @@ fn resumable_names() {
             assert!(self.0 < 64, "unbounded name scan");
             Ok(())
         }
+    }
 
+    impl jillclimb_regexp::Work for Bounded {
         async fn step(&mut self) -> Result<(), Infallible> {
             self.0 = 0;
             Ok(())
@@ -623,4 +631,16 @@ fn resumable_names() {
         syntax(r"/(?<abc>x)(?<ab\u0063>y)/"),
         Err(Error::Syntax(Syntax::Pattern))
     );
+}
+
+/// A handle from a different pattern might address a non-repetition slot.
+#[test]
+fn reject_foreign_repeat_kind() {
+    let mut slots = [Slot::default(); 8];
+    let p = parse_literal("/a*/", &mut slots, STEP).unwrap();
+    let Some(Node::Repeat(repeat)) = p.node(p.root()) else {
+        panic!("missing repetition")
+    };
+    let other = parse_literal("/ab/", &mut slots, STEP).unwrap();
+    assert!(other.repeat(repeat).is_none());
 }

@@ -10,7 +10,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Policy};
-use jillclimb_typed_create::Creation;
+use jillclimb_typed_create::Layout;
 use jillclimb_typed_species::construct;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
@@ -45,12 +45,12 @@ fn explicit_constructor_result() {
         (ElementType::BigUint64, Intrinsic::BigUint64ArrayPrototype),
     ] {
         for length in [0, 1, 2] {
-            let plan = Creation::Allocate {
+            let plan = Layout {
                 prototype: views.heap.intrinsic(prototype).unwrap(),
                 element,
-                length,
-                source: jillclimb_typed_create::Source::Zeros,
-            };
+            }
+            .zeros(&mut views, length)
+            .unwrap();
             let id = ready(plan.finish(&mut views)).unwrap();
             let value = Value::Object(id);
             let result = ready(resume.resume(&mut views, Ok(value))).unwrap();

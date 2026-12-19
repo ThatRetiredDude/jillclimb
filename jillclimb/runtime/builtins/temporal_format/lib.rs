@@ -5,8 +5,8 @@
 use core::fmt::{self, Write};
 
 use jillclimb_temporal::{
-    Calendar, Date, DateTime, Instant, NS_PER_MINUTE, NS_PER_SECOND, Slots, Temporal, Time, Zone,
-    round_offset,
+    Calendar, Date, DateTime, FractionDigits, Instant, NS_PER_MINUTE, NS_PER_SECOND, Slots,
+    Temporal, Time, UtcOffset, Zone, round_offset,
 };
 use jillclimb_utf16::Writer;
 
@@ -37,7 +37,7 @@ impl Options {
         if offset {
             // Historical offsets can contain seconds. Only the displayed
             // offset rounds to minutes, never the local wall time.
-            let ns = round_offset(zone.offset_at(instant));
+            let ns = round_offset(zone.offset_at(instant)?);
             let minutes = i16::try_from(ns.div_euclid(NS_PER_MINUTE)).ok()?;
             write!(out, "{}", Offset::minutes(minutes)).ok()?;
         }
@@ -62,7 +62,7 @@ pub enum Precision {
     #[default]
     Auto,
     Minute,
-    Digits(u8),
+    Digits(FractionDigits),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -91,11 +91,10 @@ pub struct ZoneId(pub Zone);
 
 impl fmt::Display for ZoneId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(name) = self.0.name() {
-            return f.write_str(name);
+        match self.0 {
+            Zone::Named(zone) => f.write_str(zone.name()),
+            Zone::Offset(minutes) => Offset::minutes(minutes.offset_minutes()).fmt(f),
         }
-        // A Zone without a name always has a minute offset.
-        Offset::minutes(self.0.minutes().ok_or(fmt::Error)?).fmt(f)
     }
 }
 
@@ -107,8 +106,9 @@ pub struct Offset {
 }
 
 impl Offset {
-    pub fn new(nanoseconds: i64) -> Option<Self> {
-        let time = Time::from_nanoseconds(nanoseconds.checked_abs()?)?;
+    pub fn new(offset: UtcOffset) -> Option<Self> {
+        let nanoseconds = offset.nanoseconds();
+        let time = offset.magnitude();
         let precision = if nanoseconds.rem_euclid(NS_PER_MINUTE) == 0 {
             Precision::Minute
         } else {
@@ -150,15 +150,15 @@ pub struct Fraction {
 impl Fraction {
     /// Take the first `precision` of nine digits, or trim trailing zeros
     /// when precision is absent. The caller rounds the time before formatting.
-    pub fn new(nanos: u32, precision: Option<u8>) -> Option<Self> {
-        if nanos >= 1_000_000_000 || precision.is_some_and(|digits| digits > 9) {
+    pub fn new(nanos: u32, precision: Option<FractionDigits>) -> Option<Self> {
+        if nanos >= 1_000_000_000 {
             return None;
         }
         let mut value = nanos;
-        let mut width = 9_u8;
+        let mut width = FractionDigits::NANOSECOND.get();
         while width > 0 {
             let keep = match precision {
-                Some(digits) => width == digits,
+                Some(digits) => width == digits.get(),
                 None => !value.is_multiple_of(10),
             };
             if keep {
@@ -246,13 +246,9 @@ impl DateForm {
 }
 
 /// Write a Temporal ISO string to fixed scratch space. Rounding and its
-/// option conversions precede this operation. An invalid date or precision
-/// fails before any output. Only publish the returned slice.
-pub fn format(slots: Slots, options: Options, scratch: &mut [u16; MAX_UNITS]) -> Option<&[u16]> {
-    Temporal::new(slots)?;
-    if matches!(options.precision, Precision::Digits(10..)) {
-        return None;
-    }
+/// option conversions precede this operation. Only publish the returned slice.
+pub fn format(value: Temporal, options: Options, scratch: &mut [u16; MAX_UNITS]) -> Option<&[u16]> {
+    let slots = value.slots();
     let mut out = Writer::new(scratch);
     let short = slots.calendar() == Some(Calendar::Iso)
         && matches!(options.calendar, Display::Auto | Display::Never);

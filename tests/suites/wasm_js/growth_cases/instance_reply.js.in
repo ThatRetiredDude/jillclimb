@@ -1,0 +1,9 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+let calls = 7;
+const imports = {{
+  env: {{
+    start() {{
+      calls += WebAssembly.Module.exports(module).length;
+    }},
+  }},
+}};

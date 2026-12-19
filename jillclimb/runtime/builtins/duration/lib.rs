@@ -12,6 +12,9 @@ const UINT32: f64 = 4_294_967_296.0;
 
 /// An unbalanced duration. The sign of every nonzero field is the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
+// An aligned i128 would pad every VM frame, including those with no
+// suspended Temporal call. The cached total is only accessed by value.
+#[repr(Rust, packed(8))]
 pub struct Duration {
     fields: [f64; 10],
     day_time: i128,

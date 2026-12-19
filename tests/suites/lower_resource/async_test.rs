@@ -4,7 +4,7 @@
 
 use std::pin::pin;
 
-use jillclimb::{CompileOptions, Goal, Policy, Program, Realm, Value, compile};
+use jillclimb::{CompileOptions, Goal, Policy, Program, Realm, Value, ValueHandle, compile};
 use jillclimb_bytecode::{Instruction, Target};
 use jillclimb_host::{Local, run};
 
@@ -22,7 +22,7 @@ fn check(source: &str) {
     let read = program(include_str!("async_cases/check.js"), Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(promise) = run(realm.execute(&module)).unwrap() else {
+        let ValueHandle::Object(promise) = run(realm.execute_value(&module)).unwrap() else {
             panic!("missing module evaluation promise");
         };
         // Cleanup does not suspend here. Only module completion needs a job.
@@ -31,7 +31,7 @@ fn check(source: &str) {
         assert!(run(realm.run_next_job()).unwrap());
         assert_eq!(
             realm.promise_result(promise).unwrap(),
-            Some(Value::Undefined)
+            Some(ValueHandle::Undefined)
         );
         assert!(!run(realm.run_next_job()).unwrap());
     }
@@ -49,7 +49,7 @@ fn disposal_order(body: &str, initial: &str, final_order: &str) {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let trace = |code: &Program<Vec<u8>>| {
-            let Value::String(id) = run(pin!(realm.execute(code))).unwrap() else {
+            let ValueHandle::String(id) = run(pin!(realm.execute_value(code))).unwrap() else {
                 panic!("unexpected cleanup completion");
             };
             realm

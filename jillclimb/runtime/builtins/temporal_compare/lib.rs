@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_duration::{Duration, Unit};
-use jillclimb_heap::HeapHost;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_policy::Fault;
 use jillclimb_temporal::Slots;
 use jillclimb_temporal_input::Input;
@@ -20,23 +20,28 @@ pub use jillclimb_temporal_object::Context;
 
 const FIELDS: usize = Unit::ALL.len();
 
-/// A pending guest call retains only the current input and its read cursor.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Option<(Phase, jillclimb_temporal_read::Resume)>);
+pub struct Resume(Pending);
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Prepare(PendingGetter<[Value; 3]>),
+    Read(Input, jillclimb_temporal_read::Resume<Phase>),
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    First(Input),
-    Second(Input),
+    First,
+    Second,
     RelativeTo,
-    Relative(Input),
+    Relative,
 }
 
 impl Phase {
     fn advance<H>(
         &mut self,
         cx: &mut Context<'_, H>,
-        call: Call<'_>,
+        input: &mut Input,
         operands: &mut Operands<'_>,
         mut value: Option<Value>,
     ) -> Result<Step, Error<H::Error>>
@@ -44,35 +49,35 @@ impl Phase {
         H: HeapHost + BigIntHost,
     {
         loop {
-            let input = match self {
-                Self::First(input) | Self::Second(input) | Self::Relative(input) => input,
-                Self::RelativeTo => {
-                    let relative = value.take().ok_or(Fault::InvalidState)?;
-                    if matches!(relative, Value::Undefined) {
-                        return operands.compare(None);
-                    }
-                    *self = Self::Relative(Input::relative(cx, relative)?);
-                    continue;
+            if matches!(self, Self::RelativeTo) {
+                let relative = value.take().ok_or(Fault::InvalidState)?;
+                if matches!(relative, Value::Undefined) {
+                    return operands.compare(None);
                 }
-            };
+                *input = Input::relative(cx, relative)?;
+                *self = Self::Relative;
+            }
             if let Some(request) = input.advance(cx, Value::Undefined, value.take())? {
                 return Ok(Step::Read(request));
             }
             match input.finish(cx)? {
-                Instance::Duration(d) if matches!(self, Self::First(_)) => {
+                Instance::Duration(d) if matches!(self, Self::First) => {
                     *operands.first = d.fields().map(Value::Number);
-                    *self = Self::Second(Input::new(cx, Class::Duration, call.arg(1))?);
+                    let [right, ..] = *operands.second;
+                    *input = Input::new(cx, Class::Duration, right)?;
+                    *self = Self::Second;
                 }
-                Instance::Duration(d) if matches!(self, Self::Second(_)) => {
+                Instance::Duration(d) if matches!(self, Self::Second) => {
+                    let [_, opts, ..] = *operands.second;
                     *operands.second = d.fields().map(Value::Number);
                     // Even identical operands observe and validate relativeTo.
-                    let Some(id) = options(call.arg(2))? else {
+                    let Some(id) = options(opts)? else {
                         return operands.compare(None);
                     };
                     *self = Self::RelativeTo;
                     return Ok(Step::Read(Request::Property(id, "relativeTo", Cast::Raw)));
                 }
-                Instance::Value(t) if matches!(self, Self::Relative(_)) => {
+                Instance::Value(t) if matches!(self, Self::Relative) => {
                     return operands.compare(Some(t.slots()));
                 }
                 Instance::Value(_) | Instance::Duration(_) => {
@@ -118,19 +123,24 @@ fn duration<E>(values: &[Value; FIELDS]) -> Result<Duration, Fault<E>> {
     Duration::new(fields).ok_or(Fault::InvalidState)
 }
 
-pub const fn begin(call: Call<'_>) -> WorkStep<Resume> {
+pub fn begin<H>(heap: &mut Heap<H>, call: Call<'_>) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if call.new_target.is_some() {
-        return WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
+            ErrorKind::Type,
+        ))));
     }
-    WorkStep::Prepare {
+    let args = heap.suspend_getter([call.arg(0), call.arg(1), call.arg(2)])?;
+    Ok(WorkStep::Prepare {
         slots: 2 * FIELDS,
-        resume: Resume(None),
-    }
+        resume: Resume(Pending::Prepare(args)),
+    })
 }
 
 pub async fn resume<H>(
     cx: &mut Context<'_, H>,
-    call: Call<'_>,
     registers: &mut [Value],
     next: Resume,
     result: Result<Value, Value>,
@@ -142,26 +152,40 @@ where
         return Err(Fault::InvalidState);
     };
     let mut operands = Operands { first, second };
-    let (mut phase, mut read) = if let Some((phase, pending)) = next.0 {
-        let step = pin!(jillclimb_temporal_read::resume(cx, pending, result)).await?;
-        (phase, Some(step))
-    } else {
-        if !matches!(result, Ok(Value::Undefined)) {
-            return Err(Fault::InvalidState);
+    let (mut input, mut phase, mut read) = match next.0 {
+        Pending::Prepare(args) => {
+            let [left, right, options] = args.enter(cx.heap)?;
+            if !matches!(result, Ok(Value::Undefined)) {
+                return Err(Fault::InvalidState);
+            }
+            let input = match Input::new(cx, Class::Duration, left) {
+                Ok(input) => input,
+                Err(error) => return error.finish(),
+            };
+            // Conversion order matters. Use the unused second operand slots
+            // until its fields are complete, without growing the VM frame.
+            let [saved_right, saved_options, ..] = &mut *operands.second;
+            *saved_right = right;
+            *saved_options = options;
+            (input, Phase::First, None)
         }
-        let input = match Input::new(cx, Class::Duration, call.arg(0)) {
-            Ok(input) => input,
-            Err(error) => return error.finish(),
-        };
-        (Phase::First(input), None)
+        Pending::Read(input, pending) => {
+            let (pending, phase) = pending.split();
+            let step = pin!(jillclimb_temporal_read::resume(cx, pending, result)).await?;
+            (input, phase, Some(step))
+        }
     };
     loop {
         let value = match read {
             Some(CallStep::Complete(BuiltinStep::Return(value))) => Some(value),
-            Some(step) => return Ok(step.map_resume(|pending| Resume(Some((phase, pending))))),
+            Some(step) => {
+                return Ok(
+                    step.map_resume(|pending| Resume(Pending::Read(input, pending.with(phase))))
+                );
+            }
             None => None,
         };
-        match phase.advance(cx, call, &mut operands, value) {
+        match phase.advance(cx, &mut input, &mut operands, value) {
             Ok(Step::Read(request)) => {
                 read = Some(pin!(jillclimb_temporal_read::begin(cx, request)).await?)
             }

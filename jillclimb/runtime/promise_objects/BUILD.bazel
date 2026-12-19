@@ -8,8 +8,9 @@ interpreter_library(
         "//tests/suites:__subpackages__",
     ],
     deps = [
-        "//jillclimb/runtime/builtins/promise_elements",
+        "//jillclimb/runtime/environment",
         "//jillclimb/runtime/function_realm",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",

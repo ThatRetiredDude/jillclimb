@@ -557,7 +557,9 @@ fn restore_worklist() {
             {
                 let result = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
                 if limit == peak {
-                    let (code, memory) = result.unwrap();
+                    let restored = result.unwrap();
+                    let code = restored.program();
+                    let memory = restored.budget();
                     assert_eq!(code.verify_work(), program.verify_work());
                     assert_eq!(memory.used(Resource::MemoryBytes), code.byte_len());
                     decoder.finish().unwrap();
@@ -674,7 +676,8 @@ fn restored_literals() {
             {
                 let result = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
                 if (body, flags) == (b'z', b'u') {
-                    let (imported, _memory) = result.unwrap();
+                    let restored = result.unwrap();
+                    let imported = restored.program();
                     assert_eq!(code.verify_work(), imported.verify_work());
                     decoder.finish().unwrap();
                 } else {
@@ -758,7 +761,8 @@ fn check_regexp_claims(
                     || ((22..=23).contains(&version) && claim == late)
                     || (version >= 23 && claim == current)
                 {
-                    let (restored, memory) = result.unwrap();
+                    let restored = result.unwrap();
+                    let (restored, memory) = (restored.program(), restored.budget());
                     assert_eq!(restored.verify_work(), code.verify_work());
                     assert_eq!(
                         memory.used(Resource::VerifyWork),
@@ -947,8 +951,9 @@ fn recorded_verification_work_is_not_authority() {
         let host = Storage::default();
         let compiled = ready(host.assemble(&mut Budget::new(&policy), &BLOCK, None)).unwrap();
         let mut original = Budget::new(&policy);
-        let (code, memory) = ready(compiled.duplicate(&host, &mut original)).unwrap();
-        memory.keep();
+        let code = ready(compiled.duplicate(&host, &mut original))
+            .unwrap()
+            .keep();
         let mut stream = Stream(vec![]);
         let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
         code.write_snapshot(&mut out).unwrap();
@@ -993,8 +998,9 @@ fn recorded_verification_work_is_not_authority() {
         let (mut decoder, mut budget) =
             Decoder::new(&host, &mut input, &checkpoint, &restricted, 1).unwrap();
         {
-            let (image, memory) =
-                ready(Program::read_snapshot(&host, &mut budget, &mut decoder)).unwrap();
+            let restored = ready(Program::read_snapshot(&host, &mut budget, &mut decoder)).unwrap();
+            let image = restored.program();
+            let memory = restored.budget();
             assert_eq!(image.verify_work(), code.verify_work());
             for resource in [Resource::VerifyWork, Resource::Fuel] {
                 assert_eq!(memory.used(resource), original.used(resource));
@@ -1072,7 +1078,8 @@ fn packed_migration_boundaries() {
                             )))
                         ));
                     } else {
-                        let (restored, memory) = result.unwrap();
+                        let restored = result.unwrap();
+                        let (restored, memory) = (restored.program(), restored.budget());
                         assert_eq!(restored.instruction(Target(0)), Some(ops[0]));
                         assert_eq!(restored.source_encoding(), encoding);
                         assert_eq!(restored.verify_work(), code.verify_work());

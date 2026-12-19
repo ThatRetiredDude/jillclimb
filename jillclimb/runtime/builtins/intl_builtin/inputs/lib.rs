@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_constructor_prototype::Step as Prototype;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intl_option::{Kind, Options};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_locale_list::{Available, Locales};
@@ -24,9 +24,9 @@ pub enum Step {
         prototype: ObjectId,
         granularity: Option<Text>,
     },
-    Locales(Locales),
+    Locales(Value, Locales),
     Values(Value),
-    Method(Method),
+    Method(ObjectId, Method),
     Invoke(CallStep<Resume>),
 }
 
@@ -45,39 +45,40 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype(ObjectId),
-    Locales(ObjectId, jillclimb_locale_request::Resume),
+    Prototype(jillclimb_constructor_prototype::Lookup, [Value; 2]),
+    Locales(
+        ObjectId,
+        Value,
+        PendingGetter<jillclimb_locale_request::Resume>,
+    ),
     Option(Settings, jillclimb_intl_option::Resume),
-    Argument(Argument, jillclimb_intl_option::Resume),
+    Argument(Argument, jillclimb_intl_option::Conversion),
 }
 
 /// Only these three operations can suspend to convert an argument.
 #[derive(Clone, Copy, Debug)]
 enum Argument {
-    Segment,
-    Containing,
+    Segment(ObjectId),
+    Containing(ObjectId),
     Values,
 }
 
 impl Argument {
     const fn kind(self) -> Kind {
         match self {
-            Self::Segment | Self::Values => Kind::String,
-            Self::Containing => Kind::Number,
+            Self::Segment(_) | Self::Values => Kind::String,
+            Self::Containing(_) => Kind::Number,
         }
     }
 
-    fn accept<E>(self, step: jillclimb_intl_option::Step) -> Result<Step, Fault<E>> {
-        match step {
-            jillclimb_intl_option::Step::Ready(Some(value)) => Ok(match self {
-                Self::Segment => Step::Method(Method::Segment(value)),
-                Self::Containing => Step::Method(Method::Containing(value)),
-                Self::Values => Step::Values(value),
-            }),
-            jillclimb_intl_option::Step::Ready(None) => Err(Fault::InvalidState),
-            jillclimb_intl_option::Step::Invoke(call) => Ok(Step::Invoke(
-                call.map_resume(|next| Resume(Phase::Argument(self, next))),
-            )),
+    fn accept(self, step: CallStep<jillclimb_intl_option::Conversion>) -> Step {
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Step::Invoke(step.map_resume(|next| Resume(Phase::Argument(self, next))));
+        };
+        match self {
+            Self::Segment(id) => Step::Method(id, Method::Segment(value)),
+            Self::Containing(id) => Step::Method(id, Method::Containing(value)),
+            Self::Values => Step::Values(value),
         }
     }
 }
@@ -174,11 +175,14 @@ where
                 host, budget, heap, target, DEFAULT
             ))
             .await?;
+            let inputs = [call.arg(0), call.arg(1)];
             return match step {
-                Prototype::Ready(id) => pin!(locales(host, budget, heap, call, id)).await,
-                Prototype::Invoke(next) => Ok(Step::Invoke(
-                    next.map_resume(|()| Resume(Phase::Prototype(target))),
-                )),
+                Prototype::Ready(id) => pin!(locales(host, budget, heap, inputs, id)).await,
+                Prototype::Invoke(next) => {
+                    Ok(Step::Invoke(next.map_resume(|lookup| {
+                        Resume(Phase::Prototype(lookup, inputs))
+                    })))
+                }
             };
         }
         IntlMethod::Segment | IntlMethod::Containing | IntlMethod::SupportedValuesOf => {
@@ -190,8 +194,10 @@ where
                     return Ok(TYPE);
                 };
                 match (method, heap.kind(id)?) {
-                    (IntlMethod::Segment, ObjectKind::Segmenter { .. }) => Argument::Segment,
-                    (IntlMethod::Containing, ObjectKind::Segments { .. }) => Argument::Containing,
+                    (IntlMethod::Segment, ObjectKind::Segmenter { .. }) => Argument::Segment(id),
+                    (IntlMethod::Containing, ObjectKind::Segments { .. }) => {
+                        Argument::Containing(id)
+                    }
                     _ => return Ok(TYPE),
                 }
             };
@@ -203,17 +209,25 @@ where
                 argument.kind()
             ))
             .await?;
-            return argument.accept(step);
+            return Ok(argument.accept(step));
         }
-        IntlMethod::GetCanonicalLocales => Step::Locales(Locales::Canonical),
-        IntlMethod::SupportedLocalesOf => {
-            Step::Locales(Locales::Supported(Available::Segmenter, call.arg(1)))
-        }
-        IntlMethod::ResolvedOptions => Step::Method(Method::ResolvedOptions),
-        IntlMethod::Next => Step::Method(Method::Next),
-        IntlMethod::Iterator => Step::Method(Method::Iterator),
+        IntlMethod::GetCanonicalLocales => Step::Locales(call.arg(0), Locales::Canonical),
+        IntlMethod::SupportedLocalesOf => Step::Locales(
+            call.arg(0),
+            Locales::Supported(Available::Segmenter, call.arg(1)),
+        ),
+        IntlMethod::ResolvedOptions => receiver(call.receiver, Method::ResolvedOptions),
+        IntlMethod::Next => receiver(call.receiver, Method::Next),
+        IntlMethod::Iterator => receiver(call.receiver, Method::Iterator),
     };
     Ok(ready)
+}
+
+const fn receiver(value: Value, method: Method) -> Step {
+    let Value::Object(id) = value else {
+        return TYPE;
+    };
+    Step::Method(id, method)
 }
 
 pub async fn resume<H>(
@@ -221,12 +235,20 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    match next.0 {
+        Phase::Prototype(lookup, _) => lookup.check_heap(heap)?,
+        Phase::Locales(_, _, read) => {
+            read.enter(heap)?;
+        }
+        Phase::Option(_, read) => read.check_heap(heap)?,
+        Phase::Argument(_, read) => read.check_heap(heap)?,
+    }
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -236,16 +258,14 @@ where
         }
     };
     match next.0 {
-        Phase::Prototype(target) => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host, budget, heap, target, value, DEFAULT,
-            )?
-            else {
+        Phase::Prototype(lookup, inputs) => {
+            let Some(id) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE);
             };
-            pin!(locales(host, budget, heap, call, id)).await
+            pin!(locales(host, budget, heap, inputs, id)).await
         }
-        Phase::Locales(id, next) => {
+        Phase::Locales(id, options_value, saved) => {
+            let next = saved.enter(heap)?;
             let step = pin!(jillclimb_locale_request::resume(
                 host,
                 budget,
@@ -254,7 +274,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(options(host, budget, heap, call, id, step)).await
+            pin!(options(host, budget, heap, options_value, id, step)).await
         }
         Phase::Option(settings, next) => {
             let step = pin!(jillclimb_intl_option::resume(
@@ -268,7 +288,7 @@ where
             pin!(settings.next(host, budget, heap, Some(step))).await
         }
         Phase::Argument(argument, next) => {
-            let step = pin!(jillclimb_intl_option::resume(
+            let step = pin!(jillclimb_intl_option::resume_conversion(
                 host,
                 budget,
                 heap,
@@ -276,7 +296,7 @@ where
                 Ok(value)
             ))
             .await?;
-            argument.accept(step)
+            Ok(argument.accept(step))
         }
     }
 }
@@ -285,7 +305,7 @@ async fn locales<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
+    [locales_value, options_value]: [Value; 2],
     prototype: ObjectId,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -297,18 +317,18 @@ where
         host,
         budget,
         heap,
-        call.arg(0),
+        locales_value,
         jillclimb_locale_request::Goal::Available(Available::Segmenter)
     ))
     .await?;
-    pin!(options(host, budget, heap, call, prototype, step)).await
+    pin!(options(host, budget, heap, options_value, prototype, step)).await
 }
 
 async fn options<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
+    options_value: Value,
     prototype: ObjectId,
     step: jillclimb_locale_request::Step,
 ) -> Result<Step, Fault<H::Error>>
@@ -317,13 +337,14 @@ where
 {
     let selected = match step {
         jillclimb_locale_request::Step::Invoke(call) => {
-            return Ok(Step::Invoke(
-                call.map_resume(|next| Resume(Phase::Locales(prototype, next))),
-            ));
+            return Ok(Step::Invoke(call.try_map_resume(|next| {
+                heap.suspend_getter(next)
+                    .map(|read| Resume(Phase::Locales(prototype, options_value, read)))
+            })?));
         }
         jillclimb_locale_request::Step::Ready(id) => id,
     };
-    let Some(options) = Options::strict(call.arg(1)) else {
+    let Some(options) = Options::strict(options_value) else {
         return Ok(TYPE);
     };
     let locale = pin!(jillclimb_locale_list::with_selected(

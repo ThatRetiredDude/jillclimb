@@ -2,18 +2,18 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_replace_results::Resume;
 use jillclimb_regexp_substitute::{Replacement, Subject};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Run {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     registers: Vec<Value>,
     input: StringId,
     result: ObjectId,

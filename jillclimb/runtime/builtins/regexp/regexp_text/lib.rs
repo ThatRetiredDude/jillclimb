@@ -4,6 +4,7 @@
 
 use core::error;
 use core::fmt;
+use core::num::NonZeroU32;
 
 use jillclimb_utf16::{SourceText, SourceUnits};
 
@@ -15,6 +16,47 @@ const DOT_ALL: u8 = 16;
 const UNICODE: u8 = 32;
 const UNICODE_SETS: u8 = 64;
 const STICKY: u8 = 128;
+
+/// Nonempty pattern spelling and checked flags of a lexically complete
+/// literal. `RegExp` grammar validation still belongs to the pattern parser.
+pub struct Literal<'a> {
+    pattern: SourceText<'a>,
+    letters: &'a str,
+    flags: Flags,
+}
+
+impl<'a> Literal<'a> {
+    pub fn read(text: SourceText<'a>) -> Option<Self> {
+        let body = text.spelling.strip_prefix('/')?;
+        let mut flags = Flags::default();
+        // Reject invalid flags immediately, including a duplicate or the
+        // ninth flag. Even an unterminated input entails bounded scanning.
+        for (i, byte) in body.bytes().enumerate().rev() {
+            if byte == b'/' {
+                let pattern = body.get(..i)?;
+                if pattern.is_empty() {
+                    return None;
+                }
+                return Some(Self {
+                    pattern: text.encoding.text(pattern),
+                    letters: body.get(i..)?.strip_prefix('/')?,
+                    flags,
+                });
+            }
+            flags.add(byte)?;
+        }
+        None
+    }
+
+    pub fn pattern(&self) -> SourceUnits<'a> {
+        self.pattern.units()
+    }
+
+    /// Keep the source order when emitting the flag string.
+    pub fn letters(&self) -> impl Iterator<Item = u16> + Clone + 'a {
+        self.letters.encode_utf16()
+    }
+}
 
 /// A valid set of `RegExp` flags. U and V modes are mutually exclusive.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -85,6 +127,31 @@ impl Flags {
     }
 }
 
+/// One-based group number. Zero in a match result means the whole
+/// match and cannot address a group or occur in a backreference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CaptureNumber(NonZeroU32);
+
+impl CaptureNumber {
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    pub fn new(number: u32) -> Option<Self> {
+        NonZeroU32::new(number).map(Self)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    pub fn index(self) -> Option<usize> {
+        usize::try_from(self.get().saturating_sub(1)).ok()
+    }
+}
+
 /// Both `RegExp` literals and constructor arguments denote UTF-16 strings.
 #[derive(Clone)]
 pub struct Cursor<'a> {
@@ -114,25 +181,8 @@ impl<'a> Cursor<'a> {
 
     /// Expects one lexically complete `RegularExpressionLiteral`.
     pub fn literal(text: impl Into<SourceText<'a>>) -> Option<(Self, Flags)> {
-        let text = text.into();
-        let body = text.spelling.strip_prefix('/')?;
-        let mut flags = Flags::default();
-        // Reject invalid flags immediately, including a duplicate or the
-        // ninth flag. Even an unterminated input entails bounded scanning.
-        for (i, byte) in body.bytes().enumerate().rev() {
-            if byte == b'/' {
-                let pattern = body.get(..i)?;
-                if pattern.is_empty() {
-                    return None;
-                }
-                return Some((
-                    Self::new(Source::Literal(text.encoding.text(pattern).units())),
-                    flags,
-                ));
-            }
-            flags.add(byte)?;
-        }
-        None
+        let literal = Literal::read(text.into())?;
+        Some((Self::new(Source::Literal(literal.pattern())), literal.flags))
     }
 
     fn new(rest: Source<'a>) -> Self {
@@ -468,7 +518,7 @@ impl<'a> Cursor<'a> {
 
     // Called on a non-zero digit. Either consume the complete reference or
     // leave it all for Annex B. At most ten digits can form a capture index.
-    fn decimal_reference(&mut self, count: u32) -> Option<u32> {
+    fn decimal_reference(&mut self, count: u32) -> Option<CaptureNumber> {
         let mut trial = self.clone();
         let mut index = 0u32;
         while let Some(ch @ b'0'..=b'9') = trial.ascii() {
@@ -478,8 +528,9 @@ impl<'a> Cursor<'a> {
             }
             trial.advance();
         }
+        let number = CaptureNumber::new(index)?;
         *self = trial;
-        Some(index)
+        Some(number)
     }
 
     fn control(&mut self, context: Context, unicode: bool) -> Option<u32> {
@@ -603,7 +654,7 @@ pub enum Context {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Escape {
     Point(u32),
-    Backref(u32),
+    Backref(CaptureNumber),
     NamedBackref,
     Boundary(bool),
     Digit(bool),

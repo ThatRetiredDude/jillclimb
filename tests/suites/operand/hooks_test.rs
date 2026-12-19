@@ -56,6 +56,13 @@ fn conversion_throw_order() {
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
+/// Addition delays its numeric decision until both default-hint hooks finish.
+/// A symbol on the left cannot hide an abrupt completion on the right.
+#[test]
+fn addition_after_both_hooks() {
+    check_modes(include_str!("hooks_cases/addition_after_both_hooks.js"));
+}
+
 /// Mixed arithmetic rejects the converted number without inspecting the
 /// original objects again or consulting a replacement error constructor.
 #[test]

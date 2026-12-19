@@ -1,0 +1,7 @@
+(module
+        (type $f (func (result i32)))
+        (import "" "" (func $callback (param (ref $f)) (result (ref $f))))
+        (func $private (type $f) i32.const {n})
+        (elem declare func $private)
+        (func (export "run") (result i32)
+            ref.func $private call $callback call_ref $f))

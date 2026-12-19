@@ -9,9 +9,10 @@ use jillclimb_bigint_store::BigIntHost;
 use jillclimb_calendar_fields::{CalendarFields, Kind};
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::HeapHost;
-use jillclimb_policy::Fault;
-use jillclimb_temporal::{Calendar, Date, DateTime, MonthCode, Overflow, Slots, Time, Zone};
-use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer};
+use jillclimb_temporal::{
+    Calendar, Date, DateTime, MonthCode, Overflow, Slots, Time, UtcOffset, Zone,
+};
+use jillclimb_temporal_object::{Context, Error, Identifier, Instance, Integer};
 use jillclimb_temporal_source::Settings;
 use jillclimb_value::{StringId, Value};
 
@@ -26,7 +27,8 @@ const CLOCK: [&str; 6] = [
 
 #[derive(Clone, Copy, Debug)]
 pub struct Fields {
-    pub calendar: Calendar,
+    calendar: Calendar,
+    target: Option<DateTarget>,
     base: Option<Date>,
     era: Option<StringId>,
     era_year: Option<i32>,
@@ -35,13 +37,22 @@ pub struct Fields {
     month: Option<NonZeroU32>,
     day: Option<NonZeroU32>,
     clock: [i16; 6],
-    offset: Option<i64>,
+    offset: Option<UtcOffset>,
     zone: Option<Zone>,
 }
 
 impl Fields {
-    pub const fn new(calendar: Calendar) -> Self {
+    pub const fn clock() -> Self {
+        Self::new(Calendar::Iso, None)
+    }
+
+    pub const fn dated(calendar: Calendar, target: DateTarget) -> Self {
+        Self::new(calendar, Some(target))
+    }
+
+    const fn new(calendar: Calendar, target: Option<DateTarget>) -> Self {
         Self {
+            target,
             calendar,
             base: None,
             era: None,
@@ -58,23 +69,25 @@ impl Fields {
 
     /// Preserve the original date, clock and offset for a partial update.
     pub fn partial(slots: Slots) -> Option<Self> {
-        let mut fields = Self::new(slots.calendar().unwrap_or(Calendar::Iso));
-        let dt = match slots {
-            Slots::PlainDate(date, _)
-            | Slots::PlainYearMonth(date, _)
-            | Slots::PlainMonthDay(date, _) => {
-                fields.base = Some(date);
-                return Some(fields);
+        let (mut fields, dt) = match slots {
+            Slots::PlainDate(date, c) => return Some(Self::base(date, c, DateTarget::Date)),
+            Slots::PlainYearMonth(date, c) => {
+                return Some(Self::base(date, c, DateTarget::YearMonth));
+            }
+            Slots::PlainMonthDay(date, c) => {
+                return Some(Self::base(date, c, DateTarget::MonthDay));
             }
             Slots::PlainTime(time) => {
+                let mut fields = Self::clock();
                 fields.set_time(time)?;
                 return Some(fields);
             }
-            Slots::PlainDateTime(dt, _) => dt,
-            Slots::ZonedDateTime(i, z, _) => {
-                fields.offset = Some(z.offset_at(i));
+            Slots::PlainDateTime(dt, c) => (Self::dated(c, DateTarget::DateTime), dt),
+            Slots::ZonedDateTime(i, z, c) => {
+                let mut fields = Self::dated(c, DateTarget::Zoned);
+                fields.offset = Some(z.offset_at(i)?);
                 fields.zone = Some(z);
-                z.local(i)?
+                (fields, z.local(i)?)
             }
             Slots::Instant(_) => return None,
         };
@@ -89,7 +102,7 @@ impl Fields {
             return None;
         };
         let old = c.fields(date);
-        let mut fields = Self::new(c);
+        let mut fields = Self::dated(c, DateTarget::Date);
         fields.month_code = Some(old.month_code);
         if matches!(slots, Slots::PlainYearMonth(..)) {
             fields.year = Some(old.year);
@@ -97,6 +110,16 @@ impl Fields {
             fields.day = Some(NonZeroU32::new(old.day)?);
         }
         Some(fields)
+    }
+
+    const fn base(date: Date, c: Calendar, target: DateTarget) -> Self {
+        let mut fields = Self::dated(c, target);
+        fields.base = Some(date);
+        fields
+    }
+
+    pub const fn supports_era(&self) -> bool {
+        self.calendar.supports_era()
     }
 
     fn set_time(&mut self, time: Time) -> Option<()> {
@@ -110,7 +133,6 @@ impl Fields {
     pub fn set<H>(
         &mut self,
         cx: &mut Context<'_, H>,
-        class: Class,
         key: &str,
         value: Value,
     ) -> Result<(), Error<H::Error>>
@@ -135,14 +157,17 @@ impl Fields {
             }
             _ => {
                 let number = cx.integer(value, Integer::Truncated)?;
-                self.set_number(class, key, number)?;
+                self.set_number(key, number)?;
             }
         }
         Ok(())
     }
 
-    fn set_number(&mut self, class: Class, key: &str, mut n: f64) -> Result<(), ErrorKind> {
-        if key == "year" && class == Class::PlainMonthDay && self.calendar == Calendar::Iso {
+    fn set_number(&mut self, key: &str, mut n: f64) -> Result<(), ErrorKind> {
+        if key == "year"
+            && self.target == Some(DateTarget::MonthDay)
+            && self.calendar == Calendar::Iso
+        {
             // Only leap status matters, even for years outside i32.
             n %= 400.0;
         }
@@ -190,24 +215,21 @@ impl Fields {
     pub fn finish<H>(
         &self,
         cx: &Context<'_, H>,
-        class: Class,
         settings: Settings,
-        relative: bool,
     ) -> Result<Instance, Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
         let overflow = settings.overflow;
-        if class == Class::PlainTime {
+        let Some(target) = self.target else {
             let time = self.time(overflow).ok_or(ErrorKind::Range)?;
             return Ok(Instance::new(Slots::PlainTime(time))?);
-        }
-        let kind = match class {
-            Class::PlainYearMonth => Kind::YearMonth,
-            Class::PlainMonthDay => Kind::MonthDay,
-            Class::PlainDate | Class::PlainDateTime | Class::ZonedDateTime => Kind::Date,
-            Class::Instant | Class::PlainTime | Class::Duration => {
-                return Err(Fault::InvalidState.into());
+        };
+        let kind = match target {
+            DateTarget::YearMonth => Kind::YearMonth,
+            DateTarget::MonthDay => Kind::MonthDay,
+            DateTarget::Date | DateTarget::DateTime | DateTarget::Zoned | DateTarget::Relative => {
+                Kind::Date
             }
         };
         let fields = CalendarFields {
@@ -225,30 +247,39 @@ impl Fields {
                 jillclimb_calendar_fields::Error::Type => ErrorKind::Type,
                 jillclimb_calendar_fields::Error::Range => ErrorKind::Range,
             })?;
-        let result = match class {
-            Class::PlainYearMonth => Slots::PlainYearMonth(date, c),
-            Class::PlainMonthDay => Slots::PlainMonthDay(date, c),
-            Class::PlainDate => Slots::PlainDate(date, c),
-            Class::PlainDateTime | Class::ZonedDateTime => {
+        let result = match target {
+            DateTarget::YearMonth => Slots::PlainYearMonth(date, c),
+            DateTarget::MonthDay => Slots::PlainMonthDay(date, c),
+            DateTarget::Date => Slots::PlainDate(date, c),
+            DateTarget::DateTime => {
                 let time = self.time(overflow).ok_or(ErrorKind::Range)?;
-                let dt = DateTime { date, time };
+                Slots::PlainDateTime(DateTime { date, time }, c)
+            }
+            DateTarget::Zoned | DateTarget::Relative => {
+                let time = self.time(overflow).ok_or(ErrorKind::Range)?;
                 if let Some(zone) = self.zone {
                     let instant = settings
-                        .zoned(dt, zone, self.offset)
+                        .zoned(DateTime { date, time }, zone, self.offset)
                         .ok_or(ErrorKind::Range)?;
                     Slots::ZonedDateTime(instant, zone, c)
-                } else if relative {
+                } else if target == DateTarget::Relative {
                     Slots::PlainDate(date, c)
-                } else if class == Class::PlainDateTime {
-                    Slots::PlainDateTime(dt, c)
                 } else {
                     return Err(ErrorKind::Type.into());
                 }
             }
-            Class::Instant | Class::PlainTime | Class::Duration => {
-                return Err(Fault::InvalidState.into());
-            }
         };
         Ok(Instance::new(result)?)
     }
+}
+
+/// Calendar property bag conversion. ISO month-day years need only leap status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DateTarget {
+    Date,
+    DateTime,
+    YearMonth,
+    MonthDay,
+    Zoned,
+    Relative,
 }

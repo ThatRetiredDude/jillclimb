@@ -110,8 +110,43 @@ impl Display for Locale {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resolved {
-    pub locale: Locale,
-    pub options: Options,
+    options: Options,
+    calendar: bool,
+    hour_cycle: bool,
+    numbering_system: bool,
+}
+
+impl Resolved {
+    pub const fn options(self) -> Options {
+        self.options
+    }
+
+    /// Construct the spelling from the renderer's own settings.
+    /// A temporary Date or Temporal request has no persistent representation.
+    pub fn constructor(self) -> Option<Constructor> {
+        let settings = self.options.constructor_request()?;
+        Some(Constructor {
+            options: self.options,
+            locale: Locale {
+                language: settings.language,
+                calendar: self.calendar.then_some(settings.calendar),
+                hour_cycle: self.hour_cycle.then_some(settings.hour_cycle),
+                numbering_system: self.numbering_system.then_some(settings.numbering_system),
+            },
+        })
+    }
+}
+
+/// Only an admitted constructor request may publish persistent slots.
+pub struct Constructor {
+    options: Options,
+    locale: Locale,
+}
+
+impl Constructor {
+    pub const fn parts(self) -> (Locale, Options) {
+        (self.locale, self.options)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -378,8 +413,10 @@ impl Request {
         }
         let options = Options::resolve(self.settings, mode).map_err(|_| ErrorKind::Type)?;
         Ok(Resolved {
-            locale: self.locale,
             options,
+            calendar: self.locale.calendar.is_some(),
+            hour_cycle: self.locale.hour_cycle.is_some(),
+            numbering_system: self.locale.numbering_system.is_some(),
         })
     }
 }
@@ -396,6 +433,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     let list = pin!(jillclimb_locale_request::begin(
         host,
         budget,
@@ -417,6 +455,8 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    // Both inner continuations admit the reply before we use the saved options.
     match resume.0 {
         Next::List(next, options, mode) => {
             let list = pin!(jillclimb_locale_request::resume(

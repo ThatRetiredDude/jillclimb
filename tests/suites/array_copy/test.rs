@@ -4,15 +4,15 @@
 use jillclimb_access::Get;
 use jillclimb_array_copy::{Mode, Range};
 use jillclimb_call::{Arguments, CallStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-fn fixture(mode: Mode) -> (Heap<Local>, Budget, Range) {
+fn fixture(mode: Mode) -> (OwnedHeap<Local>, OwnedBudget, Range) {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
     ready(heap.reserve(&Local, &mut budget, 16, 48)).unwrap();
@@ -123,6 +123,22 @@ fn live_moves() {
         panic!("getter")
     };
     assert_eq!((callee, receiver), (func, Value::Object(range.source)));
+    // Neither accessor reply may redirect the remaining moves to a peer.
+    let (mut peer, mut credit, other) = fixture(Mode::MoveBackward);
+    assert_eq!((range.source, range.target), (other.source, other.target));
+    put(&mut peer, &mut credit, other.source, 2, 42.0);
+    let mut reject = |next: jillclimb_array_copy::Resume| {
+        assert!(matches!(next.range(&peer), Err(Fault::InvalidState)));
+        let fuel = credit.used(Resource::Fuel);
+        let memory = credit.used(Resource::MemoryBytes);
+        let result = ready(next.resume(&Local, &mut credit, &mut peer, Value::Null));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(credit.used(Resource::Fuel), fuel);
+        assert_eq!(credit.used(Resource::MemoryBytes), memory);
+        assert_eq!(at(&peer, &mut credit, other.target, 4), None);
+        assert_eq!(at(&peer, &mut credit, other.target, 3), None);
+    };
+    reject(resume);
     let Some(CallStep::Call {
         callee,
         receiver,
@@ -136,6 +152,7 @@ fn live_moves() {
         (callee, receiver, v),
         (func, Value::Object(range.target), Value::Null)
     );
+    reject(resume);
     put(&mut heap, &mut budget, range.source, 2, 99.0);
     assert!(
         ready(resume.resume(&Local, &mut budget, &mut heap, Value::Null))
@@ -172,6 +189,7 @@ fn invalid_ranges_and_fuel() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut limited = Budget::new(&policy);
+    let mut heap = ready(heap.duplicate(&Local, limited.host_setup().budget())).unwrap();
     assert!(matches!(
         ready(range.begin(&Local, &mut limited, &mut heap)),
         Err(Fault::Exhausted(Resource::Fuel))
@@ -186,30 +204,80 @@ fn sparse_gap_fuel_boundary() {
     range.count = 1_000_000;
     put(&mut heap, &mut setup, range.source, 1_000_001, 9.0);
     put(&mut heap, &mut setup, range.target, 10, 7.0);
-    let mut measure = Budget::new(&Policy::default());
+    let start = setup.used(Resource::Fuel);
     assert!(
-        ready(range.begin(&Local, &mut measure, &mut heap))
+        ready(range.begin(&Local, &mut setup, &mut heap))
             .unwrap()
             .is_none()
     );
-    let fuel = measure.used(Resource::Fuel);
+    let fuel = setup.used(Resource::Fuel) - start;
     assert!(fuel > 0 && fuel < range.count);
     for mut policy in [Policy::default(), Policy::permissive()] {
-        policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
-        assert!(matches!(
-            ready(range.begin(&Local, &mut Budget::new(&policy), &mut heap)),
-            Err(Fault::Exhausted(Resource::Fuel))
-        ));
-        policy.set(Resource::Fuel, Limit::Finite(fuel));
-        assert!(
-            ready(range.begin(&Local, &mut Budget::new(&policy), &mut heap))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            at(&heap, &mut setup, range.target, 10),
-            Some(Value::Number(7.0))
-        );
-        assert_eq!(at(&heap, &mut setup, range.target, 1_000_002), None);
+        for allowance in [fuel - 1, fuel] {
+            policy.set(Resource::Fuel, Limit::Finite(allowance));
+            let mut budget = Budget::new(&policy);
+            let mut heap = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+            let result = ready(range.begin(&Local, &mut budget, &mut heap));
+            if allowance == fuel {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            }
+            assert_eq!(
+                at(&heap, &mut setup, range.target, 10),
+                Some(Value::Number(7.0))
+            );
+            assert_eq!(at(&heap, &mut setup, range.target, 1_000_002), None);
+        }
     }
+}
+
+/// Even the final setter reply belongs to the payer of the indexed move.
+#[test]
+fn final_reply_requires_issuing_payer() {
+    let (mut heap, mut owner, mut range) = fixture(Mode::MoveForward);
+    range.count = 1;
+    put(&mut heap, &mut owner, range.source, range.from, 42.0);
+    let func = heap
+        .create_object(
+            &Local,
+            &mut owner,
+            ObjectKind::Builtin(Builtin::Array(ArrayMethod::Of)),
+            None,
+        )
+        .unwrap();
+    let key = PropertyKey::String(
+        heap.intern_index(&Local, &mut owner, u32::try_from(range.to).unwrap())
+            .unwrap(),
+    );
+    let desc = Descriptor {
+        configurable: true,
+        enumerable: true,
+        kind: Kind::Accessor {
+            get: None,
+            set: Some(func),
+        },
+    };
+    assert!(
+        heap.define(&Local, &mut owner, range.target, key, desc.into())
+            .unwrap()
+    );
+    let Some(CallStep::Call { resume, .. }) =
+        ready(range.begin(&Local, &mut owner, &mut heap)).unwrap()
+    else {
+        panic!("setter")
+    };
+    let mut foreign = Budget::new(&Policy::default());
+    let reply = ready(resume.resume(&Local, &mut foreign, &mut heap, Value::Null));
+    assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+    assert!(matches!(
+        ready(range.begin(&Local, &mut foreign, &mut heap)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(foreign.used(Resource::Fuel), 0);
+    assert!(
+        ready(resume.resume(&Local, &mut owner, &mut heap, Value::Null))
+            .unwrap()
+            .is_none()
+    );
 }

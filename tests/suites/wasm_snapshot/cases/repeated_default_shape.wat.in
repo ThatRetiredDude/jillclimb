@@ -1,0 +1,4 @@
+(module
+        (type $a (array (mut i32)))
+        (global $a (ref $a) i32.const 1 {adds} array.new_default $a)
+        (func (export "len") (result i32) global.get $a array.len))

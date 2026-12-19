@@ -101,15 +101,12 @@ fn check(left: i64, right: i64) {
         (Arithmetic::Remainder, x.checked_rem(y)),
     ] {
         let Some(value) = value else {
-            assert_eq!(op.capacity(a, b), Err(Error::ZeroDivisor));
-            assert_eq!(
-                run(op.apply(a, b, &mut [], &mut tick)).unwrap_err(),
-                Error::ZeroDivisor
-            );
+            assert_eq!(op.plan(a, b).err(), Some(Error::ZeroDivisor));
             continue;
         };
-        let mut buffer = vec![u32::MAX; op.capacity(a, b).unwrap()];
-        let result = run(op.apply(a, b, &mut buffer, &mut tick)).unwrap();
+        let plan = op.plan(a, b).unwrap();
+        let mut buffer = vec![u32::MAX; plan.capacity()];
+        let result = run(plan.apply(&mut buffer, &mut tick)).unwrap();
         let wanted = integer(value, &mut expected);
         assert_eq!(
             result.negative(),
@@ -119,7 +116,7 @@ fn check(left: i64, right: i64) {
         assert_eq!(result.limbs(), wanted.limbs(), "{left} {op:?} {right}");
         if buffer.pop().is_some() {
             assert_eq!(
-                run(op.apply(a, b, &mut buffer, &mut tick)).unwrap_err(),
+                run(plan.apply(&mut buffer, &mut tick)).unwrap_err(),
                 Error::Capacity
             );
         }
@@ -164,7 +161,11 @@ fn wide_arithmetic() {
     let mut tick = || Ok::<_, Infallible>(());
     let a = BigInt::new(true, &[u32::MAX; 16]).unwrap();
     let mut product = [42; 32];
-    let square = run(Arithmetic::Multiply.apply(a, a, &mut product, &mut tick)).unwrap();
+    let square = run(Arithmetic::Multiply
+        .plan(a, a)
+        .unwrap()
+        .apply(&mut product, &mut tick))
+    .unwrap();
     let mut expected = [0; 32];
     expected[0] = 1;
     expected[16] = u32::MAX - 1;
@@ -172,10 +173,18 @@ fn wide_arithmetic() {
     assert!(!square.negative());
     assert_eq!(square.limbs(), expected);
     let mut buffer = [42; 48];
-    let quotient = run(Arithmetic::Divide.apply(square, a, &mut buffer, &mut tick)).unwrap();
+    let quotient = run(Arithmetic::Divide
+        .plan(square, a)
+        .unwrap()
+        .apply(&mut buffer, &mut tick))
+    .unwrap();
     assert!(quotient.negative());
     assert_eq!(quotient.limbs(), a.limbs());
-    let remainder = run(Arithmetic::Remainder.apply(square, a, &mut buffer, &mut tick)).unwrap();
+    let remainder = run(Arithmetic::Remainder
+        .plan(square, a)
+        .unwrap()
+        .apply(&mut buffer, &mut tick))
+    .unwrap();
     assert!(remainder.limbs().is_empty());
 }
 
@@ -194,7 +203,8 @@ fn interruption() {
     ] {
         let mut reference = [0; 3];
         let mut count = 0;
-        let expected = run(op.apply(a, b, &mut reference, &mut || {
+        let plan = op.plan(a, b).unwrap();
+        let expected = run(plan.apply(&mut reference, &mut || {
             count += 1;
             Ok::<_, Infallible>(())
         }))
@@ -202,7 +212,7 @@ fn interruption() {
         let mut buffer = [0; 3];
         for stop in 0..count {
             let mut used = 0;
-            let error = run(op.apply(a, b, &mut buffer, &mut || {
+            let error = run(plan.apply(&mut buffer, &mut || {
                 if used == stop {
                     return Err(stop);
                 }
@@ -211,7 +221,7 @@ fn interruption() {
             }))
             .unwrap_err();
             assert_eq!(error, Error::Interrupted(stop));
-            let result = run(op.apply(a, b, &mut buffer, &mut || Ok::<_, Infallible>(()))).unwrap();
+            let result = run(plan.apply(&mut buffer, &mut || Ok::<_, Infallible>(()))).unwrap();
             assert_eq!(result.negative(), expected.negative());
             assert_eq!(result.limbs(), expected.limbs());
         }
@@ -223,9 +233,11 @@ fn interruption() {
 #[test]
 fn error_diagnostics() {
     let n = BigInt::new(false, &[3]).unwrap();
-    let error =
-        run(Arithmetic::Add.apply(n, n, &mut [0; 2], &mut || Err(io::Error::other("private"))))
-            .unwrap_err();
+    let error = run(Arithmetic::Add
+        .plan(n, n)
+        .unwrap()
+        .apply(&mut [0; 2], &mut || Err(io::Error::other("private"))))
+    .unwrap_err();
     assert_eq!(error.to_string(), "BigInt operation interrupted");
     assert!(error.source().unwrap().is::<io::Error>());
 
@@ -234,9 +246,7 @@ fn error_diagnostics() {
         (Error::SizeOverflow, "representation"),
         (Error::ZeroDivisor, "division by zero"),
         (Error::NegativeExponent, "exponent"),
-        (Error::InvalidRadix, "radix"),
         (Error::InvalidSyntax, "syntax"),
-        (Error::NonIntegral, "non-integer"),
     ] {
         assert!(error.to_string().contains(detail));
         assert!(error.source().is_none());

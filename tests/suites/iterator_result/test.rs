@@ -1,16 +1,16 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, IteratorField, WellKnownSymbol};
 use jillclimb_iterator_result::{SLOTS, UNITS, create, result};
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::Kind;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
-fn setup(policy: &Policy, units: usize) -> (Heap<Local>, Budget, ObjectId) {
-    let mut heap = Heap::<Local>::new();
+fn setup(policy: &Policy, units: usize) -> (OwnedHeap<Local>, OwnedBudget, ObjectId) {
+    let mut heap = OwnedHeap::<Local>::new();
     let mut budget = Budget::new(policy);
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 1 + SLOTS;
     ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();

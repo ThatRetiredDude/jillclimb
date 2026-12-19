@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_index::Modes;
@@ -26,13 +26,29 @@ const TYPE_ERROR: Action = Action::Done(CallStep::Complete(BuiltinStep::Error(Er
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     method: StringMethod,
-    after: After,
+    pending: PendingGetter<(After, Operands)>,
 }
 
 impl Resume {
     pub const fn method(self) -> StringMethod {
         self.method
     }
+
+    /// The ordinary string algorithm needs the same operands if no hook applies.
+    pub fn operands<H>(self, heap: &Heap<H>) -> Result<(Value, [Value; 2]), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (_, call) = self.pending.enter(heap)?;
+        Ok((call.receiver, [call.pattern, call.extra]))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Operands {
+    receiver: Value,
+    pattern: Value,
+    extra: Value,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +75,7 @@ impl Property {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         method: StringMethod,
-        call: Call<'_>,
+        call: Operands,
         object: ObjectId,
     ) -> Result<Action, Fault<H::Error>>
     where
@@ -100,17 +116,14 @@ impl Property {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             return self.received(heap, method, call, object, value);
         }
-        Ok(Action::Done(step.map_resume(|()| Resume {
-            method,
-            after: After::Get(object, self),
-        })))
+        Ok(Action::Done(step.map_resume(|()| After::Get(object, self))))
     }
 
     fn received<H>(
         self,
         heap: &Heap<H>,
         method: StringMethod,
-        call: Call<'_>,
+        call: Operands,
         object: ObjectId,
         value: Value,
     ) -> Result<Action, Fault<H::Error>>
@@ -158,7 +171,7 @@ impl Property {
                     method,
                     StringMethod::Replace | StringMethod::ReplaceAll | StringMethod::Split
                 ) {
-                    Arguments::Two([subject, call.arg(1)])
+                    Arguments::Two([subject, call.extra])
                 } else {
                     Arguments::One(subject)
                 };
@@ -166,10 +179,7 @@ impl Property {
                     callee,
                     receiver: Value::Object(object),
                     args,
-                    resume: Resume {
-                        method,
-                        after: After::Called,
-                    },
+                    resume: After::Called,
                 }))
             }
         }
@@ -184,18 +194,11 @@ enum Input {
 }
 
 impl Input {
-    fn converted(
-        self,
-        method: StringMethod,
-        step: CallStep<jillclimb_text_primitive::Resume>,
-    ) -> Action {
+    fn converted(self, step: CallStep<jillclimb_text_primitive::Resume>) -> Action {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             Action::Text(self, value)
         } else {
-            Action::Done(step.map_resume(|resume| Resume {
-                method,
-                after: After::Convert(self, resume),
-            }))
+            Action::Done(step.map_resume(|resume| After::Convert(self, resume)))
         }
     }
 }
@@ -205,12 +208,12 @@ enum Action {
     Convert(Input, Value),
     Text(Input, Value),
     Create(Value, Option<Value>),
-    Done(CallStep<Resume>),
+    Done(CallStep<After>),
     Fallback,
 }
 
 impl Action {
-    const fn without_hook(method: StringMethod, call: Call<'_>) -> Self {
+    const fn without_hook(method: StringMethod, call: Operands) -> Self {
         if matches!(
             method,
             StringMethod::Match | StringMethod::MatchAll | StringMethod::Search
@@ -247,20 +250,25 @@ where
     if !reject && !HOOKS.iter().any(|&(candidate, _)| candidate == method) {
         return Err(Fault::InvalidState);
     }
-    let action =
-        if call.new_target.is_some() || matches!(call.receiver, Value::Null | Value::Undefined) {
-            TYPE_ERROR
-        } else if let Value::Object(object) = call.arg(0) {
-            let property =
-                if reject || matches!(method, StringMethod::ReplaceAll | StringMethod::MatchAll) {
-                    Property::IsRegExp
-                } else {
-                    Property::Hook(None)
-                };
-            Action::Get(object, property)
-        } else {
-            Action::without_hook(method, call)
-        };
+    let constructing = call.new_target.is_some();
+    let call = Operands {
+        receiver: call.receiver,
+        pattern: call.arg(0),
+        extra: call.arg(1),
+    };
+    let action = if constructing || matches!(call.receiver, Value::Null | Value::Undefined) {
+        TYPE_ERROR
+    } else if let Value::Object(object) = call.pattern {
+        let property =
+            if reject || matches!(method, StringMethod::ReplaceAll | StringMethod::MatchAll) {
+                Property::IsRegExp
+            } else {
+                Property::Hook(None)
+            };
+        Action::Get(object, property)
+    } else {
+        Action::without_hook(method, call)
+    };
     pin!(drive(host, budget, heap, method, call, action)).await
 }
 
@@ -269,12 +277,12 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let (after, call) = resume.pending.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -283,7 +291,7 @@ where
         Err(error) => return Ok(Some(CallStep::Complete(BuiltinStep::Throw(error)))),
     };
     let method = resume.method;
-    let action = match resume.after {
+    let action = match after {
         After::Get(object, property) => property.received(heap, method, call, object, value)?,
         After::Convert(input, pending) => {
             let step = pin!(jillclimb_text_primitive::resume(
@@ -294,7 +302,7 @@ where
                 Ok(value)
             ))
             .await?;
-            input.converted(method, step)
+            input.converted(step)
         }
         After::Created(subject) => {
             let Value::Object(id) = value else {
@@ -312,7 +320,7 @@ async fn drive<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: StringMethod,
-    call: Call<'_>,
+    call: Operands,
     mut action: Action,
 ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
 where
@@ -326,7 +334,7 @@ where
             }
             Action::Convert(input, value) => {
                 let step = pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?;
-                input.converted(method, step)
+                input.converted(step)
             }
             Action::Text(Input::Flags(object), value) => {
                 let Some(flags) = jillclimb_coerce::Text::new(value)? else {
@@ -343,22 +351,39 @@ where
             Action::Text(Input::Subject, value) => {
                 if jillclimb_coerce::Text::new(value)?.is_none() {
                     TYPE_ERROR
-                } else if matches!(call.arg(0), Value::Undefined) {
+                } else if matches!(call.pattern, Value::Undefined) {
                     Action::Create(value, None)
                 } else {
-                    Action::Convert(Input::Pattern(value), call.arg(0))
+                    Action::Convert(Input::Pattern(value), call.pattern)
                 }
             }
             Action::Text(Input::Pattern(subject), value) => Action::Create(subject, Some(value)),
             Action::Create(subject, pattern) => {
-                return Ok(Some(
-                    pin!(create(host, budget, heap, method, subject, pattern)).await?,
-                ));
+                let step = pin!(create(host, budget, heap, method, subject, pattern)).await?;
+                return suspend(heap, method, call, step);
             }
-            Action::Done(step) => return Ok(Some(step)),
+            Action::Done(step) => return suspend(heap, method, call, step),
             Action::Fallback => return Ok(None),
         };
     }
+}
+
+fn suspend<H>(
+    heap: &mut Heap<H>,
+    method: StringMethod,
+    call: Operands,
+    step: CallStep<After>,
+) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    step.try_map_resume(|after| {
+        Ok(Resume {
+            method,
+            pending: heap.suspend_getter((after, call))?,
+        })
+    })
+    .map(Some)
 }
 
 /// Preserve spellings across all guest conversions. Stage any new
@@ -370,7 +395,7 @@ async fn create<H>(
     method: StringMethod,
     subject: Value,
     pattern: Option<Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<After>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -415,9 +440,6 @@ where
         receiver: Value::Undefined,
         new_target: Some(constructor),
         args: Source::Values(Arguments::Two([pattern, flags])),
-        resume: Resume {
-            method,
-            after: After::Created(subject),
-        },
+        resume: After::Created(subject),
     })
 }

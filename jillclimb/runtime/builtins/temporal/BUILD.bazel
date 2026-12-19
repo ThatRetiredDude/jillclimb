@@ -9,6 +9,8 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/civil_time",
+        "//jillclimb/runtime/builtins/date",
         "//jillclimb/runtime/builtins/date_style",
         "//jillclimb/runtime/builtins/gregorian",
         "//jillclimb/runtime/builtins/time_zone",

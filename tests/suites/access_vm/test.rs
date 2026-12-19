@@ -3,24 +3,29 @@
 
 use jillclimb_access_vm::{Action, new_array, new_object};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
 
-fn realm() -> (Budget, Heap<Local>) {
+fn realm() -> (OwnedBudget, OwnedHeap<Local>) {
     let mut budget = Budget::new(&Policy::default());
+    let heap = initialize(&mut budget);
+    (budget, heap)
+}
+
+fn initialize(budget: &mut Budget) -> OwnedHeap<Local> {
     let mut heap = Heap::new();
     ready(heap.reserve(
         &Local,
-        &mut budget,
+        budget,
         Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12,
         24,
     ))
     .unwrap();
-    heap.initialize_roots(&Local, &mut budget).unwrap();
+    heap.initialize_roots(&Local, budget).unwrap();
     for name in [
         Intrinsic::ObjectPrototype,
         Intrinsic::ArrayPrototype,
@@ -28,11 +33,11 @@ fn realm() -> (Budget, Heap<Local>) {
         Intrinsic::NumberPrototype,
     ] {
         let proto = heap
-            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .create_object(&Local, budget, ObjectKind::Ordinary, None)
             .unwrap();
         heap.install_intrinsic(name, proto).unwrap();
     }
-    (budget, heap)
+    heap
 }
 
 fn direct(
@@ -42,10 +47,16 @@ fn direct(
     key: Value,
     action: Action,
 ) -> BuiltinStep {
-    let integers = jillclimb_bigint_store::BigInts::new();
+    let mut integers = jillclimb_bigint_store::BigInts::new();
     complete(
         ready(jillclimb_access_vm::begin(
-            &Local, budget, heap, &integers, receiver, key, action,
+            &Local,
+            budget,
+            heap,
+            &mut integers,
+            receiver,
+            key,
+            action,
         ))
         .unwrap(),
     )
@@ -242,7 +253,10 @@ fn primitive_references() {
     );
 }
 
-fn complete(step: jillclimb_call::CallStep<jillclimb_access_vm::Resume>) -> BuiltinStep {
+fn complete<R>(step: jillclimb_call::CallStep<R>) -> BuiltinStep
+where
+    R: Copy + core::fmt::Debug,
+{
     let jillclimb_call::CallStep::Complete(done) = step else {
         panic!("pending {step:?}");
     };
@@ -260,7 +274,7 @@ fn callbacks() {
 
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     ready(heap.reserve(&Local, &mut budget, 12, 32)).unwrap();
     let accessor = heap.intrinsic(Intrinsic::Object).unwrap();
     let key = heap
@@ -285,7 +299,7 @@ fn callbacks() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                &integers,
+                &mut integers,
                 Value::Null,
                 key,
                 Action::Get
@@ -299,7 +313,7 @@ fn callbacks() {
         &Local,
         &mut budget,
         &mut heap,
-        &integers,
+        &mut integers,
         source,
         key,
         Action::Get,
@@ -314,6 +328,7 @@ fn callbacks() {
     else {
         panic!("missing conversion")
     };
+    assert!(get_key.getter().is_none());
     assert_eq!(receiver, key);
     assert_eq!(callee, accessor);
     let [Value::String(hint)] = args.as_ref() else {
@@ -326,7 +341,7 @@ fn callbacks() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                &integers,
+                &mut integers,
                 get_key,
                 Err(source)
             ))
@@ -361,7 +376,7 @@ fn callbacks() {
         &Local,
         &mut budget,
         &mut heap,
-        &integers,
+        &mut integers,
         get_key,
         Ok(Value::Symbol(symbol)),
     ))
@@ -375,6 +390,7 @@ fn callbacks() {
     else {
         panic!("missing getter")
     };
+    let get_value = get_value.getter().unwrap().resume();
     assert_eq!(receiver, source);
     assert!(args.as_ref().is_empty());
     assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
@@ -384,8 +400,8 @@ fn callbacks() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                &integers,
-                get_value,
+                &mut integers,
+                get_value.into(),
                 Ok(key)
             ))
             .unwrap()
@@ -393,13 +409,12 @@ fn callbacks() {
         BuiltinStep::Return(key)
     );
 
-    let step = ready(begin(
+    let step = ready(jillclimb_access_vm::resolved(
         &Local,
         &mut budget,
         &mut heap,
-        &integers,
         source,
-        Value::Symbol(symbol),
+        PropertyKey::Symbol(symbol),
         Action::Set {
             value: key,
             strict: true,
@@ -415,6 +430,31 @@ fn callbacks() {
     else {
         panic!("missing setter")
     };
+    assert!(set_value.getter().is_none());
+    // The payer can own two heaps. A setter in the first can retain an
+    // object whose numeric index is absent or means something else there.
+    let mut peer = initialize(&mut budget);
+    let before = budget.used(Resource::Fuel);
+    let mut foreign = Budget::new(&Policy::default());
+    for pending in [
+        get_value,
+        set_value,
+        set_value.strict_effect().unwrap().resume(),
+    ] {
+        for reply in [Ok(Value::Null), Err(Value::Undefined)] {
+            for (payer, target) in [(&mut budget, &mut peer), (&mut foreign, &mut heap)] {
+                assert!(matches!(
+                    ready(jillclimb_access_vm::resume_resolved(
+                        &Local, payer, target, pending, reply
+                    )),
+                    Err(Fault::InvalidState)
+                ));
+            }
+        }
+    }
+    assert_eq!(budget.used(Resource::Fuel), before);
+    assert_eq!(foreign.used(Resource::Fuel), 0);
+
     assert_eq!(receiver, source);
     assert_eq!(args.as_ref(), [key]);
     assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
@@ -428,8 +468,8 @@ fn callbacks() {
                     &Local,
                     &mut budget,
                     &mut heap,
-                    &integers,
-                    set_value,
+                    &mut integers,
+                    set_value.into(),
                     result
                 ))
                 .unwrap()
@@ -437,15 +477,18 @@ fn callbacks() {
             expected
         );
     }
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
+    let Limit::Finite(limit) = budget.policy().limit(Resource::Fuel) else {
+        panic!("expected a finite fuel limit");
+    };
+    let remaining = limit - budget.used(Resource::Fuel);
+    budget.charge(&Local, Resource::Fuel, remaining).unwrap();
     assert!(matches!(
         ready(resume(
             &Local,
-            &mut Budget::new(&policy),
+            &mut budget,
             &mut heap,
-            &integers,
-            set_value,
+            &mut integers,
+            set_value.into(),
             Err(key)
         )),
         Err(Fault::Exhausted(Resource::Fuel))
@@ -472,7 +515,7 @@ fn integer_keys() {
                     &Local,
                     &mut budget,
                     &mut heap,
-                    &integers,
+                    &mut integers,
                     object,
                     key,
                     action
@@ -492,7 +535,7 @@ fn integer_keys() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                &integers,
+                &mut integers,
                 object,
                 key,
                 Action::ResolveKey
@@ -539,23 +582,27 @@ fn interrupted_inline_key() {
         (Action::Define(Value::Null), true),
     ] {
         for fuel in 0..=1024 {
-            let (mut budget, mut heap) = realm();
-            let object = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+            // Setup and the bounded write must share the same storage payer.
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut budget = Budget::new(&policy);
+            let mut setup = budget.host_setup();
+            let mut heap = initialize(setup.budget());
+            let object = result(ready(new_object(&Local, setup.budget(), &mut heap)).unwrap());
             let mut integers = BigInts::new();
             let key = if integer {
                 Value::BigInt(
-                    ready(integers.intern64(&Local, &mut budget, 123_456, false)).unwrap(),
+                    ready(integers.intern64(&Local, setup.budget(), 123_456, false)).unwrap(),
                 )
             } else {
                 Value::Number(123_456.0)
             };
-            let mut policy = Policy::permissive();
-            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            drop(setup);
             let step = ready(jillclimb_access_vm::begin(
                 &Local,
-                &mut Budget::new(&policy),
+                &mut budget,
                 &mut heap,
-                &integers,
+                &mut integers,
                 object,
                 key,
                 action,
@@ -567,7 +614,7 @@ fn interrupted_inline_key() {
                 }
                 Err(Fault::Exhausted(Resource::Fuel)) => {
                     if heap
-                        .find_index(&Local, &mut budget, 123_456)
+                        .find_index(&Local, &mut Budget::new(&Policy::default()), 123_456)
                         .unwrap()
                         .is_some()
                     {
@@ -655,6 +702,18 @@ fn observable_length_assignment() {
             };
             assert_eq!(callee, hook);
             assert_eq!(receiver, value);
+            // Throwing on a peer must not bypass the issuing descriptor's owner.
+            let (mut other, mut peer) = realm();
+            let spent = other.used(jillclimb_policy::Resource::Fuel);
+            let wrong = ready(resume_resolved(
+                &Local,
+                &mut other,
+                &mut peer,
+                resume,
+                Err(Value::Null),
+            ));
+            assert!(matches!(wrong, Err(jillclimb_policy::Fault::InvalidState)));
+            assert_eq!(other.used(jillclimb_policy::Resource::Fuel), spent);
             step = ready(resume_resolved(
                 &Local,
                 &mut budget,
@@ -678,10 +737,7 @@ fn observable_length_assignment() {
         );
     }
     let lock = Partial {
-        change: Change::Data {
-            value: None,
-            writable: Some(false),
-        },
+        change: Change::Writable(false),
         ..Partial::default()
     };
     assert!(
@@ -746,7 +802,7 @@ fn distinct_base_and_receiver() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                &integers,
+                &mut integers,
                 this,
                 key,
                 action,
@@ -767,7 +823,7 @@ fn nullish_super_receiver() {
 
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     let callee = heap.intrinsic(Intrinsic::Object).unwrap();
     let base = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
     ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
@@ -795,7 +851,7 @@ fn nullish_super_receiver() {
             &Local,
             &mut budget,
             &mut heap,
-            &integers,
+            &mut integers,
             Value::Null,
             value,
             action,
@@ -833,7 +889,7 @@ fn nullish_super_receiver() {
             &Local,
             &mut budget,
             &mut heap,
-            &integers,
+            &mut integers,
             this,
             value,
             action,
@@ -853,7 +909,7 @@ fn nullish_super_receiver() {
             &Local,
             &mut budget,
             &mut heap,
-            &integers,
+            &mut integers,
             state,
             Ok(Value::Number(7.0)),
         ))
@@ -888,7 +944,9 @@ fn namespace_set() {
             .unwrap();
         for init in [false, true] {
             if init {
-                heap.set_export(&Local, &mut budget, cell, Value::Null)
+                heap.edit_export(cell, 1)
+                    .unwrap()
+                    .set(&Local, &mut budget, Value::Null)
                     .unwrap();
             }
             for receiver in [Value::Object(ns), Value::Object(derived)] {
@@ -924,4 +982,113 @@ fn namespace_set() {
             }
         }
     }
+}
+
+/// A computed key cannot redirect a suspended assignment to an equal peer ID.
+#[test]
+fn assignment_key_keeps_the_receiver() {
+    use jillclimb_access_vm::{begin, resume};
+    use jillclimb_bigint_store::BigInts;
+    use jillclimb_call::CallStep;
+    use jillclimb_policy::{Fault, Resource};
+
+    let setup = || {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut integers = BigInts::new();
+        ready(heap.reserve(&Local, &mut budget, 4, 0)).unwrap();
+        let receiver = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let hook = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+        let accessor = heap.intrinsic(Intrinsic::Object).unwrap();
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                receiver,
+                hook,
+                Descriptor::data(Value::Object(accessor)).into()
+            )
+            .unwrap()
+        );
+        let action = Action::Set {
+            value: Value::Null,
+            strict: true,
+        };
+        let object = Value::Object(receiver);
+        let CallStep::Call { resume, .. } = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut integers,
+            object,
+            object,
+            action,
+        ))
+        .unwrap() else {
+            panic!("missing key conversion")
+        };
+        (budget, heap, integers, receiver, resume)
+    };
+    let (mut budget, mut heap, mut ints, owner, next) = setup();
+    let (mut other, mut peer, _, id, _) = setup();
+    assert_eq!(owner, id);
+    let key = heap.well_known(WellKnownSymbol::Iterator).unwrap();
+    let spent = other.used(Resource::Fuel);
+    let wrong = ready(resume(
+        &Local,
+        &mut other,
+        &mut peer,
+        &mut ints,
+        next,
+        Ok(Value::Symbol(key)),
+    ));
+    let after = other.used(Resource::Fuel);
+    let property = peer
+        .own(&Local, &mut other, id, PropertyKey::Symbol(key))
+        .unwrap();
+    assert!(property.is_none(), "{property:?}");
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(spent, after);
+    // Equal integer IDs under one payer do not identify the same property.
+    let first = ready(ints.intern64(&Local, &mut budget, 21, false)).unwrap();
+    let mut other_table = BigInts::new();
+    let second = ready(other_table.intern64(&Local, &mut budget, 42, false)).unwrap();
+    assert_eq!(first, second);
+    let fuel = budget.used(Resource::Fuel);
+    let swapped = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut other_table,
+        next,
+        Ok(Value::BigInt(first)),
+    ));
+    let after = budget.used(Resource::Fuel);
+    let wrong_name = heap.find_index(&Local, &mut budget, 42).unwrap();
+    if let Some(name) = wrong_name {
+        let property = heap
+            .own(&Local, &mut budget, owner, PropertyKey::String(name))
+            .unwrap();
+        assert!(property.is_none(), "{property:?}");
+    }
+    assert!(matches!(swapped, Err(Fault::InvalidState)));
+    assert_eq!(after, fuel);
+    let step = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut ints,
+        next,
+        Ok(Value::BigInt(first)),
+    ))
+    .unwrap();
+    assert_eq!(complete(step), BuiltinStep::Return(Value::Null));
+    let name = heap.find_index(&Local, &mut budget, 21).unwrap().unwrap();
+    assert!(
+        heap.own(&Local, &mut budget, owner, PropertyKey::String(name))
+            .unwrap()
+            .is_some()
+    );
 }

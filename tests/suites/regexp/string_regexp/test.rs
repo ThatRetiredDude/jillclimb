@@ -2,17 +2,17 @@
 #![cfg(test)]
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_string_regexp::Resume;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -65,18 +65,12 @@ impl Realm {
         .unwrap()
     }
 
-    fn resume(
-        &mut self,
-        r: Resume,
-        call: Call<'_>,
-        result: Result<Value, Value>,
-    ) -> Option<CallStep<Resume>> {
+    fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> Option<CallStep<Resume>> {
         ready(jillclimb_string_regexp::resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             r,
-            call,
             result,
         ))
         .unwrap()
@@ -159,11 +153,11 @@ fn hooks() {
         );
         assert_eq!(state.method(), method);
         assert_eq!(
-            complete(r.resume(state, call, Ok(subject))),
+            complete(r.resume(state, Ok(subject))),
             BuiltinStep::Return(subject)
         );
         assert_eq!(
-            complete(r.resume(state, call, Err(second))),
+            complete(r.resume(state, Err(second))),
             BuiltinStep::Throw(second)
         );
     }
@@ -193,34 +187,34 @@ fn global_check() {
     let call = call(Value::Number(7.0), &args);
     let state = invoke(r.begin(StringMethod::ReplaceAll, call), target, object, &[]);
     let state = invoke(
-        r.resume(state, call, Ok(Value::Boolean(true))),
+        r.resume(state, Ok(Value::Boolean(true))),
         target,
         object,
         &[],
     );
     for invalid in [Value::Null, Value::Undefined, Value::Boolean(true)] {
         assert_eq!(
-            complete(r.resume(state, call, Ok(invalid))),
+            complete(r.resume(state, Ok(invalid))),
             BuiltinStep::Error(ErrorKind::Type)
         );
     }
     let hint = r.string("string");
     let state = invoke(
-        r.resume(state, call, Ok(Value::Object(flags))),
+        r.resume(state, Ok(Value::Object(flags))),
         target,
         flags,
         &[hint],
     );
     r.put(object, r.key(WellKnownSymbol::Replace), getter);
     let g = r.string("vgg!");
-    let state = invoke(r.resume(state, call, Ok(g)), target, object, &[]);
-    assert!(r.resume(state, call, Ok(Value::Null)).is_none());
+    let state = invoke(r.resume(state, Ok(g)), target, object, &[]);
+    assert!(r.resume(state, Ok(Value::Null)).is_none());
     assert_eq!(
-        complete(r.resume(state, call, Ok(Value::Boolean(false)))),
+        complete(r.resume(state, Ok(Value::Boolean(false)))),
         BuiltinStep::Error(ErrorKind::Type)
     );
     invoke(
-        r.resume(state, call, Ok(Value::Object(target))),
+        r.resume(state, Ok(Value::Object(target))),
         target,
         object,
         &[call.receiver, Value::Undefined],
@@ -250,7 +244,7 @@ fn creation() {
     assert_eq!(callee, ctor);
     assert_eq!(new_target, Some(ctor));
     assert_eq!(
-        complete(r.resume(resume, call, Ok(Value::Object(object)))),
+        complete(r.resume(resume, Ok(Value::Object(object)))),
         BuiltinStep::Error(ErrorKind::Type)
     );
     r.put(
@@ -260,7 +254,7 @@ fn creation() {
     );
     let subject = r.string("true");
     invoke(
-        r.resume(resume, call, Ok(Value::Object(object))),
+        r.resume(resume, Ok(Value::Object(object))),
         target,
         object,
         &[subject],
@@ -292,7 +286,7 @@ fn object_pattern() {
         &[hint],
     );
     let state = invoke(
-        r.resume(state, call, Ok(Value::Number(0.0))),
+        r.resume(state, Ok(Value::Number(0.0))),
         target,
         pattern,
         &[hint],
@@ -300,7 +294,7 @@ fn object_pattern() {
     let Some(CallStep::Forward {
         args: Source::Values(args),
         ..
-    }) = r.resume(state, call, Ok(Value::Undefined))
+    }) = r.resume(state, Ok(Value::Undefined))
     else {
         panic!()
     };
@@ -316,16 +310,8 @@ fn rejection() {
     let empty = r.heap.intern_str(&Local, &mut r.budget, "").unwrap();
     let object = r
         .heap
-        .create_object(
-            &Local,
-            &mut r.budget,
-            ObjectKind::RegExp {
-                source: empty,
-                flags: empty,
-                legacy: true,
-            },
-            None,
-        )
+        .batch()
+        .commit_matcher(&Local, &mut r.budget, None, empty, empty, true)
         .unwrap();
     r.put(
         object,
@@ -343,9 +329,9 @@ fn rejection() {
         StringMethod::EndsWith,
     ] {
         let state = invoke(r.begin(method, call), target, object, &[]);
-        assert!(r.resume(state, call, Ok(Value::Boolean(false))).is_none());
+        assert!(r.resume(state, Ok(Value::Boolean(false))).is_none());
         assert_eq!(
-            complete(r.resume(state, call, Ok(Value::Undefined))),
+            complete(r.resume(state, Ok(Value::Undefined))),
             BuiltinStep::Error(ErrorKind::Type)
         );
         let mut policy = Policy::permissive();
@@ -357,7 +343,6 @@ fn rejection() {
                 &mut denied,
                 &mut r.heap,
                 state,
-                call,
                 Err(Value::Null)
             )),
             Err(Fault::Exhausted(Resource::Fuel))
@@ -390,7 +375,7 @@ fn match_all_check_precedes_hook() {
     let call = call(r.string(""), &args);
     let state = invoke(r.begin(StringMethod::MatchAll, call), first, object, &[]);
     assert_eq!(
-        complete(r.resume(state, call, Err(Value::Number(1.0)))),
+        complete(r.resume(state, Err(Value::Number(1.0)))),
         BuiltinStep::Throw(Value::Number(1.0))
     );
 }
@@ -428,13 +413,13 @@ fn fallback_reads_only_requested_symbol() {
         let mut step = r.begin(method, call);
         if method == StringMethod::Match {
             let state = invoke(step, matcher, pattern, &[]);
-            step = r.resume(state, call, Ok(Value::Undefined));
+            step = r.resume(state, Ok(Value::Undefined));
         }
         let state = invoke(step, target, pattern, &[]);
         let Some(CallStep::Forward {
             args: Source::Values(values),
             ..
-        }) = r.resume(state, call, Ok(a))
+        }) = r.resume(state, Ok(a))
         else {
             panic!()
         };
@@ -467,7 +452,7 @@ fn integer_constructor_arguments() {
         assert_eq!(receiver, input);
         assert!(args.as_ref().is_empty());
         let text = r.string(text);
-        step = r.resume(resume, c, Ok(text));
+        step = r.resume(resume, Ok(text));
     }
     let Some(CallStep::Forward {
         args: Source::Values(values),
@@ -483,7 +468,7 @@ fn integer_constructor_arguments() {
         panic!()
     };
     assert_eq!(
-        complete(r.resume(resume, c, Err(Value::Null))),
+        complete(r.resume(resume, Err(Value::Null))),
         BuiltinStep::Throw(Value::Null)
     );
     assert_eq!(r.heap.slot_count().unwrap(), before);

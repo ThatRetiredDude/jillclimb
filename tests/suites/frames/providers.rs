@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use jillclimb::{
     Activation, Budget, Cancellation, CompileOptions, ExecutionError, ExtensionHost, Fault, Frame,
     FrameHost, Host, Limit, ObjectId, Policy, Realm, RegisterAccess, Resource, SnapshotError,
-    StackHost, SuspensionAccess, SuspensionHost, SuspensionSlot, Value, compile,
+    StackHost, SuspensionAccess, SuspensionHost, SuspensionSlot, Value, ValueHandle, compile,
 };
 use jillclimb_frames::{Arguments, FrameStack, Stack};
 use jillclimb_host::{Local, implement_storage, storage};
@@ -346,7 +346,7 @@ fn window_operations_need_no_frame_provider() {
         run(selected.replace(window, 2, 16, Arguments::Registers { first: 0, count: 1 })).unwrap();
         let view = selected.top().unwrap();
         assert_eq!(*view.context, 2);
-        assert!(matches!(view.arguments, [Value::Boolean(true)]));
+        assert!(matches!(view.arguments.values(), [Value::Boolean(true)]));
         assert!(
             view.registers
                 .iter()
@@ -525,7 +525,7 @@ fn forwarded_arguments_peak_and_release() {
     let complete = |policy: &Policy| {
         let host = Services::default();
         let realm = Realm::new(&host, policy);
-        let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!("lost forwarded string");
         };
         realm

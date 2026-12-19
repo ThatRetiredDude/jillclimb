@@ -5,5 +5,8 @@ compile_fail_test(
     src = "clients_test.rs",
     deps = [
         "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/image_storage",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/policy",
     ],
 )

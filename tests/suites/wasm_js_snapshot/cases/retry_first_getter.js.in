@@ -1,0 +1,7 @@
+var memory = new WebAssembly.Memory({{initial:1, maximum:2, shared:{shared}}});
+try {{ memory.buffer; throw 1; }} catch (e) {{ if (!({expected})) throw e; }}
+var first = new Uint8Array(memory.buffer);
+first[0] = 42;
+memory.grow(1);
+if (first.length !== ({shared} ? 65536 : 0)) throw 2;
+new Uint8Array(memory.buffer)[0]

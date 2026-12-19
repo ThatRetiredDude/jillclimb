@@ -8,8 +8,10 @@ use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, Render, Strings};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_substitution::{Piece, Template};
+use jillclimb_substitution::{GroupNumber, Piece, Reference, Template};
 use jillclimb_value::{ObjectId, StringId, Value};
+
+const PAIR: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Replacement {
@@ -61,7 +63,7 @@ impl Subject {
         let mut units = word.inline().map_or(0, <[u16]>::len);
         for i in 0..count {
             budget.charge_fuel(host, 1).await?;
-            if let Some(text) = Capture::read(pairs, i)?.text()?
+            if let Some(text) = Capture::read(pairs.as_chunks::<PAIR>().0, i)?.text()?
                 && let Some(inline) = text.inline()
             {
                 slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
@@ -76,7 +78,7 @@ impl Subject {
         *output = *matched;
         for i in 0..count {
             budget.charge_fuel(host, 1).await?;
-            let arg = if let Some(text) = Capture::read(pairs, i)?.text()? {
+            let arg = if let Some(text) = Capture::read(pairs.as_chunks::<PAIR>().0, i)?.text()? {
                 Value::String(text.intern(host, budget, &mut batch)?)
             } else {
                 Value::Undefined
@@ -203,7 +205,7 @@ where
                     }
                     let text = Text::converted(template)?;
                     let template = text.units(strings)?;
-                    let mut scan = Template::new(saved.count, saved.named);
+                    let mut scan = Template::new(saved.numbered.len(), saved.named);
                     while let Some(piece) = scan.next_funded(host, budget, template).await? {
                         let capture;
                         let text = match piece {
@@ -211,11 +213,10 @@ where
                             Piece::Match => Some(matched),
                             Piece::Prefix => subject.get(..pos),
                             Piece::Suffix => subject.get(end.min(subject.len())..),
-                            Piece::Capture(_) | Piece::Named(_) => {
-                                let value = if let Piece::Capture(number) = piece {
-                                    saved.numbered(number)?
-                                } else {
-                                    Capture::take(&mut saved.remaining)?
+                            Piece::Capture(reference) => {
+                                let value = match reference {
+                                    Reference::Numbered(number) => saved.numbered(number)?,
+                                    Reference::Named(_) => saved.take_named()?,
                                 };
                                 let Some(text) = value.text()? else { continue };
                                 capture = text;
@@ -245,9 +246,8 @@ where
 /// Numbered pairs can be read repeatedly. The template determines how
 /// many named pairs follow them before the next result begins.
 struct TemplateCaptures<'a> {
-    count: usize,
     named: bool,
-    numbered: &'a [Value],
+    numbered: &'a [[Value; PAIR]],
     remaining: &'a [Value],
 }
 
@@ -261,16 +261,24 @@ impl<'a> TemplateCaptures<'a> {
             return Err(Fault::InvalidState);
         };
         Ok(Self {
-            count,
             named,
-            numbered,
+            numbered: numbered.as_chunks::<PAIR>().0,
             remaining,
         })
     }
 
-    fn numbered<E>(&self, number: usize) -> Result<Capture, Fault<E>> {
-        let i = number.checked_sub(1).ok_or(Fault::InvalidState)?;
-        Capture::read(self.numbered, i)
+    fn numbered<E>(&self, number: GroupNumber) -> Result<Capture, Fault<E>> {
+        Capture::read(self.numbered, number.index())
+    }
+
+    fn take_named<E>(&mut self) -> Result<Capture, Fault<E>> {
+        let (pair, tail) = self
+            .remaining
+            .split_first_chunk::<PAIR>()
+            .ok_or(Fault::InvalidState)?;
+        let capture = Capture::decode(pair)?;
+        self.remaining = tail;
+        Ok(capture)
     }
 }
 
@@ -285,44 +293,40 @@ pub enum Capture {
 
 impl Capture {
     pub fn width<E>(count: usize) -> Result<usize, Fault<E>> {
-        count.checked_mul(2).ok_or(Fault::Overflow)
+        count.checked_mul(PAIR).ok_or(Fault::Overflow)
     }
 
-    pub fn read<E>(values: &[Value], index: usize) -> Result<Self, Fault<E>> {
-        let mut tail = values
-            .get(Self::width(index)?..)
-            .ok_or(Fault::InvalidState)?;
-        Self::take(&mut tail)
+    fn read<E>(pairs: &[[Value; PAIR]], index: usize) -> Result<Self, Fault<E>> {
+        Self::decode(pairs.get(index).ok_or(Fault::InvalidState)?)
     }
 
-    /// Named references consume one saved pair each, including an absent
-    /// capture. Numbered references reuse the same pair on every read.
-    const fn take<E>(values: &mut &[Value]) -> Result<Self, Fault<E>> {
-        let Some((&[Value::Boolean(present), value], tail)) = values.split_first_chunk::<2>()
-        else {
-            return Err(Fault::InvalidState);
-        };
-        let capture = if present {
-            Self::Present(value)
-        } else if matches!(value, Value::Undefined) {
-            Self::Absent
-        } else {
-            return Err(Fault::InvalidState);
-        };
-        *values = tail;
-        Ok(capture)
+    const fn decode<E>(pair: &[Value; PAIR]) -> Result<Self, Fault<E>> {
+        match *pair {
+            [Value::Boolean(true), value] => Ok(Self::Present(value)),
+            [Value::Boolean(false), Value::Undefined] => Ok(Self::Absent),
+            _ => Err(Fault::InvalidState),
+        }
     }
 
     pub fn write<E>(self, values: &mut [Value], index: usize) -> Result<(), Fault<E>> {
         let pair = values
             .get_mut(Self::width(index)?..)
-            .and_then(<[Value]>::first_chunk_mut::<2>)
+            .and_then(<[Value]>::first_chunk_mut::<PAIR>)
             .ok_or(Fault::Capacity)?;
-        *pair = match self {
+        *pair = self.encode();
+        Ok(())
+    }
+
+    pub fn write_last<E>(self, values: &mut [Value]) -> Result<(), Fault<E>> {
+        *values.last_chunk_mut::<PAIR>().ok_or(Fault::Capacity)? = self.encode();
+        Ok(())
+    }
+
+    const fn encode(self) -> [Value; PAIR] {
+        match self {
             Self::Absent => [Value::Boolean(false), Value::Undefined],
             Self::Present(value) => [Value::Boolean(true), value],
-        };
-        Ok(())
+        }
     }
 
     pub fn text<E>(self) -> Result<Option<Text>, Fault<E>> {

@@ -1,10 +1,13 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "completed_test",
     size = "small",
     src = "completed_test.rs",
     deps = [
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
@@ -12,5 +15,18 @@ host_test(
         "//jillclimb/runtime/promise_objects",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/value",
     ],
 )

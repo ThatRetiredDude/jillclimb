@@ -12,6 +12,7 @@ function test(direct) {
       successes++;
     } catch (e) {
       if (!(e instanceof RangeError)) throw e;
+      if (old.detached) return false;
       failures++;
     }
     const detached = old.detached;

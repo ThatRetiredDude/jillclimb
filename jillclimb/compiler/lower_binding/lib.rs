@@ -4,8 +4,8 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    Constant, ConstantId, Declaration, Emitter, Instruction, Pass, PatternMode, Register, Slot,
-    Task,
+    Constant, ConstantId, Declaration, Emitter, Instruction, Pass, PatternMode, Register,
+    ScopeEntry, Slot, Task,
 };
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
@@ -103,8 +103,8 @@ impl Scope {
                     continue;
                 }
                 if !entered {
-                    pass.emit(Instruction::EnterScope)?;
-                    pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+                    let exit = pass.enter_scope(ScopeEntry::Lexical)?;
+                    pass.push(dst, Task::Leave(exit))?;
                     entered = true;
                 }
                 if function {
@@ -136,8 +136,8 @@ impl Scope {
             if matches!(self, Self::Function { .. }) {
                 // Sloppy eval must distinguish lexical declarations from vars.
                 // Hoisted functions close over this inner environment.
-                pass.emit(Instruction::EnterScope)?;
-                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+                let exit = pass.enter_scope(ScopeEntry::Lexical)?;
+                pass.push(dst, Task::Leave(exit))?;
             }
             let mut iter = Items {
                 item: Some(first),

@@ -4,12 +4,13 @@
 
 use std::convert::Infallible;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jillclimb::{
     Atom, Budget, Cancellation, Checkpoint, CompileOptions, ExecutionError, Fault, Limit, Policy,
     Realm, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Stop,
-    Value, compile,
+    Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
@@ -33,6 +34,22 @@ impl Cancellation for Signal {
     fn is_cancelled(&self) -> bool {
         self.calls.fetch_add(1, Ordering::Relaxed) >= self.cancel_after
     }
+}
+
+// Recover live handles from guest bindings rather than reusing slots from
+// the old instance. Inspection must not affect the snapshot or its budget.
+fn binding(realm: &Realm<'_, Local>, key: &str) -> ValueHandle {
+    let mut result = None;
+    realm
+        .inspect_bindings(|name, _, value| {
+            if name.iter().copied().eq(key.encode_utf16()) {
+                result = value;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    result.unwrap()
 }
 
 /// Both formats resume with the original spent fuel and enforce tighter
@@ -308,7 +325,7 @@ fn initialized_heap() {
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!("expected a guest string")
         };
         let mut data = Output::new(encoding);
@@ -320,7 +337,7 @@ fn initialized_heap() {
                 ));
             })
             .unwrap();
-        let saved = realm.retain(Value::String(id)).unwrap();
+        let saved = realm.retain(ValueHandle::String(id)).unwrap();
         let checkpoint = realm.snapshot(&mut data).unwrap();
         let host = Local;
         let restored = run(Realm::restore(
@@ -330,15 +347,21 @@ fn initialized_heap() {
             &mut data.input(),
         ))
         .unwrap();
-        let copy = restored.claim(saved.id()).unwrap();
-        for (instance, handle) in [(&realm, &saved), (&restored, &copy)] {
-            let result = run(instance.execute(&program)).unwrap();
-            assert_eq!(result, handle.get().unwrap());
-            let Value::String(id) = result else {
-                panic!("expected guest string")
+        let copy = restored
+            .restored_value(checkpoint.object(realm.root_key(&saved).unwrap()).unwrap())
+            .unwrap();
+        for (instance, held) in [(&realm, &saved), (&restored, &copy)] {
+            let ValueHandle::String(local) = run(instance.execute_value(&program)).unwrap() else {
+                panic!("missing string")
             };
+            assert_eq!(
+                ValueHandle::String(local),
+                instance.value_handle(held).unwrap()
+            );
             instance
-                .with_string(id, |units| assert_eq!(units, [0xd800, 116, 101, 115, 116]))
+                .with_string(local, |units| {
+                    assert_eq!(units, [0xd800, 116, 101, 115, 116])
+                })
                 .unwrap();
         }
         let mut original = Output::new(encoding);
@@ -368,11 +391,11 @@ fn restore_on_small_stack() {
     ))
     .unwrap();
     let realm = Realm::new(&Local, &policy);
-    let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+    let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
         panic!("expected string");
     };
-    let saved = realm.retain(Value::String(id)).unwrap();
-    let token = saved.id();
+    let held = realm.retain(ValueHandle::String(id)).unwrap();
+    let token = realm.root_key(&held).unwrap();
     let mut output = Output::new(Encoding::Varint);
     let checkpoint = realm.snapshot(&mut output).unwrap();
     std::thread::Builder::new()
@@ -385,12 +408,18 @@ fn restore_on_small_stack() {
                 &mut output.input(),
             ))
             .unwrap();
-            let captured = restored.claim(token).unwrap();
-            let Value::String(id) = captured.get().unwrap() else {
-                panic!("expected string")
+            let ValueHandle::String(local) = binding(&restored, "label") else {
+                panic!("missing label")
             };
+            let copy = restored
+                .restored_value(checkpoint.object(token).unwrap())
+                .unwrap();
+            assert_eq!(
+                ValueHandle::String(local),
+                restored.value_handle(&copy).unwrap()
+            );
             restored
-                .with_string(id, |units| {
+                .with_string(local, |units| {
                     assert!(units.iter().copied().eq("restored".encode_utf16()))
                 })
                 .unwrap();
@@ -685,10 +714,9 @@ fn invalid_closure_references() {
         &policy,
     ))
     .unwrap();
-    let Value::Object(id) = run(original.execute(&program)).unwrap() else {
+    let Some(id) = run(original.execute_owned_object(&program)).unwrap() else {
         panic!("expected closure")
     };
-    let saved = original.retain(Value::Object(id)).unwrap();
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = original.snapshot(&mut output).unwrap();
     let mut input = output.input();
@@ -745,9 +773,17 @@ fn invalid_closure_references() {
         &mut output.input(),
     ))
     .unwrap();
-    let copy = valid.trusted_restored_object(saved.id()).unwrap();
+    let local = valid
+        .restored_object(checkpoint.object(id.key()).unwrap())
+        .unwrap();
     assert_eq!(
-        run(valid.call_object(&copy, Value::Undefined, &[Value::Number(2.0)])).unwrap(),
+        run(valid.call(
+            valid.object_handle(&local).unwrap(),
+            ValueHandle::Undefined,
+            &[ValueHandle::Number(2.0)]
+        ))
+        .unwrap()
+        .raw(),
         Value::Number(3.0)
     );
 }
@@ -838,10 +874,10 @@ fn bigint_references() {
     let settled = compile_script(include_str!("round_trip_cases/bigint_references_3.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
-        let Value::BigInt(id) = run(original.execute(&setup)).unwrap() else {
+        let ValueHandle::BigInt(id) = run(original.execute_value(&setup)).unwrap() else {
             panic!("expected integer")
         };
-        let saved = original.retain(Value::BigInt(id)).unwrap();
+        let held = original.retain(ValueHandle::BigInt(id)).unwrap();
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
         let host = Local;
@@ -852,13 +888,23 @@ fn bigint_references() {
             &mut output.input(),
         ))
         .unwrap();
-        let copied = restored.claim(saved.id()).unwrap();
-        for (instance, handle) in [(&original, &saved), (&restored, &copied)] {
-            let Value::BigInt(id) = handle.get().unwrap() else {
-                panic!("expected integer")
+        let copy = restored
+            .restored_value(
+                checkpoint
+                    .object(original.root_key(&held).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        for (instance, held) in [(&original, &held), (&restored, &copy)] {
+            let ValueHandle::BigInt(local) = binding(instance, "n") else {
+                panic!("missing integer")
             };
+            assert_eq!(
+                ValueHandle::BigInt(local),
+                instance.value_handle(held).unwrap()
+            );
             instance
-                .with_bigint(id, |negative, limbs| {
+                .with_bigint(local, |negative, limbs| {
                     assert!(negative);
                     assert_eq!(limbs, [1, 0, 1]);
                     assert!(matches!(
@@ -898,7 +944,9 @@ fn invalid_bigint_references() {
     ))
     .unwrap();
     let realm = Realm::new(&Local, &policy);
-    run(realm.execute(&program)).unwrap();
+    let Value::BigInt(_) = run(realm.execute(&program)).unwrap() else {
+        panic!("expected integer")
+    };
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut output).unwrap();
     let read = run(compile(
@@ -908,8 +956,8 @@ fn invalid_bigint_references() {
         &policy,
     ))
     .unwrap();
-    let Value::BigInt(id) = run(realm.execute(&read)).unwrap() else {
-        panic!("expected integer")
+    let ValueHandle::BigInt(id) = run(realm.execute_value(&read)).unwrap() else {
+        panic!("missing integer")
     };
     let mut input = output.input();
     let mut data = Vec::new();
@@ -919,7 +967,7 @@ fn invalid_bigint_references() {
     let mut count = 0;
     for (at, pair) in data.windows(2).enumerate() {
         // Value tag 8 occurs in the property, binding and Promise result.
-        if pair != [Atom::U8(8), Atom::U32(id.index())] {
+        if pair != [Atom::U8(8), Atom::U32(id.id().index())] {
             continue;
         }
         count += 1;
@@ -950,11 +998,15 @@ fn invalid_bigint_references() {
         &mut output.input(),
     ))
     .unwrap();
-    let Value::BigInt(id) = run(restored.execute(&read)).unwrap() else {
-        panic!("expected integer")
+    let ValueHandle::BigInt(local) = binding(&restored, "n") else {
+        panic!("missing integer")
     };
+    assert_eq!(
+        ValueHandle::BigInt(local),
+        run(restored.execute_value(&read)).unwrap()
+    );
     restored
-        .with_bigint(id, |negative, words| {
+        .with_bigint(local, |negative, words| {
             assert!(!negative);
             assert_eq!(words, [42]);
         })
@@ -975,22 +1027,23 @@ fn restored_function_scope() {
         &policy,
     ))
     .unwrap();
-    let Value::Object(callee) = run(original.execute(&program)).unwrap() else {
+    let Some(callee) = run(original.execute_owned_object(&program)).unwrap() else {
         panic!("expected function");
     };
-    let saved_callee = original.retain(Value::Object(callee)).unwrap();
-    let Value::Object(arrow) = run(original.call(callee, Value::Undefined, &[])).unwrap() else {
+    let Some(arrow) = run(original.call(
+        original.object_handle(&callee).unwrap(),
+        ValueHandle::Undefined,
+        &[],
+    ))
+    .unwrap()
+    .object() else {
         panic!("expected arrow");
     };
-    let saved_arrow = original.retain(Value::Object(arrow)).unwrap();
+    let arrow = original.retain_object(arrow).unwrap();
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = original.snapshot(&mut output).unwrap();
-    let Value::Object(callee) = saved_callee.get().unwrap() else {
-        panic!("expected function")
-    };
-    let Value::Object(arrow) = saved_arrow.get().unwrap() else {
-        panic!("expected arrow")
-    };
+    let callee_id = original.object_handle(&callee).unwrap().id();
+    let arrow_id = original.object_handle(&arrow).unwrap().id();
     let mut input = output.input();
     let mut records = Vec::new();
     while let Some(record) = input.read().unwrap() {
@@ -1001,14 +1054,14 @@ fn restored_function_scope() {
         .enumerate()
         .filter_map(|(index, window)| {
             matches!(window, [Atom::U8(7), Atom::U32(parent), Atom::U32(id)]
-            if *parent != 0 && *id == callee.index())
+            if *parent != 0 && *id == callee_id.index())
             .then_some(index)
         });
     let scope = positions.next().unwrap();
     assert!(positions.next().is_none());
     for (offset, replacement) in [
         (1, &[Atom::U32(0)][..]),
-        (2, &[Atom::U32(arrow.index())][..]),
+        (2, &[Atom::U32(arrow_id.index())][..]),
         // BigInt zero is a valid primitive with the same encoded width.
         (3, &[Atom::U8(8), Atom::U32(0)][..]),
     ] {
@@ -1036,11 +1089,20 @@ fn restored_function_scope() {
         &mut output.input(),
     ))
     .unwrap();
-    let callee = copy.trusted_restored_object(saved_callee.id()).unwrap();
-    let arrow = copy.claim(saved_arrow.id()).unwrap();
+    let callee = copy
+        .restored_object(checkpoint.object(callee.key()).unwrap())
+        .unwrap();
+    let arrow = copy
+        .restored_object(checkpoint.object(arrow.key()).unwrap())
+        .unwrap();
     assert_eq!(
-        run(copy.call_object(&callee, Value::Undefined, &[])).unwrap(),
-        arrow.get().unwrap()
+        run(copy.call(
+            copy.object_handle(&callee).unwrap(),
+            ValueHandle::Undefined,
+            &[]
+        ))
+        .unwrap(),
+        copy.object_handle(&arrow).unwrap().value()
     );
 }
 
@@ -1058,7 +1120,9 @@ fn strict_receiver() {
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let arrow = run(realm.execute_object(&program)).unwrap().unwrap();
+        let Some(arrow) = run(realm.execute_owned_object(&program)).unwrap() else {
+            panic!("expected arrow");
+        };
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
         let copy = run(Realm::restore(
@@ -1068,10 +1132,14 @@ fn strict_receiver() {
             &mut output.input(),
         ))
         .unwrap();
-        let restored = copy.trusted_restored_object(arrow.id()).unwrap();
-        for (target, function) in [(&realm, &arrow), (&copy, &restored)] {
+        let restored = copy
+            .restored_object(checkpoint.object(arrow.key()).unwrap())
+            .unwrap();
+        for (target, arrow) in [(&realm, &arrow), (&copy, &restored)] {
             assert_eq!(
-                run(target.call_object(function, Value::Null, &[])).unwrap(),
+                run(target.call(target.object_handle(arrow).unwrap(), ValueHandle::Null, &[]))
+                    .unwrap()
+                    .raw(),
                 Value::Number(7.0)
             );
         }
@@ -1086,14 +1154,19 @@ fn constructor_scope_and_wrong_target() {
     let original = Realm::new(&Local, &policy);
     let eval = |src: &str| {
         let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
-        original
-            .retain(run(original.execute(&code)).unwrap())
-            .unwrap()
+        run(original.execute_owned(&code)).unwrap()
     };
     let class = eval(include_str!(
         "round_trip_cases/constructor_scope_and_wrong_target.js"
     ));
-    let arrow = eval(include_str!("round_trip_cases/read_obj_show.js"));
+    let code = run(compile(
+        &Local,
+        include_str!("round_trip_cases/read_obj_show.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let arrow = run(original.execute_owned_object(&code)).unwrap().unwrap();
     let string = eval(include_str!(
         "round_trip_cases/constructor_scope_and_wrong_target_2.js"
     ));
@@ -1108,21 +1181,32 @@ fn constructor_scope_and_wrong_target() {
             &mut data.input(),
         ))
         .unwrap();
-        let copied = copy.trusted_restored_object(arrow.id()).unwrap();
-        let receiver = copy.claim(object.id()).unwrap();
+        let copied = copy
+            .restored_object(checkpoint.object(arrow.key()).unwrap())
+            .unwrap();
+        let receiver = copy
+            .restored_value(
+                checkpoint
+                    .object(original.root_key(&object).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(
-            run(copy.call_object(&copied, Value::Undefined, &[])).unwrap(),
-            receiver.get().unwrap()
+            run(copy.call(
+                copy.object_handle(&copied).unwrap(),
+                ValueHandle::Undefined,
+                &[]
+            ))
+            .unwrap(),
+            copy.value_handle(&receiver).unwrap()
         );
         let Value::Object(class) = class.get().unwrap() else {
-            panic!()
-        };
-        let Value::Object(arrow) = arrow.get().unwrap() else {
             panic!()
         };
         let Value::String(string) = string.get().unwrap() else {
             panic!()
         };
+        let arrow = original.object_handle(&arrow).unwrap();
         let mut input = data.input();
         let mut records = Vec::new();
         while let Some(atom) = input.read().unwrap() {
@@ -1135,7 +1219,7 @@ fn constructor_scope_and_wrong_target() {
                 bad[at + 3] = Atom::U8(5);
                 bad[at + 4] = Atom::U32(string.index());
             } else {
-                bad[at + 6] = Atom::U32(arrow.index());
+                bad[at + 6] = Atom::U32(arrow.id().index());
             }
             let mut data = Output::new(format);
             for atom in bad {

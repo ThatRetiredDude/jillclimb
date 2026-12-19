@@ -6,31 +6,46 @@ use core::pin::pin;
 use jillclimb_access::Get;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::to_boolean;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_get::immediate;
 use jillclimb_regexp_host::PatternAccess;
 use jillclimb_regexp_slots::Target;
-use jillclimb_regexp_steps::Op;
+use jillclimb_regexp_steps::{Op, suspend};
 use jillclimb_to_object::get_prototype_from_constructor;
-use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
 pub use jillclimb_regexp_get::read;
 pub use jillclimb_regexp_host::fault;
-pub use jillclimb_regexp_slots::{LastIndex, PatternSource, Rejection, create};
+pub use jillclimb_regexp_slots::{LastIndex, MatchIndex, PatternSource, Rejection, create};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const PROTOTYPE: Intrinsic = Intrinsic::RegExpPrototype;
 
-/// Only realm-local values and the next operation cross a guest call.
+/// A guest call releases the heap borrow, so retain its identity with the operands.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(After);
+pub struct Resume(PendingGetter<(RealmId, After)>);
+
+impl Resume {
+    fn suspend<H, R>(
+        heap: &mut Heap<H>,
+        step: CallStep<R>,
+        after: impl FnOnce(R) -> After,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        let realm = heap.realm();
+        suspend(heap, step, Self, |state| (realm, after(state)))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum After {
     Get(Construction, ObjectId, Member),
-    Prototype(Construction, ObjectId),
+    Prototype(Construction, jillclimb_constructor_prototype::Lookup),
     Text(Operands, Field, jillclimb_regexp_steps::Resume),
 }
 
@@ -134,7 +149,7 @@ impl Construction {
                 Next::Read(id, member) => {
                     let step = pin!(member.get(host, budget, heap, id)).await?;
                     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                        return Ok(step.map_resume(|()| Resume(After::Get(self, id, member))));
+                        return Resume::suspend(heap, step, |()| After::Get(self, id, member));
                     };
                     next = self.after(heap, id, member, value)?;
                 }
@@ -152,7 +167,9 @@ impl Construction {
                             next = self.fresh(heap, proto)?;
                         }
                         jillclimb_constructor_prototype::Step::Invoke(step) => {
-                            return Ok(step.map_resume(|()| Resume(After::Prototype(self, id))));
+                            return Resume::suspend(heap, step, |lookup| {
+                                After::Prototype(self, lookup)
+                            });
                         }
                     }
                 }
@@ -255,7 +272,7 @@ impl Operands {
                 ))
                 .await?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|state| Resume(After::Text(self, field, state))));
+                    return Resume::suspend(heap, step, |state| After::Text(self, field, state));
                 };
                 *self.at(field) = Some(value);
             }
@@ -437,21 +454,23 @@ pub async fn resume<H>(
 where
     H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
+    let (realm, after) = resume.0.enter(heap)?;
+    if heap.realm() != realm {
+        return Err(Fault::InvalidState);
+    }
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(v) => v,
         Err(e) => return Ok(CallStep::Complete(BuiltinStep::Throw(e))),
     };
     heap.check_value(value)?;
-    match resume.0 {
+    match after {
         After::Get(mut state, id, member) => {
             let next = state.after(heap, id, member, value)?;
             pin!(state.drive(host, budget, heap, next)).await
         }
-        After::Prototype(state, id) => {
-            let Some(proto) =
-                jillclimb_constructor_prototype::finish(host, budget, heap, id, value, PROTOTYPE)?
-            else {
+        After::Prototype(state, lookup) => {
+            let Some(proto) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(CallStep::Complete(TYPE_ERROR));
             };
             let next = state.fresh(heap, proto)?;
@@ -467,7 +486,7 @@ where
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|state| Resume(After::Text(operands, field, state))));
+                return Resume::suspend(heap, step, |state| After::Text(operands, field, state));
             };
             *operands.at(field) = Some(value);
             pin!(operands.convert(host, budget, heap, field.next())).await

@@ -53,3 +53,57 @@ fn parked_frames_and_jobs() {
         restored.used(Resource::Fuel).unwrap()
     );
 }
+
+/// The only host root of a nested binding keeps its receiver, aliases and
+/// suspended generator reachable through VM collection and snapshot restore.
+#[test]
+fn owned_bound_generator() {
+    use jillclimb::{ExecutionError, Fault, ValueHandle};
+
+    let policy = Policy::permissive();
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let setup = script(include_str!("cases/owned_bound_generator.js"));
+    let make_garbage = script(include_str!("cases/bounded_script.js"));
+    let collect = script(include_str!("cases/short.js"));
+    run(realm.execute(&make_garbage)).unwrap();
+    let method = run(realm.execute_owned_object(&setup)).unwrap().unwrap();
+    let handle = realm.object_handle(&method).unwrap();
+    assert_eq!(
+        run(realm.call(handle, ValueHandle::Undefined, &[])).unwrap(),
+        ValueHandle::Number(21.0)
+    );
+    let borrowed = realm.object_handle(&method).unwrap();
+    assert_eq!(run(realm.execute(&collect)).unwrap(), Value::Boolean(true));
+    assert!(!realm.owns_object(borrowed));
+    let before_save = realm.object_handle(&method).unwrap();
+    let fuel = realm.used(Resource::Fuel).unwrap();
+    let mut output = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    assert!(!realm.owns_object(before_save));
+    let copy = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    let saved = checkpoint.object(method.key()).unwrap();
+    let resumed = copy.restored_object(saved).unwrap();
+    assert!(matches!(
+        copy.object_handle(&method),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    for (instance, root) in [(&realm, &method), (&copy, &resumed)] {
+        assert_eq!(instance.used(Resource::Fuel).unwrap(), fuel);
+        let current = instance.object_handle(root).unwrap();
+        assert_eq!(
+            run(instance.call(current, ValueHandle::Undefined, &[])).unwrap(),
+            ValueHandle::Number(42.0)
+        );
+    }
+    assert_eq!(
+        realm.used(Resource::Fuel).unwrap(),
+        copy.used(Resource::Fuel).unwrap()
+    );
+}

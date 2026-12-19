@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "embedding_test",
@@ -11,5 +12,17 @@ host_test(
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/vm_call",
     ],
 )

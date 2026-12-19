@@ -6,8 +6,8 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_iterator_record::{Progress as Iteration, Record};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_iterator_record::{Acquisition, Progress as Iteration, Record};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_property::Descriptor;
@@ -15,17 +15,43 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-#[derive(Clone, Copy, Debug)]
-pub enum Mode {
-    Values,
-    Entries,
-    GroupBy(Group),
+/// Retain the iterable checked together with the callback while the
+/// caller allocates its result target before invoking @@iterator.
+pub struct Source {
+    owner: PendingGetter<()>,
+    mode: Mode,
+    items: Value,
 }
 
-impl Mode {
+impl Source {
+    pub fn values<H>(heap: &mut Heap<H>, items: Value) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Self::new(heap, items, Mode::Values)
+    }
+
+    pub fn entries<H>(heap: &mut Heap<H>, items: Value) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Self::new(heap, items, Mode::Entries)
+    }
+
+    fn new<H>(heap: &mut Heap<H>, items: Value, mode: Mode) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Self {
+            owner: heap.suspend_getter(())?,
+            items,
+            mode,
+        })
+    }
+
     /// Validate the arguments before even looking up @@iterator.
     pub fn group_by<H>(
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         items: Value,
         callback: Value,
     ) -> Result<Option<Self>, Fault<H::Error>>
@@ -41,10 +67,11 @@ impl Mode {
         if !heap.kind(callback)?.is_callable() {
             return Ok(None);
         }
-        Ok(Some(Self::GroupBy(Group {
+        let group = Group {
             callback,
             index: Length::new(0).ok_or(Fault::InvalidState)?,
-        })))
+        };
+        Self::new(heap, items, Mode::GroupBy(group)).map(Some)
     }
 
     pub async fn open<H>(
@@ -52,25 +79,57 @@ impl Mode {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        items: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        pending(pin!(Record::open(host, budget, heap, items)).await?, |r| {
-            Stage::Open(self, r)
-        })
+        self.owner.enter(heap)?;
+        heap.check_payer(budget)?;
+        let first = pin!(Record::open(host, budget, heap, self.items)).await?;
+        self.mode.acquire(host, budget, heap, self.owner, first)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Group {
+enum Mode {
+    Values,
+    Entries,
+    GroupBy(Group),
+}
+
+impl Mode {
+    fn acquire<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        owner: PendingGetter<()>,
+        first: Acquisition,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match first {
+            Acquisition::Opened(record) => Cursor {
+                mode: self,
+                record,
+                owner,
+            }
+            .advance(host, budget, heap),
+            Acquisition::Step(step) => Ok(step.map_resume(|r| Resume(Stage::Open(owner, self, r)))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Group {
     callback: ObjectId,
     index: Length,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Cursor {
+    owner: PendingGetter<()>,
     record: Record,
     mode: Mode,
 }
@@ -89,14 +148,17 @@ impl Cursor {
     where
         H: HeapHost,
     {
+        self.owner.enter(heap)?;
+        heap.check_payer(budget)?;
         if let Mode::GroupBy(group) = self.mode
             && group.index == Length::MAX
         {
             return self.close(host, budget, heap, TYPE_ERROR);
         }
-        pending(self.record.step(host, budget, heap)?, |r| {
-            Stage::Next(self, r)
-        })
+        Ok(self
+            .record
+            .step(host, budget, heap)?
+            .map_resume(|r| Resume(Stage::Next(self, r))))
     }
 
     pub fn close<H>(
@@ -109,10 +171,12 @@ impl Cursor {
     where
         H: HeapHost,
     {
-        pending(
-            self.record.close(host, budget, heap, completion)?,
-            Stage::Close,
-        )
+        self.owner.enter(heap)?;
+        heap.check_payer(budget)?;
+        Ok(self
+            .record
+            .close(host, budget, heap, completion)?
+            .map_resume(|r| Resume(Stage::Close(self.owner, r))))
     }
 
     fn consume<H>(
@@ -223,29 +287,30 @@ impl Resume {
     where
         H: HeapHost,
     {
+        let owner = match self.0 {
+            Stage::Open(owner, ..) | Stage::Close(owner, _) => owner,
+            Stage::Next(cursor, _) | Stage::Key(cursor, _) | Stage::Pair(cursor, _) => cursor.owner,
+        };
+        owner.enter(heap)?;
+        heap.check_payer(budget)?;
         budget.charge(host, Resource::Fuel, 1)?;
         match self.0 {
-            Stage::Open(mode, r) => {
+            Stage::Open(_, mode, r) => {
                 let progress = r.resume(host, budget, heap, result)?;
-                if let Iteration::Opened(record) = progress {
-                    Cursor { mode, record }
-                        .advance(host, budget, heap)
-                        .map(Progress::Step)
-                } else {
-                    pending(progress, |r| Stage::Open(mode, r)).map(Progress::Step)
-                }
+                mode.acquire(host, budget, heap, owner, progress)
+                    .map(Progress::Step)
             }
             Stage::Next(cursor, r) => match r.resume(host, budget, heap, result)? {
                 Iteration::Value(item) => cursor.consume(host, budget, heap, item),
                 Iteration::Done => Ok(Progress::Done),
-                Iteration::Opened(_) => Err(Fault::InvalidState),
                 Iteration::Step(step) => Ok(Progress::Step(
                     step.map_resume(|r| Self(Stage::Next(cursor, r))),
                 )),
             },
-            Stage::Close(r) => {
-                pending(r.resume(host, budget, heap, result)?, Stage::Close).map(Progress::Step)
-            }
+            Stage::Close(_, r) => Ok(Progress::Step(
+                r.resume(host, budget, heap, result)?
+                    .map_resume(|r| Self(Stage::Close(owner, r))),
+            )),
             Stage::Key(cursor, entry) => match result {
                 Ok(key) => cursor.read_entry(host, budget, heap, entry, Some(key)),
                 Err(error) => cursor
@@ -274,21 +339,11 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Open(Mode, jillclimb_iterator_record::Resume),
+    Open(PendingGetter<()>, Mode, jillclimb_iterator_record::Opening),
     Next(Cursor, jillclimb_iterator_record::Resume),
     Key(Cursor, ObjectId),
     Pair(Cursor, Value),
-    Close(jillclimb_iterator_record::Resume),
-}
-
-fn pending<E>(
-    progress: Iteration,
-    stage: impl FnOnce(jillclimb_iterator_record::Resume) -> Stage,
-) -> Result<CallStep<Resume>, Fault<E>> {
-    let Iteration::Step(step) = progress else {
-        return Err(Fault::InvalidState);
-    };
-    Ok(step.map_resume(|r| Resume(stage(r))))
+    Close(PendingGetter<()>, jillclimb_iterator_record::Closing),
 }
 
 /// Append to a hidden group array using an own data property. No inherited

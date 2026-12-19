@@ -108,14 +108,17 @@ fn main() {
         assert!(histories.insert(zone.token(), periods).is_none(), "{id}");
     }
 
-    println!("width: {maximum}, zones: &[");
+    println!("width: {maximum}, zones: &jillclimb_time_zone::zone_table![");
     for token in 0..=u16::MAX {
         let Some(zone) = Zone::from_token(Zone::VERSION, token) else {
             break;
         };
         let periods = histories.remove(&token).unwrap_or_default();
-        assert!(zone == zone.primary() || periods.is_empty());
-        println!("&[");
+        if zone != zone.primary().zone() {
+            assert!(periods.is_empty());
+            continue;
+        }
+        println!("{:?} => &[", zone.name());
         for Period {
             start,
             end,
@@ -140,14 +143,17 @@ fn translations(xml: &str, root: Element<'_>, meta: &str, ids: &[&str]) -> usize
     let territories = select(xml, "territories").next().unwrap();
     let mut cities = locations(zones, root, territories, meta);
     let mut maximum = cities.values().map(|name| width(name)).max().unwrap();
-    println!("Translations {{ locations: &[");
+    println!("Translations {{ locations: &jillclimb_time_zone::zone_table![");
     for token in 0..=u16::MAX {
         let Some(zone) = Zone::from_token(Zone::VERSION, token) else {
             break;
         };
         let location = cities.remove(&token);
-        assert!(zone == zone.primary() || location.is_none());
-        println!("{location:?},");
+        if zone != zone.primary().zone() {
+            assert!(location.is_none());
+            continue;
+        }
+        println!("{:?} => {location:?},", zone.name());
     }
     assert!(cities.is_empty());
     let inherited = standards(zones, root);
@@ -254,7 +260,11 @@ fn locations(
 }
 
 fn named(id: &str) -> Option<Zone> {
-    Some(Zone::parse(&id.encode_utf16().collect::<Vec<_>>())?.primary())
+    Some(
+        Zone::parse(&id.encode_utf16().collect::<Vec<_>>())?
+            .primary()
+            .zone(),
+    )
 }
 
 fn width(text: &str) -> usize {

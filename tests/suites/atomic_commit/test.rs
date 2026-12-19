@@ -15,6 +15,8 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
+
 const SETUP: &str = include_str!("cases/setup.js");
 
 #[derive(Clone, Copy)]
@@ -41,8 +43,7 @@ fn bind<'a, 'b>(probe: &'a Probe<'b>, policy: &Policy, key: u64) -> Realm<'a, Pr
     let Some(object) = run(realm.execute_object(&script(SETUP))).unwrap() else {
         panic!("missing buffer");
     };
-    jillclimb_host::run(realm.bind_shared(&object, SharedId::new(key))).unwrap();
-    drop(object);
+    jillclimb_host::run(realm.bind_shared(object, SharedId::new(key))).unwrap();
     realm
 }
 
@@ -61,8 +62,8 @@ fn stores(test: impl FnOnce(&Probe<'_>, &Probe<'_>) + Send) {
             .spawn_scoped(scope, move || {
                 let mut a = [AtomicU64::new(0)];
                 let mut b = [AtomicU64::new(0)];
-                let first = SharedMemory::new(&mut a, 8, None).unwrap();
-                let second = SharedMemory::new(&mut b, 8, None).unwrap();
+                let first = SharedMemory::new(&BLOCKS, &mut a, 8, None).unwrap();
+                let second = SharedMemory::new(&BLOCKS, &mut b, 8, None).unwrap();
                 test(&Probe::new(&first, &second), &Probe::new(&first, &second));
             })
             .unwrap();

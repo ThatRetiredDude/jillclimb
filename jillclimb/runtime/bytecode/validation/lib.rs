@@ -19,6 +19,7 @@ use jillclimb_sections::{CompileOptions, Goal, Image};
 #[derive(Default)]
 pub struct Analysis {
     pub depths: bool,
+    pub requests: bool,
     pub pattern_units: Option<u32>,
     pub highest_handler_end: u32,
 }
@@ -48,7 +49,7 @@ impl Verifier<'_> {
     {
         let mut region = Region::new(self.code, self.options, body, end)
             .ok_or(Fault::Bytecode(BytecodeError::Function))?;
-        let registers = body.map_or(self.image.layout.registers, |f| f.registers);
+        let registers = body.map_or_else(|| self.image.layout().registers, |f| f.registers);
         let mut frame = RegisterUse {
             count: registers,
             private_start: registers,
@@ -129,7 +130,7 @@ impl Verifier<'_> {
         let mut register = |id: Register| frame.register(id);
         let valid = match instruction {
             Instruction::LoadConstant { dst, constant } => {
-                register(dst) && constant.0 < self.image.layout.constants
+                register(dst) && constant.0 < self.image.layout().constants
             }
             Instruction::StartList { list } => frame.cursor(list),
             Instruction::AppendList { list, value } => register(value) && frame.cursor(list),
@@ -252,7 +253,7 @@ impl Verifier<'_> {
                     && start < end
                     && self
                         .bytes
-                        .get(..self.image.source)
+                        .get(..self.image.source())
                         .is_some_and(|source| valid_span(start, end, source))
             }
             Instruction::RequireCallable { src }
@@ -557,7 +558,9 @@ pub fn verify<H>(
 where
     H: Cancellation,
 {
-    let constants = bytes.get(image.constants()).ok_or(Fault::Capacity)?;
+    let constants = bytes
+        .get(image.constants().ok_or(Fault::Overflow)?)
+        .ok_or(Fault::Capacity)?;
     let (constants, []) = constants.as_chunks::<CONSTANT_BYTES>() else {
         return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
@@ -587,11 +590,13 @@ where
         return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
 
-    let functions = bytes.get(image.functions()).ok_or(Fault::Capacity)?;
+    let functions = bytes
+        .get(image.functions().ok_or(Fault::Overflow)?)
+        .ok_or(Fault::Capacity)?;
     let (functions, []) = functions.as_chunks::<FUNCTION_BYTES>() else {
         return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
-    let source = bytes.get(..image.source).ok_or(Fault::Capacity)?;
+    let source = bytes.get(..image.source()).ok_or(Fault::Capacity)?;
     let mut verifier = Verifier {
         image,
         bytes,
@@ -622,15 +627,15 @@ where
             .map_err(Stop::fault)?;
         // Reject an empty or out-of-bounds body before interpreting its
         // instructions as part of the preceding region.
-        if function.entry.0 >= image.layout.instructions {
+        if function.entry.0 >= image.layout().instructions {
             return Err(Fault::Bytecode(BytecodeError::Function));
         }
         verifier.region(host, budget, function.entry.0, preceding)?;
         preceding = Some(function);
     }
-    verifier.region(host, budget, image.layout.instructions, preceding)?;
-    if image.sections.module_entries != 0 {
-        verify_module(host, budget, image, bytes)?;
+    verifier.region(host, budget, image.layout().instructions, preceding)?;
+    if image.sections().module_entries != 0 {
+        verifier.analysis.requests = verify_module(host, budget, image, bytes)?;
     }
     budget.poll(host).map_err(Stop::fault)?;
     Ok(verifier.analysis)

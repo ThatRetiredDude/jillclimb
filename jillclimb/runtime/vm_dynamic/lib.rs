@@ -3,11 +3,11 @@
 
 use core::pin::pin;
 
-use jillclimb_bytecode::{Function, FunctionId, FunctionKind, Program, Register};
+use jillclimb_bytecode::{FunctionId, FunctionKind, Program, Register, ReservedProgram};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_compile_permission::{StringCompilationHost, authorize};
-use jillclimb_cursor::Cursor;
-use jillclimb_dynamic::{Compiled, Entry, EvalScope, Rejection, Source};
+use jillclimb_cursor::{Cursor, FrameReturn};
+use jillclimb_dynamic::{Compiled, Entry, EvalScope, FunctionSource, Rejection, Source};
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer,
 };
@@ -17,7 +17,7 @@ use jillclimb_functions::Closure;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_lexical::Bindings;
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -36,24 +36,24 @@ impl Caller<'_> {
         self,
         host: &H,
         programs: &mut Programs<H>,
-        code: Program<H::BytecodeBuffer>,
-        mut memory: Reservation<'_>,
+        mut image: ReservedProgram<'_, H::BytecodeBuffer>,
     ) -> Result<CodeId, Fault<H::Error>>
     where
         H: StringCompilationHost + ProgramHost,
     {
-        authorize(host, &mut memory).map_err(Fault::widen)?;
+        let (_, memory) = image.access();
+        authorize(host, memory).map_err(Fault::widen)?;
         let caller = match self {
             Self::Detached => None,
             Self::Retained(id) => Some(id),
             Self::Script(root, retained) => {
-                let id = pin!(programs.retain(host, &mut memory, root)).await?;
+                let id = pin!(programs.retain(host, memory, root)).await?;
                 *retained = Some(id);
-                authorize(host, &mut memory).map_err(Fault::widen)?;
+                authorize(host, memory).map_err(Fault::widen)?;
                 Some(id)
             }
         };
-        pin!(programs.adopt_from(host, code, memory, caller)).await
+        pin!(programs.adopt_from(host, image, caller)).await
     }
 }
 
@@ -62,7 +62,6 @@ impl Caller<'_> {
 pub struct Eval {
     argument: Argument,
     destination: Option<Register>,
-    caller: Option<EvalCaller>,
 }
 
 impl Eval {
@@ -73,21 +72,22 @@ impl Eval {
         strict: bool,
     ) -> Self {
         Self {
-            argument: Argument::Eval(argument),
             destination,
-            caller: Some(EvalCaller {
-                lexical: caller.current,
-                variables: caller.variable_scope,
-                strict,
-            }),
+            argument: Argument::Direct(
+                argument,
+                EvalCaller {
+                    lexical: caller.current,
+                    variables: caller.variable_scope,
+                    strict,
+                },
+            ),
         }
     }
 
     pub const fn indirect(argument: Value, destination: Option<Register>) -> Self {
         Self {
-            argument: Argument::Eval(argument),
+            argument: Argument::Indirect(argument),
             destination,
-            caller: None,
         }
     }
 
@@ -96,7 +96,7 @@ impl Eval {
     pub const fn script(source: StringId, destination: Option<Register>) -> Self {
         Self {
             argument: Argument::Script(source),
-            ..Self::indirect(Value::Undefined, destination)
+            destination,
         }
     }
 
@@ -120,7 +120,7 @@ impl Eval {
         let destination = self.destination;
         let expected = match self.argument {
             Argument::Script(_) => Entry::Script,
-            Argument::Eval(_) => Entry::Eval,
+            Argument::Direct(..) | Argument::Indirect(_) => Entry::Eval,
         };
         let (caller, source, original) = match self.input(host, budget, heap, env, programs) {
             Ok(Input::Source(caller, text, original)) => (caller, text, original),
@@ -129,72 +129,74 @@ impl Eval {
         };
         let private =
             |budget: &mut Budget, name: &str| caller.private(host, budget, heap, env, name);
-        let Compiled {
-            code,
-            mut memory,
-            entry,
-        } = match pin!(source.compile_in(host, budget, private)).await {
-            Ok(Ok(compiled)) => compiled,
-            Ok(Err(error)) => return Ok(Outcome::CompileError(error, original)),
-            Err(fault) => return Err(fault),
-        };
+        let Compiled { mut image, entry } =
+            match pin!(source.compile_in(host, budget, private)).await {
+                Ok(Ok(compiled)) => compiled,
+                Ok(Err(error)) => return Ok(Outcome::CompileError(error, original)),
+                Err(fault) => return Err(fault),
+            };
+        let (code, memory) = image.access();
         let Ok(registers) = usize::try_from(code.layout().registers) else {
             return Err(Fault::Overflow);
         };
+        // Both text goals share the compiler interface. Only a host
+        // Script request may execute with global declaration semantics.
         if entry != expected {
             return Err(Fault::InvalidState);
         }
-        let (id, pc, base, variables) = if entry == Entry::Script {
-            match pin!(programs.adopt(host, code, memory)).await {
+        let (id, pc, base, variables) = match entry {
+            Entry::Script => match pin!(programs.adopt(host, image)).await {
                 Ok(id) => (id, Cursor::script().pc, caller.lexical, caller.variables),
                 Err(fault) => return Err(fault),
-            }
-        } else {
-            pin!(env.reserve(host, &mut memory, 1)).await?;
-            let base = match env.nest_checked(host, &mut memory, caller.lexical) {
-                Ok(scope) => scope,
-                Err(fault) => return Err(fault),
-            };
-            let variables = if code.options().strict {
-                base
-            } else {
-                caller.variables
-            };
-            let mut bindings = Bindings {
-                host,
-                budget: &mut memory,
-                heap,
-                env,
-                scope: base,
-            };
-            let instantiated = pin!(bindings.instantiate_eval(&code, variables)).await;
-            let pc = match instantiated {
-                Ok(Ok(pc)) => pc,
-                Ok(Err(error)) => {
-                    // Instantiation rolled back its declarations. No guest
-                    // instruction ran and no closure could capture this scope.
-                    env.discard_empty_lexical(host, &mut memory, base)?;
-                    drop(code);
-                    if let Err(fault) = authorize(host, &mut memory) {
-                        return Err(fault.widen());
+            },
+            Entry::Eval => {
+                pin!(env.reserve(host, memory, 1)).await?;
+                let base = match env.nest_checked(host, memory, caller.lexical) {
+                    Ok(scope) => scope,
+                    Err(fault) => return Err(fault),
+                };
+                let variables = if code.options().strict {
+                    base
+                } else {
+                    caller.variables
+                };
+                let mut bindings = Bindings {
+                    host,
+                    budget: memory,
+                    heap,
+                    env,
+                    scope: base,
+                };
+                let instantiated = pin!(bindings.instantiate_eval(code, variables)).await;
+                let pc = match instantiated {
+                    Ok(Ok(pc)) => pc,
+                    Ok(Err(error)) => {
+                        // Instantiation rolled back its declarations. No guest
+                        // instruction ran and no closure could capture this scope.
+                        env.discard_empty_lexical(host, memory, base)?;
+                        drop(image);
+                        if let Err(fault) = authorize(host, budget) {
+                            return Err(fault.widen());
+                        }
+                        return Ok(Outcome::Error(error));
                     }
-                    return Ok(Outcome::Error(error));
-                }
-                Err(fault) => return Err(fault),
-            };
-            let id = pin!(referrer.adopt(host, programs, code, memory)).await?;
-            (id, pc, base, variables)
+                    Err(fault) => return Err(fault),
+                };
+                let id = pin!(referrer.adopt(host, programs, image)).await?;
+                (id, pc, base, variables)
+            }
         };
         if let Err(fault) = authorize(host, budget) {
             return Err(fault.widen());
         }
+        programs.link_heap(budget, heap)?;
         let cursor = Cursor {
             pc,
             base,
             current: base,
             variable_scope: variables,
             code: Some(id),
-            destination,
+            returns: FrameReturn::Ordinary(destination),
             ..Cursor::script()
         };
         Ok(Outcome::Enter(cursor, registers))
@@ -214,7 +216,7 @@ impl Eval {
         H: StringCompilationHost + HeapHost + ProgramHost,
     {
         budget.check(host)?;
-        let caller = if let Some(caller) = self.caller {
+        let caller = if let Argument::Direct(_, caller) = self.argument {
             caller
         } else {
             let global = env.environment(heap.global_scope(heap.realm())?)?;
@@ -229,7 +231,7 @@ impl Eval {
                 authorize(host, budget).map_err(Fault::widen)?;
                 (Source::Script(heap.string(id)?), id)
             }
-            Argument::Eval(Value::String(id)) => {
+            Argument::Direct(Value::String(id), _) | Argument::Indirect(Value::String(id)) => {
                 authorize(host, budget).map_err(Fault::widen)?;
                 (
                     Source::Eval {
@@ -240,7 +242,9 @@ impl Eval {
                     id,
                 )
             }
-            Argument::Eval(value) => return Ok(Input::Value(value)),
+            Argument::Direct(value, _) | Argument::Indirect(value) => {
+                return Ok(Input::Value(value));
+            }
         };
         Ok(Input::Source(caller, source, original))
     }
@@ -251,6 +255,7 @@ enum Input<'s> {
     Source(EvalCaller, Source<'s>, StringId),
 }
 
+#[derive(Clone, Copy)]
 struct EvalCaller {
     lexical: EnvironmentId,
     variables: EnvironmentId,
@@ -312,7 +317,7 @@ impl EvalCaller {
         else {
             return Err(Fault::InvalidState);
         };
-        let meta = programs.function(CodeId(program), FunctionId(function))?;
+        let meta = programs.linked_function(heap, CodeId(program), FunctionId(function))?;
         if meta.kind == FunctionKind::DerivedClass {
             Ok(EvalScope::DerivedConstructor)
         } else if meta.is_class_initializer() {
@@ -326,7 +331,8 @@ impl EvalCaller {
 }
 
 enum Argument {
-    Eval(Value),
+    Direct(Value, EvalCaller),
+    Indirect(Value),
     Script(StringId),
 }
 
@@ -360,14 +366,19 @@ impl FunctionCall {
         H: DynamicCompiler + HeapHost + ProgramHost,
     {
         // Coercion and compilation run on disjoint native stack frames.
-        let request =
-            match pin!(self.prepare(host, frame.budget, heap, frame.arguments, frame.registers))
-                .await
-            {
-                Ok(Preparation::Construct(request)) => request,
-                Ok(Preparation::Step(step)) => return Ok(step),
-                Err(error) => return Err(error),
-            };
+        let request = match pin!(self.prepare(
+            host,
+            frame.budget,
+            heap,
+            frame.arguments.values(),
+            frame.registers
+        ))
+        .await
+        {
+            Ok(Preparation::Construct(request)) => request,
+            Ok(Preparation::Step(step)) => return Ok(step),
+            Err(error) => return Err(error),
+        };
         let rejection = match pin!(construct(
             host,
             frame.budget,
@@ -481,8 +492,7 @@ enum Stage {
 struct AfterPrototype {
     image: PendingId,
     function: FunctionId,
-    target: ObjectId,
-    default: Intrinsic,
+    lookup: jillclimb_constructor_prototype::Lookup,
 }
 
 enum Request<'a> {
@@ -504,7 +514,7 @@ async fn construct<H>(
 where
     H: DynamicCompiler + HeapHost + ProgramHost,
 {
-    let (code, mut memory, function, parent) = match request {
+    let (mut image, function, parent) = match request {
         Request::Compile(kind, target, args) => {
             let default = match kind {
                 Constructor::Normal => Intrinsic::FunctionPrototype,
@@ -513,7 +523,7 @@ where
                 Constructor::AsyncGenerator => Intrinsic::AsyncGeneratorFunctionPrototype,
             };
             let source = match heap.strings() {
-                Ok(strings) => Source::Function {
+                Ok(strings) => FunctionSource {
                     kind,
                     strings,
                     args,
@@ -521,97 +531,79 @@ where
                 Err(fault) => return Err(fault),
             };
             let Compiled {
-                code,
-                mut memory,
-                entry,
+                mut image,
+                entry: function,
             } = match pin!(source.compile(host, budget)).await {
                 Ok(Ok(compiled)) => compiled,
                 Ok(Err(error)) => return Ok(Err(error)),
                 Err(fault) => return Err(fault),
             };
-            let Entry::Function(function) = entry else {
-                return Err(Fault::InvalidState);
-            };
+            let (_, memory) = image.access();
             let step = pin!(jillclimb_constructor_prototype::begin(
-                host,
-                &mut memory,
-                heap,
-                target,
-                default
+                host, memory, heap, target, default
             ))
             .await;
             match step {
                 Err(fault) => return Err(fault),
                 Ok(jillclimb_constructor_prototype::Step::Ready(parent)) => {
-                    (code, memory, function, parent)
+                    (image, function, parent)
                 }
                 Ok(jillclimb_constructor_prototype::Step::Invoke(CallStep::Complete(done))) => {
-                    authorize(host, &mut memory).map_err(Fault::widen)?;
+                    authorize(host, memory).map_err(Fault::widen)?;
                     return Ok(Ok(CallStep::Complete(done)));
                 }
                 Ok(jillclimb_constructor_prototype::Step::Invoke(step)) => {
-                    let image = match pin!(staged.push(host, code, memory)).await {
+                    let image = match pin!(staged.push(host, image)).await {
                         Ok(image) => image,
                         Err(fault) => return Err(fault),
                     };
                     if let Err(fault) = authorize(host, budget) {
                         return Err(fault.widen());
                     }
-                    return Ok(Ok(step.map_resume(|()| {
+                    return Ok(Ok(step.map_resume(|lookup| {
                         Resume(Stage::Prototype(AfterPrototype {
                             image,
                             function,
-                            target,
-                            default,
+                            lookup,
                         }))
                     })));
                 }
             }
         }
         Request::Prototype(next, result) => {
-            let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-            let code = staged.pop(host, &mut memory, next.image)?;
+            let mut image = staged.pop(host, budget, next.image)?;
             let value = match result {
                 Ok(value) => value,
                 Err(thrown) => {
-                    drop(code);
-                    if let Err(fault) = authorize(host, &mut memory) {
+                    drop(image);
+                    if let Err(fault) = authorize(host, budget) {
                         return Err(fault.widen());
                     }
                     return Ok(Ok(CallStep::Complete(BuiltinStep::Throw(thrown))));
                 }
             };
-            if let Err(fault) = authorize(host, &mut memory) {
+            let (_, memory) = image.access();
+            if let Err(fault) = authorize(host, memory) {
                 return Err(fault.widen());
             }
-            let Some(parent) = jillclimb_constructor_prototype::finish(
-                host,
-                &mut memory,
-                heap,
-                next.target,
-                value,
-                next.default,
-            )?
-            else {
+            let Some(parent) = next.lookup.finish(host, memory, heap, value)? else {
                 return Ok(Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))));
             };
-            (code, memory, next.function, parent)
+            (image, next.function, parent)
         }
     };
+    let (code, memory) = image.access();
     let meta = code.function(function).ok_or(Fault::InvalidState)?;
     let (slots, units) = Closure::capacity(meta.kind);
     let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
     let units = units
         .checked_add("anonymous".len())
         .ok_or(Fault::Overflow)?;
-    pin!(heap.reserve(host, &mut memory, slots, units)).await?;
-    let code = pin!(caller.adopt(host, programs, code, memory)).await?;
-    let closure = Closure {
-        code,
-        function,
-        environment: scope,
-    };
-    publish(host, budget, heap, closure, meta, parent).map(Ok)
+    pin!(heap.reserve(host, memory, slots, units)).await?;
+    let code = pin!(caller.adopt(host, programs, image)).await?;
+    programs.link_heap(budget, heap)?;
+    let closure = Closure::capture(programs, budget, code, function, scope)?;
+    publish(host, budget, heap, closure, parent).map(Ok)
 }
 
 /// Publish the reserved function after rechecking the compilation grant.
@@ -619,8 +611,7 @@ fn publish<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    closure: Closure,
-    meta: Function,
+    closure: Closure<'_>,
     parent: ObjectId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -628,7 +619,7 @@ where
 {
     let mut batch = heap.batch();
     let name = batch.intern_str(host, budget, "anonymous")?;
-    let object = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
+    let object = closure.create_reserved(host, budget, &mut batch, Some(name))?;
     if !batch.set_prototype(host, budget, object, Some(parent))? {
         return Err(Fault::InvalidState);
     }

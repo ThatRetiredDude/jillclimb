@@ -8,7 +8,7 @@ use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -81,40 +81,23 @@ pub async fn create<H>(
 where
     H: HeapHost,
 {
-    let len = render(host, budget, heap.strings()?, parts, None)?;
+    let mut len = 0usize;
+    render(heap.strings()?, parts, |units| {
+        len = len.checked_add(units.len()).ok_or(Fault::Overflow)?;
+        budget.charge(host, Resource::Fuel, units.len())
+    })?;
     pin!(heap.reserve(host, budget, 1, len)).await?;
-    let id = heap.create_string(host, budget, len, |strings, out, budget| {
-        let written = render(host, budget, strings, parts, Some(out))?;
-        if written != len {
-            return Err(Fault::InvalidState);
-        }
-        Ok(written)
+    let id = heap.create_exact_string(host, budget, len, |strings, out, budget| {
+        render(strings, parts, |units| out.copy(host, budget, units))
     })?;
     Ok(BuiltinStep::Return(Value::String(id)))
 }
 
-fn render<H>(
-    host: &H,
-    budget: &mut Budget,
+fn render<E>(
     strings: Strings<'_>,
     parts: &[Part],
-    mut output: Option<&mut [u16]>,
-) -> Result<usize, Fault<H::Error>>
-where
-    H: Host,
-{
-    let mut len = 0usize;
-    let mut emit = |units: &[u16]| {
-        let end = len.checked_add(units.len()).ok_or(Fault::Overflow)?;
-        if let Some(out) = output.as_deref_mut() {
-            let tail = out.get_mut(len..end).ok_or(Fault::Capacity)?;
-            jillclimb_heap::copy(host, budget, units, tail)?;
-        } else {
-            budget.charge(host, Resource::Fuel, units.len())?;
-        }
-        len = end;
-        Ok::<(), Fault<H::Error>>(())
-    };
+    mut emit: impl FnMut(&[u16]) -> Result<(), Fault<E>>,
+) -> Result<(), Fault<E>> {
     for &part in parts {
         match part {
             Part::Primitive(value) => {
@@ -144,5 +127,5 @@ where
             Part::Slash => emit(&[0x2f])?,
         }
     }
-    Ok(len)
+    Ok(())
 }

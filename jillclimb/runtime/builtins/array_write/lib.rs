@@ -8,10 +8,10 @@ use jillclimb_access::Selection;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_descriptor_value::INVALID_ARRAY_LENGTH;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, index_units};
-use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_property::{Descriptor, Kind, array_index};
+use jillclimb_proxy_trap::{Reflect, ReflectKey};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -80,6 +80,11 @@ enum Assignment {
     Intercept(ObjectId),
 }
 
+enum Write {
+    Done(Assignment),
+    Create(Option<StringId>),
+}
+
 /// Perform one strict indexed write. A returned step is either abrupt or
 /// needs a guest frame. An absent step means the operation has succeeded.
 pub async fn begin<H>(
@@ -93,6 +98,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let index = Length::new(index).ok_or(Fault::Overflow)?;
     let kind = heap.kind(object)?;
@@ -111,23 +117,23 @@ where
             return match assignment {
                 Assignment::Ordinary(set) => Ok(set.step(object, value)),
                 Assignment::Intercept(owner) => {
-                    reflect_set(heap, owner, Value::Number(index.number()), value, object)
+                    reflect_set(heap, owner, ReflectKey::Index(index), value, object)
                 }
             };
         }
         Action::Delete if intercepted_delete => {
-            let args = Arguments::Two([Value::Object(object), Value::Number(index.number())]);
-            return Ok(Some(jillclimb_proxy_trap::reflect(
+            return jillclimb_proxy_trap::reflect(
                 heap,
-                ReflectMethod::DeleteProperty,
-                args,
+                object,
+                Reflect::DeleteProperty(ReflectKey::Index(index)),
                 Resume::REFLECT,
-            )?));
+            )
+            .map(Some);
         }
         // A namespace definition reads the live export descriptor and can
         // throw on an uninitialized binding. Deletion only checks presence.
         Action::Define(value) if jillclimb_descriptor_value::requires_dispatch(kind) => {
-            let step = pin!(define_request(
+            return pin!(define_request(
                 host,
                 budget,
                 heap,
@@ -135,8 +141,8 @@ where
                 index.get(),
                 value
             ))
-            .await?;
-            return Ok(Some(step));
+            .await
+            .map(Some);
         }
         Action::Delete => delete(host, budget, heap, object, index.get())?,
         Action::Define(value) => {
@@ -158,6 +164,7 @@ pub async fn length<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     budget.charge(host, Resource::Fuel, 1)?;
     if let ObjectKind::Array { writable, .. } = heap.kind(object)? {
@@ -184,7 +191,7 @@ where
             let key = heap
                 .find(host, budget, &units)?
                 .ok_or(Fault::InvalidState)?;
-            reflect_set(heap, owner, Value::String(key), value, object)
+            reflect_set(heap, owner, PropertyKey::String(key).into(), value, object)
         }
     }
 }
@@ -192,7 +199,7 @@ where
 fn reflect_set<H>(
     heap: &Heap<H>,
     owner: ObjectId,
-    key: Value,
+    key: ReflectKey,
     value: Value,
     receiver: ObjectId,
 ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
@@ -202,11 +209,15 @@ where
     if matches!(heap.kind(owner)?, ObjectKind::Proxy { slots: None, .. }) {
         return Ok(Some(TYPE_ERROR));
     }
-    let args = Arguments::Four([Value::Object(owner), key, value, Value::Object(receiver)]);
+
     Ok(Some(jillclimb_proxy_trap::reflect(
         heap,
-        ReflectMethod::Set,
-        args,
+        owner,
+        Reflect::Set {
+            key,
+            value,
+            receiver: Some(Value::Object(receiver)),
+        },
         Resume::REFLECT,
     )?))
 }
@@ -269,6 +280,7 @@ pub async fn define<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let mut digits = [0; 20];
     let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
@@ -317,6 +329,27 @@ where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
+    let name = match select(host, budget, heap, object, units, value)? {
+        Write::Done(outcome) => return Ok(outcome),
+        Write::Create(name) => name,
+    };
+    let written = pin!(create(host, budget, heap, object, units, name, value)).await?;
+    Ok(Assignment::Ordinary(Set::written(written)))
+}
+
+// A fresh property needs no retained prototype descriptor while reserving
+// or defining its own indexed slot.
+fn select<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    units: &[u16],
+    value: Value,
+) -> Result<Write, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let name = heap.find(host, budget, units)?;
     let selected = if let Some(id) = name {
         jillclimb_access::select(host, budget, heap, object, PropertyKey::String(id))?
@@ -325,10 +358,10 @@ where
     };
     let own = match selected {
         Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
-            return Ok(Assignment::Intercept(owner));
+            return Ok(Write::Done(Assignment::Intercept(owner)));
         }
         Selection::Namespace(_) => {
-            return Ok(Assignment::Ordinary(Set::Rejected));
+            return Ok(Write::Done(Assignment::Ordinary(Set::Rejected)));
         }
         Selection::Own(desc) => Some(desc),
         Selection::Absent => None,
@@ -345,16 +378,18 @@ where
             Value::Object(object),
         )? {
             jillclimb_access::Set::Reject => {
-                return Ok(Assignment::Ordinary(Set::Rejected));
+                return Ok(Write::Done(Assignment::Ordinary(Set::Rejected)));
             }
-            jillclimb_access::Set::Setter(id) => return Ok(Assignment::Ordinary(Set::Setter(id))),
+            jillclimb_access::Set::Setter(id) => {
+                return Ok(Write::Done(Assignment::Ordinary(Set::Setter(id))));
+            }
             jillclimb_access::Set::Define {
                 descriptor,
                 create: false,
                 ..
             } => {
                 let written = heap.define(host, budget, object, key, descriptor)?;
-                return Ok(Assignment::Ordinary(Set::written(written)));
+                return Ok(Write::Done(Assignment::Ordinary(Set::written(written))));
             }
             jillclimb_access::Set::Define { create: true, .. } => {}
         }
@@ -362,10 +397,9 @@ where
         && !matches!(desc.kind, Kind::Data { writable: true, .. })
     {
         // A virtual index or length can also be inherited.
-        return Ok(Assignment::Ordinary(Set::Rejected));
+        return Ok(Write::Done(Assignment::Ordinary(Set::Rejected)));
     }
-    let written = pin!(create(host, budget, heap, object, units, name, value)).await?;
-    Ok(Assignment::Ordinary(Set::written(written)))
+    Ok(Write::Create(name))
 }
 
 async fn create<H>(
@@ -387,7 +421,7 @@ where
         length,
         writable: false,
     } = heap.kind(object)?
-        && array_index(units).is_some_and(|index| index >= length)
+        && array_index(units).is_some_and(|index| index.get() >= length)
     {
         return Ok(false);
     }

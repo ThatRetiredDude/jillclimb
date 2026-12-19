@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_property::{Change, Descriptor, Partial};
 use jillclimb_to_object::{
     Prototype, get_prototype_from_constructor, prototype, prototype_value, to_object,
 };
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
-fn realm() -> (Budget, Heap<Local>) {
+fn realm() -> (OwnedBudget, OwnedHeap<Local>) {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12;
@@ -158,10 +158,7 @@ fn prototype_getter() {
         .unwrap();
     let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "prototype").unwrap());
     let descriptor = Partial {
-        change: Change::Accessor {
-            get: Some(Some(getter)),
-            set: None,
-        },
+        change: Change::Getter(Some(getter)),
         ..Partial::default()
     };
     assert!(

@@ -1,0 +1,4 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const call = new WebAssembly.Instance(module).exports.call;
+const first = {{}}, second = {{}};
+if (call(first, 0) !== first) throw first;

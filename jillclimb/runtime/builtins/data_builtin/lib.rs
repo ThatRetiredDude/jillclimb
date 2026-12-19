@@ -4,12 +4,13 @@
 use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
-use jillclimb_binary::{ByteOrder, ElementType, Numeric};
-use jillclimb_buffer_builtin::Failure;
+use jillclimb_binary::{ElementType, Numeric};
+use jillclimb_buffer_builtin::{Failure, suspend};
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_heap::{HeapHost, ObjectKind};
+use jillclimb_data_access::{Getter, Setter, receiver};
+use jillclimb_heap::{HeapHost, PendingGetter};
 use jillclimb_intrinsic::{DataViewMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_policy::Fault;
@@ -22,20 +23,21 @@ const DEFAULT: Intrinsic = Intrinsic::DataViewPrototype;
 
 /// A suspended operation retains no borrowed storage or writable span.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Number(Input, jillclimb_primitive::Resume),
-    Prototype(Create, ObjectId),
+    Prototype(Create, jillclimb_constructor_prototype::Lookup),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Input {
     Offset(ObjectId, ObjectId, Value),
     Length(Create, ObjectId, usize),
-    Index(Access, Option<Value>),
-    Value(Access, usize),
+    Get(Getter),
+    Set(Setter, Value),
+    Value(Setter, usize),
 }
 
 impl Input {
@@ -76,16 +78,17 @@ impl Input {
                 plan.length = Some(len);
                 Ok(Action::Prototype(plan, target))
             }
-            Self::Index(access, operand) => {
+            Self::Get(access) => {
                 let index = state.inputs().index(value)?;
-                match operand {
-                    Some(value) => Ok(Action::Convert(Self::Value(access, index), value)),
-                    None => access.perform(state, index, None),
-                }
+                access.get(state, index).map(Action::Read)
             }
-            Self::Value(access, index) => {
-                let numeric = state.numeric(access.element, value)?;
-                access.perform(state, index, Some(numeric))
+            Self::Set(setter, operand) => {
+                let index = state.inputs().index(value)?;
+                Ok(Action::Convert(Self::Value(setter, index), operand))
+            }
+            Self::Value(setter, index) => {
+                setter.set(state, index, value)?;
+                Ok(Action::Return(Value::Undefined))
             }
         }
     }
@@ -109,72 +112,25 @@ impl Create {
     {
         // Recheck both detachment and extent after all length and
         // prototype effects, before reserving the new guest identity.
-        let ObjectKind::ArrayBuffer(id) = state.heap.kind(self.buffer)? else {
-            return Err(Fault::InvalidState);
-        };
-        let shape = state.buffers.shape(state.host, id)?;
-        let view = match DataView::new(shape, self.offset, self.length) {
-            Ok(view) => view,
+        let object = match pin!(state.heap.create_buffer_alias(
+            state.host,
+            state.budget,
+            state.buffers,
+            self.buffer,
+            jillclimb_heap::BufferAlias::Data {
+                byte_offset: self.offset,
+                byte_length: self.length
+            },
+            Some(prototype),
+        ))
+        .await?
+        {
+            Ok(object) => object,
             Err(error) => return Ok(CallStep::Complete(Failure::from(error).completion()?)),
         };
-        pin!(state.heap.reserve(state.host, state.budget, 1, 0)).await?;
-        let kind = ObjectKind::DataView {
-            buffer: self.buffer,
-            view,
-        };
-        let object = state
-            .heap
-            .create_object(state.host, state.budget, kind, Some(prototype))?;
         Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
             object,
         ))))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Access {
-    object: ObjectId,
-    element: ElementType,
-    endian: Value,
-}
-
-impl Access {
-    fn perform<H>(
-        self,
-        state: &mut Views<'_, H>,
-        index: usize,
-        value: Option<Numeric>,
-    ) -> Result<Action, Failure<H::Error>>
-    where
-        H: HeapHost + BufferHost + BigIntHost,
-    {
-        let element = self.element;
-        let order = if element.size() == 1 || jillclimb_coerce::to_boolean(state.heap, self.endian)?
-        {
-            ByteOrder::Little
-        } else {
-            ByteOrder::Big
-        };
-        let ObjectKind::DataView { buffer, view } = state.heap.kind(self.object)? else {
-            return Err(Fault::InvalidState.into());
-        };
-        let backing = state.inputs().buffer(Value::Object(buffer))?;
-        let span = view.access(backing.shape, index, element)?;
-        let mut raw = [0; 8];
-        let bytes = raw.get_mut(..element.size()).ok_or(Fault::InvalidState)?;
-        if let Some(value) = value {
-            element
-                .set(bytes, order, value)
-                .map_err(|_| Fault::InvalidState)?;
-            state
-                .buffers
-                .write(state.host, state.budget, backing.id, span, bytes)?;
-            Ok(Action::Return(Value::Undefined))
-        } else {
-            state.buffers.read(state.host, backing.id, span, bytes)?;
-            let numeric = element.get(bytes, order).map_err(|_| Fault::InvalidState)?;
-            Ok(Action::Read(numeric))
-        }
     }
 }
 
@@ -193,29 +149,28 @@ fn prepare<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    if method == DataViewMethod::Constructor {
-        let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
-        let buffer = state.inputs().buffer(call.arg(0))?.object;
-        return Ok(Action::Convert(
-            Input::Offset(buffer, target, call.arg(2)),
-            call.arg(1),
-        ));
+    enum Method {
+        Get(ElementType),
+        Set(ElementType),
     }
-    if call.new_target.is_some() {
-        return Err(Failure::Guest(ErrorKind::Type));
-    }
-    let Value::Object(object) = call.receiver else {
-        return Err(Failure::Guest(ErrorKind::Type));
-    };
-    let ObjectKind::DataView { buffer, view } = state.heap.kind(object)? else {
-        return Err(Failure::Guest(ErrorKind::Type));
-    };
-    let (element, write) = match method {
-        DataViewMethod::Buffer => return Ok(Action::Return(Value::Object(buffer))),
+    let method = match method {
+        DataViewMethod::Constructor => {
+            let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
+            let buffer = state.inputs().buffer(call.arg(0))?.object;
+            return Ok(Action::Convert(
+                Input::Offset(buffer, target, call.arg(2)),
+                call.arg(1),
+            ));
+        }
+        DataViewMethod::Buffer => {
+            let buffer = receiver(state, call)?.buffer;
+            return Ok(Action::Return(Value::Object(buffer)));
+        }
         DataViewMethod::ByteLength | DataViewMethod::ByteOffset => {
-            let backing = state.inputs().buffer(Value::Object(buffer))?;
+            let receiver = receiver(state, call)?;
+            let backing = state.inputs().buffer(Value::Object(receiver.buffer))?;
             // Both accessors return +0 for an out-of-bounds view (§25.3.4).
-            let bounds = view.bounds(backing.shape).unwrap_or(0..0);
+            let bounds = receiver.view.bounds(backing.shape).unwrap_or(0..0);
             let size = if method == DataViewMethod::ByteLength {
                 bounds.len()
             } else {
@@ -224,46 +179,34 @@ where
             let length = Length::new(size).ok_or(Fault::Overflow)?;
             return Ok(Action::Return(Value::Number(length.number())));
         }
-        DataViewMethod::GetInt8 => (ElementType::Int8, false),
-        DataViewMethod::GetUint8 => (ElementType::Uint8, false),
-        DataViewMethod::GetInt16 => (ElementType::Int16, false),
-        DataViewMethod::GetUint16 => (ElementType::Uint16, false),
-        DataViewMethod::GetInt32 => (ElementType::Int32, false),
-        DataViewMethod::GetUint32 => (ElementType::Uint32, false),
-        DataViewMethod::GetBigInt64 => (ElementType::BigInt64, false),
-        DataViewMethod::GetBigUint64 => (ElementType::BigUint64, false),
-        DataViewMethod::GetFloat16 => (ElementType::Float16, false),
-        DataViewMethod::GetFloat32 => (ElementType::Float32, false),
-        DataViewMethod::GetFloat64 => (ElementType::Float64, false),
-        DataViewMethod::SetInt8 => (ElementType::Int8, true),
-        DataViewMethod::SetUint8 => (ElementType::Uint8, true),
-        DataViewMethod::SetInt16 => (ElementType::Int16, true),
-        DataViewMethod::SetUint16 => (ElementType::Uint16, true),
-        DataViewMethod::SetInt32 => (ElementType::Int32, true),
-        DataViewMethod::SetUint32 => (ElementType::Uint32, true),
-        DataViewMethod::SetBigInt64 => (ElementType::BigInt64, true),
-        DataViewMethod::SetBigUint64 => (ElementType::BigUint64, true),
-        DataViewMethod::SetFloat16 => (ElementType::Float16, true),
-        DataViewMethod::SetFloat32 => (ElementType::Float32, true),
-        DataViewMethod::SetFloat64 => (ElementType::Float64, true),
-        DataViewMethod::Constructor => return Err(Fault::InvalidState.into()),
+        DataViewMethod::GetInt8 => Method::Get(ElementType::Int8),
+        DataViewMethod::GetUint8 => Method::Get(ElementType::Uint8),
+        DataViewMethod::GetInt16 => Method::Get(ElementType::Int16),
+        DataViewMethod::GetUint16 => Method::Get(ElementType::Uint16),
+        DataViewMethod::GetInt32 => Method::Get(ElementType::Int32),
+        DataViewMethod::GetUint32 => Method::Get(ElementType::Uint32),
+        DataViewMethod::GetBigInt64 => Method::Get(ElementType::BigInt64),
+        DataViewMethod::GetBigUint64 => Method::Get(ElementType::BigUint64),
+        DataViewMethod::GetFloat16 => Method::Get(ElementType::Float16),
+        DataViewMethod::GetFloat32 => Method::Get(ElementType::Float32),
+        DataViewMethod::GetFloat64 => Method::Get(ElementType::Float64),
+        DataViewMethod::SetInt8 => Method::Set(ElementType::Int8),
+        DataViewMethod::SetUint8 => Method::Set(ElementType::Uint8),
+        DataViewMethod::SetInt16 => Method::Set(ElementType::Int16),
+        DataViewMethod::SetUint16 => Method::Set(ElementType::Uint16),
+        DataViewMethod::SetInt32 => Method::Set(ElementType::Int32),
+        DataViewMethod::SetUint32 => Method::Set(ElementType::Uint32),
+        DataViewMethod::SetBigInt64 => Method::Set(ElementType::BigInt64),
+        DataViewMethod::SetBigUint64 => Method::Set(ElementType::BigUint64),
+        DataViewMethod::SetFloat16 => Method::Set(ElementType::Float16),
+        DataViewMethod::SetFloat32 => Method::Set(ElementType::Float32),
+        DataViewMethod::SetFloat64 => Method::Set(ElementType::Float64),
     };
-    if write
-        && state
-            .inputs()
-            .buffer(Value::Object(buffer))?
-            .shape
-            .is_immutable()
-    {
-        return Err(Failure::Guest(ErrorKind::Type));
-    }
-    let access = Access {
-        object,
-        element,
-        endian: call.arg(if write { 2 } else { 1 }),
+    let input = match method {
+        Method::Get(element) => Input::Get(Getter::new(state, call, element)?),
+        Method::Set(element) => Input::Set(Setter::new(state, call, element)?, call.arg(1)),
     };
-    let operand = if write { Some(call.arg(1)) } else { None };
-    Ok(Action::Convert(Input::Index(access, operand), call.arg(0)))
+    Ok(Action::Convert(input, call.arg(0)))
 }
 
 pub async fn begin<H>(
@@ -287,6 +230,21 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    let next = next.0.enter(state.heap)?;
+    state.heap.check_buffers(state.buffers)?;
+    // Reject a misplaced reply before spending credit or requesting
+    // another conversion with the retained operand.
+    match &next {
+        Next::Number(Input::Get(getter), _) => {
+            getter.target().enter(state)?;
+        }
+        Next::Number(Input::Set(setter, _) | Input::Value(setter, _), _) => {
+            setter.target().enter(state)?;
+        }
+        Next::Number(Input::Offset(..) | Input::Length(..), _) | Next::Prototype(..) => {
+            state.buffers.check_payer(state.budget)?;
+        }
+    }
     state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -295,16 +253,9 @@ where
             return Ok(CallStep::Complete(BuiltinStep::Throw(value)));
         }
     };
-    match next.0 {
-        Next::Prototype(plan, target) => {
-            let Some(prototype) = jillclimb_constructor_prototype::finish(
-                state.host,
-                state.budget,
-                state.heap,
-                target,
-                value,
-                DEFAULT,
-            )?
+    match next {
+        Next::Prototype(plan, lookup) => {
+            let Some(prototype) = lookup.finish(state.host, state.budget, state.heap, value)?
             else {
                 return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
             };
@@ -320,7 +271,11 @@ where
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|next| Resume(Next::Number(input, next))));
+                return suspend(
+                    state.heap,
+                    step.map_resume(|next| Next::Number(input, next)),
+                    Resume,
+                );
             };
             let action = input.converted(state, value);
             pin!(advance(state, action)).await
@@ -354,7 +309,11 @@ where
                 ))
                 .await?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|next| Resume(Next::Number(input, next))));
+                    return suspend(
+                        state.heap,
+                        step.map_resume(|next| Next::Number(input, next)),
+                        Resume,
+                    );
                 };
                 action = input.converted(state, value);
             }
@@ -369,9 +328,11 @@ where
                 .await?;
                 return match step {
                     Step::Ready(proto) => pin!(plan.finish(state, proto)).await,
-                    Step::Invoke(step) => {
-                        Ok(step.map_resume(|()| Resume(Next::Prototype(plan, target))))
-                    }
+                    Step::Invoke(step) => suspend(
+                        state.heap,
+                        step.map_resume(|lookup| Next::Prototype(plan, lookup)),
+                        Resume,
+                    ),
                 };
             }
         }

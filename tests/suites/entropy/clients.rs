@@ -8,11 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn compiler_has_no_entropy() {
     check(
-        "use jillclimb::{Entropy, ParseHost};
-         pub fn request<H: Entropy>(host: &H) { let _ = host.random_bits(); }",
-        "H: Entropy>(host: &H) { let _ = host.random_bits()",
-        "H: ParseHost>(host: &H) { let _ = host.random_bits()",
-        "E0599",
+        include_str!("clients_cases/compiler_has_no_entropy.pass.rs"),
+        include_str!("clients_cases/compiler_has_no_entropy.fail.rs"),
     );
 }
 
@@ -20,10 +17,7 @@ fn compiler_has_no_entropy() {
 #[test]
 fn entropy_has_no_clock() {
     check(
-        "use jillclimb::Entropy;
-         pub fn request<H: Entropy>(host: &H) { let _ = host.random_bits(); }",
-        "host.random_bits()",
-        "host.utc_millis()",
-        "E0599",
+        include_str!("clients_cases/entropy_has_no_clock.pass.rs"),
+        include_str!("clients_cases/entropy_has_no_clock.fail.rs"),
     );
 }

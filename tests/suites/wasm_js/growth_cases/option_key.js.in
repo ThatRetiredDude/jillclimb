@@ -1,0 +1,11 @@
+const bytes = new Uint8Array({bytes:?});
+let effects = 0;
+const key = {{
+  toString() {{
+    ++effects;
+    return "js-string";
+  }},
+}};
+function checkOptions() {{
+  return effects === 0 && WebAssembly.validate(bytes, {{ builtins: [key] }}) && effects === 1;
+}}

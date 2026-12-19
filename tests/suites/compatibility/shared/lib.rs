@@ -5,13 +5,16 @@ use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use climb_buffer_bytes::{Publication, publication, transfer};
+use climb_mirror::memory_id;
 use jillclimb::bytecode::{Instruction, Target};
 use jillclimb::{
-    CacheReader, CacheRecord, Checkpoint, CompileOptions, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostFunctionKey, HostResult, Limit, MemoryId, MirrorTransfer, Policy,
-    Program, ProgramSlot, PumpError, Realm, RealmSetup, Request, Resource, SecondaryRealmHost,
-    SharedId, SharedMemory, SharedPrefix, SharedToken, SnapshotError, Timeout, Value, WaitQueue,
-    compile, export_cache, import_cache,
+    CacheReader, CacheRecord, CapturedCheckpoint, Checkpoint, CompileOptions, ExtensionHost,
+    ExtensionId, Fault, Host, HostBinding, HostDispatch, HostFunctionKey, HostResult, Immediate,
+    Limit, MemoryId, MirrorTransfer, NativeResult, Policy, Program, ProgramSlot, PumpError, Realm,
+    RealmSetup, Request, Resource, SecondaryRealmHost, SharedBlocks, SharedEscrow, SharedId,
+    SharedMemory, SharedToken, SnapshotError, Timeout, Value, WaitQueue, compile, export_cache,
+    import_cache,
 };
 use jillclimb_fixture_text::{Input, Text};
 use jillclimb_host::{ChildGrant, Local, ManualClock, run};
@@ -33,8 +36,10 @@ macro_rules! storage {
             self.block.as_ref().filter(|_| key == KEY)
         }
 
-        fn escrow_shared(&self, key: SharedId) -> Result<Option<SharedToken>, Self::Error> {
-            Ok(self.shared_memory(key).map(|_| TOKEN))
+        fn escrow_shared(&self, key: SharedId) -> Result<Option<SharedEscrow<'_>>, Self::Error> {
+            Ok(self
+                .shared_memory(key)
+                .map(|block| SharedEscrow::new(block, TOKEN)))
         }
 
         fn authorize_shared(&self, token: SharedToken) -> Result<Option<SharedId>, Self::Error> {
@@ -57,7 +62,8 @@ const FACTORY: ExtensionId = ExtensionId::new(6);
 const RESUMED: ExtensionId = ExtensionId::new(7);
 const GET_CONTEXT: u32 = u32::MAX;
 const GET_TARGET: u32 = 0;
-const OWNERS: [MemoryId; 2] = [MemoryId(7), MemoryId(11)];
+const OWNERS: [MemoryId; 2] = [memory_id(7).unwrap(), memory_id(11).unwrap()];
+static BLOCKS: SharedBlocks = SharedBlocks::new();
 static SETUP: RealmSetup = RealmSetup::new(None, &[]);
 const KEY: SharedId = SharedId::new(0);
 const TOKEN: SharedToken = SharedToken::new(u64::MAX);
@@ -87,13 +93,13 @@ impl Host for Services<'_> {
     }
 
     async fn refill(&self, request: Request) -> Result<NonZeroUsize, PumpError> {
-        assert_eq!(request.resource, Resource::MemoryBytes);
+        assert_eq!(request.resource(), Resource::MemoryBytes);
         // Don't spend the table grant on small requests for temporary registers.
-        if request.minimum.get() < size_of::<ProgramSlot<Vec<u8>>>() {
-            return Ok(request.minimum);
+        if request.minimum().get() < size_of::<ProgramSlot<Vec<u8>>>() {
+            return Ok(request.minimum());
         }
         Ok(request
-            .minimum
+            .minimum()
             .checked_add(self.extra.swap(0, Relaxed))
             .unwrap())
     }
@@ -116,12 +122,21 @@ impl jillclimb::StringCompilationHost for Services<'_> {
 }
 
 impl ExtensionHost for Services<'_> {
+    const OWNERS: Option<&'static jillclimb::ExtensionOwners> = {
+        static REGISTRY: jillclimb::ExtensionOwners = jillclimb::ExtensionOwners::new();
+        Some(&REGISTRY)
+    };
+
+    fn native_service(&self, id: ExtensionId) -> bool {
+        id == FACTORY || id == RESUMED
+    }
+
     async fn extension(
-        &self,
-        service: ExtensionId,
-        mut call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, mut call) = request.into_parts();
         if service == FACTORY {
+            let mut call = call.native().unwrap();
             assert_eq!(call.method_id(), None);
             let [Value::Object(context), Value::Boolean(constructor)] = *call.arguments() else {
                 panic!("expected a context and constructor flag")
@@ -131,9 +146,10 @@ impl ExtensionHost for Services<'_> {
                 .method("native", 0, context, method, constructor)
                 .await
                 .unwrap();
-            return Ok(Some(HostResult::Return(Value::Object(id))));
+            return Ok(Some(call.finish(NativeResult::Return(Value::Object(id)))));
         }
         if service == RESUMED {
+            let call = call.native().unwrap();
             let context = call.context().unwrap();
             let id = match call.method_id().unwrap() {
                 GET_CONTEXT => {
@@ -143,52 +159,54 @@ impl ExtensionHost for Services<'_> {
                 GET_TARGET => call.new_target().unwrap_or(context),
                 _ => panic!("unexpected method"),
             };
-            return Ok(Some(HostResult::Return(Value::Object(id))));
+            return Ok(Some(call.finish(NativeResult::Return(Value::Object(id)))));
         }
         if service == CHILD {
             return Ok(Some(HostResult::CreateRealm(&SETUP)));
         }
         if service == PROTECT {
-            call.sync_buffer(
-                0,
-                false,
-                MemoryId(0),
+            transfer(
+                call.bound_mirror(0, false, 4).unwrap(),
+                memory_id(0).unwrap(),
                 MirrorTransfer::Initialize(&[42, 0, 0, 0]),
             )
             .unwrap();
-            return Ok(Some(HostResult::Return(Value::Undefined)));
+            return Ok(Some(HostResult::Return(Immediate::Undefined)));
         }
         if service == INITIALIZE {
             for (index, memory) in OWNERS.into_iter().enumerate() {
-                call.sync_buffer(
-                    index,
-                    true,
+                transfer(
+                    call.bound_mirror(index, true, 4).unwrap(),
                     memory,
                     MirrorTransfer::Initialize(&[1, 2, 3, 4]),
                 )
                 .unwrap();
             }
-            return Ok(Some(HostResult::Return(Value::Undefined)));
+            return Ok(Some(HostResult::Return(Immediate::Undefined)));
         }
         if service == PUBLISH {
-            let mut bytes = [0; 4];
-            call.sync_buffer(0, true, OWNERS[0], MirrorTransfer::Publish(&mut bytes))
-                .unwrap();
-            assert_eq!(bytes, [0; 4]);
+            let clean = call.bound_mirror(0, true, 4).unwrap();
+            let Some(Publication::Clean(ack)) = publication(clean, OWNERS[0]) else {
+                panic!("unexpected write to the clean buffer")
+            };
+            ack.confirm(&[1, 2, 3, 4]).unwrap();
+
             // A different memory cannot consume the pending guest write.
-            assert!(matches!(
-                call.sync_buffer(1, true, OWNERS[0], MirrorTransfer::Publish(&mut bytes)),
-                Err(Fault::InvalidState)
-            ));
-            call.sync_buffer(1, true, OWNERS[1], MirrorTransfer::Publish(&mut bytes))
-                .unwrap();
-            return Ok(Some(HostResult::Return(Value::Number(f64::from(bytes[3])))));
+            let dirty = call.bound_mirror(1, true, 4).unwrap();
+            assert!(publication(dirty, OWNERS[0]).is_none());
+            let dirty = call.bound_mirror(1, true, 4).unwrap();
+            let mut bytes = [0; 4];
+            match publication(dirty, OWNERS[1]).unwrap() {
+                Publication::Clean(ack) => ack.confirm(&[1, 2, 3, 42]).unwrap(),
+                Publication::Dirty(write) => write.copy_to(&mut bytes).unwrap(),
+            }
+            return Ok(Some(HostResult::Return(Immediate::Number(f64::from(
+                bytes[3],
+            )))));
         }
         assert_eq!(service, ALIAS);
-        Ok(Some(HostResult::AliasLocalShared {
-            previous: (call.arguments().len() == 2).then_some(SharedPrefix::Local(1)),
-            next: 0,
-        }))
+        let previous = (call.arguments().len() == 2).then_some(1);
+        Ok(Some(call.alias_local_shared(previous, 0)))
     }
 }
 
@@ -224,7 +242,7 @@ fn script(source: &str) -> Program<Vec<u8>> {
 
 /// # Panics
 /// The guest must keep a reference after deleting the original property.
-pub fn record_function_key() -> (Checkpoint, Text) {
+pub fn record_function_key() -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     let realm = Realm::new(&host, &Policy::permissive());
     run(realm.install(
@@ -262,7 +280,7 @@ pub fn restore_function_key(checkpoint: &Checkpoint, data: &[u8]) {
 
 /// # Panics
 /// Method aliases must outlive the global property that created them.
-pub fn record_host_methods() -> (Checkpoint, Text) {
+pub fn record_host_methods() -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     let realm = Realm::new(&host, &Policy::permissive());
     for (binding, setup) in [
@@ -327,7 +345,7 @@ pub fn restore_host_methods(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The trusted host must be able to install the key during setup.
-pub fn record_protected() -> (Checkpoint, Text) {
+pub fn record_protected() -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     host.clock.set(0);
     let realm = Realm::new(&host, &Policy::permissive());
@@ -353,7 +371,7 @@ pub fn record_protected() -> (Checkpoint, Text) {
 ///
 /// # Panics
 /// The older host's checkpoint must survive a save without running any code.
-pub fn resave_protected(checkpoint: &Checkpoint, data: &[u8]) -> (Checkpoint, Text) {
+pub fn resave_protected(checkpoint: &Checkpoint, data: &[u8]) -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     host.clock.set(0);
     let realm = run(Realm::restore(
@@ -395,7 +413,7 @@ pub fn restore_protected(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// Each local shared block must accept its native owner and initial bytes.
-pub fn record_mirrors() -> (Checkpoint, Text) {
+pub fn record_mirrors() -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     let realm = Realm::new(&host, &Policy::permissive());
     for (name, arity, service) in [("alias", 1, ALIAS), ("initialize", 2, INITIALIZE)] {
@@ -435,7 +453,7 @@ pub fn restore_mirrors(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The adjusted prologue must verify and preserve the setup's guest result.
-pub fn record_parameters() -> (Checkpoint, Text) {
+pub fn record_parameters() -> (CapturedCheckpoint, Text) {
     let source = include_str!("parameters.raw.js");
     let original = script(source);
     let mut instructions: Vec<_> = (0..original.layout().instructions)
@@ -466,7 +484,7 @@ pub fn record_parameters() -> (Checkpoint, Text) {
 ///
 /// # Panics
 /// Both writes must target the same register pair, verify and run.
-pub fn record_reused_name() -> (Checkpoint, Text) {
+pub fn record_reused_name() -> (CapturedCheckpoint, Text) {
     let source = include_str!("reused_name.raw.js");
     let original = script(source);
     let mut instructions: Vec<_> = (0..original.layout().instructions)
@@ -493,7 +511,7 @@ fn record_adjusted(
     source: &str,
     original: &Program<Vec<u8>>,
     instructions: Vec<Instruction>,
-) -> (Checkpoint, Text) {
+) -> (CapturedCheckpoint, Text) {
     let policy = Policy::permissive();
     let mut cache = Reordered {
         original: export_cache(original),
@@ -543,7 +561,7 @@ pub fn restore_reused_name(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The setup must preserve all three colliding values.
-pub fn record_magnitudes() -> (Checkpoint, Text) {
+pub fn record_magnitudes() -> (CapturedCheckpoint, Text) {
     magnitudes(&Policy::permissive())
 }
 
@@ -551,13 +569,13 @@ pub fn record_magnitudes() -> (Checkpoint, Text) {
 ///
 /// # Panics
 /// The same setup must succeed even when the writer cannot retain an index.
-pub fn record_compact() -> (Checkpoint, Text) {
+pub fn record_compact() -> (CapturedCheckpoint, Text) {
     let mut policy = Policy::permissive();
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
     magnitudes(&policy)
 }
 
-fn magnitudes(policy: &Policy) -> (Checkpoint, Text) {
+fn magnitudes(policy: &Policy) -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     let realm = Realm::new(&host, policy);
     assert_eq!(
@@ -585,7 +603,7 @@ pub fn restore_compact(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The host must see the exact-fit table and the smaller replacement.
-pub fn record_growth() -> (Checkpoint, Text) {
+pub fn record_growth() -> (CapturedCheckpoint, Text) {
     let host = Services::default();
     let mut policy = Policy::permissive();
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
@@ -627,7 +645,7 @@ pub fn restore_growth(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// Both child realms must finish setup before the checkpoint.
-pub fn record_children() -> (Checkpoint, Text) {
+pub fn record_children() -> (CapturedCheckpoint, Text) {
     let host = Services {
         scripts: true,
         ..Services::default()
@@ -673,10 +691,10 @@ pub fn restore_children(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// A host setup or snapshot failure invalidates the fixture.
-pub fn record() -> (Checkpoint, Text) {
+pub fn record() -> (CapturedCheckpoint, Text) {
     let mut words = [const { AtomicU64::new(0) }; 2];
     let queue = WaitQueue::new(&mut []);
-    let block = SharedMemory::new(&mut words, 8, Some(16))
+    let block = SharedMemory::new(&BLOCKS, &mut words, 8, Some(16))
         .unwrap()
         .with_waiters(&queue)
         .unwrap();
@@ -691,17 +709,17 @@ pub fn record() -> (Checkpoint, Text) {
 ///
 /// # Panics
 /// The host must provide the clock and both kinds of shared buffers.
-pub fn record_aliases() -> (Checkpoint, Text) {
+pub fn record_aliases() -> (CapturedCheckpoint, Text) {
     let mut words = [AtomicU64::new(0)];
     let host = Services {
-        block: Some(SharedMemory::new(&mut words, 8, None).unwrap()),
+        block: Some(SharedMemory::new(&BLOCKS, &mut words, 8, None).unwrap()),
         ..Services::default()
     };
     host.clock.set(-2);
     freeze(&host, include_str!("aliases.raw.js"), true)
 }
 
-fn freeze(host: &Services<'_>, source: &str, legacy: bool) -> (Checkpoint, Text) {
+fn freeze(host: &Services<'_>, source: &str, legacy: bool) -> (CapturedCheckpoint, Text) {
     let realm = Realm::new(host, &Policy::permissive());
     for (name, arity, service) in [("alias", 2, ALIAS), ("child", 0, CHILD)] {
         run(realm.install(None, name, HostBinding::Function { arity, service })).unwrap();
@@ -717,7 +735,7 @@ fn freeze(host: &Services<'_>, source: &str, legacy: bool) -> (Checkpoint, Text)
         .unwrap();
     }
     let buffer = run(realm.execute_object(&script(source))).unwrap().unwrap();
-    run(realm.bind_shared(&buffer, KEY)).unwrap();
+    run(realm.bind_shared(buffer, KEY)).unwrap();
     let mut out = Text::default();
     let checkpoint = realm.snapshot(&mut out).unwrap();
     (checkpoint, out)
@@ -759,7 +777,7 @@ pub fn restore_only(name: &str, checkpoint: &Checkpoint, data: &[u8]) {
     };
     let policy = Policy::permissive();
     let mut input = Input::new(data);
-    let realm = if matches!(name, "" | "function_key") {
+    let realm = if matches!(name, "" | "function_key" | "host_methods" | "children") {
         run(Realm::restore_with_functions(
             &host,
             &policy,
@@ -779,14 +797,14 @@ pub fn restore_only(name: &str, checkpoint: &Checkpoint, data: &[u8]) {
 
 fn grown_block<'a>(words: &'a mut [AtomicU64], queue: &'a WaitQueue<'a>) -> SharedMemory<'a> {
     // A peer wrote the block and grew it after the checkpoint.
-    SharedMemory::from_bytes(words, &[42; 12], Some(16))
+    SharedMemory::from_bytes(&BLOCKS, words, &[42; 12], Some(16))
         .unwrap()
         .with_waiters(queue)
         .unwrap()
 }
 
 fn fixed_block(words: &mut [AtomicU64]) -> SharedMemory<'_> {
-    SharedMemory::from_bytes(words, &[17; 8], None).unwrap()
+    SharedMemory::from_bytes(&BLOCKS, words, &[17; 8], None).unwrap()
 }
 
 /// With a fresh grant, old wrappers must keep their lengths and see

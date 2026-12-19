@@ -2,31 +2,31 @@
 
 #![no_std]
 
-use core::ops::Range;
+use core::ops::{ControlFlow, Range};
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::advance;
 use jillclimb_regexp_result::{Element, List};
-use jillclimb_regexp_steps::Op;
+use jillclimb_regexp_steps::{Op, suspend};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 /// All addresses refer to the running realm. No heap slice crosses a guest call.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Waiting);
+pub struct Resume(PendingGetter<Waiting>);
 
 #[derive(Clone, Copy, Debug)]
 enum Waiting {
     Input(ObjectId, Value, jillclimb_regexp_steps::Resume),
     Species(Arguments, jillclimb_regexp_species::Resume),
     Setup(Setup),
-    Scan(Scan, Operation, Pending),
+    Scan(Scan, Pending),
     Grow(Scan, Element, Operation),
 }
 
@@ -50,9 +50,9 @@ impl Arguments {
         let mut request = match step? {
             jillclimb_regexp_species::Step::Ready(request) => request,
             jillclimb_regexp_species::Step::Other(step) => {
-                return Ok(WorkStep::Run(
-                    step.map_resume(|p| Resume(Waiting::Species(self, p))),
-                ));
+                return Ok(WorkStep::Run(suspend(heap, step, Resume, |p| {
+                    Waiting::Species(self, p)
+                })?));
             }
         };
         if !request.modes.sticky {
@@ -65,7 +65,9 @@ impl Arguments {
             .await?;
         }
         let next = Waiting::Setup(Setup::Construct(self, request.modes.unicode));
-        Ok(WorkStep::Run(request.forward(Resume(next))))
+        Ok(WorkStep::Run(
+            request.forward(Resume(heap.suspend_getter(next)?)),
+        ))
     }
 }
 
@@ -129,9 +131,9 @@ impl Setup {
             }
         };
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(Start::Run(
-                step.map_resume(|p| Resume(Waiting::Setup(Self::Limit(matcher, p)))),
-            ));
+            return Ok(Start::Run(suspend(heap, step, Resume, |p| {
+                Waiting::Setup(Self::Limit(matcher, p))
+            })?));
         };
         let Value::Number(number) = value else {
             return Err(Fault::InvalidState);
@@ -286,68 +288,8 @@ impl Scan {
         };
         Pending::wrap(
             pin!(jillclimb_regexp_steps::begin(host, budget, heap, property)).await,
-            Pending::Property,
+            |p| Pending::Property(op, p),
         )
-    }
-
-    /// Repeat an operation only when the specification requests another search.
-    /// Register growth resumes after earlier getters and calls have finished.
-    async fn drive<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        registers: &mut [Value],
-        mut task: Task,
-    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
-    where
-        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
-    {
-        if registers.len() < self.slots()? {
-            return Err(Fault::Capacity);
-        }
-        let size = List::primitive(self.matcher.input)?.ok_or(Fault::InvalidState)?;
-        loop {
-            budget.charge_fuel(host, 1).await?;
-            let (op, step) = match task {
-                Task::Next(Operation::Search) => {
-                    task = self.search(size.subject(heap)?.len());
-                    continue;
-                }
-                Task::Next(Operation::Finish) => {
-                    return pin!(self.publish(host, budget, heap, registers, size)).await;
-                }
-                Task::Append(element, next) => {
-                    if let Some(slots) = self.append(registers, element)? {
-                        return Ok(WorkStep::Prepare {
-                            slots,
-                            resume: Resume(Waiting::Grow(self, element, next)),
-                        });
-                    }
-                    task = Task::Next(if self.count == self.limit {
-                        Operation::Finish
-                    } else {
-                        next
-                    });
-                    continue;
-                }
-                Task::Next(op) => (op, pin!(self.request(host, budget, heap, op)).await),
-                Task::Resumed(op, pending, value) => {
-                    (op, pin!(pending.receive(host, budget, heap, value)).await)
-                }
-            };
-            match step {
-                Ok(CallStep::Complete(BuiltinStep::Return(value))) => {
-                    task = self.receive(size.subject(heap)?, op, value)?;
-                }
-                Ok(step) => {
-                    return Ok(WorkStep::Run(
-                        step.map_resume(|p| Resume(Waiting::Scan(self, op, p))),
-                    ));
-                }
-                Err(error) => return Err(error),
-            }
-        }
     }
 
     /// Return the required register capacity before changing the pending row.
@@ -387,12 +329,12 @@ impl Scan {
     {
         let prefix = registers.get(..self.slots()?).ok_or(Fault::Capacity)?;
         let (entries, _) = prefix.as_chunks::<2>();
-        pin!(fill(host, budget, heap, &mut size, entries)).await?;
+        pin!(fill(host, budget, &mut size.count(heap)?, entries)).await?;
         pin!(size.reserve(host, budget, heap)).await?;
-        let mut batch = heap.batch();
-        let (mut writer, array) = size.write(host, budget, &mut batch)?;
-        pin!(fill(host, budget, &mut batch, &mut writer, entries)).await?;
-        if writer.length() != self.count {
+        let mut writer = size.write(host, budget, heap)?;
+        pin!(fill(host, budget, &mut writer.pass(), entries)).await?;
+        let (batch, array) = writer.finish()?;
+        if size.length() != self.count {
             return Err(Fault::InvalidState);
         }
         budget.check(host)?;
@@ -420,11 +362,19 @@ enum Operation {
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Property(jillclimb_regexp_steps::Resume),
+    Property(Operation, jillclimb_regexp_steps::Resume),
     Exec(jillclimb_regexp_exec::Resume),
 }
 
 impl Pending {
+    /// An exec continuation cannot carry a capture index or property operation.
+    const fn operation(self) -> Operation {
+        match self {
+            Self::Property(op, _) => op,
+            Self::Exec(_) => Operation::Exec,
+        }
+    }
+
     // Embed a completed request after its future releases the native stack.
     fn wrap<T, E>(
         result: Result<CallStep<T>, Fault<E>>,
@@ -447,7 +397,7 @@ impl Pending {
         H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         match self {
-            Self::Property(state) => Self::wrap(
+            Self::Property(op, state) => Self::wrap(
                 pin!(jillclimb_regexp_steps::resume(
                     host,
                     budget,
@@ -456,7 +406,7 @@ impl Pending {
                     Ok(value)
                 ))
                 .await,
-                Self::Property,
+                |p| Self::Property(op, p),
             ),
             Self::Exec(state) => Self::wrap(
                 pin!(jillclimb_regexp_exec::resume(
@@ -476,7 +426,7 @@ impl Pending {
 enum Task {
     Next(Operation),
     Append(Element, Operation),
-    Resumed(Operation, Pending, Value),
+    Resumed(Pending, Value),
 }
 
 fn number<E>(n: usize) -> Result<Value, Fault<E>> {
@@ -497,8 +447,7 @@ fn integer<E>(value: Value) -> Result<usize, Fault<E>> {
 async fn fill<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
-    list: &mut List,
+    list: &mut jillclimb_regexp_result::Pass<'_, H>,
     entries: &[[Value; 2]],
 ) -> Result<(), Fault<H::Error>>
 where
@@ -513,7 +462,7 @@ where
                 end: integer(second)?,
             }
         };
-        pin!(list.append(host, budget, heap, element)).await?;
+        pin!(list.append(host, budget, element)).await?;
     }
     Ok(())
 }
@@ -570,9 +519,9 @@ where
 {
     let step = step?;
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(WorkStep::Run(
-            step.map_resume(|p| Resume(Waiting::Input(receiver, limit, p))),
-        ));
+        return Ok(WorkStep::Run(suspend(heap, step, Resume, |p| {
+            Waiting::Input(receiver, limit, p)
+        })?));
     };
     // The call now contains the converted input. Never replay its hooks.
     let call = Call {
@@ -610,13 +559,91 @@ pub async fn resume<H>(
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
+    // Finish input, species and limit conversion before the first search.
+    let (mut scan, mut task) = match pin!(receive(
+        host,
+        budget,
+        heap,
+        registers.len(),
+        state,
+        result,
+        check
+    ))
+    .await?
+    {
+        ControlFlow::Break(step) => return Ok(step),
+        ControlFlow::Continue(pair) => pair,
+    };
+    if registers.len() < scan.slots()? {
+        return Err(Fault::Capacity);
+    }
+    let size = List::primitive(heap, scan.matcher.input)?.ok_or(Fault::InvalidState)?;
+    loop {
+        budget.charge_fuel(host, 1).await?;
+        let (op, step) = match task {
+            Task::Next(Operation::Search) => {
+                task = scan.search(size.subject(heap)?.len());
+                continue;
+            }
+            Task::Next(Operation::Finish) => {
+                return pin!(scan.publish(host, budget, heap, registers, size)).await;
+            }
+            Task::Append(element, next) => {
+                if let Some(slots) = scan.append(registers, element)? {
+                    return Ok(WorkStep::Prepare {
+                        slots,
+                        resume: Resume(heap.suspend_getter(Waiting::Grow(scan, element, next))?),
+                    });
+                }
+                task = Task::Next(if scan.count == scan.limit {
+                    Operation::Finish
+                } else {
+                    next
+                });
+                continue;
+            }
+            Task::Next(op) => (op, pin!(scan.request(host, budget, heap, op)).await),
+            Task::Resumed(pending, value) => (
+                pending.operation(),
+                pin!(pending.receive(host, budget, heap, value)).await,
+            ),
+        };
+        match step {
+            Ok(CallStep::Complete(BuiltinStep::Return(value))) => {
+                task = scan.receive(size.subject(heap)?, op, value)?;
+            }
+            Ok(step) => {
+                return Ok(WorkStep::Run(suspend(heap, step, Resume, |p| {
+                    Waiting::Scan(scan, p)
+                })?));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn receive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    capacity: usize,
+    state: Resume,
+    result: Result<Value, Value>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
+) -> Result<ControlFlow<WorkStep<Resume>, (Scan, Task)>, Fault<H::Error>>
+where
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
+{
+    let saved = state.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
-        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
+        return Ok(ControlFlow::Break(WorkStep::Run(CallStep::Complete(
+            BuiltinStep::Throw(value),
+        ))));
     }
-    let (scan, task) = match state.0 {
+    let (scan, task) = match saved {
         Waiting::Input(receiver, limit, pending) => {
             let result = pin!(jillclimb_regexp_steps::resume(
                 host,
@@ -626,7 +653,9 @@ where
                 Ok(value)
             ))
             .await;
-            return pin!(input(host, budget, heap, receiver, limit, result, check)).await;
+            return pin!(input(host, budget, heap, receiver, limit, result, check))
+                .await
+                .map(ControlFlow::Break);
         }
         Waiting::Species(args, pending) => {
             let result = pin!(jillclimb_regexp_species::resume_with(
@@ -638,23 +667,25 @@ where
                 check
             ))
             .await;
-            return pin!(args.construct(host, budget, heap, result)).await;
+            return pin!(args.construct(host, budget, heap, result))
+                .await
+                .map(ControlFlow::Break);
         }
         Waiting::Setup(setup) => match pin!(setup.start(host, budget, heap, value)).await {
-            Ok(Start::Run(step)) => return Ok(WorkStep::Run(step)),
+            Ok(Start::Run(step)) => return Ok(ControlFlow::Break(WorkStep::Run(step))),
             Ok(Start::Scan(scan)) => (scan, Task::Next(Operation::Search)),
             Err(error) => return Err(error),
         },
-        Waiting::Scan(scan, op, pending) => (scan, Task::Resumed(op, pending, value)),
+        Waiting::Scan(scan, pending) => (scan, Task::Resumed(pending, value)),
         Waiting::Grow(scan, element, next) => {
             if !matches!(value, Value::Undefined) {
                 return Err(Fault::InvalidState);
             }
-            if registers.len() < scan.next_pair()?.end {
+            if capacity < scan.next_pair()?.end {
                 return Err(Fault::Capacity);
             }
             (scan, Task::Append(element, next))
         }
     };
-    pin!(scan.drive(host, budget, heap, registers, task)).await
+    Ok(ControlFlow::Continue((scan, task)))
 }

@@ -1,20 +1,36 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "functions_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
+        "//tests/suites/functions/closure_fixture",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "function_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
     ],
 )

@@ -1,7 +1,14 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "number_unit_test",
     src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/number_unit"],
+)
+
+compile_fail_test(
+    name = "unit_clients",
+    src = "clients.rs",
     deps = ["//jillclimb/runtime/builtins/number_unit"],
 )

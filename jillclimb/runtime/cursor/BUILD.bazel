@@ -3,17 +3,16 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "cursor",
     src = "lib.rs",
+    forbidden_deps = ["//jillclimb/runtime/heap"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
     ],
     deps = [
         "//jillclimb/runtime/bytecode",
-        "//jillclimb/runtime/call",
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/value",
     ],
 )

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_regexp::{Flags, PendingSyntax, ValidatedSyntax};
 use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
 use jillclimb_regexp_snapshot::check;
 use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Reader, SnapshotError};
@@ -137,11 +138,18 @@ fn verify(
     let text: Vec<_> = text.encode_utf16().collect();
     let flags: Vec<_> = flags.encode_utf16().collect();
     let result = {
-        let mut operation = pin!(check(host, &mut budget, &mut input, &text, &flags));
-        let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(result) = operation.as_mut().poll(&mut cx) else {
-            panic!("unexpected suspension")
+        let flags = Flags::parse(&flags).ok_or(SnapshotError::Invalid)?;
+        let mut cache = ValidatedSyntax::default();
+        let result = {
+            let request = cache.missing(&text, flags).unwrap();
+            let mut operation = pin!(check(request, host, &mut budget, &mut input));
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(result) = operation.as_mut().poll(&mut cx) else {
+                panic!("unexpected suspension")
+            };
+            result
         };
+        assert_eq!(cache.missing(&text, flags).is_none(), result.is_ok());
         result
     };
     assert!(!host.live.load(Relaxed));
@@ -230,8 +238,15 @@ fn suspended_requests() {
             let mut header = Header(Some(Atom::U32(1)));
             let (mut input, mut budget) =
                 Decoder::new(&host, &mut header, &checkpoint, &policy, 1).unwrap();
+            let flags = Flags::parse(&[117]).unwrap();
+            let mut cache = ValidatedSyntax::default();
             {
-                let mut op = pin!(check(&host, &mut budget, &mut input, &[0xdfff], &[117]));
+                let request = if cancel {
+                    PendingSyntax::uncached(&[0xdfff], flags)
+                } else {
+                    cache.missing(&[0xdfff], flags).unwrap()
+                };
+                let mut op = pin!(check(request, &host, &mut budget, &mut input));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(op.as_mut().poll(&mut cx).is_pending());
                 assert!(host.live.load(Relaxed));
@@ -243,6 +258,7 @@ fn suspended_requests() {
                     ));
                 }
             }
+            assert!(cache.missing(&[0xdfff], flags).is_some());
             assert!(!host.live.load(Relaxed));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
         }
@@ -296,4 +312,36 @@ fn restore_rechecks_the_mutable_view() {
             }
         }
     }
+}
+
+/// Only execution flags and their ordering may share a checked pattern.
+/// Every grammar/modifier combination needs its own successful parse.
+#[test]
+fn cache_by_syntax_flags() {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let checkpoint = Checkpoint::from_trusted_parts(&host, &Budget::new(&policy), 4).unwrap();
+    let mut header = Header(Some(Atom::U32(1)));
+    let (mut input, mut budget) =
+        Decoder::new(&host, &mut header, &checkpoint, &policy, 1).unwrap();
+    let mut cached = ValidatedSyntax::default();
+    let mut cx = Context::from_waker(Waker::noop());
+    for mode in ["", "u", "v"] {
+        for modifier in ["", "i", "m", "s", "im", "is", "ms", "ims"] {
+            let spelling: Vec<_> = format!("{mode}{modifier}").encode_utf16().collect();
+            let flags = Flags::parse(&spelling).unwrap();
+            {
+                let request = cached.missing(&[], flags).unwrap();
+                let mut operation = pin!(check(request, &host, &mut budget, &mut input));
+                let Poll::Ready(Ok(())) = operation.as_mut().poll(&mut cx) else {
+                    panic!("valid pattern");
+                };
+            }
+            let equivalent: Vec<_> = format!("d{modifier}gy{mode}").encode_utf16().collect();
+            let flags = Flags::parse(&equivalent).unwrap();
+            assert!(cached.missing(&[], flags).is_none());
+        }
+    }
+    input.finish().unwrap();
+    assert_eq!(host.calls.load(Relaxed), 24);
 }

@@ -9,7 +9,7 @@ use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::IteratorMethod;
 use jillclimb_iterator_argument::{Callback, Count, Role};
-use jillclimb_iterator_record::{Progress, Record};
+use jillclimb_iterator_record::{Acquisition, Progress, Record};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -50,7 +50,6 @@ impl Resume {
                     Ok(Step::Complete(result))
                 }
                 Progress::Step(step) => Ok(step.map_resume(|r| Self(State::Read(visit, r)))),
-                Progress::Opened(_) => Err(Fault::InvalidState),
             },
             State::Callback(visit, value) => cx.callback(visit, value, result),
             State::Close(next) => next.resume(host, cx.budget, heap, result).map(closing),
@@ -60,7 +59,7 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum State {
-    Open(Operation, jillclimb_iterator_record::Resume),
+    Open(Operation, jillclimb_iterator_record::Opening),
     Read(Visit, jillclimb_iterator_record::Resume),
     Callback(Visit, Value),
     Close(jillclimb_iterator_record::Closing),
@@ -113,22 +112,19 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    fn opened(&mut self, op: Operation, item: Progress) -> Result<Step, Fault<H::Error>> {
+    fn opened(&mut self, op: Operation, item: Acquisition) -> Result<Step, Fault<H::Error>> {
         match item {
-            Progress::Opened(record) => self.read(Visit {
+            Acquisition::Opened(record) => self.read(Visit {
                 record,
                 op,
                 index: 0.0,
             }),
-            Progress::Step(step) => Ok(step.map_resume(|r| Resume(State::Open(op, r)))),
-            Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
+            Acquisition::Step(step) => Ok(step.map_resume(|r| Resume(State::Open(op, r)))),
         }
     }
 
     fn read(&mut self, visit: Visit) -> Result<Step, Fault<H::Error>> {
-        let Progress::Step(step) = visit.record.step(self.host, self.budget, self.heap)? else {
-            return Err(Fault::InvalidState);
-        };
+        let step = visit.record.step(self.host, self.budget, self.heap)?;
         Ok(step.map_resume(|next| Resume(State::Read(visit, next))))
     }
 

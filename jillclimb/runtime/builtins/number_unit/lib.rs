@@ -5,72 +5,99 @@ use core::iter::Copied;
 use core::slice::Iter;
 use core::str;
 
-/// Capacity for the longest compound unit identifier in ECMA-402 Table 2.
-pub const UNIT_WIDTH: usize = b"mile-scandinavian-per-mile-scandinavian".len();
+macro_rules! units {
+    ($($id:ident, $name:literal;)+) => {
+        /// Capacity for two of the longest sanctioned names and their separator.
+        pub const UNIT_WIDTH: usize = {
+            let mut longest = 0;
+            $(if $name.len() > longest { longest = $name.len(); })+
+            longest * 2 + PER.len()
+        };
 
-// Keep the table in code unit order for both binary search and
-// Intl.supportedValuesOf. Its indices are private to this implementation.
-const UNITS: &[&str] = &[
-    "acre",
-    "bit",
-    "byte",
-    "celsius",
-    "centimeter",
-    "day",
-    "degree",
-    "fahrenheit",
-    "fluid-ounce",
-    "foot",
-    "gallon",
-    "gigabit",
-    "gigabyte",
-    "gram",
-    "hectare",
-    "hour",
-    "inch",
-    "kilobit",
-    "kilobyte",
-    "kilogram",
-    "kilometer",
-    "liter",
-    "megabit",
-    "megabyte",
-    "meter",
-    "microsecond",
-    "mile",
-    "mile-scandinavian",
-    "milliliter",
-    "millimeter",
-    "millisecond",
-    "minute",
-    "month",
-    "nanosecond",
-    "ounce",
-    "percent",
-    "petabyte",
-    "pound",
-    "second",
-    "stone",
-    "terabit",
-    "terabyte",
-    "week",
-    "yard",
-    "year",
-];
+        const UNITS: &[&str] = &[$($name,)+];
+
+        /// A sanctioned single unit identifier from ECMA-402 Table 2.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum SingleUnit { $($id,)+ }
+
+        impl SingleUnit {
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$id),)+
+                    _ => None,
+                }
+            }
+
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$id => $name,)+ }
+            }
+        }
+    };
+}
+
+const PER: &str = "-per-";
+
+// Intl.supportedValuesOf requires code unit order.
+units! {
+    Acre, "acre";
+    Bit, "bit";
+    Byte, "byte";
+    Celsius, "celsius";
+    Centimeter, "centimeter";
+    Day, "day";
+    Degree, "degree";
+    Fahrenheit, "fahrenheit";
+    FluidOunce, "fluid-ounce";
+    Foot, "foot";
+    Gallon, "gallon";
+    Gigabit, "gigabit";
+    Gigabyte, "gigabyte";
+    Gram, "gram";
+    Hectare, "hectare";
+    Hour, "hour";
+    Inch, "inch";
+    Kilobit, "kilobit";
+    Kilobyte, "kilobyte";
+    Kilogram, "kilogram";
+    Kilometer, "kilometer";
+    Liter, "liter";
+    Megabit, "megabit";
+    Megabyte, "megabyte";
+    Meter, "meter";
+    Microsecond, "microsecond";
+    Mile, "mile";
+    MileScandinavian, "mile-scandinavian";
+    Milliliter, "milliliter";
+    Millimeter, "millimeter";
+    Millisecond, "millisecond";
+    Minute, "minute";
+    Month, "month";
+    Nanosecond, "nanosecond";
+    Ounce, "ounce";
+    Percent, "percent";
+    Petabyte, "petabyte";
+    Pound, "pound";
+    Second, "second";
+    Stone, "stone";
+    Terabit, "terabit";
+    Terabyte, "terabyte";
+    Week, "week";
+    Yard, "yard";
+    Year, "year";
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unit {
-    numerator: u8,
-    denominator: Option<u8>,
+    numerator: SingleUnit,
+    denominator: Option<SingleUnit>,
 }
 
 impl Unit {
-    /// Resolve a single sanctioned unit for an internal Intl formatter.
-    pub fn single(name: &str) -> Option<Self> {
-        Some(Self {
-            numerator: index(name)?,
+    pub const fn single(numerator: SingleUnit) -> Self {
+        Self {
+            numerator,
             denominator: None,
-        })
+        }
     }
 
     pub fn parse(input: &[u16]) -> Option<Self> {
@@ -80,39 +107,36 @@ impl Unit {
             *byte = u8::try_from(unit).ok()?;
         }
         let spelling = str::from_utf8(bytes).ok()?;
-        let separator = "-per-";
         let split = bytes
-            .windows(separator.len())
-            .position(|part| part == separator.as_bytes());
+            .windows(PER.len())
+            .position(|part| part == PER.as_bytes());
         let (first, denominator) = match split {
             None => (spelling, None),
             Some(at) => {
                 let (first, suffix) = spelling.split_at_checked(at)?;
-                (first, Some(index(suffix.strip_prefix(separator)?)?))
+                (first, Some(SingleUnit::parse(suffix.strip_prefix(PER)?)?))
             }
         };
         Some(Self {
-            numerator: index(first)?,
+            numerator: SingleUnit::parse(first)?,
             denominator,
         })
     }
 
-    pub fn names(self) -> Option<(&'static str, Option<&'static str>)> {
-        let first = *UNITS.get(usize::from(self.numerator))?;
-        let last = match self.denominator {
-            Some(i) => Some(*UNITS.get(usize::from(i))?),
-            None => None,
-        };
-        Some((first, last))
+    pub fn names(self) -> (&'static str, Option<&'static str>) {
+        (
+            self.numerator.name(),
+            self.denominator.map(SingleUnit::name),
+        )
     }
 
     pub fn identifier(self, output: &mut [u8; UNIT_WIDTH]) -> Option<&str> {
-        let (first, last) = self.names()?;
+        let (first, last) = self.names();
         let Some(last) = last else {
             return Some(first);
         };
         let mut end = 0_usize;
-        for part in [first, "-per-", last] {
+        for part in [first, PER, last] {
             let start = end;
             end = end.checked_add(part.len())?;
             output.get_mut(start..end)?.copy_from_slice(part.as_bytes());
@@ -148,8 +172,4 @@ impl Currency {
 
 pub fn available_units() -> Copied<Iter<'static, &'static str>> {
     UNITS.iter().copied()
-}
-
-fn index(name: &str) -> Option<u8> {
-    u8::try_from(UNITS.binary_search(&name).ok()?).ok()
 }

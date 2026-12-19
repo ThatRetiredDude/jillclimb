@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
@@ -15,11 +15,42 @@ const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
 type Step = CallStep<Resume>;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume {
+    owner: PendingGetter<()>,
+    next: Next,
+}
+
+impl Resume {
+    /// The outer dispatcher must join the issuing heap before charging its step.
+    pub const fn owner(&self) -> PendingGetter<()> {
+        self.owner
+    }
+
+    /// Only a suspension may retain heap-local iterators, predicates or
+    /// new targets. A complete step needs no heap identity.
+    fn bind<H, R>(
+        heap: &mut Heap<H>,
+        step: CallStep<R>,
+        next: impl FnOnce(R) -> Next,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        if let CallStep::Complete(done) = step {
+            return Ok(Step::Complete(done));
+        }
+        let owner = heap.suspend_getter(())?;
+        Ok(step.map_resume(|r| Self {
+            owner,
+            next: next(r),
+        }))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype(ObjectId),
+    Prototype(jillclimb_constructor_prototype::Lookup),
     Write(jillclimb_prototype_setter::Resume),
     Wrap(jillclimb_iterator_wrap::Resume),
     Visit(jillclimb_iterator_visit::Resume),
@@ -36,6 +67,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if method == IteratorMethod::Constructor {
         return pin!(constructor(host, budget, heap, call.new_target)).await;
@@ -52,16 +84,11 @@ where
             | IteratorMethod::Reduce
             | IteratorMethod::Includes
     ) {
-        let mut step = Err(Fault::InvalidState);
-        pin!(jillclimb_call::wrap(
-            pin!(jillclimb_iterator_visit::begin(
-                host, budget, heap, method, call
-            )),
-            |r| Resume(Next::Visit(r)),
-            &mut step
+        let step = pin!(jillclimb_iterator_visit::begin(
+            host, budget, heap, method, call
         ))
-        .await;
-        return step;
+        .await?;
+        return Resume::bind(heap, step, Next::Visit);
     }
     if matches!(
         method,
@@ -74,7 +101,7 @@ where
             host, budget, heap, method, call
         ))
         .await?;
-        return Ok(step.map_resume(|r| Resume(Next::Wrap(r))));
+        return Resume::bind(heap, step, Next::Wrap);
     }
     if matches!(
         method,
@@ -90,14 +117,18 @@ where
             host, budget, heap, method, call
         ))
         .await?;
-        return Ok(step.map_resume(|r| Resume(Next::Lazy(r))));
+        return Resume::bind(heap, step, Next::Lazy);
     }
-    if let Some(setter) = jillclimb_prototype_setter::Setter::iterator(method) {
+    if let Some(setter) = jillclimb_prototype_setter::Setter::iterator(method, call.arg(0)) {
         let step = pin!(jillclimb_prototype_setter::begin(
-            host, budget, heap, setter, call
+            host,
+            budget,
+            heap,
+            setter,
+            call.receiver
         ))
         .await?;
-        return Ok(step.map_resume(|r| Resume(Next::Write(r))));
+        return Resume::bind(heap, step, Next::Write);
     }
     let value = if method == IteratorMethod::GetConstructor {
         Value::Object(heap.intrinsic(Intrinsic::Iterator)?)
@@ -128,13 +159,27 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    // Reject even a thrown reply before charging or suspending dispatch.
+    let owner = next.owner;
+    owner.enter(heap)?;
+    if let Next::Prototype(lookup) = next.next {
+        lookup.check_heap(heap)?;
+    }
+    budget.check(host)?;
+    // Forwarding a wrapped result need not dereference its slot again.
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
     budget.charge_fuel(host, 1).await?;
     let mut step = Err(Fault::InvalidState);
-    match next.0 {
+    match next.next {
         Next::Lazy(next) => {
             pin!(jillclimb_call::wrap(
                 pin!(next.resume(host, budget, heap, result)),
-                |r| Resume(Next::Lazy(r)),
+                |r| Resume {
+                    owner,
+                    next: Next::Lazy(r)
+                },
                 &mut step
             ))
             .await;
@@ -143,7 +188,10 @@ where
         Next::Visit(next) => {
             pin!(jillclimb_call::wrap(
                 pin!(next.resume(host, budget, heap, result)),
-                |r| Resume(Next::Visit(r)),
+                |r| Resume {
+                    owner,
+                    next: Next::Visit(r)
+                },
                 &mut step
             ))
             .await;
@@ -152,7 +200,10 @@ where
         Next::Write(next) => {
             pin!(jillclimb_call::wrap(
                 pin!(next.resume(host, budget, heap, result)),
-                |r| Resume(Next::Write(r)),
+                |r| Resume {
+                    owner,
+                    next: Next::Write(r)
+                },
                 &mut step
             ))
             .await;
@@ -161,23 +212,18 @@ where
         Next::Wrap(next) => {
             pin!(jillclimb_call::wrap(
                 pin!(next.resume(host, budget, heap, result)),
-                |r| Resume(Next::Wrap(r)),
+                |r| Resume {
+                    owner,
+                    next: Next::Wrap(r)
+                },
                 &mut step
             ))
             .await;
             step
         }
-        Next::Prototype(target) => match result {
+        Next::Prototype(lookup) => match result {
             Ok(value) => {
-                let Some(prototype) = jillclimb_constructor_prototype::finish(
-                    host,
-                    budget,
-                    heap,
-                    target,
-                    value,
-                    Intrinsic::IteratorPrototype,
-                )?
-                else {
+                let Some(prototype) = lookup.finish(host, budget, heap, value)? else {
                     return Ok(TYPE_ERROR);
                 };
                 pin!(create_instance(host, budget, heap, prototype)).await
@@ -215,9 +261,7 @@ where
                 Prototype::Ready(prototype) => {
                     pin!(create_instance(host, budget, heap, prototype)).await
                 }
-                Prototype::Invoke(step) => {
-                    Ok(step.map_resume(|()| Resume(Next::Prototype(target))))
-                }
+                Prototype::Invoke(step) => Resume::bind(heap, step, Next::Prototype),
             };
         }
     };

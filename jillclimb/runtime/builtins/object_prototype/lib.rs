@@ -5,12 +5,12 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
+use jillclimb_call::{Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Intrinsic, ObjectMethod, ReflectMethod};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_intrinsic::{Intrinsic, ObjectMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_proxy_trap::reflect;
+use jillclimb_proxy_trap::{Reflect, reflect};
 use jillclimb_to_object::{to_object, wrapper_prototype};
 use jillclimb_value::{ObjectId, Value};
 
@@ -19,11 +19,17 @@ const TRUE: CallStep<Resume> = Complete(Return(Value::Boolean(true)));
 const FALSE: CallStep<Resume> = Complete(Return(Value::Boolean(false)));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
+
+impl Resume {
+    pub const fn owner(&self) -> PendingGetter<()> {
+        self.0.owner()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Construct(ObjectId),
+    Construct(jillclimb_constructor_prototype::Lookup),
     Get,
     Set(Value),
     Test(Option<ObjectId>),
@@ -85,12 +91,8 @@ where
         return Ok(Complete(Return(Value::Object(prototype))));
     };
     if matches!(heap.kind(id)?, ObjectKind::Proxy { .. }) {
-        return reflect(
-            heap,
-            ReflectMethod::GetPrototypeOf,
-            Arguments::One(target),
-            Resume(Phase::Get),
-        );
+        let next = Resume(heap.suspend_getter(Phase::Get)?);
+        return reflect(heap, id, Reflect::GetPrototypeOf, next);
     }
     let proto = heap.prototype(id)?.map_or(Value::Null, Value::Object);
     Ok(Complete(Return(proto)))
@@ -106,23 +108,16 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let phase = next.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
         return Ok(Complete(Throw(value)));
     }
-    match next.0 {
-        Phase::Construct(target) => {
-            let Some(proto) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                target,
-                value,
-                Intrinsic::ObjectPrototype,
-            )?
-            else {
+    match phase {
+        Phase::Construct(lookup) => {
+            let Some(proto) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE_ERROR);
             };
             pin!(instance(host, budget, heap, proto)).await
@@ -167,7 +162,7 @@ where
 fn test<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     mut current: ObjectId,
     prototype: Option<ObjectId>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -181,12 +176,8 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
         if matches!(heap.kind(current)?, ObjectKind::Proxy { .. }) {
-            return reflect(
-                heap,
-                ReflectMethod::GetPrototypeOf,
-                Arguments::One(Value::Object(current)),
-                Resume(Phase::Test(prototype)),
-            );
+            let next = Resume(heap.suspend_getter(Phase::Test(prototype))?);
+            return reflect(heap, current, Reflect::GetPrototypeOf, next);
         }
         let Some(parent) = heap.prototype(current)? else {
             return Ok(FALSE);
@@ -230,12 +221,8 @@ where
     };
     if let Value::Object(id) = target {
         if matches!(heap.kind(id)?, ObjectKind::Proxy { .. }) {
-            return reflect(
-                heap,
-                ReflectMethod::SetPrototypeOf,
-                Arguments::Two([target, proto]),
-                Resume(Phase::Set(result)),
-            );
+            let next = Resume(heap.suspend_getter(Phase::Set(result))?);
+            return reflect(heap, id, Reflect::SetPrototypeOf(prototype), next);
         }
         if !heap.set_prototype(host, budget, id, prototype)? {
             return Ok(TYPE_ERROR);
@@ -257,13 +244,17 @@ where
     let prototype = if let Some(target) = call.new_target
         && target != heap.intrinsic(Intrinsic::Object)?
     {
-        match pin!(jillclimb_constructor_prototype::begin(
+        let lookup = pin!(jillclimb_constructor_prototype::begin(
             host, budget, heap, target, default
         ))
-        .await?
-        {
+        .await?;
+        match lookup {
             Step::Ready(id) => id,
-            Step::Invoke(step) => return Ok(step.map_resume(|()| Resume(Phase::Construct(target)))),
+            Step::Invoke(step) => {
+                return step.try_map_resume(|lookup| {
+                    heap.suspend_getter(Phase::Construct(lookup)).map(Resume)
+                });
+            }
         }
     } else if let Some(object) = pin!(to_object(host, budget, heap, call.arg(0))).await? {
         return Ok(Complete(Return(Value::Object(object))));

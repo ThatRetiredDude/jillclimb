@@ -4,8 +4,8 @@
 use jillclimb_bytecode::{
     CallKind, Declaration, Function, FunctionKind, Instruction, Program, Register, Target,
 };
-use jillclimb_cursor::Cursor;
-use jillclimb_handler::Handler;
+use jillclimb_cursor::{Cursor, FrameReturn};
+use jillclimb_handler::FrameSite;
 use jillclimb_policy::{Budget, Cancellation, Resource, Stop};
 
 pub const fn eligible(function: &Function) -> bool {
@@ -113,18 +113,11 @@ pub fn returns_call(
         return Ok(false);
     };
     let function = program.function(id).ok_or(Stop::InvalidState)?;
-    if !eligible(&function)
-        || cursor.construct.is_some()
-        || cursor.generator.is_some()
-        || cursor.async_body.is_some()
-    {
+    if !eligible(&function) || !matches!(cursor.returns, FrameReturn::Ordinary(_)) {
         return Ok(false);
     }
-    let bounds = program.bounds(Some(id)).ok_or(Stop::InvalidState)?;
+    let site = FrameSite::new(program, Some(id), cursor.pc)?;
     let mut pc = cursor.pc.0;
-    if pc < bounds.start.0 || pc >= bounds.end.0 {
-        return Err(Stop::InvalidState);
-    }
     let instruction = program.instruction(cursor.pc).ok_or(Stop::InvalidState)?;
     if !matches!(
         instruction,
@@ -138,12 +131,11 @@ pub fn returns_call(
     let mut value = destination;
     let mut depth = cursor.depth;
     pc = pc.checked_add(1).ok_or(Stop::Overflow)?;
-    while pc < bounds.end.0 {
+    while pc < site.end().0 {
         budget.spend(cancel, Resource::Fuel, 1)?;
         let instruction = program.instruction(Target(pc)).ok_or(Stop::InvalidState)?;
         if let Instruction::Return { src } = instruction {
-            return Ok(src == value
-                && Handler::find(cancel, budget, program, bounds, cursor.pc)?.is_none());
+            return Ok(src == value && site.handler(cancel, budget)?.is_none());
         }
         if let Instruction::Move { src, dst } = instruction
             && src == value

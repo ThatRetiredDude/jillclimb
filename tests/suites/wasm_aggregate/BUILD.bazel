@@ -1,15 +1,34 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "wasm_aggregate",
     src = "test.rs",
-    compile_data = glob(["cases/*.wat"]),
+    compile_data = glob([
+        "cases/*.wat",
+        "cases/*.wat.in",
+    ]),
     deps = [
+        "//lib/runtime/buffer_bytes",
         "//tests/suites/wasm_host",
         "//willclimb",
         "//willclimb/runtime/aggregate",
+        "//willclimb/runtime/engine",
         "//willclimb/runtime/memory",
         "//willclimb/runtime/stack",
+        "//willclimb/runtime/task",
+    ],
+)
+
+compile_fail_test(
+    name = "memory_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//lib/runtime/buffer_bytes",
+        "//willclimb",
+        "//willclimb/runtime/aggregate",
+        "//willclimb/runtime/engine",
+        "//willclimb/runtime/memory",
         "//willclimb/runtime/task",
     ],
 )

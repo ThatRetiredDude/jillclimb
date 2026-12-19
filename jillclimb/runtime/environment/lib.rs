@@ -10,12 +10,18 @@ use core::num::{NonZeroU8, NonZeroU32};
 use core::ops::ControlFlow;
 use core::pin::pin;
 
+use climb_identity::{Identity, Issuer};
 use jillclimb_gc::{Gc, Result as GcResult, Space};
-use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
+use jillclimb_heap_storage::BoundTable;
+use jillclimb_module_owner::{CurrentResults, ModuleHeap, ResultSlots, ScopeOwner};
+use jillclimb_policy::{Account, Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
-use jillclimb_value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
+use jillclimb_value::{
+    CodeId, ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value,
+};
+
+static MODULE_SCOPES: Issuer = Issuer::new();
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Sync {
@@ -78,13 +84,43 @@ pub type Environments<H> = EnvironmentArena<
 /// additional realm has a disjoint scope chain with its own global root.
 pub struct EnvironmentArena<B, E> {
     global: Scope,
-    slots: Storage<B>,
+    slots: Records<B>,
     error: PhantomData<fn() -> E>,
     len: usize,
     parameters: u32,
-    module_root: Option<NonZeroU32>,
+    mapping: Option<Mapping>,
+    modules: Option<ModuleIndex>,
+    module_heap: Option<ScopeOwner>,
     private_call: Option<PrivateCall>,
     retained: usize,
+}
+
+/// Keep arena indices stable from the first module root through relocation.
+#[must_use]
+pub struct EnvironmentTrace<'a, B, E> {
+    arena: &'a mut EnvironmentArena<B, E>,
+    key: jillclimb_gc::TraceKey,
+}
+
+impl<B: ScopeBuffer, E> EnvironmentTrace<'_, B, E> {
+    /// Trace a copy. Only funded compaction may rewrite a live edge.
+    pub fn visit(&self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        self.key.visit(id, gc, |gc| {
+            if id == 0 {
+                let mut global = self.arena.global;
+                return global.gc(gc);
+            }
+            let mut record = *Record::at(self.arena.slots.read()?, self.arena.position(id)?)?;
+            EnvironmentArena::<B, E>::gc_record(&mut record, gc)
+        })
+    }
+
+    pub fn compact(self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        if !self.key.planned(gc) {
+            return Err(Fault::InvalidState);
+        }
+        self.arena.relocate(gc, budget)
+    }
 }
 
 impl<B, E> EnvironmentArena<B, E>
@@ -100,14 +136,28 @@ where
                 root: None,
                 kind: ScopeKind::Lexical,
             },
-            slots: Storage::empty(),
+            slots: Records {
+                storage: BoundTable::empty(),
+                retired: false,
+            },
             error: PhantomData,
             len: 0,
             parameters: 0,
-            module_root: None,
+            mapping: None,
+            modules: None,
+            module_heap: None,
             private_call: None,
             retained: 0,
         }
+    }
+
+    /// Module IDs can coincide in unrelated tasks. Rejoin the arena
+    /// before using a scope or evaluation as a link to another store.
+    pub fn check_payer(&self, budget: &Budget) -> Result<(), Fault<E>> {
+        if let Some(owner) = self.module_heap {
+            owner.payer().check(budget)?;
+        }
+        self.slots.check_payer(budget)
     }
 
     /// Reserve additional records before entering a scope or creating
@@ -146,30 +196,31 @@ where
             >,
         F: AsyncFnOnce(&mut Budget) -> Result<(), Fault<E>>,
     {
+        self.check_payer(budget)?;
         let count = match self.growth(host, budget, additional) {
             Ok(Some(count)) => count,
             Ok(None) => return pin!(prepare(budget)).await,
             Err(error) => return Err(error.widen()),
         };
-        let (buffer, mut memory) = pin!(budget.storage(host, count, || {
+        let (mut slots, mut memory) = pin!(BoundTable::reserve(host, budget, count, || {
             host.environment_provider().environment_buffer(count)
         }))
         .await
         .map_err(|fault| fault.map_host(Into::into))?;
-        let mut slots = Storage::accepted(buffer, count);
         let source = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        if let Some((last, rest)) = source.split_last() {
+            last.0.check_slot(rest.len())?;
+        }
         jillclimb_heap_storage::copy(host, &mut memory, source, slots.write()?)?;
         let old_bytes = self
             .slots
+            .storage
             .capacity()
             .checked_mul(size_of::<EnvironmentSlot>())
             .ok_or(Fault::Overflow)?;
         memory.poll(host).map_err(Stop::fault)?;
         pin!(prepare(&mut memory)).await?;
-        memory.release(Resource::MemoryBytes, old_bytes)?;
-        self.slots = slots;
-        memory.keep();
-        Ok(())
+        memory.replace_storage(&mut self.slots.storage, slots, old_bytes)
     }
 
     /// Planning a replacement cannot produce a host storage error.
@@ -181,7 +232,7 @@ where
     ) -> Result<Option<usize>, Fault<Infallible>> {
         budget.poll(host).map_err(Stop::fault)?;
         let count = self.len.checked_add(additional).ok_or(Fault::Overflow)?;
-        let capacity = self.slots.capacity();
+        let capacity = self.slots.storage.capacity();
         if count <= capacity {
             return Ok(None);
         }
@@ -227,10 +278,10 @@ where
         let mut next = self.global.head;
         while let Some(id) = next {
             let binding = self.binding(id)?;
-            if !binding.belongs_to(EnvironmentId::GLOBAL, id) || binding.shared.is_some() {
+            if !binding.belongs_to(EnvironmentId::GLOBAL, id) || binding.shared().is_some() {
                 return Err(Fault::InvalidState);
             }
-            if visit(binding.name, binding.kind, binding.value())?.is_break() {
+            if visit(binding.name, binding.kind(), binding.value())?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
             next = binding.previous;
@@ -265,6 +316,7 @@ where
         budget: &mut Budget,
         scope: EnvironmentId,
     ) -> Result<(), Fault<E>> {
+        self.slots.check_payer(budget)?;
         let last = self.len.checked_sub(1).ok_or(Fault::InvalidState)?;
         if usize::try_from(scope.index()).ok() != Some(self.len) {
             return Err(Fault::InvalidState);
@@ -309,6 +361,7 @@ where
     where
         H: Host<Error = E>,
     {
+        self.slots.check_payer(budget)?;
         let first = self.position(base.index())?;
         if first < self.retained {
             return Ok(());
@@ -318,20 +371,24 @@ where
             .read()?
             .get(first..self.len)
             .ok_or(Fault::Capacity)?;
-        for slot in suffix {
+        for (offset, slot) in (first..self.len).zip(suffix) {
             budget.charge(host, Resource::Fuel, 1)?;
+            slot.0.check_slot(offset)?;
             let private = match &slot.0 {
-                Record::Scope(scope) => {
+                Record::Scope(_, scope) => {
                     scope.outer.is_some()
                         && matches!(
                             scope.kind,
                             ScopeKind::Lexical | ScopeKind::Function(_) | ScopeKind::Catch
                         )
                 }
-                Record::Binding(binding) => {
+                Record::Binding(id, binding) => {
                     binding.owner.index() >= base.index()
-                        && binding.shared.is_none()
-                        && matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
+                        && Mapping::shared(self.mapping, *id, binding).is_none()
+                        && matches!(
+                            binding.kind(),
+                            BindingKind::Mutable | BindingKind::Immutable
+                        )
                 }
                 Record::Vacant | Record::Private { .. } => false,
             };
@@ -341,6 +398,7 @@ where
         }
         budget.check(host)?;
         self.expose_call();
+        self.mapping = self.mapping.filter(|m| m.scope.index() < base.index());
         self.len = first;
         Ok(())
     }
@@ -351,22 +409,29 @@ where
         &mut self,
         host: &impl Cancellation,
         budget: &mut Budget,
-        mut base: EnvironmentId,
+        base: EnvironmentId,
         previous: Option<TailScopes>,
         heap_slots: u32,
     ) -> Result<EnvironmentId, Fault<E>> {
+        self.slots.check_payer(budget)?;
         budget.poll(host).map_err(Stop::fault)?;
-        if usize::try_from(base.index()).ok() != Some(self.len) || base == EnvironmentId::GLOBAL {
+        let mut index = NonZeroU32::new(base.index()).ok_or(Fault::InvalidState)?;
+        if usize::try_from(base.index()).ok() != Some(self.len) {
             return Err(Fault::InvalidState);
         }
         if let (Some(prior), Some(scopes)) = (self.private_call, previous)
-            && prior.base == scopes.base
+            && prior.base.get() == scopes.base.index()
             && prior.heap_slots == heap_slots
+            && self.retire_call(host, budget, scopes, base)?
         {
-            base = self.retire_call(host, budget, scopes, base)?;
+            index = prior.base;
+            self.mapping = self.mapping.filter(|m| m.scope.index() < index.get());
         }
-        self.private_call = Some(PrivateCall { base, heap_slots });
-        Ok(base)
+        self.private_call = Some(PrivateCall {
+            base: index,
+            heap_slots,
+        });
+        Ok(EnvironmentId(index.get()))
     }
 
     fn retire_call(
@@ -375,7 +440,7 @@ where
         budget: &mut Budget,
         scopes: TailScopes,
         new: EnvironmentId,
-    ) -> Result<EnvironmentId, Fault<E>> {
+    ) -> Result<bool, Fault<E>> {
         let old = scopes.base;
         let first = self.position(old.index())?;
         let length = first.checked_add(1).ok_or(Fault::Overflow)?;
@@ -386,11 +451,16 @@ where
             .ok_or(Fault::Capacity)?;
         let (incoming, previous) = suffix.split_last_mut().ok_or(Fault::InvalidState)?;
         let (retiring, locals) = previous.split_first_mut().ok_or(Fault::InvalidState)?;
-        let (Record::Scope(caller), Record::Scope(callee)) = (&retiring.0, &incoming.0) else {
+        let (Record::Scope(caller_id, caller), Record::Scope(callee_id, callee)) =
+            (&retiring.0, &incoming.0)
+        else {
             return Err(Fault::InvalidState);
         };
         budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
         let parent = callee.outer().ok_or(Fault::InvalidState)?;
+        if *caller_id != old || *callee_id != new {
+            return Err(Fault::InvalidState);
+        }
         if !caller.plain_call()
             || caller
                 .outer()
@@ -399,15 +469,15 @@ where
             || callee.head.is_some()
             || parent.index() >= old.index()
             || !scopes
-                .owns_suffix(host, budget, caller, locals)
+                .owns_suffix(host, budget, caller, locals, self.mapping)
                 .map_err(Stop::fault)?
         {
-            return Ok(new);
+            return Ok(false);
         }
         budget.poll(host).map_err(Stop::fault)?;
-        *retiring = *incoming;
+        retiring.0 = Record::Scope(old, *callee);
         self.len = length;
-        Ok(old)
+        Ok(true)
     }
 
     pub fn nest_callee(
@@ -419,10 +489,9 @@ where
         this: Value,
         new_target: Option<ObjectId>,
     ) -> Result<EnvironmentId, Fault<E>> {
-        let binding = FunctionBinding {
-            callee: Some(callee),
-            this: Some(this),
-            new_target,
+        let binding = FunctionScope {
+            callee,
+            receiver: Receiver::Bound { this, new_target },
         };
         self.push_scope(host, budget, outer, ScopeKind::Function(binding))
     }
@@ -437,12 +506,57 @@ where
         callee: ObjectId,
         new_target: ObjectId,
     ) -> Result<EnvironmentId, Fault<E>> {
-        let binding = FunctionBinding {
-            callee: Some(callee),
-            this: None,
-            new_target: Some(new_target),
+        let binding = FunctionScope {
+            callee,
+            receiver: Receiver::Derived(new_target),
         };
         self.push_scope(host, budget, outer, ScopeKind::Function(binding))
+    }
+
+    /// Standalone modules and restored scopes can outlive the link graph.
+    /// They must not use an equal-numbered promise on a second heap.
+    pub fn link_module_heap(&mut self, budget: &Budget, heap: ScopeOwner) -> Result<(), Fault<E>> {
+        self.admit_module_heap(budget, heap.heap())?;
+        heap.payer().check(budget)?;
+        self.module_heap.get_or_insert(heap);
+        Ok(())
+    }
+
+    /// Keep the checked destination exclusively borrowed through registry
+    /// admission. Dropping the commit leaves the environment unchanged.
+    pub fn prepare_module_heap<'a>(
+        &'a mut self,
+        budget: &'a mut Budget,
+        heap: ModuleHeap,
+    ) -> Result<ModuleLink<'a, E>, Fault<E>> {
+        self.admit_module_heap(budget, heap)?;
+        Ok(ModuleLink {
+            target: &mut self.module_heap,
+            budget,
+            heap,
+            error: PhantomData,
+        })
+    }
+
+    /// Reject a foreign destination before retaining another paid image.
+    pub fn admit_module_heap(&self, budget: &Budget, heap: ModuleHeap) -> Result<(), Fault<E>> {
+        budget.status()?;
+        self.check_payer(budget)?;
+        if self.module_heap.is_some_and(|owner| owner.heap() != heap) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    pub fn module_heap(&self, budget: &Budget) -> Result<ModuleHeap, Fault<E>> {
+        self.check_payer(budget)?;
+        Ok(self.module_heap.ok_or(Fault::InvalidState)?.heap())
+    }
+
+    /// Module numbers are local to this live scope index, not its payer.
+    pub fn module_scopes(&self, budget: &Budget) -> Result<ModuleScopes, Fault<E>> {
+        self.slots.check_payer(budget)?;
+        Ok(self.modules.as_ref().ok_or(Fault::InvalidState)?.owner)
     }
 
     pub fn nest_module(
@@ -451,10 +565,18 @@ where
         budget: &mut Budget,
         program: u32,
     ) -> Result<EnvironmentId, Fault<E>> {
+        self.slots.check_payer(budget)?;
         budget.poll(host).map_err(Stop::fault)?;
-        self.push_module(ModuleBinding::new(program, None), || {
+        self.push_module(program, || {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         })
+    }
+
+    const fn can_append_module(&self, program: u32) -> bool {
+        match &self.modules {
+            Some(index) => program > index.last,
+            None => true,
+        }
     }
 
     /// Module scopes never belong to a reclaimable call suffix. Keep
@@ -462,36 +584,55 @@ where
     /// so a queued delivery need not scan unrelated lexical records.
     fn push_module<P>(
         &mut self,
-        binding: ModuleBinding,
+        program: u32,
         mut work: impl FnMut() -> Result<(), P>,
     ) -> Result<EnvironmentId, P>
     where
         P: From<Fault<E>>,
     {
+        let binding = ModuleBinding::new(program, None);
+        if !self.can_append_module(binding.program) {
+            return Err(Fault::InvalidState.into());
+        }
+        let owner = match &self.modules {
+            Some(index) => index.owner,
+            None => ModuleScopes(MODULE_SCOPES.issue().ok_or(Fault::Overflow)?),
+        };
         let position = self.module_position(binding.program, &mut work)?;
-        let (id, len) = self.stage(Record::Scope(Scope {
+        let (id, len) = self.stage(Scope {
             realm: RealmId::PRIMARY,
             outer: Some(NonZeroU32::MIN),
             kind: ScopeKind::Module(binding),
             head: None,
             root: None,
-        }))?;
-        let link = match position {
-            ModulePosition::Root => &mut self.module_root,
-            ModulePosition::Vacant(parent, side) => self
-                .module_mut(parent.get())?
-                .children
-                .get_mut(side)
-                .ok_or(Fault::InvalidState)?,
+        })?;
+        let root = match position {
+            ModulePosition::Root => {
+                work()?;
+                id
+            }
+            ModulePosition::Vacant { root, parent, side } => {
+                let link = self
+                    .module_mut(parent.get())?
+                    .children
+                    .get_mut(side)
+                    .ok_or(Fault::InvalidState)?;
+                if link.is_some() {
+                    return Err(Fault::InvalidState.into());
+                }
+                work()?;
+                *link = Some(id);
+                root
+            }
             ModulePosition::Present(..) => return Err(Fault::InvalidState.into()),
         };
-        if link.is_some() {
-            return Err(Fault::InvalidState.into());
-        }
-        // No host call can intervene between publishing the link and
-        // advancing the visible extent of the arena.
-        work()?;
-        *link = Some(id);
+        // Nothing fallible may separate the new link, high-water mark and extent.
+        self.modules = Some(ModuleIndex {
+            owner,
+            root,
+            last: binding.program,
+            results: self.modules.as_ref().and_then(|index| index.results),
+        });
         self.len = len;
         Ok(EnvironmentId(id.get()))
     }
@@ -506,24 +647,108 @@ where
         program: u32,
         promise: ObjectId,
     ) -> Result<(), Fault<E>> {
-        let binding = self.module_mut(scope.index())?;
-        if binding.program != program || binding.evaluation.is_some() {
-            return Err(Fault::InvalidState);
-        }
+        let claim = self
+            .claim(host, budget, scope, program, promise)?
+            .ok_or(Fault::InvalidState)?;
         budget.poll(host).map_err(Stop::fault)?;
-        binding.evaluation = Some(promise);
+        claim.publish();
         Ok(())
     }
 
+    /// Every step consumes a bit of the promise number. Even a descending
+    /// sequence of restored numbers takes bounded work per module.
+    fn claim(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        scope: EnvironmentId,
+        program: u32,
+        promise: ObjectId,
+    ) -> Result<Option<Claim<'_>>, Fault<E>> {
+        let scope = NonZeroU32::new(scope.index()).ok_or(Fault::InvalidState)?;
+        let at = self.position(scope.get())?;
+        let results = &mut self.modules.as_mut().ok_or(Fault::InvalidState)?.results;
+        let slots = self
+            .slots
+            .write_funded(host, budget)?
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?;
+        let (owner, link) = if let Some(root) = *results {
+            let position = Self::search(slots, root, Search::Result(promise), || {
+                Ok::<_, Fault<E>>(())
+            })?;
+            let ModulePosition::Vacant { parent, side, .. } = position else {
+                return Ok(None);
+            };
+            let offset = Self::position_in(slots.len(), parent.get())?;
+            let [owner, parent] = slots
+                .get_disjoint_mut([at, offset])
+                .map_err(|_| Fault::InvalidState)?;
+            let link = Self::binding_at(&mut parent.0)?
+                .evaluation
+                .as_mut()
+                .ok_or(Fault::InvalidState)?
+                .children
+                .get_mut(side)
+                .ok_or(Fault::InvalidState)?;
+            (owner, link)
+        } else {
+            (slots.get_mut(at).ok_or(Fault::InvalidState)?, results)
+        };
+        owner.0.check_slot(at)?;
+        let binding = Self::binding_at(&mut owner.0)?;
+        if binding.program != program || binding.evaluation.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Some(Claim {
+            link,
+            scope,
+            result: &mut binding.evaluation,
+            promise,
+        }))
+    }
+
     fn module_mut(&mut self, index: u32) -> Result<&mut ModuleBinding, Fault<E>> {
-        let Record::Scope(Scope {
-            kind: ScopeKind::Module(binding),
-            ..
-        }) = self.record_mut(index)?
+        Self::binding_at(self.record_mut(index)?)
+    }
+
+    const fn binding_at(record: &mut Record) -> Result<&mut ModuleBinding, Fault<E>> {
+        let Record::Scope(
+            _,
+            Scope {
+                kind: ScopeKind::Module(binding),
+                ..
+            },
+        ) = record
         else {
             return Err(Fault::InvalidState);
         };
         Ok(binding)
+    }
+
+    /// Carry the result selected by this scope across async dispatch.
+    /// An unrelated pending Promise is not a module evaluation.
+    pub fn evaluation_target(
+        &self,
+        budget: &mut Budget,
+        scope: EnvironmentId,
+        program: CodeId,
+    ) -> Result<EvaluationTarget, Fault<E>> {
+        self.slots.check_payer(budget)?;
+        let ScopeKind::Module(binding) = self.kind(scope)? else {
+            return Err(Fault::InvalidState);
+        };
+        if binding.program() != program.0 {
+            return Err(Fault::InvalidState);
+        }
+        self.check_payer(budget)?;
+        Ok(EvaluationTarget {
+            results: self.module_heap.ok_or(Fault::InvalidState)?.results(),
+            payer: budget.account().ok_or(Fault::Overflow)?,
+            scope,
+            program,
+            promise: binding.evaluation(),
+        })
     }
 
     /// Cached imports and restored jobs consult the same module identity.
@@ -536,7 +761,7 @@ where
     where
         P: From<Fault<E>>,
     {
-        Ok(self.module_scope(program, work)?.1.evaluation)
+        Ok(self.module_scope(program, work)?.1.evaluation())
     }
 
     pub fn module_scope<P>(
@@ -558,29 +783,57 @@ where
     fn module_position<P>(
         &self,
         program: u32,
+        work: impl FnMut() -> Result<(), P>,
+    ) -> Result<ModulePosition, P>
+    where
+        P: From<Fault<E>>,
+    {
+        let Some(index) = &self.modules else {
+            return Ok(ModulePosition::Root);
+        };
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        Self::search(slots, index.root, Search::Program(program), work)
+    }
+
+    fn search<P>(
+        slots: &[EnvironmentSlot],
+        root: NonZeroU32,
+        search: Search,
         mut work: impl FnMut() -> Result<(), P>,
     ) -> Result<ModulePosition, P>
     where
         P: From<Fault<E>>,
     {
-        let Some(mut current) = self.module_root else {
-            return Ok(ModulePosition::Root);
+        let mut current = root;
+        let key = match search {
+            Search::Program(program) => program,
+            Search::Result(id) => id.index(),
         };
-        let slots = self.slots.read()?;
-        let mut bits = program;
+        let mut bits = key;
         for _ in 0..=u32::BITS {
             work()?;
-            let binding = slots
-                .get(self.position(current.get())?)
-                .and_then(EnvironmentSlot::module)
-                .ok_or(Fault::InvalidState)?;
-            if binding.program == program {
+            let offset = Self::position_in(slots.len(), current.get())?;
+            let slot = slots.get(offset).ok_or(Fault::InvalidState)?;
+            slot.0.check_slot(offset)?;
+            let binding = slot.module().ok_or(Fault::InvalidState)?;
+            let (id, children) = match search {
+                Search::Program(_) => (binding.program, binding.children),
+                Search::Result(_) => {
+                    let evaluation = binding.evaluation.ok_or(Fault::InvalidState)?;
+                    (evaluation.id.index(), evaluation.children)
+                }
+            };
+            if id == key {
                 let scope = EnvironmentId(current.get());
                 return Ok(ModulePosition::Present(scope, binding));
             }
             let side = usize::from(bits & 1 != 0);
-            let Some(child) = *binding.children.get(side).ok_or(Fault::InvalidState)? else {
-                return Ok(ModulePosition::Vacant(current, side));
+            let Some(child) = *children.get(side).ok_or(Fault::InvalidState)? else {
+                return Ok(ModulePosition::Vacant {
+                    root,
+                    parent: current,
+                    side,
+                });
             };
             current = child;
             bits >>= 1;
@@ -606,8 +859,14 @@ where
             return Ok(());
         }
         let slots = self.slots.read()?;
-        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+        for (offset, slot) in slots
+            .get(..self.len)
+            .ok_or(Fault::Capacity)?
+            .iter()
+            .enumerate()
+        {
             input.check()?;
+            slot.0.check_slot(offset)?;
             if let Some(binding) = slot.module() {
                 check(input, binding)?;
             }
@@ -643,12 +902,23 @@ where
         outer: EnvironmentId,
         kind: ScopeKind,
     ) -> Result<EnvironmentId, Fault<E>> {
-        budget.poll(host).map_err(Stop::fault)?;
-        let realm = self.realm(outer)?;
-        let (scope, len) = self.stage_scope(host, budget, realm, Some(outer), kind)?;
-        budget.poll(host).map_err(Stop::fault)?;
+        let (scope, len) = self.stage_nested(host, budget, outer, kind)?;
         self.len = len;
         Ok(scope)
+    }
+
+    fn stage_nested(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+        kind: ScopeKind,
+    ) -> Result<(EnvironmentId, usize), Fault<E>> {
+        budget.poll(host).map_err(Stop::fault)?;
+        let realm = self.realm(outer)?;
+        let staged = self.stage_scope(host, budget, realm, Some(outer), kind)?;
+        budget.poll(host).map_err(Stop::fault)?;
+        Ok(staged)
     }
 
     fn stage_scope(
@@ -659,8 +929,9 @@ where
         outer: Option<EnvironmentId>,
         kind: ScopeKind,
     ) -> Result<(EnvironmentId, usize), Fault<E>> {
+        self.slots.check_payer(budget)?;
         budget.poll(host).map_err(Stop::fault)?;
-        let (index, len) = self.stage(Record::Scope(Scope {
+        let (index, len) = self.stage(Scope {
             realm,
             outer: match outer {
                 None => None,
@@ -674,7 +945,7 @@ where
             kind,
             head: None,
             root: None,
-        }))?;
+        })?;
         Ok((EnvironmentId(index.get()), len))
     }
 
@@ -714,6 +985,7 @@ where
         callee: ObjectId,
         object: ObjectId,
     ) -> Result<bool, Fault<E>> {
+        self.slots.check_payer(budget)?;
         let (id, prior) = self
             .receiver_scope(host, budget, start)?
             .ok_or(Fault::InvalidState)?;
@@ -723,18 +995,23 @@ where
         if prior.this.is_some() {
             return Ok(false);
         }
-        let Record::Scope(Scope {
-            kind: ScopeKind::Function(binding),
-            ..
-        }) = self.record_mut(id.index())?
+        let Record::Scope(
+            _,
+            Scope {
+                kind: ScopeKind::Function(binding),
+                ..
+            },
+        ) = self.funded_record(host, budget, id.index())?
         else {
             return Err(Fault::InvalidState);
         };
-        if *binding != prior {
+        if binding.view() != prior {
             return Err(Fault::InvalidState);
         }
-        budget.poll(host).map_err(Stop::fault)?;
-        binding.this = Some(Value::Object(object));
+        binding.receiver = Receiver::Bound {
+            this: Value::Object(object),
+            new_target: prior.new_target,
+        };
         Ok(true)
     }
 
@@ -749,7 +1026,7 @@ where
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             let scope = self.scope(id)?;
             if let ScopeKind::Function(binding) = scope.kind {
-                return Ok(Some((id, binding)));
+                return Ok(Some((id, binding.view())));
             }
             if let ScopeKind::Module(_) = scope.kind {
                 let binding = FunctionBinding {
@@ -779,6 +1056,7 @@ where
                 EnvironmentStorage: EnvironmentHost<EnvironmentBuffer = B>,
             >,
     {
+        self.slots.check_payer(budget)?;
         let scope = *self.scope(id)?;
         let outer = scope.outer().ok_or(Fault::InvalidState)?;
         if !matches!(scope.kind, ScopeKind::Lexical) {
@@ -787,14 +1065,13 @@ where
         let mut next = scope.head;
         let count = self.iteration_size(host, budget, next)?;
         pin!(self.reserve(host, budget, count)).await?;
-        let saved = self.len;
-        let sibling = self.nest_checked(host, budget, outer)?;
-        let mut batch = self.declarations_since(sibling, saved)?;
+        let (sibling, len) = self.stage_nested(host, budget, outer, ScopeKind::Lexical)?;
+        let mut batch = self.declarations_through(sibling, len)?;
         while let Some(id) = next {
             budget.fuel(host, 1).await.map_err(Stop::fault)?;
             let b = *batch.env.binding(id)?;
             batch
-                .create(host, budget, b.name, b.kind, b.value())?
+                .create(host, budget, b.name, b.kind(), b.value())?
                 .ok_or(Fault::InvalidState)?;
             next = b.previous;
         }
@@ -812,7 +1089,7 @@ where
         while let Some(id) = next {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             let b = self.binding(id)?;
-            if b.kind != BindingKind::Mutable || b.value().is_none() {
+            if b.kind() != BindingKind::Mutable || b.value().is_none() {
                 return Err(Fault::InvalidState);
             }
             next = b.previous;
@@ -872,7 +1149,7 @@ where
     where
         P: From<Fault<E>>,
     {
-        let position = self.name_position(chain, name, work)?;
+        let position = self.name_position(self.len, chain, name, work)?;
         Ok(match position {
             NamePosition::Present(id) => Some(id),
             NamePosition::Deleted(id) if include_deleted => Some(id),
@@ -885,6 +1162,7 @@ where
     /// edges even when the guest controls declaration and interning order.
     fn name_position<P>(
         &self,
+        len: usize,
         chain: Chain,
         name: StringId,
         mut work: impl FnMut() -> Result<(), P>,
@@ -898,6 +1176,7 @@ where
         };
         let slots = self.slots.read()?;
         let head = chain.head.ok_or(Fault::InvalidState)?;
+        Self::position_in(len, head.index())?;
         let prefix = slots
             .get(..usize::try_from(head.index()).map_err(|_| Fault::Overflow)?)
             .ok_or(Fault::Capacity)?;
@@ -905,7 +1184,8 @@ where
         let mut bits = name.index();
         for _ in 0..=u32::BITS {
             work()?;
-            let binding = Record::at::<E>(prefix, self.position(current.index())?)?.binding()?;
+            let binding =
+                Record::at::<E>(prefix, Self::position_in(len, current.index())?)?.binding()?;
             if !binding.belongs_to(chain.scope, current) {
                 return Err(Fault::InvalidState.into());
             }
@@ -1020,7 +1300,7 @@ where
                     }
                     let mut name = NameOperand::spelling(binding.name);
                     if start == id {
-                        name.local = binding.direct_value();
+                        name.local = self.visible(index, *binding).direct_value();
                     }
                     return Ok(NameSource::Declared(name));
                 }
@@ -1063,7 +1343,7 @@ where
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             let scope = self.scope(id)?;
             if let ScopeKind::Class(head) = scope.kind
-                && let Some(key) = self.find_private(id, Some(head), |prior| {
+                && let Some(key) = self.find_private(self.len, id, Some(head), |prior| {
                     budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
                     if matches(budget, prior.name)? {
                         Ok::<_, Fault<E>>(PrivateSearch::Found)
@@ -1082,22 +1362,21 @@ where
     /// A class may use enclosing private names, but may define methods
     /// only for private identities declared in its own scope.
     pub fn check_private(&self, id: PrivateId) -> Result<(EnvironmentId, StringId), Fault<E>> {
-        let key = self.private_name(id)?;
+        let key = self.private_name(self.len, id)?;
         Ok((key.owner, key.name))
     }
 
-    fn private_name(&self, id: PrivateId) -> Result<&PrivateName, Fault<E>> {
-        let Record::Private(key) = self.record(id.index())? else {
+    fn private_name(&self, len: usize, id: PrivateId) -> Result<&PrivateName, Fault<E>> {
+        let offset = Self::position_in(len, id.index())?;
+        let Record::Private(key) = Record::at(self.slots.read()?, offset)? else {
             return Err(Fault::InvalidState);
         };
-        if key.id != id {
-            return Err(Fault::InvalidState);
-        }
         Ok(key)
     }
 
     fn find_private<P>(
         &self,
+        len: usize,
         owner: EnvironmentId,
         mut next: Option<PrivateId>,
         mut visit: impl FnMut(&PrivateName) -> Result<PrivateSearch, P>,
@@ -1106,7 +1385,7 @@ where
         P: From<Fault<E>>,
     {
         while let Some(id) = next {
-            let prior = self.private_name(id)?;
+            let prior = self.private_name(len, id)?;
             if prior.owner != owner {
                 return Err(Fault::InvalidState.into());
             }
@@ -1131,37 +1410,29 @@ where
     ) -> Result<BindingId, Fault<E>> {
         let mut declarations = self.declarations(id)?;
         let binding = declarations
-            .create(host, budget, name, kind, None)?
+            .stage_binding(host, budget, name, kind, None)?
             .ok_or(Fault::InvalidState)?;
         declarations.commit(host, budget)?;
         Ok(binding)
     }
 
     pub fn declarations(&mut self, id: EnvironmentId) -> Result<Declarations<'_, B, E>, Fault<E>> {
-        self.declarations_since(id, self.len)
+        self.declarations_through(id, self.len)
     }
 
-    fn declarations_since(
+    fn declarations_through(
         &mut self,
         id: EnvironmentId,
-        saved: usize,
+        len: usize,
     ) -> Result<Declarations<'_, B, E>, Fault<E>> {
-        // A staged scope belongs to this batch even if its first read fails.
-        let mut batch = Declarations {
-            lexical: Chain {
-                scope: id,
-                head: None,
-                root: None,
-            },
-            private: None,
-            variables: None,
-            saved,
-            env: self,
+        // A loop sibling stays outside the live prefix until its bindings commit.
+        let scope = self.scope_in(len, id)?;
+        let lexical = Chain {
+            scope: id,
+            head: scope.head,
+            root: scope.root,
         };
-        let scope = batch.env.scope(id)?;
-        batch.lexical.head = scope.head;
-        batch.lexical.root = scope.root;
-        batch.private = match scope.kind {
+        let private = match scope.kind {
             ScopeKind::Class(id) => Some(id),
             ScopeKind::With(_) => return Err(Fault::InvalidState),
             ScopeKind::Lexical
@@ -1169,7 +1440,13 @@ where
             | ScopeKind::Function(_)
             | ScopeKind::Module(_) => None,
         };
-        Ok(batch)
+        Ok(Declarations {
+            lexical,
+            private,
+            variables: None,
+            len,
+            env: self,
+        })
     }
 
     /// Eval always has a fresh lexical scope. Its variables can also
@@ -1242,6 +1519,26 @@ where
         scope: EnvironmentId,
         mut linker: impl ParameterLink<E>,
     ) -> Result<(), Fault<E>> {
+        self.slots.check_payer(budget)?;
+        // Ordinary cancellation clears its borrowed prefix in Drop. If
+        // the caller forgot the future, the prefix is still hidden. Clear
+        // it before reusing the sole pending mapping, paying for recovery.
+        if let Some(mapping) = self.mapping {
+            let start = usize::try_from(mapping.scope.index()).map_err(|_| Fault::Overflow)?;
+            let end = usize::try_from(mapping.last.index())
+                .map_err(|_| Fault::Overflow)?
+                .min(self.len);
+            let slots = self.slots.write()?;
+            for offset in start..end {
+                budget.fuel(host, 1).await.map_err(Stop::fault)?;
+                let slot = slots.get_mut(offset).ok_or(Fault::Capacity)?;
+                slot.0.check_slot(offset)?;
+                if let Record::Binding(id, binding) = &mut slot.0 {
+                    mapping.undo(*id, binding);
+                }
+            }
+            self.mapping = None;
+        }
         let record = self.scope(scope)?;
         if !record.accepts_parameters() {
             return Err(Fault::InvalidState);
@@ -1260,20 +1557,22 @@ where
             .ok_or(Fault::Capacity)?;
         let mut batch = ParameterLinks {
             slots,
-            scope,
+            mapping: &mut self.mapping,
             linked: 0,
         };
         let mut parameters = self.parameters;
         for (at, slot) in (0..batch.slots.len()).zip(batch.slots.iter_mut()) {
             budget.fuel(host, 1).await.map_err(Stop::fault)?;
-            if let Record::Binding(b) = &mut slot.0
+            slot.0
+                .check_slot(start.checked_add(at).ok_or(Fault::Overflow)?)?;
+            if let Record::Binding(binding, b) = &mut slot.0
                 && b.owner == scope
             {
-                if b.shared.is_some() {
+                if b.shared().is_some() {
                     return Err(Fault::InvalidState);
                 }
                 if let Some(id) = linker.link(budget, b.name).await? {
-                    if b.kind != BindingKind::Mutable || b.value().is_none() {
+                    if b.kind() != BindingKind::Mutable || b.value().is_none() {
                         return Err(Fault::InvalidState);
                     }
                     parameters = parameters.checked_add(1).ok_or(Fault::Overflow)?;
@@ -1281,13 +1580,17 @@ where
                     // value. Keeping it avoids a second, uninterruptible
                     // commit pass and lets rollback just remove the link.
                     batch.linked = at.checked_add(1).ok_or(Fault::Overflow)?;
-                    b.shared = Some(Shared::Parameter(id));
+                    *batch.mapping = Some(Mapping {
+                        scope,
+                        last: *binding,
+                    });
+                    b.source = BindingSource::Parameter(id);
                 }
             }
         }
         budget.poll(host).map_err(Stop::fault)?;
         self.parameters = parameters;
-        batch.linked = 0;
+        *batch.mapping = None;
         Ok(())
     }
 
@@ -1299,19 +1602,19 @@ where
 
     /// Mapped bindings read and write the heap's live parameter cell.
     pub fn parameter(&self, id: BindingId) -> Result<Option<ParameterId>, Fault<E>> {
-        Ok(match self.binding(id)?.shared {
+        Ok(match Mapping::shared(self.mapping, id, self.binding(id)?) {
             Some(Shared::Parameter(parameter)) => Some(parameter),
             Some(Shared::Export(_)) | None => None,
         })
     }
 
     pub fn binding_kind(&self, id: BindingId) -> Result<BindingKind, Fault<E>> {
-        Ok(self.binding(id)?.kind)
+        Ok(self.binding(id)?.kind())
     }
 
     /// Only a direct module binding can own a live namespace cell.
     pub fn export(&self, id: BindingId) -> Result<Option<ExportId>, Fault<E>> {
-        Ok(match self.binding(id)?.shared {
+        Ok(match self.binding(id)?.shared() {
             Some(Shared::Export(export)) => Some(export),
             Some(Shared::Parameter(_)) | None => None,
         })
@@ -1332,20 +1635,17 @@ where
         id: BindingId,
         export: ExportId,
     ) -> Result<(), Fault<E>> {
+        self.slots.check_payer(budget)?;
         budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
         let owner = self.binding(id)?.owner;
         if !self.scope(owner)?.accepts_exports() {
             return Err(Fault::InvalidState);
         }
-        let binding = self.binding_mut(id)?;
-        budget.poll(host).map_err(Stop::fault)?;
-        if binding.owner != owner
-            || binding.shared.is_some()
-            || !matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
-        {
+        let binding = self.binding_mut(host, budget, id)?;
+        if binding.owner != owner {
             return Err(Fault::InvalidState);
         }
-        binding.shared = Some(Shared::Export(export));
+        binding.link(Shared::Export(export))?;
         binding.value = BindingValue::Live(None);
         Ok(())
     }
@@ -1357,11 +1657,13 @@ where
         id: BindingId,
         value: Value,
     ) -> Result<(), Fault<E>> {
-        let binding = self.binding_mut(id)?;
-        budget.poll(host).map_err(Stop::fault)?;
+        let binding = self.binding_mut(host, budget, id)?;
         if binding.value().is_some()
-            || binding.shared.is_some()
-            || matches!(binding.kind, BindingKind::Import(_) | BindingKind::EvalVar)
+            || binding.shared().is_some()
+            || matches!(
+                binding.kind(),
+                BindingKind::Import(_) | BindingKind::EvalVar
+            )
         {
             return Err(Fault::InvalidState);
         }
@@ -1372,11 +1674,13 @@ where
     /// An uninitialized binding yields `None` and must produce a guest
     /// `ReferenceError` even in a `typeof` expression.
     pub fn get(&self, id: BindingId) -> Result<Option<Value>, Fault<E>> {
-        let mut binding = self.binding(id)?;
-        if let BindingKind::Import(target) = binding.kind {
-            binding = self.binding(target)?;
-        }
-        if binding.shared.is_some() || binding.deleted() {
+        let binding = self.binding(id)?;
+        let (id, binding) = if let BindingKind::Import(target) = binding.kind() {
+            (target, self.binding(target)?)
+        } else {
+            (id, binding)
+        };
+        if Mapping::shared(self.mapping, id, binding).is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         Ok(binding.value())
@@ -1390,17 +1694,16 @@ where
         value: Value,
         strict: bool,
     ) -> Result<Assignment, Fault<E>> {
-        let binding = self.binding_mut(id)?;
-        budget.poll(host).map_err(Stop::fault)?;
-        if binding.shared.is_some() || binding.deleted() {
+        let binding = self.binding_mut(host, budget, id)?;
+        if binding.shared().is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         // The indirect binding itself is initialized even when its target
         // still belongs to the temporal dead zone.
-        if binding.value().is_none() && !matches!(binding.kind, BindingKind::Import(_)) {
+        if binding.value().is_none() && !matches!(binding.kind(), BindingKind::Import(_)) {
             return Ok(Assignment::Uninitialized);
         }
-        Ok(match binding.kind {
+        Ok(match binding.kind() {
             BindingKind::Mutable | BindingKind::EvalVar => {
                 binding.value = BindingValue::Live(Some(value));
                 Assignment::Done
@@ -1420,9 +1723,8 @@ where
         budget: &mut Budget,
         id: BindingId,
     ) -> Result<bool, Fault<E>> {
-        let binding = self.binding_mut(id)?;
-        budget.poll(host).map_err(Stop::fault)?;
-        if binding.kind != BindingKind::EvalVar {
+        let binding = self.binding_mut(host, budget, id)?;
+        if binding.kind() != BindingKind::EvalVar {
             return Ok(false);
         }
         if !binding.deleted() {
@@ -1434,74 +1736,98 @@ where
     /// Identity reserved for the next record. Link a new global to its
     /// intrinsic table before publishing either store.
     pub fn next_index(&self) -> Result<NonZeroU32, Fault<E>> {
-        let len = self.len.checked_add(1).ok_or(Fault::Overflow)?;
-        if len > self.slots.capacity() {
+        self.next_after(self.len)
+    }
+
+    fn next_after(&self, len: usize) -> Result<NonZeroU32, Fault<E>> {
+        let len = len.checked_add(1).ok_or(Fault::Overflow)?;
+        self.slots.require_live()?;
+        if len > self.slots.storage.capacity() {
             return Err(Fault::Capacity);
         }
         NonZeroU32::try_from(u32::try_from(len).map_err(|_| Fault::Overflow)?)
             .map_err(|_| Fault::InvalidState)
     }
 
-    fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<E>> {
+    fn stage(&mut self, scope: Scope) -> Result<(NonZeroU32, usize), Fault<E>> {
         let index = self.next_index()?;
         let len = usize::try_from(index.get()).map_err(|_| Fault::Overflow)?;
-        let slots = self.slots.write()?;
-        slots.get_mut(self.len).ok_or(Fault::Capacity)?.0 = record;
+        let (_, slot) = self.append_view(self.len)?;
+        slot.0 = Record::Scope(EnvironmentId(index.get()), scope);
         Ok((index, len))
+    }
+
+    /// A vacant or previously abandoned destination has no reliable ID.
+    /// Check the last record of the borrowed prefix before extending it.
+    fn append_view(
+        &mut self,
+        len: usize,
+    ) -> Result<(&mut [EnvironmentSlot], &mut EnvironmentSlot), Fault<E>> {
+        let (prior, next) = self
+            .slots
+            .write()?
+            .split_at_mut_checked(len)
+            .ok_or(Fault::Capacity)?;
+        if let Some((last, rest)) = prior.split_last() {
+            last.0.check_slot(rest.len())?;
+        }
+        Ok((prior, next.first_mut().ok_or(Fault::Capacity)?))
     }
 
     /// Environment zero is the primary global and has no arena slot.
     pub fn gc_len(&self) -> GcResult<usize> {
+        self.slots.require_live()?;
         self.len.checked_add(1).ok_or(Fault::Overflow)
     }
 
-    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult<EnvironmentTrace<'_, B, E>> {
+        let key = gc.bind(Space::Environment, self.gc_len()?)?;
         gc.index(Space::Environment, 0)?;
         let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
-        for (index, slot) in (1..=u32::MAX).zip(slots) {
+        for (offset, slot) in slots.iter().enumerate() {
             gc.check()?;
-            if slot.module().is_some() {
-                gc.index(Space::Environment, index)?;
+            slot.0.check_slot(offset)?;
+            if let Record::Scope(
+                id,
+                Scope {
+                    kind: ScopeKind::Module(_),
+                    ..
+                },
+            ) = slot.0
+            {
+                gc.index(Space::Environment, id.index())?;
             }
         }
-        Ok(())
+        Ok(EnvironmentTrace { arena: self, key })
     }
 
-    pub fn gc_visit(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
-        if id == 0 {
-            return self.global.gc(gc);
-        }
-        let index = self.position(id)?;
-        let record = &mut self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?.0;
+    fn gc_record(record: &mut Record, gc: &mut Gc<'_>) -> GcResult {
         match record {
-            Record::Scope(scope) => scope.gc(gc)?,
-            Record::Binding(b) => {
+            Record::Scope(_, scope) => scope.gc(gc)?,
+            Record::Binding(_, b) => {
                 b.owner.gc(gc)?;
                 b.name = gc.string(b.name)?;
                 if let Some(id) = &mut b.previous {
                     id.gc(gc)?;
                 }
-                if let BindingKind::Import(id) = &mut b.kind {
-                    id.gc(gc)?;
-                }
                 if let BindingValue::Live(Some(value)) = &mut b.value {
                     *value = gc.value(*value)?;
                 }
-                match &mut b.shared {
-                    Some(Shared::Export(id)) => {
+                match &mut b.source {
+                    BindingSource::Local(BindingKind::Import(id)) => id.gc(gc)?,
+                    BindingSource::MutableExport(id) | BindingSource::ImmutableExport(id) => {
                         *id = ExportId::new(gc.index(Space::Heap, id.index())?)
                             .ok_or(Fault::InvalidState)?;
                     }
-                    Some(Shared::Parameter(id)) => {
+                    BindingSource::Parameter(id) => {
                         *id = ParameterId::new(gc.index(Space::Heap, id.index())?)
                             .ok_or(Fault::InvalidState)?;
                     }
-                    None => {}
+                    BindingSource::Local(_) => {}
                 }
             }
             Record::Private(key) => {
                 key.owner.gc(gc)?;
-                key.id = gc_private(gc, key.id)?;
                 key.name = gc.string(key.name)?;
                 key.largest = gc.string(StringId::new(key.largest))?.index();
                 if let Some(previous) = &mut key.previous {
@@ -1513,71 +1839,134 @@ where
         Ok(())
     }
 
-    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
-        self.gc_visit(0, gc)?;
+    fn relocate(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        self.slots.check_payer(budget)?;
+        if let Some(owner) = self.module_heap {
+            owner.payer().check(budget)?;
+        }
+        let slots = self.slots.storage.write_funded(gc.cancellation(), budget)?;
+        let owner = self
+            .module_heap
+            .map(|owner| owner.relocate(gc))
+            .transpose()?;
+        let mut global = self.global;
+        global.gc(gc)?;
         let mut len = 0;
-        self.parameters = 0;
         for id in 1..=u32::try_from(self.len).map_err(|_| Fault::Overflow)? {
             gc.check()?;
             let Some(target) = gc.mapped(Space::Environment, id)? else {
                 continue;
             };
-            self.gc_visit(id, gc)?;
-            let index = self.position(id)?;
-            let slots = self.slots.write()?;
-            let record = slots.get(index).ok_or(Fault::Capacity)?.0;
+            let index = Self::position_in(self.len, id)?;
+            let mut record = *Record::at(slots, index)?;
+            Self::gc_record(&mut record, gc)?;
+            match &mut record {
+                Record::Scope(id, _) => *id = EnvironmentId(target),
+                Record::Binding(id, _) => {
+                    *id = BindingId(NonZeroU32::new(target).ok_or(Fault::InvalidState)?)
+                }
+                Record::Private(key) => {
+                    key.id = PrivateId::new(target).ok_or(Fault::InvalidState)?
+                }
+                Record::Vacant => return Err(Fault::InvalidState),
+            }
+            record.check_slot(len)?;
             slots.get_mut(len).ok_or(Fault::Capacity)?.0 = record;
+            self.slots.retired = true;
             len = usize::try_from(target).map_err(|_| Fault::Overflow)?;
         }
+        self.gc_reindex(gc, budget, global, len)?;
+        self.module_heap = owner;
+        self.slots.retired = false;
         self.len = len;
-        self.gc_reindex(gc)?;
         self.retain_scopes();
-        if len == 0 {
-            let bytes = core::mem::size_of_val(self.slots.read()?);
-            self.slots = Storage::empty();
-            budget.release(Resource::MemoryBytes, bytes)?;
-        }
         Ok(())
     }
 
     /// Relocation changes the bits of name and program IDs. Replay
     /// insertions over the compacted prefix so lookups take the same
     /// paths and spend the same fuel as after a snapshot import.
-    fn gc_reindex(&mut self, gc: &mut Gc<'_>) -> GcResult {
-        let slots = self
-            .slots
-            .write()?
-            .get_mut(..self.len)
-            .ok_or(Fault::Capacity)?;
-        let mut prefix = EnvironmentArena::<_, Infallible>::new();
-        prefix.slots = Storage::accepted(slots, self.len);
-        prefix.global = self.global;
+    fn gc_reindex(
+        &mut self,
+        gc: &mut Gc<'_>,
+        budget: &mut Budget,
+        global: Scope,
+        len: usize,
+    ) -> GcResult {
+        let mut replay = Replay {
+            destination: &mut self.slots.storage,
+            prefix: EnvironmentArena::<B, Infallible>::new(),
+        };
+        let prefix = &mut replay.prefix;
+        prefix.global = global;
         prefix.global.head = None;
         prefix.global.root = None;
-        for index in 0..self.len {
+        core::mem::swap(replay.destination, &mut prefix.slots.storage);
+        Self::gc_replay(gc, budget, prefix, len)?;
+        match (&self.modules, &mut prefix.modules) {
+            (Some(old), Some(new)) => new.owner = old.owner,
+            (None, None) => {}
+            _ => return Err(Fault::InvalidState),
+        }
+        if len == 0 {
+            let bytes = core::mem::size_of_val(prefix.slots.read()?);
+            let refund = budget.memory_refund(bytes)?;
+            self.slots.retired = true;
+            prefix.slots.storage = BoundTable::empty();
+            refund.commit();
+        }
+        self.parameters = prefix.parameters;
+        self.global = prefix.global;
+        self.modules = prefix.modules.take();
+        Ok(())
+    }
+
+    fn gc_replay(
+        gc: &mut Gc<'_>,
+        budget: &mut Budget,
+        prefix: &mut EnvironmentArena<B, Infallible>,
+        len: usize,
+    ) -> GcResult {
+        for index in 0..len {
             gc.check()?;
             match *Record::at(prefix.slots.read()?, index)? {
-                Record::Scope(Scope {
-                    kind: ScopeKind::Module(m),
-                    ..
-                }) => {
-                    prefix
-                        .push_module(ModuleBinding::new(m.program, m.evaluation), || gc.check())?;
+                Record::Scope(
+                    _,
+                    Scope {
+                        kind: ScopeKind::Module(m),
+                        ..
+                    },
+                ) => {
+                    let scope = prefix.push_module(m.program, || gc.check())?;
+                    if let Some(promise) = m.evaluation() {
+                        let claim = prefix
+                            .claim(gc.cancellation(), budget, scope, m.program, promise)?
+                            .ok_or(Fault::InvalidState)?;
+                        gc.check()?;
+                        claim.publish();
+                    }
                 }
-                Record::Scope(mut scope) => {
+                Record::Scope(_, mut scope) => {
                     scope.head = None;
                     scope.root = None;
-                    prefix.len = prefix.stage(Record::Scope(scope))?.1;
+                    prefix.len = prefix.stage(scope)?.1;
                 }
-                Record::Binding(b) => {
+                Record::Binding(_, b) => {
                     let chain = prefix.chain(b.owner)?;
-                    let position = prefix.name_position(chain, b.name, || gc.check())?;
+                    let position =
+                        prefix.name_position(prefix.len, chain, b.name, || gc.check())?;
                     let mut batch = prefix.declarations(b.owner)?;
-                    let id = batch.append(b.name, b.kind, b.value(), position)?;
-                    batch.commit_with(|| gc.check())?;
-                    prefix.binding_mut(id)?.shared = b.shared;
-                    if matches!(b.shared, Some(Shared::Parameter(_))) {
-                        self.parameters = self.parameters.checked_add(1).ok_or(Fault::Overflow)?;
+                    let id = batch.append(b.name, b.kind(), b.value(), position)?;
+                    gc.check()?;
+                    batch.commit(gc.cancellation(), budget)?;
+                    if let Some(link) = b.shared() {
+                        prefix
+                            .binding_mut(gc.cancellation(), budget, id)?
+                            .link(link)?;
+                    }
+                    if matches!(b.source, BindingSource::Parameter(_)) {
+                        prefix.parameters =
+                            prefix.parameters.checked_add(1).ok_or(Fault::Overflow)?;
                     }
                 }
                 Record::Private(_) => {
@@ -1586,14 +1975,16 @@ where
                 Record::Vacant => return Err(Fault::InvalidState),
             }
         }
-        self.global = prefix.global;
-        self.module_root = prefix.module_root;
         Ok(())
     }
 
     fn position<F>(&self, index: u32) -> Result<usize, Fault<F>> {
+        Self::position_in(self.len, index)
+    }
+
+    fn position_in<F>(len: usize, index: u32) -> Result<usize, Fault<F>> {
         let offset = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-        if offset > self.len {
+        if offset > len {
             return Err(Fault::InvalidState);
         }
         offset.checked_sub(1).ok_or(Fault::InvalidState)
@@ -1605,26 +1996,71 @@ where
     }
 
     fn record_mut(&mut self, index: u32) -> Result<&mut Record, Fault<E>> {
+        self.record_in_mut(self.len, index)
+    }
+
+    /// Keep the payer borrowed until the checked write completes.
+    fn funded_record<'a>(
+        &'a mut self,
+        host: &impl Cancellation,
+        budget: &'a mut Budget,
+        index: u32,
+    ) -> Result<&'a mut Record, Fault<E>> {
         let offset = self.position(index)?;
+        let slots = self.slots.write_funded(host, budget)?;
+        let record = &mut slots.get_mut(offset).ok_or(Fault::Capacity)?.0;
+        record.check_slot(offset)?;
+        Ok(record)
+    }
+
+    fn record_in_mut(&mut self, len: usize, index: u32) -> Result<&mut Record, Fault<E>> {
+        let offset = Self::position_in(len, index)?;
         let slots = self.slots.write()?;
-        Ok(&mut slots.get_mut(offset).ok_or(Fault::Capacity)?.0)
+        let record = &mut slots.get_mut(offset).ok_or(Fault::Capacity)?.0;
+        record.check_slot(offset)?;
+        Ok(record)
     }
 
     fn scope(&self, id: EnvironmentId) -> Result<&Scope, Fault<E>> {
+        self.scope_in(self.len, id)
+    }
+
+    fn scope_in(&self, len: usize, id: EnvironmentId) -> Result<&Scope, Fault<E>> {
         if id == EnvironmentId::GLOBAL {
+            self.slots.require_live()?;
             return Ok(&self.global);
         }
-        self.record(id.index())?.scope()
+        let offset = Self::position_in(len, id.index())?;
+        Record::at(self.slots.read()?, offset)?.scope()
     }
 
     fn binding(&self, id: BindingId) -> Result<&Binding, Fault<E>> {
         self.record(id.index())?.binding()
     }
 
-    fn binding_mut(&mut self, id: BindingId) -> Result<&mut Binding, Fault<E>> {
-        let Record::Binding(binding) = self.record_mut(id.index())? else {
+    fn visible(&self, id: BindingId, mut binding: Binding) -> Binding {
+        if let Some(mapping) = self.mapping {
+            mapping.undo(id, &mut binding);
+        }
+        binding
+    }
+
+    /// Match the live payer before borrowing a writable cell. The host can
+    /// cancel while lending that view, before even a pending link is undone.
+    fn binding_mut<'a>(
+        &'a mut self,
+        host: &impl Cancellation,
+        budget: &'a mut Budget,
+        id: BindingId,
+    ) -> Result<&'a mut Binding, Fault<E>> {
+        let mapping = self.mapping;
+        let record = self.funded_record(host, budget, id.index())?;
+        let Record::Binding(_, binding) = record else {
             return Err(Fault::InvalidState);
         };
+        if let Some(mapping) = mapping {
+            mapping.undo(id, binding);
+        }
         Ok(binding)
     }
 }
@@ -1643,10 +2079,11 @@ where
         H: Host<Error = E>,
         W: Writer,
     {
+        self.check_payer(out.budget())?;
         out.begin("environments")?;
         out.named_u32(
             "capacity",
-            u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?,
+            u32::try_from(self.slots.storage.capacity()).map_err(|_| Fault::Overflow)?,
         )?;
         out.named_u32(
             "count",
@@ -1659,19 +2096,17 @@ where
             .iter()
             .enumerate()
         {
+            slot.0.check_slot(position)?;
             out.begin("environment")?;
             match slot.0 {
                 Record::Vacant => return Err(Fault::InvalidState.into()),
-                Record::Scope(scope) => scope.write(out)?,
+                Record::Scope(_, scope) => scope.write(out)?,
                 Record::Private(key) => {
-                    if self.position(key.id.index())? != position {
-                        return Err(Fault::InvalidState.into());
-                    }
                     out.named_u8("kind", 9)?;
                     out.named_u32("owner", key.owner.index())?;
                     out.named_u32("name_id", key.name.index())?;
                 }
-                Record::Binding(binding) => binding.write(out)?,
+                Record::Binding(id, binding) => self.visible(id, binding).write(out)?,
             }
             out.end()?;
         }
@@ -1698,17 +2133,22 @@ where
             return Ok(());
         }
         let slots = self.slots.read()?;
-        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+        for (offset, slot) in slots
+            .get(..self.len)
+            .ok_or(Fault::Capacity)?
+            .iter()
+            .enumerate()
+        {
             input.check()?;
-            let Record::Scope(Scope {
-                kind:
-                    ScopeKind::Function(FunctionBinding {
-                        callee: Some(callee),
-                        ..
-                    }),
-                mut head,
-                ..
-            }) = slot.0
+            slot.0.check_slot(offset)?;
+            let Record::Scope(
+                _,
+                Scope {
+                    kind: ScopeKind::Function(FunctionScope { callee, .. }),
+                    mut head,
+                    ..
+                },
+            ) = slot.0
             else {
                 continue;
             };
@@ -1717,7 +2157,7 @@ where
                 input.check()?;
                 let b = self.binding(id).map_err(SnapshotError::link)?;
                 head = b.previous;
-                if let Some(Shared::Parameter(id)) = b.shared {
+                if let Some(Shared::Parameter(id)) = Mapping::shared(self.mapping, id, b) {
                     let link = ParameterBinding {
                         id,
                         callee,
@@ -1876,12 +2316,12 @@ where
             input.end()?;
             return Ok(env);
         }
-        let (slots, mut guard) = pin!(budget.storage(host, capacity, || {
+        let (slots, mut guard) = pin!(BoundTable::reserve(host, budget, capacity, || {
             host.environment_provider().environment_buffer(capacity)
         }))
         .await
         .map_err(|fault| fault.map_host(Into::into))?;
-        env.slots = Storage::accepted(slots, capacity);
+        env.slots.storage = slots;
         for _ in 0..len {
             input.begin("environment")?;
             match env.read_header(input, &links.valid_value)? {
@@ -1894,12 +2334,22 @@ where
                         input,
                         parent,
                         prefix,
-                        &mut links,
+                        &links,
                         &is_constructor,
                         &valid_callee,
                     )?;
                     if let ScopeKind::Module(binding) = kind {
-                        env.push_module(binding, || input.check())?;
+                        let scope = env.push_module(binding.program, || input.check())?;
+                        if let Some(promise) = binding.evaluation() {
+                            let claim = env
+                                .claim(host, &mut guard, scope, binding.program, promise)?
+                                .ok_or(SnapshotError::Invalid)?;
+                            input.check()?;
+                            claim.publish();
+                        }
+                        SnapshotError::require_link((links.valid_link)(SnapshotLink::Module(
+                            binding,
+                        )))?;
                     } else {
                         env.push_scope(host, &mut guard, parent, kind)?;
                     }
@@ -1979,7 +2429,7 @@ where
         input: &mut Decoder<'_, H, R>,
         parent: EnvironmentId,
         prefix: Prefix,
-        links: &mut SnapshotLinks<V, L>,
+        links: &SnapshotLinks<V, L>,
         is_constructor: impl Fn(
             &mut Decoder<'_, H, R>,
             ObjectId,
@@ -1995,51 +2445,16 @@ where
         let kind = ScopeKind::read(prefix, input, &links.valid_value, is_constructor)?;
         match kind {
             ScopeKind::Function(binding) => {
-                let callee = binding.callee.ok_or(SnapshotError::Invalid)?;
-                SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
+                SnapshotError::require_link(valid_callee(parent, binding.callee, &binding.view()))?;
             }
-            ScopeKind::Module(binding) => self.check_module(input, parent, binding, links)?,
+            ScopeKind::Module(binding) => {
+                if parent != EnvironmentId::GLOBAL || !self.can_append_module(binding.program) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
             ScopeKind::Lexical | ScopeKind::Catch | ScopeKind::Class(_) | ScopeKind::With(_) => {}
         }
         Ok(kind)
-    }
-
-    /// Scope order follows retained program order. Each asynchronous
-    /// evaluation must own a distinct Promise even when IDs arrive out of order.
-    fn check_module<H, R, V, L>(
-        &self,
-        input: &mut Decoder<'_, H, R>,
-        parent: EnvironmentId,
-        binding: ModuleBinding,
-        links: &mut SnapshotLinks<V, L>,
-    ) -> Result<(), SnapshotError<E, R::Error>>
-    where
-        H: Host<Error = E>,
-        R: Reader,
-        L: FnMut(SnapshotLink) -> Result<bool, Fault<E>>,
-    {
-        if parent != EnvironmentId::GLOBAL
-            || links
-                .last_module
-                .is_some_and(|last| last >= binding.program)
-        {
-            return Err(SnapshotError::Invalid);
-        }
-        links.last_module = Some(binding.program);
-        if let Some(id) = binding.evaluation {
-            if links.largest_result.is_some_and(|last| last >= id.index()) {
-                let slots = self.slots.read()?;
-                for prior in slots.get(..self.len).ok_or(Fault::Capacity)? {
-                    input.check()?;
-                    if prior.module().and_then(ModuleBinding::evaluation) == Some(id) {
-                        return Err(SnapshotError::Invalid);
-                    }
-                }
-            } else {
-                links.largest_result = Some(id.index());
-            }
-        }
-        SnapshotError::require_link((links.valid_link)(SnapshotLink::Module(binding)))
     }
 
     fn read_binding<H, R, V, L>(
@@ -2128,11 +2543,7 @@ where
         L: FnMut(SnapshotLink) -> Result<bool, Fault<E>>,
     {
         let id = ParameterId::new(input.named_u32("shared_id")?).ok_or(SnapshotError::Invalid)?;
-        let ScopeKind::Function(FunctionBinding {
-            callee: Some(callee),
-            ..
-        }) = self.scope(parent)?.kind
-        else {
+        let ScopeKind::Function(FunctionScope { callee, .. }) = self.scope(parent)?.kind else {
             return Err(SnapshotError::Invalid);
         };
         SnapshotError::require_link((links.valid_link)(SnapshotLink::Parameter { id, callee }))?;
@@ -2140,9 +2551,16 @@ where
         // reordered links, check all preceding bindings explicitly.
         if id.index() <= links.largest_parameter {
             let prior = self.slots.read()?;
-            for slot in prior.get(..self.len).ok_or(Fault::Capacity)? {
+            for (offset, slot) in prior
+                .get(..self.len)
+                .ok_or(Fault::Capacity)?
+                .iter()
+                .enumerate()
+            {
                 input.check()?;
-                if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id))) {
+                slot.0.check_slot(offset)?;
+                if matches!(slot.0, Record::Binding(_,b) if b.shared() == Some(Shared::Parameter(id)))
+                {
                     return Err(SnapshotError::Invalid);
                 }
             }
@@ -2166,13 +2584,41 @@ where
     }
 }
 
+/// Lend the admitted payer through installation without releasing either
+/// the environment or its heap choice. Dropping the link changes neither.
+#[must_use]
+pub struct ModuleLink<'a, E> {
+    target: &'a mut Option<ScopeOwner>,
+    budget: &'a mut Budget,
+    heap: ModuleHeap,
+    error: PhantomData<fn() -> E>,
+}
+
+impl<E> ModuleLink<'_, E> {
+    pub const fn budget(&mut self) -> &mut Budget {
+        self.budget
+    }
+
+    pub fn commit(self, owner: ScopeOwner) -> Result<(), Fault<E>> {
+        self.budget.status()?;
+        owner.payer().check(self.budget)?;
+        if owner.heap() != self.heap {
+            return Err(Fault::InvalidState);
+        }
+        self.target.get_or_insert(owner);
+        Ok(())
+    }
+}
+
 /// Stage one prologue's declarations before making any of them visible.
+/// Only the batch counts the staged suffix. Forgetting the batch cannot
+/// expose slots to arena lookups or the snapshot writer.
 #[must_use]
 pub struct Declarations<'a, B, E> {
     lexical: Chain,
     private: Option<PrivateId>,
     variables: Option<Chain>,
-    saved: usize,
+    len: usize,
     env: &'a mut EnvironmentArena<B, E>,
 }
 
@@ -2181,13 +2627,14 @@ where
     B: ScopeBuffer,
 {
     /// Class methods share one identity for each distinct spelling.
-    /// The caller retains the ID only after committing this group.
+    /// Resolve the identity after committing this group.
     pub fn private(
         &mut self,
         host: &impl Cancellation,
         budget: &mut Budget,
         name: StringId,
-    ) -> Result<Option<PrivateId>, Fault<E>> {
+    ) -> Result<Option<()>, Fault<E>> {
+        self.env.check_payer(budget)?;
         self.private_with(name, || {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         })
@@ -2197,7 +2644,7 @@ where
         &mut self,
         name: StringId,
         mut work: impl FnMut() -> Result<(), P>,
-    ) -> Result<Option<PrivateId>, P>
+    ) -> Result<Option<()>, P>
     where
         P: From<Fault<E>>,
     {
@@ -2213,31 +2660,35 @@ where
             return Err(Fault::InvalidState.into());
         }
         let mut largest = name.index();
-        let duplicate = self.env.find_private(owner, self.private, |prior| {
-            work()?;
-            largest = largest.max(prior.largest);
-            if name == prior.name {
-                Ok::<_, P>(PrivateSearch::Found)
-            } else if name.index() > prior.largest {
-                Ok(PrivateSearch::Absent)
-            } else {
-                Ok(PrivateSearch::Earlier)
-            }
-        })?;
+        let duplicate = self
+            .env
+            .find_private(self.len, owner, self.private, |prior| {
+                work()?;
+                largest = largest.max(prior.largest);
+                if name == prior.name {
+                    Ok::<_, P>(PrivateSearch::Found)
+                } else if name.index() > prior.largest {
+                    Ok(PrivateSearch::Absent)
+                } else {
+                    Ok(PrivateSearch::Earlier)
+                }
+            })?;
         if duplicate.is_some() {
             return Ok(None);
         }
-        let id = PrivateId::new(self.env.next_index()?.get()).ok_or(Fault::InvalidState)?;
-        let (_, len) = self.env.stage(Record::Private(PrivateName {
+        let id = PrivateId::new(self.env.next_after(self.len)?.get()).ok_or(Fault::InvalidState)?;
+        let len = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
+        let (_, slot) = self.env.append_view(self.len)?;
+        slot.0 = Record::Private(PrivateName {
             id,
             owner,
             name,
             largest,
             previous: self.private,
-        }))?;
-        self.env.len = len;
+        });
+        self.len = len;
         self.private = Some(id);
-        Ok(Some(id))
+        Ok(Some(()))
     }
 
     pub fn contains(
@@ -2246,12 +2697,12 @@ where
         budget: &mut Budget,
         name: StringId,
     ) -> Result<bool, Fault<E>> {
-        Ok(self
-            .env
-            .find(self.lexical, name, false, || {
+        Ok(matches!(
+            self.env.name_position(self.len, self.lexical, name, || {
                 budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
-            })?
-            .is_some())
+            })?,
+            NamePosition::Present(_)
+        ))
     }
 
     /// A sloppy eval variable cannot pass a same-named lexical binding.
@@ -2276,8 +2727,7 @@ where
             .eval_conflict(host, budget, outer, vars.scope, name)
     }
 
-    /// Return None on a duplicate. A staged ID may only be retained once
-    /// the transaction commits.
+    /// Report duplicates without issuing a binding identity for a reusable slot.
     pub fn create(
         &mut self,
         host: &impl Cancellation,
@@ -2285,7 +2735,21 @@ where
         name: StringId,
         kind: BindingKind,
         value: Option<Value>,
+    ) -> Result<Option<()>, Fault<E>> {
+        Ok(self
+            .stage_binding(host, budget, name, kind, value)?
+            .map(|_| ()))
+    }
+
+    fn stage_binding(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        name: StringId,
+        kind: BindingKind,
+        value: Option<Value>,
     ) -> Result<Option<BindingId>, Fault<E>> {
+        self.env.check_payer(budget)?;
         if kind == BindingKind::EvalVar && value.is_none() {
             return Err(Fault::InvalidState);
         }
@@ -2311,7 +2775,7 @@ where
         if kind == BindingKind::EvalVar && self.env.is_global(chain.scope)? {
             return Err(Fault::InvalidState.into());
         }
-        let position = self.env.name_position(chain, name, work)?;
+        let position = self.env.name_position(self.len, chain, name, work)?;
         if matches!(position, NamePosition::Present(_)) {
             return Ok(None);
         }
@@ -2319,7 +2783,7 @@ where
             && (value.is_some()
                 || self.env.parameter(target)?.is_some()
                 || matches!(
-                    self.env.binding(target)?.kind,
+                    self.env.binding(target)?.kind(),
                     BindingKind::Import(_) | BindingKind::EvalVar
                 ))
         {
@@ -2346,13 +2810,9 @@ where
         position: NamePosition,
     ) -> Result<BindingId, Fault<E>> {
         let mut chain = self.chain(kind);
-        let id = BindingId(self.env.next_index()?);
+        let id = BindingId(self.env.next_after(self.len)?);
         let len = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
-        let slots = self.env.slots.write()?;
-        let (prior, next) = slots
-            .split_at_mut_checked(self.env.len)
-            .ok_or(Fault::Capacity)?;
-        let cell = next.first_mut().ok_or(Fault::Capacity)?;
+        let (prior, cell) = self.env.append_view(self.len)?;
         match position {
             NamePosition::First => chain.root = Some(id),
             NamePosition::Present(_) => return Err(Fault::InvalidState),
@@ -2361,11 +2821,12 @@ where
                     .map_err(|_| Fault::Overflow)?
                     .checked_sub(1)
                     .ok_or(Fault::InvalidState)?;
-                let Record::Binding(owner) = &mut prior.get_mut(offset).ok_or(Fault::Capacity)?.0
+                let Record::Binding(found, owner) =
+                    &mut prior.get_mut(offset).ok_or(Fault::Capacity)?.0
                 else {
                     return Err(Fault::InvalidState);
                 };
-                if !owner.belongs_to(chain.scope, parent) {
+                if *found != parent || !owner.belongs_to(chain.scope, parent) {
                     return Err(Fault::InvalidState);
                 }
                 let link = if let NamePosition::Vacant(_, side) = position {
@@ -2379,21 +2840,23 @@ where
                 *link = Some(id);
             }
         }
-        cell.0 = Record::Binding(Binding {
-            children: [None; 2],
-            is_replacement: matches!(position, NamePosition::Deleted(_)),
-            owner: chain.scope,
-            shared: None,
-            previous: chain.head,
-            name,
-            kind,
-            value: if kind == BindingKind::EvalVar && value.is_none() {
-                BindingValue::Deleted(None)
-            } else {
-                BindingValue::Live(value)
+        cell.0 = Record::Binding(
+            id,
+            Binding {
+                children: [None; 2],
+                is_replacement: matches!(position, NamePosition::Deleted(_)),
+                owner: chain.scope,
+                source: BindingSource::Local(kind),
+                previous: chain.head,
+                name,
+                value: if kind == BindingKind::EvalVar && value.is_none() {
+                    BindingValue::Deleted(None)
+                } else {
+                    BindingValue::Live(value)
+                },
             },
-        });
-        self.env.len = len;
+        );
+        self.len = len;
         chain.head = Some(id);
         if chain.scope == self.lexical.scope {
             self.lexical = chain;
@@ -2413,6 +2876,7 @@ where
         name: StringId,
         copy: bool,
     ) -> Result<(), Fault<E>> {
+        self.env.check_payer(budget)?;
         let parent = self
             .env
             .outer(self.lexical.scope)?
@@ -2465,7 +2929,11 @@ where
             if let Shared::Export(id) = cell {
                 SnapshotError::require_link(valid_link(SnapshotLink::Export { owner, id }))?;
             }
-            self.env.binding_mut(owner)?.shared = Some(cell);
+            let Record::Binding(_, binding) = self.env.record_in_mut(self.len, owner.index())?
+            else {
+                return Err(Fault::InvalidState.into());
+            };
+            binding.link(cell)?;
         }
         Ok(())
     }
@@ -2484,16 +2952,23 @@ where
     }
 
     pub fn commit(self, host: &impl Cancellation, budget: &mut Budget) -> Result<(), Fault<E>> {
-        self.commit_with(|| budget.poll(host).map_err(Stop::fault))
+        self.commit_with(host, budget, |_| Ok(()))
     }
 
     /// Obtain the final mutable host view before committing related data.
     /// The publisher must check cancellation after acquiring its own
     /// views. Installing the chain head then needs no further host call.
     pub fn commit_with(
-        mut self,
-        publish: impl FnOnce() -> Result<(), Fault<E>>,
+        self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        publish: impl FnOnce(&mut Budget) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
+        self.env.check_payer(budget)?;
+        let publish = |budget: &mut Budget| {
+            budget.poll(host).map_err(Stop::fault)?;
+            publish(budget)
+        };
         let scope = if self.lexical.scope == EnvironmentId::GLOBAL {
             &mut self.env.global
         } else if let Some(vars) = self.variables
@@ -2501,41 +2976,43 @@ where
         {
             let a = self.env.position(self.lexical.scope.index())?;
             let b = self.env.position(vars.scope.index())?;
-            let slots = self.env.slots.write()?;
+            let slots = self.env.slots.write_funded(host, budget)?;
             let [left, right] = slots
                 .get_disjoint_mut([a, b])
                 .map_err(|_| Fault::Capacity)?;
-            let (Record::Scope(lexical), Record::Scope(variable)) = (&mut left.0, &mut right.0)
+            let (Record::Scope(lexical_id, lexical), Record::Scope(variable_id, variable)) =
+                (&mut left.0, &mut right.0)
             else {
                 return Err(Fault::InvalidState);
             };
-            publish()?;
+            if *lexical_id != self.lexical.scope || *variable_id != vars.scope {
+                return Err(Fault::InvalidState);
+            }
+            publish(budget)?;
             lexical.head = self.lexical.head;
             lexical.root = self.lexical.root;
             variable.head = vars.head;
             variable.root = vars.root;
-            self.saved = self.env.len;
+            self.env.len = self.len;
             return Ok(());
         } else {
-            let Record::Scope(scope) = self.env.record_mut(self.lexical.scope.index())? else {
+            let at = EnvironmentArena::<B, E>::position_in(self.len, self.lexical.scope.index())?;
+            let slots = self.env.slots.write_funded(host, budget)?;
+            let record = &mut slots.get_mut(at).ok_or(Fault::Capacity)?.0;
+            record.check_slot(at)?;
+            let Record::Scope(_, scope) = record else {
                 return Err(Fault::InvalidState);
             };
             scope
         };
-        publish()?;
+        publish(budget)?;
         scope.head = self.lexical.head;
         scope.root = self.lexical.root;
         if let Some(key) = self.private {
             scope.kind = ScopeKind::Class(key);
         }
-        self.saved = self.env.len;
+        self.env.len = self.len;
         Ok(())
-    }
-}
-
-impl<B, E> Drop for Declarations<'_, B, E> {
-    fn drop(&mut self) {
-        self.env.len = self.saved;
     }
 }
 
@@ -2547,6 +3024,29 @@ pub struct FunctionBinding {
 }
 
 impl FunctionBinding {
+    /// Absent until a derived constructor binds the result of `super()`.
+    pub const fn receiver(self) -> Option<Value> {
+        self.this
+    }
+}
+
+/// Unlike module receiver lookups, saved function scopes always have a callee.
+#[derive(Clone, Copy)]
+pub struct FunctionScope {
+    callee: ObjectId,
+    receiver: Receiver,
+}
+
+#[derive(Clone, Copy)]
+enum Receiver {
+    Bound {
+        this: Value,
+        new_target: Option<ObjectId>,
+    },
+    Derived(ObjectId),
+}
+
+impl FunctionScope {
     /// Finish a saved call after decoding its callee and optional receiver.
     /// An unbound constructor always has a target and omits the presence flag.
     fn read<H, R>(
@@ -2566,26 +3066,59 @@ impl FunctionBinding {
         if let Some(value) = this {
             SnapshotError::require_link(valid_value(value))?;
         }
-        let new_target = if this.is_none() || input.named_flag("has_new_target")? {
+        let receiver = if let Some(this) = this
+            && !input.named_flag("has_new_target")?
+        {
+            Receiver::Bound {
+                this,
+                new_target: None,
+            }
+        } else {
             let target = ObjectId::new(input.named_u32("new_target_id")?);
             SnapshotError::require_link(valid_value(Value::Object(target)))?;
             if !is_constructor(input, target)? {
                 return Err(SnapshotRecordError::Reference.into());
             }
-            Some(target)
-        } else {
-            None
+            match this {
+                Some(this) => Receiver::Bound {
+                    this,
+                    new_target: Some(target),
+                },
+                None => Receiver::Derived(target),
+            }
         };
-        Ok(Self {
-            callee: Some(callee),
-            this,
-            new_target,
-        })
+        Ok(Self { callee, receiver })
     }
 
-    /// Absent until a derived constructor binds the result of `super()`.
-    pub const fn receiver(self) -> Option<Value> {
-        self.this
+    /// Constructors and calls both own the arguments captured in this scope.
+    pub const fn callee(self) -> ObjectId {
+        self.callee
+    }
+
+    /// Identify a non-constructing call for tail calls and suspended activation restore.
+    pub const fn plain_callee(self) -> Option<ObjectId> {
+        match self.receiver {
+            Receiver::Bound {
+                new_target: None, ..
+            } => Some(self.callee),
+            Receiver::Bound {
+                new_target: Some(_),
+                ..
+            }
+            | Receiver::Derived(_) => None,
+        }
+    }
+
+    const fn view(self) -> FunctionBinding {
+        let (this, new_target) = match self.receiver {
+            Receiver::Bound { this, new_target } => (Some(this), new_target),
+            Receiver::Derived(target) => (None, Some(target)),
+        };
+        FunctionBinding {
+            this,
+            new_target,
+            callee: Some(self.callee),
+        }
     }
 
     fn write<H, W>(
@@ -2597,20 +3130,22 @@ impl FunctionBinding {
         H: Host,
         W: Writer,
     {
-        let callee = self.callee.ok_or(Fault::InvalidState)?;
-        let tag = match (self.this, self.new_target) {
-            (Some(_), _) => 7,
-            (None, Some(_)) => 10,
-            (None, None) => return Err(Fault::InvalidState.into()),
+        let tag = match self.receiver {
+            Receiver::Bound { .. } => 7,
+            Receiver::Derived(_) => 10,
         };
         out.named_u8("kind", tag)?;
         out.named_u32("owner", parent.index())?;
-        out.named_u32("object_id", callee.index())?;
-        if let Some(receiver) = self.this {
-            out.named_value("receiver", receiver)?;
-            out.named_flag("has_new_target", self.new_target.is_some())?;
-        }
-        if let Some(target) = self.new_target {
+        out.named_u32("object_id", self.callee.index())?;
+        let target = match self.receiver {
+            Receiver::Bound { this, new_target } => {
+                out.named_value("receiver", this)?;
+                out.named_flag("has_new_target", new_target.is_some())?;
+                new_target
+            }
+            Receiver::Derived(target) => Some(target),
+        };
+        if let Some(target) = target {
             return out.named_u32("new_target_id", target.index());
         }
         Ok(())
@@ -2619,18 +3154,49 @@ impl FunctionBinding {
 
 struct ParameterLinks<'a> {
     slots: &'a mut [EnvironmentSlot],
-    scope: EnvironmentId,
+    mapping: &'a mut Option<Mapping>,
     linked: usize,
 }
 
 impl Drop for ParameterLinks<'_> {
     fn drop(&mut self) {
+        let Some(mapping) = self.mapping.take() else {
+            return;
+        };
         for slot in self.slots.iter_mut().take(self.linked) {
-            if let Record::Binding(b) = &mut slot.0
-                && b.owner == self.scope
-            {
-                b.shared = None;
+            if let Record::Binding(id, binding) = &mut slot.0 {
+                mapping.undo(*id, binding);
             }
+        }
+    }
+}
+
+/// A visited prefix cannot contain a previously committed parameter
+/// for this scope: the mapper stops before crossing any shared binding.
+#[derive(Clone, Copy)]
+struct Mapping {
+    scope: EnvironmentId,
+    last: BindingId,
+}
+
+impl Mapping {
+    fn shared(mapping: Option<Self>, id: BindingId, binding: &Binding) -> Option<Shared> {
+        let shared = binding.shared()?;
+        if mapping.is_some_and(|m| m.hides(id, binding)) {
+            return None;
+        }
+        Some(shared)
+    }
+
+    fn hides(self, id: BindingId, binding: &Binding) -> bool {
+        id.index() <= self.last.index()
+            && binding.owner == self.scope
+            && matches!(binding.source, BindingSource::Parameter(_))
+    }
+
+    fn undo(self, id: BindingId, binding: &mut Binding) {
+        if self.hides(id, binding) {
+            binding.source = BindingSource::Local(BindingKind::Mutable);
         }
     }
 }
@@ -2648,8 +3214,6 @@ struct SnapshotLinks<V, L> {
     valid_value: V,
     valid_link: L,
     largest_parameter: u32,
-    last_module: Option<u32>,
-    largest_result: Option<u32>,
 }
 
 impl<V, L> SnapshotLinks<V, L> {
@@ -2658,8 +3222,6 @@ impl<V, L> SnapshotLinks<V, L> {
             valid_value,
             valid_link,
             largest_parameter: 0,
-            last_module: None,
-            largest_result: None,
         }
     }
 }
@@ -2708,7 +3270,7 @@ enum PendingDeclaration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModuleBinding {
     program: u32,
-    evaluation: Option<ObjectId>,
+    evaluation: Option<Evaluation>,
     children: [Option<NonZeroU32>; 2],
 }
 
@@ -2716,7 +3278,10 @@ impl ModuleBinding {
     const fn new(program: u32, evaluation: Option<ObjectId>) -> Self {
         Self {
             program,
-            evaluation,
+            evaluation: match evaluation {
+                None => None,
+                Some(id) => Some(Evaluation::new(id)),
+            },
             children: [None; 2],
         }
     }
@@ -2726,13 +3291,116 @@ impl ModuleBinding {
     }
 
     pub const fn evaluation(self) -> Option<ObjectId> {
-        self.evaluation
+        match self.evaluation {
+            None => None,
+            Some(result) => Some(result.id),
+        }
     }
+}
+
+/// A module with no deferred result still needs a top-level capability.
+/// Consume this selection once, before creating its resolving callbacks.
+pub struct EvaluationTarget {
+    results: ResultSlots,
+    payer: Account,
+    scope: EnvironmentId,
+    program: CodeId,
+    promise: Option<ObjectId>,
+}
+
+impl EvaluationTarget {
+    pub fn check<E>(
+        &self,
+        budget: &Budget,
+        results: CurrentResults<'_>,
+        scope: EnvironmentId,
+        program: CodeId,
+    ) -> Result<(), Fault<E>> {
+        if self.scope != scope || self.program != program {
+            return Err(Fault::InvalidState);
+        }
+        self.check_results(budget, results)
+    }
+
+    pub fn into_promise<E>(
+        self,
+        budget: &Budget,
+        results: CurrentResults<'_>,
+    ) -> Result<Option<ObjectId>, Fault<E>> {
+        self.check_results(budget, results)?;
+        Ok(self.promise)
+    }
+
+    fn check_results<E>(
+        &self,
+        budget: &Budget,
+        results: CurrentResults<'_>,
+    ) -> Result<(), Fault<E>> {
+        self.payer.check(budget)?;
+        if !results.accepts(self.results) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+}
+
+/// A second trie in module scopes indexes evaluation owners independently
+/// of program order. No other lexical record is visited during admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Evaluation {
+    id: ObjectId,
+    children: [Option<NonZeroU32>; 2],
+}
+
+impl Evaluation {
+    const fn new(id: ObjectId) -> Self {
+        Self {
+            id,
+            children: [None; 2],
+        }
+    }
+}
+
+/// Both vacant destinations come from the same exclusive arena view.
+struct Claim<'a> {
+    link: &'a mut Option<NonZeroU32>,
+    scope: NonZeroU32,
+    result: &'a mut Option<Evaluation>,
+    promise: ObjectId,
+}
+
+impl Claim<'_> {
+    const fn publish(self) {
+        *self.link = Some(self.scope);
+        *self.result = Some(Evaluation::new(self.promise));
+    }
+}
+
+/// Rebuild the owner with the module index on restore.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ModuleScopes(Identity);
+
+/// A nonempty search trie always records its last published program.
+struct ModuleIndex {
+    owner: ModuleScopes,
+    results: Option<NonZeroU32>,
+    root: NonZeroU32,
+    last: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Search {
+    Program(u32),
+    Result(ObjectId),
 }
 
 enum ModulePosition {
     Root,
-    Vacant(NonZeroU32, usize),
+    Vacant {
+        root: NonZeroU32,
+        parent: NonZeroU32,
+        side: usize,
+    },
     Present(EnvironmentId, ModuleBinding),
 }
 
@@ -2781,6 +3449,7 @@ impl TailScopes {
         budget: &mut Budget,
         caller: &Scope,
         locals: &[EnvironmentSlot],
+        mapping: Option<Mapping>,
     ) -> Result<bool, Stop> {
         let mut owner = self.base;
         let mut depth = 0u32;
@@ -2791,8 +3460,9 @@ impl TailScopes {
             budget.spend(host, Resource::Fuel, 1)?;
             index = index.checked_add(1).ok_or(Stop::Overflow)?;
             match &slot.0 {
-                Record::Scope(scope) => {
-                    if !matches!(scope.kind, ScopeKind::Lexical | ScopeKind::Catch)
+                Record::Scope(found, scope) => {
+                    if found.index() != index.get()
+                        || !matches!(scope.kind, ScopeKind::Lexical | ScopeKind::Catch)
                         || scope.outer() != Some(owner)
                         || scope.realm != caller.realm
                         || head != previous
@@ -2804,10 +3474,14 @@ impl TailScopes {
                     previous = None;
                     depth = depth.checked_add(1).ok_or(Stop::Overflow)?;
                 }
-                Record::Binding(binding) => {
-                    if binding.owner != owner
-                        || !matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
-                        || binding.shared.is_some()
+                Record::Binding(found, binding) => {
+                    if found.index() != index.get()
+                        || binding.owner != owner
+                        || !matches!(
+                            binding.kind(),
+                            BindingKind::Mutable | BindingKind::Immutable
+                        )
+                        || Mapping::shared(mapping, *found, binding).is_some()
                         || binding.previous != previous
                     {
                         return Ok(false);
@@ -2889,16 +3563,19 @@ pub struct EnvironmentSlot(Record);
 /// an intervening guest entry invalidates reuse of the earlier base.
 #[derive(Clone, Copy)]
 struct PrivateCall {
-    base: EnvironmentId,
+    base: NonZeroU32,
     heap_slots: u32,
 }
 
 impl EnvironmentSlot {
     const fn module(&self) -> Option<ModuleBinding> {
-        if let Record::Scope(Scope {
-            kind: ScopeKind::Module(binding),
-            ..
-        }) = self.0
+        if let Record::Scope(
+            _,
+            Scope {
+                kind: ScopeKind::Module(binding),
+                ..
+            },
+        ) = self.0
         {
             Some(binding)
         } else {
@@ -2911,25 +3588,42 @@ impl EnvironmentSlot {
 enum Record {
     #[default]
     Vacant,
-    Scope(Scope),
-    Binding(Binding),
+    Scope(EnvironmentId, Scope),
+    Binding(BindingId, Binding),
     Private(PrivateName),
 }
 
 impl Record {
+    /// Host views can shift between calls. Check the identity in the
+    /// borrowed record before reading or updating it through an arena ID.
+    fn check_slot<E>(&self, offset: usize) -> Result<(), Fault<E>> {
+        let index = match self {
+            Self::Scope(id, _) => id.index(),
+            Self::Binding(id, _) => id.index(),
+            Self::Private(key) => key.id.index(),
+            Self::Vacant => return Err(Fault::InvalidState),
+        };
+        if usize::try_from(index).ok().and_then(|id| id.checked_sub(1)) != Some(offset) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
     fn at<E>(slots: &[EnvironmentSlot], offset: usize) -> Result<&Self, Fault<E>> {
-        Ok(&slots.get(offset).ok_or(Fault::Capacity)?.0)
+        let record = &slots.get(offset).ok_or(Fault::Capacity)?.0;
+        record.check_slot(offset)?;
+        Ok(record)
     }
 
     const fn scope<E>(&self) -> Result<&Scope, Fault<E>> {
-        let Self::Scope(scope) = self else {
+        let Self::Scope(_, scope) = self else {
             return Err(Fault::InvalidState);
         };
         Ok(scope)
     }
 
     const fn binding<E>(&self) -> Result<&Binding, Fault<E>> {
-        let Self::Binding(binding) = self else {
+        let Self::Binding(_, binding) = self else {
             return Err(Fault::InvalidState);
         };
         Ok(binding)
@@ -2993,21 +3687,22 @@ impl Scope {
             ScopeKind::Lexical | ScopeKind::Catch => {}
             ScopeKind::Module(module) => {
                 module.program = gc.index(Space::Program, module.program)?;
-                if let Some(id) = &mut module.evaluation {
-                    *id = gc.object(*id)?;
+                if let Some(result) = &mut module.evaluation {
+                    result.id = gc.object(result.id)?;
                 }
             }
             ScopeKind::Class(id) => *id = gc_private(gc, *id)?,
             ScopeKind::With(id) => *id = gc.object(*id)?,
             ScopeKind::Function(f) => {
-                if let Some(value) = &mut f.this {
-                    *value = gc.value(*value)?;
-                }
-                if let Some(id) = &mut f.callee {
-                    *id = gc.object(*id)?;
-                }
-                if let Some(id) = &mut f.new_target {
-                    *id = gc.object(*id)?;
+                f.callee = gc.object(f.callee)?;
+                match &mut f.receiver {
+                    Receiver::Bound { this, new_target } => {
+                        *this = gc.value(*this)?;
+                        if let Some(id) = new_target {
+                            *id = gc.object(*id)?;
+                        }
+                    }
+                    Receiver::Derived(id) => *id = gc.object(*id)?,
                 }
             }
         }
@@ -3015,15 +3710,8 @@ impl Scope {
     }
 
     const fn plain_call(&self) -> bool {
-        matches!(
-            self.kind,
-            ScopeKind::Lexical
-                | ScopeKind::Function(FunctionBinding {
-                    callee: Some(_),
-                    this: Some(_),
-                    new_target: None,
-                })
-        )
+        matches!(self.kind, ScopeKind::Lexical)
+            || matches!(self.kind, ScopeKind::Function(binding) if binding.plain_callee().is_some())
     }
 
     const fn accepts_exports(self) -> bool {
@@ -3031,15 +3719,8 @@ impl Scope {
     }
 
     const fn accepts_parameters(self) -> bool {
-        matches!(
-            self.kind,
-            ScopeKind::Function(FunctionBinding {
-                callee: Some(_),
-                ..
-            })
-        )
+        matches!(self.kind, ScopeKind::Function(_))
     }
-
     fn write<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
@@ -3080,8 +3761,8 @@ impl Scope {
                 out.named_flag("scope_flag", true)?;
                 out.named_u32("program", program)?;
                 out.named_flag("has_evaluation", evaluation.is_some())?;
-                if let Some(id) = evaluation {
-                    out.named_u32("evaluation", id.index())?;
+                if let Some(result) = evaluation {
+                    out.named_u32("evaluation", result.id.index())?;
                 }
                 Ok(())
             }
@@ -3101,7 +3782,7 @@ pub enum ScopeKind {
     Catch,
     Module(ModuleBinding),
     Class(PrivateId),
-    Function(FunctionBinding),
+    Function(FunctionScope),
     With(ObjectId),
 }
 
@@ -3152,7 +3833,7 @@ impl ScopeKind {
         } else {
             Some(input.named_value("receiver")?)
         };
-        let binding = FunctionBinding::read(input, callee, this, valid_value, is_constructor)?;
+        let binding = FunctionScope::read(input, callee, this, valid_value, is_constructor)?;
         Ok(Self::Function(binding))
     }
 }
@@ -3163,10 +3844,9 @@ struct Binding {
     // Derived on insertion, including when cloning or reading a snapshot.
     children: [Option<BindingId>; 2],
     is_replacement: bool,
-    shared: Option<Shared>,
+    source: BindingSource,
     previous: Option<BindingId>,
     name: StringId,
-    kind: BindingKind,
     value: BindingValue,
 }
 
@@ -3176,7 +3856,51 @@ enum BindingValue {
     Deleted(Option<BindingId>),
 }
 
+/// Only direct mutable parameters can be mapped. Exports retain their
+/// declared mutability. One tag leaves room for the slot identity.
+#[derive(Clone, Copy)]
+enum BindingSource {
+    Local(BindingKind),
+    Parameter(ParameterId),
+    MutableExport(ExportId),
+    ImmutableExport(ExportId),
+}
+
 impl Binding {
+    const fn kind(&self) -> BindingKind {
+        match self.source {
+            BindingSource::Local(kind) => kind,
+            BindingSource::Parameter(_) | BindingSource::MutableExport(_) => BindingKind::Mutable,
+            BindingSource::ImmutableExport(_) => BindingKind::Immutable,
+        }
+    }
+
+    const fn shared(&self) -> Option<Shared> {
+        match self.source {
+            BindingSource::Local(_) => None,
+            BindingSource::Parameter(id) => Some(Shared::Parameter(id)),
+            BindingSource::MutableExport(id) | BindingSource::ImmutableExport(id) => {
+                Some(Shared::Export(id))
+            }
+        }
+    }
+
+    const fn link<E>(&mut self, cell: Shared) -> Result<(), Fault<E>> {
+        self.source = match (self.source, cell) {
+            (BindingSource::Local(BindingKind::Mutable), Shared::Parameter(id)) => {
+                BindingSource::Parameter(id)
+            }
+            (BindingSource::Local(BindingKind::Mutable), Shared::Export(id)) => {
+                BindingSource::MutableExport(id)
+            }
+            (BindingSource::Local(BindingKind::Immutable), Shared::Export(id)) => {
+                BindingSource::ImmutableExport(id)
+            }
+            _ => return Err(Fault::InvalidState),
+        };
+        Ok(())
+    }
+
     const fn value(&self) -> Option<Value> {
         match self.value {
             BindingValue::Live(value) => value,
@@ -3187,10 +3911,10 @@ impl Binding {
     /// Mapped parameters, live exports and imports read another cell.
     /// An uninitialized declaration has no direct value to return.
     const fn direct_value(&self) -> Option<Value> {
-        if self.shared.is_some() {
+        if self.shared().is_some() {
             return None;
         }
-        match self.kind {
+        match self.kind() {
             BindingKind::Import(_) => None,
             BindingKind::Mutable
             | BindingKind::Immutable
@@ -3219,17 +3943,12 @@ impl Binding {
         H: Host,
         W: Writer,
     {
-        let (tag, shared) = match self.shared {
-            Some(Shared::Parameter(id)) => (6, Some(id.index())),
-            Some(Shared::Export(id)) => match self.kind {
-                BindingKind::Mutable => (11, Some(id.index())),
-                BindingKind::Immutable => (12, Some(id.index())),
-                BindingKind::Import(_) | BindingKind::FunctionName | BindingKind::EvalVar => {
-                    return Err(Fault::InvalidState.into());
-                }
-            },
-            None => {
-                let tag = match self.kind {
+        let (tag, shared) = match self.source {
+            BindingSource::Parameter(id) => (6, Some(id.index())),
+            BindingSource::MutableExport(id) => (11, Some(id.index())),
+            BindingSource::ImmutableExport(id) => (12, Some(id.index())),
+            BindingSource::Local(kind) => {
+                let tag = match kind {
                     BindingKind::Mutable => 1,
                     BindingKind::Immutable => 2,
                     BindingKind::FunctionName => 3,
@@ -3245,7 +3964,7 @@ impl Binding {
         if let Some(index) = shared {
             return out.named_u32("shared_id", index);
         }
-        if let BindingKind::Import(id) = self.kind {
+        if let BindingKind::Import(id) = self.kind() {
             out.named_u32("import_id", id.index())?;
         }
         out.named_flag("initialized", self.value().is_some())?;
@@ -3277,10 +3996,10 @@ impl Chain {
     /// only a tombstone with the exact same name may point at one.
     fn candidate(self, slots: &[EnvironmentSlot], id: BindingId) -> Option<&Binding> {
         let offset = usize::try_from(id.index()).ok()?.checked_sub(1)?;
-        let Record::Binding(binding) = &slots.get(offset)?.0 else {
+        let Record::Binding(found, binding) = &slots.get(offset)?.0 else {
             return None;
         };
-        (binding.owner == self.scope).then_some(binding)
+        (*found == id && binding.owner == self.scope).then_some(binding)
     }
 }
 
@@ -3290,6 +4009,58 @@ enum NamePosition {
     Present(BindingId),
     Vacant(BindingId, usize),
     Deleted(BindingId),
+}
+
+/// Keep a failed rebuild funded but exclude its rows from every lookup.
+struct Records<B> {
+    storage: BoundTable<B, EnvironmentSlot>,
+    retired: bool,
+}
+
+impl<B: ScopeBuffer> Records<B> {
+    const fn require_live<E>(&self) -> Result<(), Fault<E>> {
+        if self.retired {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    fn check_payer<E>(&self, budget: &Budget) -> Result<(), Fault<E>> {
+        self.require_live()?;
+        self.storage.check_payer(budget)
+    }
+
+    fn read<E>(&self) -> Result<&[EnvironmentSlot], Fault<E>> {
+        self.require_live()?;
+        self.storage.read()
+    }
+
+    fn write_funded<E>(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+    ) -> Result<&mut [EnvironmentSlot], Fault<E>> {
+        self.require_live()?;
+        self.storage.write_funded(host, budget)
+    }
+
+    fn write<E>(&mut self) -> Result<&mut [EnvironmentSlot], Fault<E>> {
+        self.require_live()?;
+        self.storage.write()
+    }
+}
+
+/// Replay borrows the arena's only allocation. Return it on every exit,
+/// including a host unwind. Only a complete replay can publish the indexes.
+struct Replay<'a, B> {
+    destination: &'a mut BoundTable<B, EnvironmentSlot>,
+    prefix: EnvironmentArena<B, Infallible>,
+}
+
+impl<B> Drop for Replay<'_, B> {
+    fn drop(&mut self) {
+        core::mem::swap(self.destination, &mut self.prefix.slots.storage);
+    }
 }
 
 fn gc_private(gc: &mut Gc<'_>, id: PrivateId) -> GcResult<PrivateId> {

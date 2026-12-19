@@ -4,5 +4,8 @@ interpreter_library(
     name = "date_fields",
     src = "lib.rs",
     visibility = ["//jillclimb/runtime/builtins/date_call:__pkg__"],
-    deps = ["//jillclimb/runtime/builtins/date"],
+    deps = [
+        "//jillclimb/runtime/builtins/date",
+        "//jillclimb/runtime/value",
+    ],
 )

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb::{CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, ValueHandle, compile,
+};
 use jillclimb_host::{Local, run};
 
 /// A program owns its inputs. Running it in a second realm neither consumes
@@ -32,19 +34,22 @@ fn string_read_excludes_execution() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let template = run(jillclimb::Pristine::new(&Local, &policy)).unwrap();
     let realm = Realm::from_template(&Local, &policy, &template);
-    let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+    let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
         panic!("expected string");
     };
     realm
         .with_string(id, |units| {
             assert_eq!(units, [0xd800, 0xd83d, 0xde00]);
             assert!(matches!(
-                run(realm.execute(&program)),
+                run(realm.execute_value(&program)),
                 Err(ExecutionError::Busy)
             ));
         })
         .unwrap();
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::String(id));
+    assert_eq!(
+        run(realm.execute_value(&program)).unwrap(),
+        ValueHandle::String(id)
+    );
 }
 
 /// JSON input is strictly decoded data. Errors in either encoding or grammar
@@ -62,13 +67,53 @@ fn decode_json_data() {
             Some(jillclimb::ErrorKind::Syntax)
         );
     }
-    assert_eq!(run(realm.parse_json(b"1.25")).unwrap(), Value::Number(1.25));
-    let Value::String(id) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
+    assert_eq!(
+        run(realm.parse_json(b"1.25")).unwrap(),
+        ValueHandle::Number(1.25)
+    );
+    let ValueHandle::String(id) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
         panic!("expected JSON string");
     };
     realm
         .with_string(id, |units| assert_eq!(units, [0xdfff]))
         .unwrap();
+}
+
+/// Host JSON requests must collect even when no script runs. Both the
+/// result and a syntax exception can move with previously retained roots.
+#[test]
+fn json_handoff_collects_before_issuing_handles() {
+    const PADDING: usize = 512 * 1024;
+    let policy = Policy::permissive();
+    for valid in [true, false] {
+        let realm = Realm::new(&Local, &policy);
+        let original = run(realm.parse_json(b"{}")).unwrap().object().unwrap();
+        let retained = realm.retain_object(original).unwrap();
+        let mut data = vec![b' '; PADDING];
+        data.extend_from_slice(if valid { br#""ok""# } else { b"[" });
+        let result = run(realm.parse_json(&data));
+        if valid {
+            let ValueHandle::String(id) = result.unwrap() else {
+                panic!("expected JSON string");
+            };
+            realm
+                .with_string(id, |units| assert_eq!(units, b"ok".map(u16::from)))
+                .unwrap();
+        } else {
+            let Err(ExecutionError::Exception(value)) = result else {
+                panic!("expected a JSON exception");
+            };
+            assert_eq!(
+                realm.error_kind(value).unwrap(),
+                Some(jillclimb::ErrorKind::Syntax)
+            );
+        }
+        assert!(!realm.owns_object(original));
+        let current = realm.object_handle(&retained).unwrap();
+        assert!(realm.owns_object(current));
+        assert_eq!(realm.used(Resource::Frames).unwrap(), 0);
+        assert_eq!(run(realm.parse_json(b"null")).unwrap(), ValueHandle::Null);
+    }
 }
 
 /// Globals survive evaluation. Lexical bindings remain local to each realm

@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::{Arithmetic, BigInt, Error};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
@@ -165,11 +165,14 @@ async fn double(
     budget: &mut Budget,
 ) -> Result<BigIntId, Error<Fault<fmt::Error>>> {
     table
-        .create(host, budget, 2, |table, dest, budget| {
+        .create(host, budget, 2, |table, dest, mut meter| {
             let one = table.get(BigIntId::new(1)).map_err(Error::Interrupted)?;
-            finish(Arithmetic::Add.apply(one, one, dest, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
-            }))
+            finish(
+                Arithmetic::Add
+                    .plan(one, one)
+                    .unwrap()
+                    .apply(dest, &mut || meter.charge()),
+            )
         })
         .await
 }
@@ -237,7 +240,7 @@ fn read_only_table() {
     }
 }
 
-fn populated(policy: &Policy) -> (TestHost, Budget, BigInts<TestHost>) {
+fn populated(policy: &Policy) -> (TestHost, OwnedBudget, BigInts<TestHost>) {
     let host = TestHost::default();
     let mut budget = Budget::new(policy);
     let mut table = BigInts::new();
@@ -800,31 +803,22 @@ fn restore_failures() {
     }
 }
 
-/// The dependent write sees a provisional ID and full peak memory. On
-/// failure only work charges survive. Retrying produces the same identity.
+/// Dropped staging retains work charges but neither storage nor an ID.
+/// Only retry and successful publication return the canonical identity.
 #[test]
 fn dependent_write() {
     for policy in [Policy::default(), Policy::permissive()] {
         let (host, mut budget, mut table) = populated(&policy);
         for (bits, id, peak) in [(0, 0, 8), (1, 1, 8), (u64::MAX, 2, 24)] {
             let before = budget.used(Resource::Fuel);
-            let result: Result<(), _> =
-                finish(
-                    table.intern64_with(&host, &mut budget, bits, true, |budget, proposed| {
-                        assert_eq!(proposed.index(), id);
-                        assert_eq!(budget.used(Resource::MemoryBytes), peak);
-                        budget.charge(&host, Resource::Fuel, 7)?;
-                        Err(Fault::Host(fmt::Error))
-                    }),
-                );
-            assert_eq!(result, Err(Fault::Host(fmt::Error)));
-            assert!(budget.used(Resource::Fuel) >= before + 7);
+            let prepared = finish(table.prepare64(&host, &mut budget, bits, true)).unwrap();
+            assert_eq!(prepared.budget().used(Resource::MemoryBytes), peak);
+            let spent = prepared.budget().used(Resource::Fuel);
+            assert!(spent >= before);
+            drop(prepared);
+            assert_eq!(budget.used(Resource::Fuel), spent);
             retained(&table, &budget);
-            let value =
-                finish(
-                    table.intern64_with(&host, &mut budget, bits, true, |_, proposed| Ok(proposed)),
-                )
-                .unwrap();
+            let value = finish(table.intern64(&host, &mut budget, bits, true)).unwrap();
             assert_eq!(value.index(), id);
             assert_eq!(table.bits64(value).unwrap(), bits);
         }
@@ -840,22 +834,18 @@ fn cancelled_stage() {
     for policy in [Policy::default(), Policy::permissive()] {
         for bits in [0, 1, 2] {
             let (host, mut budget, mut table) = populated(&policy);
-            let result = finish(
-                table.intern64_with(&host, &mut budget, bits, false, |_, id| {
-                    host.cancelled.store(true, Relaxed);
-                    Ok(id)
-                }),
-            );
+            let prepared = finish(table.prepare64(&host, &mut budget, bits, false)).unwrap();
+            host.cancelled.store(true, Relaxed);
+            let result = prepared.commit(|| panic!("cancelled publication"));
             assert_eq!(result, Err(Fault::Cancelled));
             retained(&table, &budget);
         }
         let (host, mut budget, mut table) = populated(&policy);
         *host.failure.lock().unwrap() = Some((1, Failure::Short));
-        let result: Result<(), _> =
-            finish(table.intern64_with(&host, &mut budget, 2, false, |_, _| {
-                panic!("invalid buffer reached staging")
-            }));
-        assert_eq!(result, Err(Fault::Capacity));
+        assert!(matches!(
+            finish(table.prepare64(&host, &mut budget, 2, false)),
+            Err(Fault::Capacity)
+        ));
         retained(&table, &budget);
     }
 }
@@ -976,4 +966,213 @@ fn wide_failures_preserve_the_first_cause() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Reusing a stored ID needs the original payer and a live host,
+/// but spends no fuel and allocates no limbs.
+#[test]
+fn conversion_identity() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut table = BigInts::new();
+    let first = BigIntId::new(1);
+    assert!(matches!(
+        table.existing(&host, &mut budget, first),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(host.calls.load(Relaxed), 0);
+    assert_eq!(
+        finish(table.intern(&host, &mut budget, BigInt::ONE)),
+        Ok(first)
+    );
+    let fuel = budget.used(Resource::Fuel);
+    let live = budget.used(Resource::MemoryBytes);
+    let mut peer = Budget::new(&Policy::default());
+    assert!(matches!(
+        table.existing(&host, &mut peer, first),
+        Err(Fault::InvalidState)
+    ));
+    let stored = table.existing(&host, &mut budget, first).unwrap();
+    assert_eq!(stored.commit(|| ()), Ok(first));
+    let stored = table.existing(&host, &mut budget, first).unwrap();
+    host.cancelled.store(true, Relaxed);
+    assert_eq!(
+        stored.commit(|| panic!("stopped conversion")),
+        Err(Fault::Cancelled)
+    );
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), live);
+    assert_eq!(host.calls.load(Relaxed), 1);
+}
+
+/// A restored table cannot spend or serialize against its source meter.
+#[test]
+fn restored_storage_owner() {
+    let policy = Policy::default();
+    let (host, mut budget, mut table) = populated(&policy);
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    let calls = host.calls.load(Relaxed);
+    let fuel = budget.used(Resource::Fuel);
+    let mut saved = Stream::default();
+    let mut encoder = Encoder::new(&host, &mut saved, &budget, 1).unwrap();
+    assert!(matches!(
+        restored.write_snapshot(&mut encoder),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+    table.write_snapshot(&mut encoder).unwrap();
+    assert_eq!(encoder.finish().unwrap().bytes(), checkpoint.bytes());
+    let result = finish(restored.intern_i128(&host, &mut budget, 2));
+    assert_eq!(result, Err(Fault::InvalidState));
+    assert_eq!(
+        finish(table.intern_i128(&host, &mut copied, 2)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(host.calls.load(Relaxed), calls);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(copied.used(Resource::Fuel), fuel);
+    retained(&table, &budget);
+    retained(&restored, &copied);
+    assert_eq!(
+        finish(restored.intern_i128(&host, &mut copied, 2))
+            .unwrap()
+            .index(),
+        2
+    );
+    assert_eq!(copied.used(Resource::MemoryBytes), 16);
+    retained(&table, &budget);
+}
+
+/// Dense relocation can reuse the first integer ID without changing
+/// the payer. Only a trace that moved nothing may preserve stale readers.
+#[test]
+fn compaction_retires_integer_readers() {
+    use jillclimb_gc::{Gc, GcSlot};
+
+    let policy = Policy::default();
+    let host = TestHost::default();
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    let first = finish(table.intern_i128(&host, &mut budget, 13)).unwrap();
+    let last = finish(table.intern_i128(&host, &mut budget, 37)).unwrap();
+    let pending = table.suspend(first).unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    let calls = host.calls.load(Relaxed);
+    for (keep_first, foreign_payer) in [(true, false), (false, true), (false, false)] {
+        let mut scratch = [GcSlot::default(); 3];
+        let mut gc = Gc::new(&mut scratch, [0, 0, 0, 0, 0, 3, 0, 0], &|| false).unwrap();
+        let trace = table.gc_roots(&mut gc).unwrap();
+        if keep_first {
+            gc.bigint(first).unwrap();
+        }
+        gc.bigint(last).unwrap();
+        while gc.pop().unwrap().is_some() {}
+        gc.plan().unwrap();
+        if foreign_payer {
+            let mut foreign = Budget::new(&policy);
+            assert_eq!(
+                trace.compact(&mut gc, &mut foreign),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(foreign.used(Resource::MemoryBytes), 0);
+            assert_eq!(pending.enter(&table), Ok(first));
+            continue;
+        }
+        trace.compact(&mut gc, &mut budget).unwrap();
+        assert_eq!(host.calls.load(Relaxed), calls);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        if keep_first {
+            assert_eq!(pending.enter(&table), Ok(first));
+        } else {
+            assert_eq!(gc.bigint(last).unwrap(), first);
+            assert_eq!(table.bits64(first), Ok(37));
+            assert_eq!(pending.enter(&table), Err(Fault::InvalidState));
+        }
+    }
+
+    // Snapshot the retained reservation and regrow into the released ID.
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    assert_eq!(copied.used(Resource::MemoryBytes), bytes);
+    assert_eq!(restored.bits64(first), Ok(37));
+    assert_eq!(
+        finish(restored.intern_i128(&host, &mut copied, 13)),
+        Ok(last)
+    );
+    assert_eq!(copied.used(Resource::MemoryBytes), bytes);
+    assert_eq!(pending.enter(&restored), Err(Fault::InvalidState));
+}
+
+#[test]
+fn cancelled_compaction_retires_partial_limbs() {
+    use jillclimb_gc::{Gc, GcSlot};
+
+    let policy = Policy::default();
+    let host = TestHost::default();
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    let first = finish(table.intern_i128(&host, &mut budget, 13)).unwrap();
+    let last = finish(table.intern_i128(&host, &mut budget, 37)).unwrap();
+    let pending = table.suspend(first).unwrap();
+    let mut scratch = [GcSlot::default(); 3];
+    let polls = AtomicUsize::new(usize::MAX);
+    let cancelled = || polls.fetch_sub(1, Relaxed) == 1;
+    let mut gc = Gc::new(&mut scratch, [0, 0, 0, 0, 0, 3, 0, 0], &cancelled).unwrap();
+    let trace = table.gc_roots(&mut gc).unwrap();
+    gc.bigint(last).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    // Interrupt the shift into the shorter descriptor area after the
+    // surviving limb has already overwritten the first integer.
+    polls.store(5, Relaxed);
+    assert_eq!(trace.compact(&mut gc, &mut budget), Err(Fault::Cancelled));
+    assert!(!table.contains(first));
+    assert_eq!(pending.enter(&table), Err(Fault::InvalidState));
+    assert_eq!(budget.status::<fmt::Error>(), Err(Fault::Cancelled));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(
+        finish(table.intern_i128(&host, &mut budget, 37)),
+        Err(Fault::Cancelled)
+    );
+}
+
+#[test]
+fn foreign_integer_plan() {
+    use jillclimb_gc::{Gc, GcSlot};
+    let policy = Policy::default();
+    let host = TestHost::default();
+    let mut budget = Budget::new(&policy);
+    let mut a = BigInts::new();
+    let mut b = BigInts::new();
+    let first = finish(a.intern_i128(&host, &mut budget, 13)).unwrap();
+    let last = finish(a.intern_i128(&host, &mut budget, 37)).unwrap();
+    assert_eq!(finish(b.intern_i128(&host, &mut budget, 17)), Ok(first));
+    assert_eq!(finish(b.intern_i128(&host, &mut budget, 51)), Ok(last));
+    let mut scratch = [GcSlot::default(); 3];
+    let mut gc = Gc::new(&mut scratch, [0, 0, 0, 0, 0, 3, 0, 0], &|| false).unwrap();
+    let target = a.gc_roots(&mut gc).unwrap();
+    let mut peer_slots = [GcSlot::default(); 3];
+    let mut peer = Gc::new(&mut peer_slots, [0, 0, 0, 0, 0, 3, 0, 0], &|| false).unwrap();
+    let other = b.gc_roots(&mut peer).unwrap();
+    peer.bigint(first).unwrap();
+    while peer.pop().unwrap().is_some() {}
+    peer.plan().unwrap();
+    gc.bigint(last).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    assert_eq!(
+        other.compact(&mut gc, &mut budget),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    target.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(a.bits64(first), Ok(37));
+    assert_eq!(b.bits64(first), Ok(17));
 }

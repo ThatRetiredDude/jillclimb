@@ -11,6 +11,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/builtin_work:__pkg__",
+        "//tests/suites/functions:__pkg__",
         "//tests/suites/proxy_builtin:__pkg__",
         "//tests/suites/vm_forward:__pkg__",
     ],

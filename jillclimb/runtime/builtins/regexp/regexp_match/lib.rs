@@ -2,11 +2,22 @@
 
 #![no_std]
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
-use jillclimb_regexp::{Error, Flags, Id, Node, Pattern, Set};
+use jillclimb_regexp::{
+    CaptureNumber, Error, Flags, NameId, Node, NodeId, Pattern, Repeat, RepeatId, Set, SetId,
+    StringId,
+};
 use jillclimb_regexp_character::{Character, canonicalize, line, word};
 use jillclimb_utf16::CodePoint;
+
+/// Meter each transition and resume on fresh credit without returning scratch.
+pub trait Work<B: ?Sized> {
+    type Error;
+    fn step(&self, budget: &mut B) -> Result<bool, Self::Error>;
+    fn refill(&self, budget: &mut B) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
 
 /// One search on an immutable pattern and subject. Indices count UTF-16 units.
 pub struct Matcher<'a> {
@@ -17,8 +28,7 @@ pub struct Matcher<'a> {
     state: State,
     height: usize,
     pending: Option<Entry>,
-    candidate: Option<Candidate>,
-    scan: Option<Scan>,
+    action: Action<'a>,
 }
 
 impl<'a> Matcher<'a> {
@@ -41,8 +51,7 @@ impl<'a> Matcher<'a> {
             state: State::new(start),
             height: 0,
             pending: None,
-            candidate: None,
-            scan: None,
+            action: Action::Search,
         }
     }
 
@@ -67,7 +76,7 @@ impl<'a> Matcher<'a> {
     ) -> Result<Option<Outcome<'w>>, Error<E>> {
         let result = self.drive(scratch, &mut step);
         if !matches!(result, Ok(None | Some(Outcome::NeedSpace(_)))) {
-            self.state.action = Action::Done;
+            self.action = Action::Done;
         }
         result
     }
@@ -77,7 +86,7 @@ impl<'a> Matcher<'a> {
         scratch: &'w mut [Frame],
         step: &mut impl FnMut() -> Result<bool, E>,
     ) -> Result<Option<Outcome<'w>>, Error<E>> {
-        if matches!(self.state.action, Action::Done) {
+        if matches!(self.action, Action::Done) {
             return Err(Error::InvalidState);
         }
         if scratch.len() < self.height {
@@ -90,11 +99,11 @@ impl<'a> Matcher<'a> {
             && !flags.full_unicode()
             && !self.pattern.flags().sticky()
         {
-            if matches!(self.state.action, Action::Search) {
+            if matches!(self.action, Action::Search) {
                 if !step().map_err(Error::Work)? {
                     return Ok(None);
                 }
-                self.state.action = Action::Init;
+                self.action = Action::Init;
             }
             let mut at = self.start;
             while let Some(&unit) = self.input.get(at) {
@@ -114,9 +123,16 @@ impl<'a> Matcher<'a> {
             return Ok(Some(Outcome::NoMatch));
         }
         let count = usize::try_from(self.pattern.captures()).map_err(|_| Error::Overflow)?;
-        loop {
+        // Keep the active transition local. Only a fuel or storage wait
+        // needs to publish the full scan cursor back to the matcher.
+        let mut action = core::mem::replace(&mut self.action, Action::Done);
+        let paused = loop {
             if self.height > scratch.len() {
-                return Ok(Some(Outcome::NeedSpace(self.height)));
+                break Some(Outcome::NeedSpace(Expansion {
+                    need: self.height,
+                    start: scratch.as_ptr().addr(),
+                    len: scratch.len(),
+                }));
             }
             if let Some(entry) = self.pending.take() {
                 *scratch
@@ -124,9 +140,9 @@ impl<'a> Matcher<'a> {
                     .ok_or(Error::InvalidState)? = Frame(entry);
             }
             if !step().map_err(Error::Work)? {
-                return Ok(None);
+                break None;
             }
-            self.state.action = match self.state.action {
+            action = match action {
                 Action::Search => {
                     if self.start > self.input.len() {
                         return Ok(Some(Outcome::NoMatch));
@@ -138,7 +154,7 @@ impl<'a> Matcher<'a> {
                 Action::Init => Action::InitGroup(count),
                 Action::InitGroup(left) => {
                     let i = index(left)?;
-                    *scratch.get_mut(i).ok_or(Error::InvalidState)? = Frame(Entry::Group(None));
+                    *scratch.get_mut(i).ok_or(Error::InvalidState)? = Frame(Entry::Group(i, None));
                     if i == 0 {
                         Action::Visit(self.pattern.root())
                     } else {
@@ -147,42 +163,47 @@ impl<'a> Matcher<'a> {
                 }
                 Action::Visit(id) => self.visit(id, scratch)?,
                 Action::Named(name, flags, number) => {
-                    if self.pattern.name(number) == Some(name)
+                    if self.pattern.name(number.get()) == Some(name)
                         && let Some(span) = *group(scratch, number)?
                     {
                         self.reference(Some(span), flags)?
-                    } else if number < self.pattern.captures() {
-                        Action::Named(name, flags, number.checked_add(1).ok_or(Error::Overflow)?)
+                    } else if number.get() < self.pattern.captures() {
+                        Action::Named(name, flags, number.next().ok_or(Error::Overflow)?)
                     } else {
                         Action::Resume
                     }
                 }
-                Action::Scan => self.scan()?,
-                Action::Resume if self.state.continuation == 0 => {
-                    return Ok(Some(Outcome::Matched(Match {
-                        whole: self.start..self.state.at,
-                        groups: scratch.get(..count).ok_or(Error::InvalidState)?,
-                    })));
+                Action::Scan(scan) => self.scan(scan)?,
+                Action::Resume => {
+                    let Some(next) = self.state.continuation else {
+                        return Ok(Some(Outcome::Matched(Match {
+                            whole: self.start..self.state.at,
+                            groups: scratch.get(..count).ok_or(Error::InvalidState)?,
+                        })));
+                    };
+                    self.resume(next, scratch)?
                 }
-                Action::Resume => self.resume(scratch)?,
-                Action::Backtrack if self.state.choice == 0 => {
-                    let flags = self.pattern.flags();
-                    if flags.sticky()
-                        || self.anchored == Some(true)
-                        || self.start == self.input.len()
-                    {
-                        return Ok(Some(Outcome::NoMatch));
+                Action::Backtrack => {
+                    if let Some(choice) = self.state.choice {
+                        self.backtrack(choice, scratch)?
+                    } else {
+                        let flags = self.pattern.flags();
+                        if flags.sticky()
+                            || self.anchored == Some(true)
+                            || self.start == self.input.len()
+                        {
+                            return Ok(Some(Outcome::NoMatch));
+                        }
+                        let (_, next) = Direction::Forward
+                            .read(self.input, self.start, flags)
+                            .ok_or(Error::InvalidState)?;
+                        self.start = next;
+                        self.state = State::new(next);
+                        Action::Search
                     }
-                    let (_, next) = Direction::Forward
-                        .read(self.input, self.start, flags)
-                        .ok_or(Error::InvalidState)?;
-                    self.start = next;
-                    self.state = State::new(next);
-                    Action::Search
                 }
-                Action::Backtrack => self.backtrack(scratch)?,
-                Action::Look(body, direction) => {
-                    self.then(Return::Look(self.state.choice))?;
+                Action::Look(checkpoint, body, direction) => {
+                    self.then(Return::Look(checkpoint))?;
                     self.state.direction = direction;
                     Action::Visit(body)
                 }
@@ -196,11 +217,11 @@ impl<'a> Matcher<'a> {
                     self.state.at = to;
                     self.endpoints(flags, stop)?
                 }
-                Action::Repeat(id, count) => self.repeat(id, count)?,
-                Action::Enter(id, count) => self.enter(id, count)?,
+                Action::Repeat(active, count) => self.repeat(active, count)?,
+                Action::Enter(active, count) => self.enter(active, count)?,
                 Action::Clear(body, first, end) => {
                     self.save(scratch, first, None)?;
-                    let next = first.checked_add(1).ok_or(Error::Overflow)?;
+                    let next = first.next().ok_or(Error::Overflow)?;
                     if next < end {
                         Action::Clear(body, next, end)
                     } else {
@@ -208,69 +229,77 @@ impl<'a> Matcher<'a> {
                     }
                 }
                 Action::Class(id, flags, to) => {
-                    self.candidate = Some(Candidate {
+                    let candidate = Candidate {
                         id,
                         flags,
                         to,
                         base: self.height,
-                    });
-                    Action::Test(id)
+                    };
+                    Action::Test(candidate, id)
                 }
-                Action::Test(id) => self.test(id)?,
-                Action::Truth(value) => self.truth(scratch, value)?,
+                Action::Test(candidate, id) => self.test(candidate, id)?,
+                Action::Truth(candidate, value) => self.truth(candidate, scratch, value)?,
                 Action::Done => return Err(Error::InvalidState),
             };
-        }
+        };
+        self.action = action;
+        Ok(paused)
     }
 
     // Each transition appends at most one frame. Deferring the write lets a
     // suspended search resume without replaying or charging a transition twice.
-    fn push<E>(&mut self, entry: Entry) -> Result<usize, Error<E>> {
+    fn push<E>(&mut self, entry: Entry) -> Result<NonZeroUsize, Error<E>> {
         if self.pending.is_some() {
             return Err(Error::InvalidState);
         }
-        self.height = self.height.checked_add(1).ok_or(Error::Overflow)?;
+        let depth = NonZeroUsize::MIN
+            .checked_add(self.height)
+            .ok_or(Error::Overflow)?;
+        self.height = depth.get();
         self.pending = Some(entry);
-        Ok(self.height)
+        Ok(depth)
     }
 
     fn then<E>(&mut self, action: Return) -> Result<(), Error<E>> {
-        self.state.continuation = self.push(Entry::Control(action, self.state.continuation))?;
+        let depth = self.push(Entry::Control(action, self.state.continuation))?;
+        self.state.continuation = Some(Continuation(depth));
         Ok(())
     }
 
-    fn choose<E>(&mut self, retry: Action) -> Result<(), Error<E>> {
-        self.state.choice = self.push(Entry::Choice(State {
-            action: retry,
-            ..self.state
-        }))?;
-        Ok(())
+    fn choose<E>(&mut self, retry: Retry) -> Result<Choice, Error<E>> {
+        let choice = Choice(self.push(Entry::Choice(self.state, retry))?);
+        self.state.choice = Some(choice);
+        Ok(choice)
     }
 
     fn save<E>(
         &mut self,
         scratch: &mut [Frame],
-        number: u32,
+        number: CaptureNumber,
         value: Option<Span>,
     ) -> Result<(), Error<E>> {
         let slot = group(scratch, number)?;
-        if self.state.choice != 0 && *slot != value {
+        if self.state.choice.is_some() && *slot != value {
             self.push(Entry::Undo(number, *slot))?;
         }
         *slot = value;
         Ok(())
     }
 
-    fn backtrack<E>(&mut self, scratch: &mut [Frame]) -> Result<Action, Error<E>> {
+    fn backtrack<E>(
+        &mut self,
+        choice: Choice,
+        scratch: &mut [Frame],
+    ) -> Result<Action<'a>, Error<E>> {
         let depth = self.height;
         self.height = index(depth)?;
         let entry = scratch.get(self.height).ok_or(Error::InvalidState)?.0;
-        if depth == self.state.choice {
-            let Entry::Choice(saved) = entry else {
+        if depth == choice.0.get() {
+            let Entry::Choice(saved, retry) = entry else {
                 return Err(Error::InvalidState);
             };
             self.state = saved;
-            return Ok(saved.action);
+            return retry.action(self.pattern);
         }
         if let Entry::Undo(number, old) = entry {
             *group(scratch, number)? = old;
@@ -278,9 +307,13 @@ impl<'a> Matcher<'a> {
         Ok(Action::Backtrack)
     }
 
-    fn resume<E>(&mut self, scratch: &mut [Frame]) -> Result<Action, Error<E>> {
-        let depth = self.state.continuation;
-        let at = index(depth)?;
+    fn resume<E>(
+        &mut self,
+        next: Continuation,
+        scratch: &mut [Frame],
+    ) -> Result<Action<'a>, Error<E>> {
+        let depth = next.0.get();
+        let at = depth.saturating_sub(1);
         let Entry::Control(action, previous) = scratch.get(at).ok_or(Error::InvalidState)?.0 else {
             return Err(Error::InvalidState);
         };
@@ -296,37 +329,35 @@ impl<'a> Matcher<'a> {
                 Ok(Action::Resume)
             }
             Return::Repeat(id, count, begin) => {
-                let Some(Node::Repeat { min, .. }) = self.pattern.node(id) else {
-                    return Err(Error::InvalidState);
-                };
+                let active = ActiveRepeat::load(self.pattern, id)?;
                 // RepeatMatcher rejects a zero-width optional iteration and
                 // can still try a different path through the same atom.
-                if count >= min && self.state.at == begin {
+                if count >= active.spec.min && self.state.at == begin {
                     return Ok(Action::Backtrack);
                 }
                 let next = count.checked_add(1).ok_or(Error::Overflow)?;
-                Ok(Action::Repeat(id, next))
+                Ok(Action::Repeat(active, next))
             }
             Return::Look(checkpoint) => {
-                let at = index(checkpoint)?;
-                let Entry::Choice(outer) = scratch.get(at).ok_or(Error::InvalidState)?.0 else {
+                let at = checkpoint.0.get().saturating_sub(1);
+                let Entry::Choice(outer, Retry::Assertion { negative }) =
+                    scratch.get(at).ok_or(Error::InvalidState)?.0
+                else {
                     return Err(Error::InvalidState);
                 };
                 // A successful assertion is atomic. Discard its alternatives,
                 // retaining the undo trail if an outer choice might need it.
                 self.state = outer;
-                if outer.choice == 0 {
+                if outer.choice.is_none() {
                     self.height = at;
                 }
-                Ok(Action::require(matches!(outer.action, Action::Backtrack)))
+                Ok(Action::require(!negative))
             }
         }
     }
 
-    fn repeat<E>(&mut self, id: Id, count: u64) -> Result<Action, Error<E>> {
-        let Some(Node::Repeat { min, max, lazy, .. }) = self.pattern.node(id) else {
-            return Err(Error::InvalidState);
-        };
+    fn repeat<E>(&mut self, active: ActiveRepeat<'a>, count: u64) -> Result<Action<'a>, Error<E>> {
+        let &Repeat { min, max, lazy, .. } = active.spec;
         // The parser uses u64::MAX for larger decimal repetition bounds.
         if count == u64::MAX {
             return Err(Error::Overflow);
@@ -334,27 +365,24 @@ impl<'a> Matcher<'a> {
         if Some(count) == max {
             return Ok(Action::Resume);
         }
-        let enter = Action::Enter(id, count);
+        let enter = Action::Enter(active, count);
         if count < min {
             return Ok(enter);
         }
         if lazy {
-            self.choose(enter)?;
+            self.choose(Retry::Enter(active.id, count))?;
             Ok(Action::Resume)
         } else {
-            self.choose(Action::Resume)?;
+            self.choose(Retry::Resume)?;
             Ok(enter)
         }
     }
 
-    fn enter<E>(&mut self, id: Id, count: u64) -> Result<Action, Error<E>> {
-        let Some(Node::Repeat {
+    fn enter<E>(&mut self, active: ActiveRepeat<'a>, count: u64) -> Result<Action<'a>, Error<E>> {
+        let &Repeat {
             body, first, end, ..
-        }) = self.pattern.node(id)
-        else {
-            return Err(Error::InvalidState);
-        };
-        self.then(Return::Repeat(id, count, self.state.at))?;
+        } = active.spec;
+        self.then(Return::Repeat(active.id, count, self.state.at))?;
         Ok(if first < end {
             Action::Clear(body, first, end)
         } else {
@@ -362,7 +390,7 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    fn visit<E>(&mut self, id: Id, scratch: &mut [Frame]) -> Result<Action, Error<E>> {
+    fn visit<E>(&mut self, id: NodeId, scratch: &mut [Frame]) -> Result<Action<'a>, Error<E>> {
         let at = self.state.at;
         let direction = self.state.direction;
         let node = self.pattern.node(id).ok_or(Error::InvalidState)?;
@@ -383,17 +411,19 @@ impl<'a> Matcher<'a> {
                 Action::Visit(first)
             }
             Node::Choice(left, right) => {
-                self.choose(Action::Visit(right))?;
+                self.choose(Retry::Visit(right))?;
                 Action::Visit(left)
             }
-            Node::Repeat {
-                body,
-                min,
-                max,
-                lazy,
-                first,
-                end,
-            } => {
+            Node::Repeat(id) => {
+                let active = ActiveRepeat::load(self.pattern, id)?;
+                let &Repeat {
+                    body,
+                    min,
+                    max,
+                    lazy,
+                    first,
+                    end,
+                } = active.spec;
                 if !lazy
                     && first == end
                     && let Some(atom) = Character::atom(
@@ -404,7 +434,7 @@ impl<'a> Matcher<'a> {
                     if max == Some(0) {
                         Action::require(min == 0)
                     } else {
-                        self.scanning(Scan::Greedy {
+                        Action::Scan(Scan::Greedy {
                             atom,
                             min,
                             max,
@@ -413,7 +443,7 @@ impl<'a> Matcher<'a> {
                         })
                     }
                 } else {
-                    Action::Repeat(id, 0)
+                    Action::Repeat(active, 0)
                 }
             }
             Node::Capture(number, body) => {
@@ -425,8 +455,9 @@ impl<'a> Matcher<'a> {
                 negative,
                 behind,
             } => {
-                self.choose(Action::require(negative))?;
+                let checkpoint = self.choose(Retry::Assertion { negative })?;
                 Action::Look(
+                    checkpoint,
                     body,
                     if behind {
                         Direction::Backward
@@ -436,7 +467,7 @@ impl<'a> Matcher<'a> {
                 )
             }
             Node::Backref(number, flags) => self.reference(*group(scratch, number)?, flags)?,
-            Node::NamedBackref(name, flags) => Action::Named(name, flags, 1),
+            Node::NamedBackref(name, flags) => Action::Named(name, flags, CaptureNumber::FIRST),
             Node::Start(flags) => Action::require(
                 at == 0
                     || (flags.multiline()
@@ -477,15 +508,8 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    const fn scanning(&mut self, scan: Scan) -> Action {
-        self.scan = Some(scan);
-        Action::Scan
-    }
-
-    // Scans cannot backtrack or push a continuation midway through a
-    // character. Keeping them here avoids enlarging every choice frame.
-    fn scan<E>(&mut self) -> Result<Action, Error<E>> {
-        match self.scan.take().ok_or(Error::InvalidState)? {
+    fn scan<E>(&mut self, scan: Scan) -> Result<Action<'a>, Error<E>> {
+        match scan {
             Scan::Greedy {
                 atom,
                 min,
@@ -503,7 +527,7 @@ impl<'a> Matcher<'a> {
                         stop = to;
                     }
                     if Some(count) != max {
-                        return Ok(self.scanning(Scan::Greedy {
+                        return Ok(Action::Scan(Scan::Greedy {
                             atom,
                             min,
                             max,
@@ -533,19 +557,23 @@ impl<'a> Matcher<'a> {
                 if matches!(next, Action::Backtrack) || to == 0 || to == captured.len() {
                     return Ok(next);
                 }
-                Ok(self.scanning(Scan::Reference {
+                Ok(Action::Scan(Scan::Reference {
                     span,
                     flags,
                     at: to,
                 }))
             }
-            Scan::String { name, index, at } => {
-                let letters = self.pattern.letters(name).ok_or(Error::InvalidState)?;
+            Scan::String {
+                candidate,
+                name,
+                index,
+                at,
+            } => {
+                let letters = self.pattern.string(name).ok_or(Error::InvalidState)?;
                 let expected = letters
                     .get(index)
                     .and_then(jillclimb_regexp::Slot::letter)
                     .ok_or(Error::InvalidState)?;
-                let candidate = self.candidate.ok_or(Error::InvalidState)?;
                 let span = Span::between(self.state.at, candidate.to);
                 let text = self
                     .input
@@ -553,16 +581,17 @@ impl<'a> Matcher<'a> {
                     .ok_or(Error::InvalidState)?;
                 let flags = candidate.flags;
                 let Some((cp, to)) = Direction::Forward.read(text, at, flags) else {
-                    return Ok(Action::Truth(false));
+                    return Ok(Action::Truth(candidate, false));
                 };
                 if canonicalize(flags, cp) != canonicalize(flags, expected) {
-                    return Ok(Action::Truth(false));
+                    return Ok(Action::Truth(candidate, false));
                 }
                 let index = index.checked_add(1).ok_or(Error::Overflow)?;
                 if index == letters.len() {
-                    return Ok(Action::Truth(to == text.len()));
+                    return Ok(Action::Truth(candidate, to == text.len()));
                 }
-                Ok(self.scanning(Scan::String {
+                Ok(Action::Scan(Scan::String {
+                    candidate,
                     name,
                     index,
                     at: to,
@@ -571,14 +600,14 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn endpoints<E>(&mut self, flags: Flags, stop: usize) -> Result<Action, Error<E>> {
+    fn endpoints<E>(&mut self, flags: Flags, stop: usize) -> Result<Action<'a>, Error<E>> {
         if self.state.at != stop {
-            self.choose(Action::Shorten(flags, stop))?;
+            self.choose(Retry::Shorten(flags, stop))?;
         }
         Ok(Action::Resume)
     }
 
-    fn consume(&mut self, flags: Flags, test: impl FnOnce(u32) -> bool) -> Action {
+    fn consume(&mut self, flags: Flags, test: impl FnOnce(u32) -> bool) -> Action<'a> {
         if let Some((cp, to)) = self.state.direction.read(self.input, self.state.at, flags)
             && test(cp)
         {
@@ -589,7 +618,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn reference<E>(&mut self, span: Option<Span>, flags: Flags) -> Result<Action, Error<E>> {
+    fn reference<E>(&self, span: Option<Span>, flags: Flags) -> Result<Action<'a>, Error<E>> {
         let Some(span) = span else {
             return Ok(Action::Resume);
         };
@@ -604,14 +633,13 @@ impl<'a> Matcher<'a> {
             Direction::Forward => 0,
             Direction::Backward => captured.len(),
         };
-        Ok(self.scanning(Scan::Reference { span, flags, at }))
+        Ok(Action::Scan(Scan::Reference { span, flags, at }))
     }
 
     // A /v class can denote strings (including the empty string). Test
     // membership on whole candidate spans, longest first. For a fixed
     // boundary this order agrees in code points and code units.
-    fn test<E>(&mut self, id: Id) -> Result<Action, Error<E>> {
-        let candidate = self.candidate.ok_or(Error::InvalidState)?;
+    fn test<E>(&mut self, candidate: Candidate, id: SetId) -> Result<Action<'a>, Error<E>> {
         let span = Span::between(self.state.at, candidate.to);
         let text = self
             .input
@@ -626,19 +654,21 @@ impl<'a> Matcher<'a> {
         if let Some(cp) = single
             && let Some(character) = Character::member(set, flags)
         {
-            return Ok(Action::Truth(character.matches(cp)));
+            return Ok(Action::Truth(candidate, character.matches(cp)));
         }
         let matched = match set {
-            Set::Union(left, right) => return self.operand(left, Operation::Union(right)),
+            Set::Union(left, right) => {
+                return self.operand(candidate, left, Operation::Union(right));
+            }
             Set::Intersection(left, right) => {
-                return self.operand(left, Operation::Intersection(right));
+                return self.operand(candidate, left, Operation::Intersection(right));
             }
             Set::Difference(left, right) => {
-                return self.operand(left, Operation::Difference(right));
+                return self.operand(candidate, left, Operation::Difference(right));
             }
             Set::Not(child) => {
                 if single.is_some() {
-                    return self.operand(child, Operation::Not);
+                    return self.operand(candidate, child, Operation::Not);
                 }
                 false
             }
@@ -647,9 +677,10 @@ impl<'a> Matcher<'a> {
                 !negative && property.contains_sequence(text, flags.ignore_case())
             }
             Set::String(name) => {
-                let letters = self.pattern.letters(name).ok_or(Error::InvalidState)?;
+                let letters = self.pattern.string(name).ok_or(Error::InvalidState)?;
                 if !letters.is_empty() {
-                    return Ok(self.scanning(Scan::String {
+                    return Ok(Action::Scan(Scan::String {
+                        candidate,
                         name,
                         index: 0,
                         at: 0,
@@ -658,46 +689,54 @@ impl<'a> Matcher<'a> {
                 text.is_empty()
             }
         };
-        Ok(Action::Truth(matched))
+        Ok(Action::Truth(candidate, matched))
     }
 
-    fn operand<E>(&mut self, id: Id, op: Operation) -> Result<Action, Error<E>> {
+    fn operand<E>(
+        &mut self,
+        candidate: Candidate,
+        id: SetId,
+        op: Operation,
+    ) -> Result<Action<'a>, Error<E>> {
         self.push(Entry::Set(op))?;
-        Ok(Action::Test(id))
+        Ok(Action::Test(candidate, id))
     }
 
-    fn truth<E>(&mut self, scratch: &[Frame], value: bool) -> Result<Action, Error<E>> {
-        let candidate = self.candidate.ok_or(Error::InvalidState)?;
+    fn truth<E>(
+        &mut self,
+        candidate: Candidate,
+        scratch: &[Frame],
+        value: bool,
+    ) -> Result<Action<'a>, Error<E>> {
         if self.height > candidate.base {
             self.height = index(self.height)?;
             let Entry::Set(op) = scratch.get(self.height).ok_or(Error::InvalidState)?.0 else {
                 return Err(Error::InvalidState);
             };
             return Ok(match op {
-                Operation::Not => Action::Truth(!value),
+                Operation::Not => Action::Truth(candidate, !value),
                 Operation::Union(id) => {
                     if value {
-                        Action::Truth(true)
+                        Action::Truth(candidate, true)
                     } else {
-                        Action::Test(id)
+                        Action::Test(candidate, id)
                     }
                 }
                 Operation::Intersection(id) => {
                     if value {
-                        Action::Test(id)
+                        Action::Test(candidate, id)
                     } else {
-                        Action::Truth(false)
+                        Action::Truth(candidate, false)
                     }
                 }
                 Operation::Difference(id) => {
                     if value {
-                        return self.operand(id, Operation::Not);
+                        return self.operand(candidate, id, Operation::Not);
                     }
-                    Action::Truth(false)
+                    Action::Truth(candidate, false)
                 }
             });
         }
-        self.candidate = None;
         if self.pattern.may_contain_strings(candidate.id) && candidate.to != self.state.at {
             let (_, to) = self
                 .state
@@ -705,9 +744,9 @@ impl<'a> Matcher<'a> {
                 .reverse()
                 .read(self.input, candidate.to, candidate.flags)
                 .ok_or(Error::InvalidState)?;
-            let retry = Action::Class(candidate.id, candidate.flags, to);
+            let retry = Retry::Class(candidate.id, candidate.flags, to);
             if !value {
-                return Ok(retry);
+                return retry.action(self.pattern);
             }
             self.choose(retry)?;
         }
@@ -723,7 +762,7 @@ impl<'a> Matcher<'a> {
 pub enum Outcome<'w> {
     Matched(Match<'w>),
     NoMatch,
-    NeedSpace(usize),
+    NeedSpace(Expansion),
 }
 
 #[derive(Debug)]
@@ -733,41 +772,67 @@ pub struct Match<'w> {
 }
 
 impl Match<'_> {
-    /// End the scratch borrow without copying any captures.
-    pub const fn descriptor(self) -> MatchDescriptor {
-        MatchDescriptor {
-            whole: self.whole,
-            count: self.groups.len(),
-        }
+    pub const fn whole(&self) -> Range<usize> {
+        self.whole.start..self.whole.end
     }
 
-    /// Index zero is the whole match. Unmatched or absent groups return None.
-    pub fn capture(&self, number: u32) -> Option<Range<usize>> {
-        if number == 0 {
-            return Some(self.whole.clone());
-        }
-        let slot = usize::try_from(number).ok()?.checked_sub(1)?;
-        let Entry::Group(Some(span)) = self.groups.get(slot)?.0 else {
-            return None;
+    /// A missing or unmatched group is distinct from a damaged capture row.
+    pub fn capture(&self, number: u32) -> Result<Option<Range<usize>>, InvalidCapture> {
+        let Some(number) = CaptureNumber::new(number) else {
+            return Ok(Some(self.whole()));
         };
-        Some(span.start..span.end)
+        let slot = number.index().ok_or(InvalidCapture)?;
+        let Some(frame) = self.groups.get(slot) else {
+            return Ok(None);
+        };
+        let Entry::Group(at, span) = frame.0 else {
+            return Err(InvalidCapture);
+        };
+        if at != slot {
+            return Err(InvalidCapture);
+        }
+        Ok(span.map(|span| span.start..span.end))
     }
 }
 
-/// Bounds of a successful match. The capture groups remain in scratch.
-pub struct MatchDescriptor {
-    whole: Range<usize>,
-    count: usize,
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct InvalidCapture;
+
+/// Pausing returns exclusive access to the search storage. Completion
+/// instead lends the captures while keeping the storage borrowed.
+pub enum Progress<'w, S, B: ?Sized> {
+    NeedSpace(S, Expansion),
+    NoMatch(S),
+    Matched(Match<'w>, &'w mut B),
 }
 
-impl MatchDescriptor {
-    /// Borrow the same undisturbed prefix from the completed search.
-    /// A shorter frame buffer cannot represent this match.
-    pub fn bind(self, frames: &[Frame]) -> Option<Match<'_>> {
-        Some(Match {
-            whole: self.whole,
-            groups: frames.get(..self.count)?,
-        })
+/// A growing search must continue from the scratch it just wrote.
+/// Store the address for comparison only. No pointer survives the wait.
+pub struct Expansion {
+    need: usize,
+    start: usize,
+    len: usize,
+}
+
+impl Expansion {
+    /// Reject an unrelated stack extent before spending credit for a copy.
+    pub const fn need(&self, previous: usize) -> Option<usize> {
+        if previous == self.len {
+            Some(self.need)
+        } else {
+            None
+        }
+    }
+
+    pub fn source(self, frames: &[Frame]) -> Option<&[Frame]> {
+        (frames.len() == self.len && (frames.is_empty() || frames.as_ptr().addr() == self.start))
+            .then_some(frames)
+    }
+}
+
+impl core::fmt::Debug for Expansion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Expansion { .. }")
     }
 }
 
@@ -781,57 +846,86 @@ pub struct Frame(Entry);
 enum Entry {
     #[default]
     Blank,
-    Group(Option<Span>),
-    Control(Return, usize),
-    Choice(State),
-    Undo(u32, Option<Span>),
+    Group(usize, Option<Span>),
+    Control(Return, Option<Continuation>),
+    Choice(State, Retry),
+    Undo(CaptureNumber, Option<Span>),
     Set(Operation),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct State {
-    action: Action,
     at: usize,
     direction: Direction,
-    // One-based stack depths. Zero denotes the end of either chain.
-    continuation: usize,
-    choice: usize,
+    continuation: Option<Continuation>,
+    choice: Option<Choice>,
 }
 
 impl State {
     const fn new(at: usize) -> Self {
         Self {
-            action: Action::Search,
             at,
             direction: Direction::Forward,
-            continuation: 0,
-            choice: 0,
+            continuation: None,
+            choice: None,
         }
     }
 }
 
+// One-based depths distinguish the two chains sharing the scratch buffer.
 #[derive(Clone, Copy, Debug)]
-enum Action {
+struct Continuation(NonZeroUsize);
+
+#[derive(Clone, Copy, Debug)]
+struct Choice(NonZeroUsize);
+
+// Only these transitions may be stored on the backtracking stack. Scans
+// and intermediate class tests cannot be retried and need no frame space.
+#[derive(Clone, Copy, Debug)]
+enum Retry {
+    Visit(NodeId),
+    Resume,
+    Assertion { negative: bool },
+    Shorten(Flags, usize),
+    Enter(RepeatId, u64),
+    Class(SetId, Flags, usize),
+}
+
+impl Retry {
+    fn action<E>(self, pattern: Pattern<'_>) -> Result<Action<'_>, Error<E>> {
+        Ok(match self {
+            Self::Visit(id) => Action::Visit(id),
+            Self::Resume => Action::Resume,
+            Self::Assertion { negative } => Action::require(negative),
+            Self::Shorten(flags, stop) => Action::Shorten(flags, stop),
+            Self::Enter(id, count) => Action::Enter(ActiveRepeat::load(pattern, id)?, count),
+            Self::Class(id, flags, to) => Action::Class(id, flags, to),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action<'a> {
     Search,
     Init,
     InitGroup(usize),
-    Named(Id, Flags, u32),
-    Scan,
-    Visit(Id),
+    Named(NameId, Flags, CaptureNumber),
+    Scan(Scan),
+    Visit(NodeId),
     Resume,
     Backtrack,
-    Look(Id, Direction),
+    Look(Choice, NodeId, Direction),
     Shorten(Flags, usize),
-    Repeat(Id, u64),
-    Enter(Id, u64),
-    Clear(Id, u32, u32),
-    Class(Id, Flags, usize),
-    Test(Id),
-    Truth(bool),
+    Repeat(ActiveRepeat<'a>, u64),
+    Enter(ActiveRepeat<'a>, u64),
+    Clear(NodeId, CaptureNumber, CaptureNumber),
+    Class(SetId, Flags, usize),
+    Test(Candidate, SetId),
+    Truth(Candidate, bool),
     Done,
 }
 
-impl Action {
+impl Action<'_> {
     const fn require(matched: bool) -> Self {
         if matched {
             Self::Resume
@@ -841,6 +935,22 @@ impl Action {
     }
 }
 
+// Only IDs travel through the host's scratch frames. Once loaded, the
+// repetition bounds remain borrowed across fuel and storage waits.
+#[derive(Clone, Copy)]
+struct ActiveRepeat<'a> {
+    id: RepeatId,
+    spec: &'a Repeat,
+}
+
+impl<'a> ActiveRepeat<'a> {
+    fn load<E>(pattern: Pattern<'a>, id: RepeatId) -> Result<Self, Error<E>> {
+        let spec = pattern.repeat(id).ok_or(Error::InvalidState)?;
+        Ok(Self { id, spec })
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Scan {
     Greedy {
         atom: Character,
@@ -855,7 +965,8 @@ enum Scan {
         at: usize,
     },
     String {
-        name: Id,
+        candidate: Candidate,
+        name: StringId,
         index: usize,
         at: usize,
     },
@@ -863,15 +974,15 @@ enum Scan {
 
 #[derive(Clone, Copy, Debug)]
 enum Return {
-    Visit(Id),
-    Capture(u32, usize),
-    Repeat(Id, u64, usize),
-    Look(usize),
+    Visit(NodeId),
+    Capture(CaptureNumber, usize),
+    Repeat(RepeatId, u64, usize),
+    Look(Choice),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
-    id: Id,
+    id: SetId,
     flags: Flags,
     to: usize,
     base: usize,
@@ -879,9 +990,9 @@ struct Candidate {
 
 #[derive(Clone, Copy, Debug)]
 enum Operation {
-    Union(Id),
-    Intersection(Id),
-    Difference(Id),
+    Union(SetId),
+    Intersection(SetId),
+    Difference(SetId),
     Not,
 }
 
@@ -954,15 +1065,51 @@ impl Direction {
     }
 }
 
+/// Reborrow captures only within the step that produced them. A provider
+/// may lend an equally long, unrelated prefix even without suspension.
+pub async fn advance_in<'w, S, B, E>(
+    matcher: &mut Matcher<'_>,
+    mut storage: S,
+    lend: impl FnOnce(&mut S) -> Result<(&mut [Frame], &mut B), E>,
+    work: impl Work<B, Error = E>,
+    read: impl FnOnce(S) -> Result<(&'w [Frame], &'w mut B), E>,
+) -> Result<Progress<'w, S, B>, Error<E>>
+where
+    B: 'w + ?Sized,
+{
+    let (scratch, budget) = lend(&mut storage).map_err(Error::Work)?;
+    let (whole, count, start) = loop {
+        match matcher.advance(scratch, || work.step(budget))? {
+            None => work.refill(budget).await.map_err(Error::Work)?,
+            Some(Outcome::NeedSpace(expansion)) => {
+                return Ok(Progress::NeedSpace(storage, expansion));
+            }
+            Some(Outcome::NoMatch) => return Ok(Progress::NoMatch(storage)),
+            Some(Outcome::Matched(found)) => {
+                break (found.whole, found.groups.len(), found.groups.as_ptr());
+            }
+        }
+    };
+    let (frames, budget) = read(storage).map_err(Error::Work)?;
+    let groups = frames.get(..count).ok_or(Error::Capacity)?;
+    if !groups.is_empty() && start != groups.as_ptr() {
+        return Err(Error::InvalidState);
+    }
+    Ok(Progress::Matched(Match { whole, groups }, budget))
+}
+
 fn index<E>(depth: usize) -> Result<usize, Error<E>> {
     depth.checked_sub(1).ok_or(Error::InvalidState)
 }
 
-fn group<E>(scratch: &mut [Frame], number: u32) -> Result<&mut Option<Span>, Error<E>> {
-    let at = index(usize::try_from(number).map_err(|_| Error::Overflow)?)?;
-    let Entry::Group(span) = &mut scratch.get_mut(at).ok_or(Error::InvalidState)?.0 else {
+fn group<E>(scratch: &mut [Frame], number: CaptureNumber) -> Result<&mut Option<Span>, Error<E>> {
+    let at = number.index().ok_or(Error::Overflow)?;
+    let Entry::Group(issued, span) = &mut scratch.get_mut(at).ok_or(Error::InvalidState)?.0 else {
         return Err(Error::InvalidState);
     };
+    if *issued != at {
+        return Err(Error::InvalidState);
+    }
     Ok(span)
 }
 

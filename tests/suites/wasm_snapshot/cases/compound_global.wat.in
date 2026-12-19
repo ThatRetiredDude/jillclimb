@@ -1,0 +1,1 @@
+(global $s (ref $s) {constructor})

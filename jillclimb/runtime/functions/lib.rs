@@ -4,12 +4,12 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::{Function, FunctionId, FunctionKind, FunctionShape, Register};
-use jillclimb_cursor::{Cursor, Receiver};
+use jillclimb_cursor::{Cursor, FrameReturn, Receiver};
 use jillclimb_environment::{EnvironmentAccess, EnvironmentId, Environments};
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, FunctionHome, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_programs::CodeId;
+use jillclimb_programs::{CodeId, ProgramHost, Programs, Registry};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -23,41 +23,77 @@ const PROTOTYPE_UNITS: usize = PLAIN_UNITS + "prototype".len();
 const CONSTRUCTOR_UNITS: usize = PROTOTYPE_UNITS + "constructor".len();
 const LEGACY_UNITS: usize = CONSTRUCTOR_UNITS + "caller".len() + "arguments".len();
 
-/// A retained code reference and the lexical environment at creation.
-#[derive(Clone, Copy, Debug)]
-pub struct Closure {
-    pub code: CodeId,
-    pub function: FunctionId,
-    pub environment: EnvironmentId,
+/// A closure's header and indices come from one borrowed program table.
+/// The environment is selected at execution, not encoded in bytecode.
+#[derive(Clone, Copy)]
+pub struct Closure<'a> {
+    registry: &'a Registry,
+    code: CodeId,
+    function: FunctionId,
+    environment: EnvironmentId,
+    meta: Function,
 }
 
-impl Closure {
-    const fn kind(self, home: Option<ObjectId>) -> ObjectKind {
-        ObjectKind::Function {
-            program: self.code.0,
-            function: self.function.0,
-            environment: self.environment.index(),
-            home,
-        }
+impl<'a> Closure<'a> {
+    pub fn capture<P>(
+        programs: &'a Programs<P>,
+        budget: &Budget,
+        code: CodeId,
+        function: FunctionId,
+        environment: EnvironmentId,
+    ) -> Result<Self, Fault<P::Error>>
+    where
+        P: ProgramHost,
+    {
+        Ok(Self {
+            registry: programs.registry_ref(budget)?,
+            code,
+            function,
+            environment,
+            meta: programs.function(code, function)?,
+        })
+    }
+
+    pub const fn meta(&self) -> Function {
+        self.meta
+    }
+
+    pub const fn code(&self) -> CodeId {
+        self.code
+    }
+
+    pub const fn function(&self) -> FunctionId {
+        self.function
+    }
+
+    pub const fn environment(&self) -> EnvironmentId {
+        self.environment
+    }
+
+    pub fn check<H>(&self, budget: &Budget, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_payer(budget)?;
+        heap.check_programs(*self.registry)
     }
 
     /// Publish the function and any prototype as a single heap transaction.
-    /// Metadata and name must come from the indicated retained function.
     pub async fn create<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        meta: Function,
         name: Option<StringId>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let (slots, units) = Self::capacity(meta.kind);
+        self.check(budget, heap)?;
+        let (slots, units) = Self::capacity(self.meta.kind);
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
-        let object = self.create_reserved(host, budget, &mut batch, meta, name)?;
+        let object = self.create_reserved(host, budget, &mut batch, name)?;
         budget.check(host)?;
         batch.commit();
         Ok(object)
@@ -84,13 +120,12 @@ impl Closure {
         host: &H,
         budget: &mut Budget,
         batch: &mut Batch<'_, H>,
-        meta: Function,
         name: Option<StringId>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        self.create_with_heritage(host, budget, batch, meta, name, None)
+        self.create_with_heritage(host, budget, batch, name, None)
     }
 
     /// Set both inheritance links while the constructor and its prototype
@@ -100,19 +135,26 @@ impl Closure {
         host: &H,
         budget: &mut Budget,
         batch: &mut Batch<'_, H>,
-        meta: Function,
         name: Option<StringId>,
         heritage: Option<Heritage>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        self.check(budget, batch)?;
+        let meta = self.meta;
         if (meta.kind == FunctionKind::DerivedClass) != heritage.is_some() {
             return Err(Fault::InvalidState);
         }
         let prototypes = Prototypes::for_kind(meta.kind);
         let (parent, root) = prototypes.parents(batch, heritage)?;
-        let object = batch.create_object(host, budget, self.kind(None), Some(parent))?;
+        let kind = ObjectKind::Function {
+            program: self.code.0,
+            function: self.function.0,
+            environment: self.environment.index(),
+            home: None,
+        };
+        let object = batch.create_object(host, budget, kind, Some(parent))?;
         let name = if let Some(id) = name {
             id
         } else {
@@ -169,101 +211,10 @@ impl Closure {
             };
             define(host, budget, batch, object, "prototype", descriptor)?;
             if meta.kind.is_class() {
-                batch.set_home(object, prototype)?;
+                batch.set_home(object, FunctionHome::Class)?;
             }
         }
         Ok(object)
-    }
-
-    /// Prepare the guest activation without entering the VM recursively.
-    /// A missing cursor denotes a guest `TypeError` before entry.
-    pub async fn enter<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        scopes: &mut Environments<H>,
-        meta: Function,
-        call: Invocation<Construction>,
-    ) -> Result<Option<Cursor>, Fault<H::Error>>
-    where
-        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
-    {
-        budget.check(host)?;
-        let kind = heap.kind(call.callee)?;
-        let ObjectKind::Function { home, .. } = kind else {
-            return Err(Fault::InvalidState);
-        };
-        if kind != self.kind(home) {
-            return Err(Fault::InvalidState);
-        }
-        if (call.new_target.is_some() && !meta.kind.is_constructor())
-            || (call.new_target.is_none() && meta.kind.is_class())
-        {
-            return Ok(None);
-        }
-        if matches!(call.new_target, Some(Construction::Derived(_)))
-            != (meta.kind == FunctionKind::DerivedClass)
-        {
-            return Err(Fault::InvalidState);
-        }
-        pin!(scopes.reserve(host, budget, 1)).await?;
-        let mut construct = None;
-        let base = match call.new_target {
-            Some(Construction::Derived(target)) => {
-                construct = Some(Receiver::Derived);
-                scopes.nest_derived(host, budget, self.environment, call.callee, target)?
-            }
-            Some(Construction::Base { target, prototype }) => {
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let instance =
-                    heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-                construct = Some(Receiver::Base(instance));
-                let base = scopes.nest_callee(
-                    host,
-                    budget,
-                    self.environment,
-                    call.callee,
-                    Value::Object(instance),
-                    Some(target),
-                )?;
-                if meta.kind.is_class()
-                    && !pin!(heap.add_instance_methods(host, budget, call.callee, instance)).await?
-                {
-                    return Ok(None);
-                }
-                base
-            }
-            None if meta.kind.is_arrow() => scopes.nest_checked(host, budget, self.environment)?,
-            None => {
-                let receiver = if meta.strict {
-                    call.receiver
-                } else if let Some(object) =
-                    pin!(to_object(host, budget, heap, call.receiver)).await?
-                {
-                    Value::Object(object)
-                } else {
-                    Value::Object(heap.intrinsic(Intrinsic::Global)?)
-                };
-                scopes.nest_callee(host, budget, self.environment, call.callee, receiver, None)?
-            }
-        };
-        Ok(Some(Cursor {
-            pc: meta.entry,
-            base,
-            current: base,
-            variable_scope: base,
-            depth: 0,
-            code: Some(self.code),
-            origin: jillclimb_cursor::Origin::Defining,
-            function: Some(self.function),
-            callee: Some(call.callee),
-            construct,
-            generator: None,
-            resumer: None,
-            async_body: None,
-            destination: call.destination,
-        }))
     }
 }
 
@@ -273,6 +224,119 @@ pub struct Invocation<N = ObjectId> {
     pub receiver: Value,
     pub new_target: Option<N>,
     pub destination: Option<Register>,
+}
+
+impl Invocation<Construction> {
+    /// Prepare the guest activation without entering the VM recursively.
+    /// A missing cursor denotes a guest `TypeError` before entry.
+    /// Resolve the function, its entry point and its captured scope from
+    /// the callee. An independent function header could change strictness
+    /// or redirect execution without changing any of the object's indices.
+    pub async fn enter<H, P>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        scopes: &mut Environments<H>,
+        programs: &Programs<P>,
+    ) -> Result<Option<(Cursor, Function)>, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+        P: ProgramHost + Host<Error = H::Error>,
+    {
+        budget.check(host)?;
+        scopes.check_payer(budget)?;
+        let ObjectKind::Function {
+            program,
+            function,
+            environment,
+            ..
+        } = heap.kind(self.callee)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let code = CodeId(program);
+        let function = FunctionId(function);
+        let meta = programs
+            .invocation(budget, heap, code)?
+            .function(function)
+            .ok_or(Fault::InvalidState)?;
+        let environment = scopes.environment(environment)?;
+        let realm = heap.realm_of(self.callee)?;
+        if scopes.realm(environment)? != realm {
+            return Err(Fault::InvalidState);
+        }
+        heap.enter_realm(realm)?;
+        if (self.new_target.is_some() && !meta.kind.is_constructor())
+            || (self.new_target.is_none() && meta.kind.is_class())
+        {
+            return Ok(None);
+        }
+        if matches!(self.new_target, Some(Construction::Derived(_)))
+            != (meta.kind == FunctionKind::DerivedClass)
+        {
+            return Err(Fault::InvalidState);
+        }
+        pin!(scopes.reserve(host, budget, 1)).await?;
+        let mut construct = None;
+        let base = match self.new_target {
+            Some(Construction::Derived(target)) => {
+                construct = Some(Receiver::Derived);
+                scopes.nest_derived(host, budget, environment, self.callee, target)?
+            }
+            Some(Construction::Base { target, prototype }) => {
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
+                let instance =
+                    heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
+                construct = Some(Receiver::Base(instance));
+                let base = scopes.nest_callee(
+                    host,
+                    budget,
+                    environment,
+                    self.callee,
+                    Value::Object(instance),
+                    Some(target),
+                )?;
+                if meta.kind.is_class()
+                    && !pin!(heap.add_instance_methods(host, budget, self.callee, instance)).await?
+                {
+                    return Ok(None);
+                }
+                base
+            }
+            None if meta.kind.is_arrow() => scopes.nest_checked(host, budget, environment)?,
+            None => {
+                let receiver = if meta.strict {
+                    self.receiver
+                } else if let Some(object) =
+                    pin!(to_object(host, budget, heap, self.receiver)).await?
+                {
+                    Value::Object(object)
+                } else {
+                    Value::Object(heap.intrinsic(Intrinsic::Global)?)
+                };
+                scopes.nest_callee(host, budget, environment, self.callee, receiver, None)?
+            }
+        };
+        Ok(Some((
+            Cursor {
+                pc: meta.entry,
+                base,
+                current: base,
+                variable_scope: base,
+                depth: 0,
+                code: Some(code),
+                origin: jillclimb_cursor::Origin::Defining,
+                function: Some(function),
+                callee: Some(self.callee),
+                returns: match construct {
+                    Some(receiver) => FrameReturn::Construct(receiver, self.destination),
+                    None => FrameReturn::Ordinary(self.destination),
+                },
+            },
+            meta,
+        )))
+    }
 }
 
 /// A base constructor enters only after its new target's prototype lookup

@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/reference_slot",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",

@@ -4,12 +4,12 @@
 use core::cmp::Ordering;
 use core::pin::pin;
 
-use jillclimb_bigint::{Arithmetic, BigInt, Error, Power};
-use jillclimb_bigint_bits::{Bitwise, Shift, Width};
+use jillclimb_bigint::{Arithmetic, BigInt, Calculation, Error, Power};
+use jillclimb_bigint_bits::{BitPlan, Bitwise, Shift, Width};
 use jillclimb_bigint_store::{BigIntHost, BigInts, Fuel, Prepared};
-use jillclimb_bytecode::{BinaryOp, UnaryOp};
+use jillclimb_bytecode::{NumericOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_policy::{Budget, Fault, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation, Resource, live};
 use jillclimb_value::{BigIntId, Value};
 
 /// The three primitive cases that can be compared mathematically with an
@@ -21,124 +21,244 @@ pub enum Operand<'a> {
     String(&'a [u16]),
 }
 
-/// A primitive conversion used as an intermediate need not enter the realm.
-#[derive(Clone, Copy)]
-pub enum Integer<'a> {
-    Stored(BigIntId),
-    Borrowed(BigInt<'a>),
+enum Operation<'a> {
+    Unary(Arithmetic, BigInt<'a>, BigIntId),
+    Binary(NumericOp, BigIntId, BigIntId),
+    Truncate(Width, BigInt<'a>),
+    TruncateId(Width, BigIntId),
 }
 
-impl Integer<'_> {
-    fn get<'a, H>(&'a self, store: &'a BigInts<H>) -> Result<BigInt<'a>, Fault<H::Error>>
-    where
-        H: BigIntHost,
-    {
-        match self {
-            Self::Stored(id) => store.get(*id),
-            Self::Borrowed(value) => Ok(*value),
-        }
-    }
-}
-
-impl From<BigIntId> for Integer<'_> {
-    fn from(id: BigIntId) -> Self {
-        Self::Stored(id)
-    }
-}
-
-impl<'a> From<BigInt<'a>> for Integer<'a> {
-    fn from(value: BigInt<'a>) -> Self {
-        Self::Borrowed(value)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Operation {
-    Arithmetic(Arithmetic),
-    Bitwise(Bitwise),
-    Shift(Shift),
-    Power,
-    Truncate(Width),
-}
-
-impl Operation {
-    fn plan(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<Plan, Error> {
-        let mut minimum = 0;
-        let capacity = match self {
-            Self::Arithmetic(op) => op.capacity(left, right)?,
-            Self::Bitwise(op) => op.capacity(left, right)?,
-            Self::Shift(op) => {
-                let size = op.capacity(left, right)?;
-                // Left-shift sizes are exact. A right shift never exceeds
-                // the original value's length, already in the store.
-                if size > left.limbs().len() {
-                    minimum = size;
-                }
-                size
-            }
-            Self::Truncate(width) => {
-                let size = width.capacity(left);
-                if size > left.limbs().len() {
-                    minimum = size;
-                }
-                size
-            }
-            Self::Power => {
-                let power = Power::new(left, right)?;
-                minimum = power.minimum();
-                power.capacity()
-            }
-        };
-        Ok(Plan { capacity, minimum })
-    }
-
+impl Operation<'_> {
     async fn compute<H>(
         self,
         host: &H,
         budget: &mut Budget,
         store: &mut BigInts<H>,
-        plan: Plan,
-        left: Integer<'_>,
-        right: Integer<'_>,
     ) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
     where
         H: BigIntHost,
     {
-        if !BigInts::<H>::fits_result(plan.minimum) {
-            return Ok(Err(ErrorKind::Range));
+        let mut memory = budget.reserve(host, live::MemoryBytes, 0)?;
+        match pin!(self.stage(host, &mut memory, store)).await? {
+            Ok(result) => result.commit(|| {}).map(Ok),
+            Err(kind) => Ok(Err(kind)),
         }
-        store.check_size(plan.minimum)?;
-        let capacity = plan.capacity;
-        let (mut scratch, mut guard) =
-            pin!(budget.storage(host, capacity, || host.bigint_buffer(capacity))).await?;
-        let dest = scratch.as_mut();
+    }
+
+    /// Leave publication to the caller. Width conversion can have a
+    /// second host workspace holding its parsed operand.
+    async fn stage<'a, H>(
+        self,
+        host: &'a H,
+        memory: &'a mut Reservation<'_>,
+        store: &'a mut BigInts<H>,
+    ) -> Result<Result<Prepared<'a, H>, ErrorKind>, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
+        let Planned { plan, capacity } = match self.plan(admit(host, memory, store)?) {
+            Ok(Ok(planned)) => planned,
+            Ok(Err(kind)) => return Ok(Err(kind)),
+            Err(error) => return Err(error),
+        };
+        let mut buffer =
+            pin!(memory.extend_storage(host, capacity, || host.bigint_buffer(capacity))).await?;
+        let dest = buffer.as_mut();
+        memory.check(host)?;
         if dest.len() != capacity {
             return Err(Fault::Capacity);
         }
-        let lhs = left.get(store)?;
-        let rhs = right.get(store)?;
-        let tick = &mut Fuel::new(host, &mut guard);
-        let value = match self {
-            Self::Arithmetic(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
-            Self::Bitwise(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
-            Self::Shift(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
-            Self::Truncate(width) => pin!(width.apply(lhs, dest, tick)).await,
-            Self::Power => {
-                let power = Power::new(lhs, rhs).map_err(planning_fault)?;
-                pin!(power.apply(dest, tick)).await
-            }
+        let tick = &mut Fuel::new(host, memory);
+        let value = match &plan {
+            Plan::Arithmetic(op) => pin!(op.apply(dest, tick)).await,
+            Plan::Bits(op) => pin!(op.apply(dest, tick)).await,
+            Plan::Power(op) => pin!(op.apply(dest, tick)).await,
         }
         .map_err(fault)?;
         if !BigInts::<H>::fits_result(value.limbs().len()) {
             return Ok(Err(ErrorKind::Range));
         }
-        pin!(store.intern(host, &mut guard, value)).await.map(Ok)
+        let prepared = pin!(store.prepare(host, memory, value)).await;
+        match prepared {
+            Ok(result) => result.release(buffer).map(Ok),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Finish operand and size checks before polling an allocation or
+    /// interning the result on an imported module's guest stack.
+    fn plan<'a, H>(
+        &'a self,
+        mut input: Operands<'a, '_, H>,
+    ) -> Result<Result<Planned<'a>, ErrorKind>, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
+        let plan = match self {
+            Self::Unary(op, lhs, id) => {
+                Plan::Arithmetic(op.plan(*lhs, input.get(*id)?).map_err(planning_fault)?)
+            }
+            Self::Truncate(width, value) => Plan::Bits(width.plan(*value)),
+            Self::TruncateId(width, id) => Plan::Bits(width.plan(input.get(*id)?)),
+            Self::Binary(op, left, right) => {
+                let (lhs, rhs) = input.pair(*left, *right)?;
+                let plan = match op {
+                    NumericOp::Add => Arithmetic::Add.plan(lhs, rhs).map(Plan::Arithmetic),
+                    NumericOp::Subtract => {
+                        Arithmetic::Subtract.plan(lhs, rhs).map(Plan::Arithmetic)
+                    }
+                    NumericOp::Multiply => {
+                        Arithmetic::Multiply.plan(lhs, rhs).map(Plan::Arithmetic)
+                    }
+                    NumericOp::Divide => Arithmetic::Divide.plan(lhs, rhs).map(Plan::Arithmetic),
+                    NumericOp::Remainder => {
+                        Arithmetic::Remainder.plan(lhs, rhs).map(Plan::Arithmetic)
+                    }
+                    NumericOp::BitAnd => Bitwise::And.plan(lhs, rhs).map(Plan::Bits),
+                    NumericOp::BitOr => Bitwise::Or.plan(lhs, rhs).map(Plan::Bits),
+                    NumericOp::BitXor => Bitwise::Xor.plan(lhs, rhs).map(Plan::Bits),
+                    NumericOp::UnsignedRightShift => return Ok(Err(ErrorKind::Type)),
+                    NumericOp::LeftShift => Shift::Left.plan(lhs, rhs).map(Plan::Bits),
+                    NumericOp::RightShift => Shift::Right.plan(lhs, rhs).map(Plan::Bits),
+                    NumericOp::Exponentiate => Power::new(lhs, rhs).map(Plan::Power),
+                };
+                match plan {
+                    Ok(plan) => plan,
+                    Err(Error::ZeroDivisor | Error::NegativeExponent) => {
+                        return Ok(Err(ErrorKind::Range));
+                    }
+                    // Powers of zero and either unit, and right shifts wider
+                    // than the input, are already handled by their planners.
+                    Err(Error::SizeOverflow)
+                        if matches!(
+                            op,
+                            NumericOp::Exponentiate | NumericOp::LeftShift | NumericOp::RightShift
+                        ) =>
+                    {
+                        return Ok(Err(ErrorKind::Range));
+                    }
+                    Err(error) => return Err(planning_fault(error)),
+                }
+            }
+        };
+        let (capacity, minimum) = match &plan {
+            Plan::Arithmetic(op) => (op.capacity(), 0),
+            Plan::Bits(op) => (op.capacity(), op.minimum()),
+            Plan::Power(op) => (op.capacity(), op.minimum()),
+        };
+        if !BigInts::<H>::fits_result(minimum) {
+            return Ok(Err(ErrorKind::Range));
+        }
+        input.store.check_size(minimum)?;
+        Ok(Ok(Planned { plan, capacity }))
     }
 }
 
-struct Plan {
+/// Operand planning can return a guest error without allocating or
+/// charging a limb. Observe the payer after even a rejected host loan.
+struct Operands<'a, 'f, H: BigIntHost> {
+    store: &'a BigInts<H>,
+    fuel: Fuel<'f, H>,
+}
+
+impl<'a, H: BigIntHost> Operands<'a, '_, H> {
+    fn get(&mut self, id: BigIntId) -> Result<BigInt<'a>, Fault<H::Error>> {
+        let integer = self.store.get(id);
+        self.fuel.check()?;
+        integer
+    }
+
+    /// Resolve both IDs against the same backing. Zero never requires storage.
+    fn pair(
+        &mut self,
+        left: BigIntId,
+        right: BigIntId,
+    ) -> Result<(BigInt<'a>, BigInt<'a>), Fault<H::Error>> {
+        if left.index() == 0 && right.index() == 0 {
+            return Ok((BigInt::ZERO, BigInt::ZERO));
+        }
+        let view = self.store.view();
+        self.fuel.check()?;
+        let view = view?;
+        Ok((view.get(left)?, view.get(right)?))
+    }
+}
+
+struct Planned<'a> {
+    plan: Plan<'a>,
     capacity: usize,
-    minimum: usize,
+}
+
+/// Retain the checked operands across the host storage request. In
+/// particular, a second host view cannot change the admitted operation.
+enum Plan<'a> {
+    Arithmetic(Calculation<'a>),
+    Bits(BitPlan<'a>),
+    Power(Power<'a>),
+}
+
+/// Keep the text that determined the allocation with the scratch buffer.
+struct Parser<'a, H: BigIntHost> {
+    input: Input<'a, H>,
+    memory: Reservation<'a>,
+}
+
+impl<'a, H: BigIntHost> Parser<'a, H> {
+    async fn new(
+        host: &H,
+        budget: &'a mut Budget,
+        units: &'a [u16],
+    ) -> Result<Self, Fault<H::Error>> {
+        // The host initializes the whole buffer even if parsing rejects the
+        // first digit. Charge that work separately from the reservation.
+        let size = jillclimb_bigint_convert::parse_capacity(units.len());
+        budget.charge_fuel(host, size).await?;
+        let (buffer, memory) =
+            pin!(budget.storage(host, size, || host.bigint_buffer(size))).await?;
+        Ok(Self {
+            input: Input { units, buffer },
+            memory,
+        })
+    }
+
+    /// Even a comparison or syntax reply must observe the temporary
+    /// allocation's destructor before returning to the caller.
+    fn retire(mut self, host: &H) -> Result<(), Fault<H::Error>> {
+        drop(self.input);
+        self.memory.check(host)
+    }
+}
+
+/// Staging copies the magnitude. Only the original payer must remain
+/// borrowed afterward, so the host buffer can be released before dispatch.
+struct Input<'a, H: BigIntHost> {
+    units: &'a [u16],
+    buffer: H::BigIntBuffer,
+}
+
+impl<H: BigIntHost> Input<'_, H> {
+    async fn parse(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<Option<BigInt<'_>>, Fault<H::Error>> {
+        let dest = self.buffer.as_mut();
+        budget.check(host)?;
+        if dest.len() != jillclimb_bigint_convert::parse_capacity(self.units.len()) {
+            return Err(Fault::Capacity);
+        }
+        let result = pin!(jillclimb_bigint_convert::parse(
+            self.units,
+            dest,
+            &mut Fuel::new(host, budget)
+        ))
+        .await;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::InvalidSyntax) => Ok(None),
+            Err(error) => Err(fault(error)),
+        }
+    }
 }
 
 /// Copy a verified unsigned bytecode constant into this realm. Signs
@@ -147,31 +267,23 @@ pub async fn constant<H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
-    mut limbs: impl ExactSizeIterator<Item = u32>,
+    limbs: &[[u8; 4]],
 ) -> Result<BigIntId, Fault<H::Error>>
 where
     H: BigIntHost,
 {
-    budget.check(host)?;
+    admit(host, budget, store)?;
     let size = limbs.len();
     store.check_size(size)?;
     if size == 0 {
-        if limbs.next().is_some() {
-            return Err(Fault::InvalidState);
-        }
         return Ok(BigIntId::new(0));
     }
     budget.charge_fuel(host, size).await?;
     store
-        .create(host, budget, size, |_, dest, meter| {
-            for word in &mut *dest {
-                meter.check(host).map_err(Error::Interrupted)?;
-                *word = limbs
-                    .next()
-                    .ok_or(Error::Interrupted(Fault::InvalidState))?;
-            }
-            if limbs.next().is_some() {
-                return Err(Error::Interrupted(Fault::InvalidState));
+        .create(host, budget, size, |_, dest, mut meter| {
+            for (word, bytes) in dest.iter_mut().zip(limbs) {
+                meter.check().map_err(Error::Interrupted)?;
+                *word = u32::from_le_bytes(*bytes);
             }
             BigInt::new(false, dest).ok_or(Error::Interrupted(Fault::InvalidState))
         })
@@ -192,7 +304,7 @@ where
     from_string_with(host, budget, store, units, |integer| integer.commit(|| {}))
 }
 
-/// Consume a provisional integer before releasing conversion scratch.
+/// Release the host scratch buffer before publishing a dependent write.
 /// Invalid input never invokes the callback.
 pub async fn from_string_with<H, T>(
     host: &H,
@@ -204,11 +316,15 @@ pub async fn from_string_with<H, T>(
 where
     H: BigIntHost,
 {
-    let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-    let Some(value) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
+    admit(host, budget, store)?;
+    let mut parser = pin!(Parser::new(host, budget, units)).await?;
+    let guard = &mut *parser.memory;
+    let Some(value) = pin!(parser.input.parse(host, guard)).await? else {
+        parser.retire(host)?;
         return Ok(None);
     };
-    let integer = pin!(store.prepare(host, &mut guard, value)).await?;
+    let integer = pin!(store.prepare(host, guard, value)).await?;
+    let integer = integer.release(parser.input.buffer)?;
     Ok(Some(commit(integer)?))
 }
 
@@ -223,17 +339,13 @@ pub async fn from_number<H>(
 where
     H: BigIntHost,
 {
-    budget.check(host)?;
-    let size = match jillclimb_bigint_convert::number_capacity(number) {
-        Ok(size) => size,
-        Err(Error::NonIntegral) => return Ok(None),
-        Err(error) => return Err(planning_fault(error)),
+    admit(host, budget, store)?;
+    let Some(plan) = jillclimb_bigint_convert::Integral::new(number) else {
+        return Ok(None);
     };
     let id = store
-        .create(host, budget, size, |_, dest, meter| {
-            jillclimb_bigint_convert::from_number(number, dest, &mut || {
-                meter.charge(host, Resource::Fuel, 1)
-            })
+        .create(host, budget, plan.capacity(), |_, dest, mut meter| {
+            plan.write(dest, &mut || meter.charge())
         })
         .await
         .map_err(fault)?;
@@ -250,33 +362,41 @@ pub fn to_number<H>(
 where
     H: BigIntHost,
 {
-    jillclimb_bigint_convert::to_number(store.get(id)?, &mut || {
-        budget.charge(host, Resource::Fuel, 1)
-    })
+    let mut input = admit(host, budget, store)?;
+    let integer = input.get(id)?;
+    jillclimb_bigint_convert::to_number(integer, &mut || budget.charge(host, Resource::Fuel, 1))
 }
 
-pub async fn truncate<'a, H>(
+/// Bind a local index to the table before any width calculation suspends.
+pub async fn truncate<H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
-    input: impl Into<Integer<'a>>,
+    input: BigIntId,
     bits: usize,
     signed: bool,
 ) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
 where
     H: BigIntHost,
 {
-    let width = if signed {
-        Width::Signed(bits)
-    } else {
-        Width::Unsigned(bits)
-    };
-    budget.check(host)?;
-    let input = input.into();
-    let value = input.get(store)?;
-    let op = Operation::Truncate(width);
-    let plan = op.plan(value, BigInt::ZERO).map_err(planning_fault)?;
-    pin!(op.compute(host, budget, store, plan, input, BigInt::ZERO.into())).await
+    admit(host, budget, store)?;
+    pin!(Operation::TruncateId(width(bits, signed), input).compute(host, budget, store)).await
+}
+
+/// Truncate borrowed limbs without first publishing an intermediate integer.
+pub async fn truncate_value<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    input: BigInt<'_>,
+    bits: usize,
+    signed: bool,
+) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    admit(host, budget, store)?;
+    pin!(Operation::Truncate(width(bits, signed), input).compute(host, budget, store)).await
 }
 
 /// The intermediate integer belongs only to scratch. A failed width
@@ -292,50 +412,22 @@ pub async fn truncate_string<H>(
 where
     H: BigIntHost,
 {
-    let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-    let Some(value) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
+    admit(host, budget, store)?;
+    let mut parser = pin!(Parser::new(host, budget, units)).await?;
+    let guard = &mut *parser.memory;
+    let Some(value) = pin!(parser.input.parse(host, guard)).await? else {
+        parser.retire(host)?;
         return Ok(Err(ErrorKind::Syntax));
     };
-    pin!(truncate(host, &mut guard, store, value, bits, signed)).await
-}
-
-/// The host initializes the whole buffer even if parsing rejects the first
-/// digit. Charge that work separately from the temporary memory reservation.
-async fn parse_storage<'a, H>(
-    host: &H,
-    budget: &'a mut Budget,
-    units: usize,
-) -> Result<(H::BigIntBuffer, Reservation<'a>), Fault<H::Error>>
-where
-    H: BigIntHost,
-{
-    let size = jillclimb_bigint_convert::parse_capacity(units);
-    budget.charge_fuel(host, size).await?;
-    pin!(budget.storage(host, size, || host.bigint_buffer(size))).await
-}
-
-async fn parse<'a, H>(
-    host: &H,
-    budget: &mut Budget,
-    units: &[u16],
-    dest: &'a mut [u32],
-) -> Result<Option<BigInt<'a>>, Fault<H::Error>>
-where
-    H: BigIntHost,
-{
-    if dest.len() != jillclimb_bigint_convert::parse_capacity(units.len()) {
-        return Err(Fault::Capacity);
-    }
-    match pin!(jillclimb_bigint_convert::parse(
-        units,
-        dest,
-        &mut Fuel::new(host, budget)
-    ))
-    .await
-    {
-        Ok(value) => Ok(Some(value)),
-        Err(Error::InvalidSyntax) => Ok(None),
-        Err(error) => Err(fault(error)),
+    let op = Operation::Truncate(width(bits, signed), value);
+    let result = pin!(op.stage(host, &mut parser.memory, store)).await?;
+    match result {
+        Ok(integer) => integer.release(parser.input.buffer)?.commit(|| {}).map(Ok),
+        Err(kind) => {
+            drop(result);
+            parser.retire(host)?;
+            Ok(Err(kind))
+        }
     }
 }
 
@@ -351,25 +443,28 @@ pub async fn compare<H>(
 where
     H: BigIntHost,
 {
-    let lhs = store.get(left)?;
     match right {
-        Operand::BigInt(id) => Ok(Some(
-            lhs.compare(store.get(id)?, &mut Fuel::new(host, budget))
-                .await?,
-        )),
+        Operand::BigInt(id) => {
+            let (lhs, rhs) = admit(host, budget, store)?.pair(left, id)?;
+            Ok(Some(lhs.compare(rhs, &mut Fuel::new(host, budget)).await?))
+        }
         Operand::Number(number) => {
+            let lhs = admit(host, budget, store)?.get(left)?;
             jillclimb_bigint_convert::compare_number(lhs, number, &mut || {
                 budget.charge(host, Resource::Fuel, 1)
             })
         }
         Operand::String(units) => {
-            let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-            let Some(rhs) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
-                return Ok(None);
+            let lhs = admit(host, budget, store)?.get(left)?;
+            let mut parser = pin!(Parser::new(host, budget, units)).await?;
+            let guard = &mut *parser.memory;
+            let parsed = pin!(parser.input.parse(host, guard)).await?;
+            let order = match parsed {
+                Some(rhs) => Some(lhs.compare(rhs, &mut Fuel::new(host, guard)).await?),
+                None => None,
             };
-            Ok(Some(
-                lhs.compare(rhs, &mut Fuel::new(host, &mut guard)).await?,
-            ))
+            parser.retire(host)?;
+            Ok(order)
         }
     }
 }
@@ -384,28 +479,31 @@ pub async fn unary<H>(
 where
     H: BigIntHost,
 {
-    budget.check(host)?;
-    let value = store.get(id)?;
-    let (operation, lhs) = match op {
-        UnaryOp::Plus => return Ok(BuiltinStep::Error(ErrorKind::Type)),
-        UnaryOp::Void => return Ok(BuiltinStep::Return(Value::Undefined)),
-        UnaryOp::Not => {
-            return Ok(BuiltinStep::Return(Value::Boolean(
-                value.limbs().is_empty(),
-            )));
+    let (operation, lhs) = {
+        let mut input = admit(host, budget, store)?;
+        let mut checked = |result| {
+            input.get(id)?;
+            result
+        };
+        match op {
+            UnaryOp::Increment => (Arithmetic::Add, BigInt::ONE),
+            UnaryOp::Decrement => (Arithmetic::Add, BigInt::NEG_ONE),
+            UnaryOp::Minus => (Arithmetic::Subtract, BigInt::ZERO),
+            UnaryOp::BitNot => (Arithmetic::Subtract, BigInt::NEG_ONE),
+            UnaryOp::Plus => return checked(Ok(BuiltinStep::Error(ErrorKind::Type))),
+            UnaryOp::Void => return checked(Ok(BuiltinStep::Return(Value::Undefined))),
+            UnaryOp::Not => {
+                return Ok(BuiltinStep::Return(Value::Boolean(
+                    input.get(id)?.limbs().is_empty(),
+                )));
+            }
+            UnaryOp::ToNumeric => return checked(Ok(BuiltinStep::Return(Value::BigInt(id)))),
+            // typeof is handled by the string-aware operator dispatcher.
+            UnaryOp::Typeof => return checked(Err(Fault::Unsupported)),
+            _ => return checked(Err(Fault::InvalidState)),
         }
-        UnaryOp::ToNumeric => return Ok(BuiltinStep::Return(Value::BigInt(id))),
-        UnaryOp::Increment => (Arithmetic::Add, BigInt::ONE),
-        UnaryOp::Decrement => (Arithmetic::Add, BigInt::NEG_ONE),
-        UnaryOp::Minus => (Arithmetic::Subtract, BigInt::ZERO),
-        UnaryOp::BitNot => (Arithmetic::Subtract, BigInt::NEG_ONE),
-        // typeof is handled by the string-aware operator dispatcher.
-        UnaryOp::Typeof => return Err(Fault::Unsupported),
-        _ => return Err(Fault::InvalidState),
     };
-    let op = Operation::Arithmetic(operation);
-    let plan = op.plan(lhs, value).map_err(planning_fault)?;
-    let result = pin!(op.compute(host, budget, store, plan, lhs.into(), id.into())).await?;
+    let result = pin!(Operation::Unary(operation, lhs, id).compute(host, budget, store)).await?;
     Ok(completion(result))
 }
 
@@ -415,56 +513,42 @@ pub async fn binary<H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
-    op: BinaryOp,
+    op: NumericOp,
     left: BigIntId,
     right: BigIntId,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: BigIntHost,
 {
-    budget.check(host)?;
-    let lhs = store.get(left)?;
-    let rhs = store.get(right)?;
-    let op = match op {
-        BinaryOp::Add => Operation::Arithmetic(Arithmetic::Add),
-        BinaryOp::Subtract => Operation::Arithmetic(Arithmetic::Subtract),
-        BinaryOp::Multiply => Operation::Arithmetic(Arithmetic::Multiply),
-        BinaryOp::Divide => Operation::Arithmetic(Arithmetic::Divide),
-        BinaryOp::Remainder => Operation::Arithmetic(Arithmetic::Remainder),
-        BinaryOp::BitAnd => Operation::Bitwise(Bitwise::And),
-        BinaryOp::BitOr => Operation::Bitwise(Bitwise::Or),
-        BinaryOp::BitXor => Operation::Bitwise(Bitwise::Xor),
-        BinaryOp::UnsignedRightShift => return Ok(BuiltinStep::Error(ErrorKind::Type)),
-        BinaryOp::LeftShift => Operation::Shift(Shift::Left),
-        BinaryOp::RightShift => Operation::Shift(Shift::Right),
-        BinaryOp::Exponentiate => Operation::Power,
-        // The caller handles operations involving comparison or objects.
-        BinaryOp::StrictEqual
-        | BinaryOp::StrictNotEqual
-        | BinaryOp::Equal
-        | BinaryOp::NotEqual
-        | BinaryOp::Less
-        | BinaryOp::LessEqual
-        | BinaryOp::Greater
-        | BinaryOp::GreaterEqual
-        | BinaryOp::In
-        | BinaryOp::InstanceOf => return Err(Fault::Unsupported),
-        _ => return Err(Fault::InvalidState),
-    };
-    let plan = match op.plan(lhs, rhs) {
-        Ok(plan) => plan,
-        Err(Error::ZeroDivisor | Error::NegativeExponent) => {
-            return Ok(BuiltinStep::Error(ErrorKind::Range));
-        }
-        // Powers of zero and either unit, and right shifts wider than
-        // the input, are already handled by their size planners.
-        Err(Error::SizeOverflow) if matches!(op, Operation::Power | Operation::Shift(_)) => {
-            return Ok(BuiltinStep::Error(ErrorKind::Range));
-        }
-        Err(error) => return Err(planning_fault(error)),
-    };
-    let result = pin!(op.compute(host, budget, store, plan, left.into(), right.into())).await?;
+    admit(host, budget, store)?;
+    let result = pin!(Operation::Binary(op, left, right).compute(host, budget, store)).await?;
     Ok(completion(result))
+}
+
+const fn width(bits: usize, signed: bool) -> Width {
+    if signed {
+        Width::Signed(bits)
+    } else {
+        Width::Unsigned(bits)
+    }
+}
+
+/// IDs name slots local to a realm. Check the payer even on paths
+/// that return an operand or guest error without interning a new ID.
+fn admit<'a, 'f, H>(
+    host: &'f H,
+    budget: &'f mut Budget,
+    store: &'a BigInts<H>,
+) -> Result<Operands<'a, 'f, H>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    budget.check(host)?;
+    store.check_account(budget)?;
+    Ok(Operands {
+        store,
+        fuel: Fuel::new(host, budget),
+    })
 }
 
 const fn completion(result: Result<BigIntId, ErrorKind>) -> BuiltinStep {
@@ -487,10 +571,6 @@ fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
         Error::Interrupted(cause) => cause,
         Error::SizeOverflow => Fault::Overflow,
         Error::Capacity => Fault::Capacity,
-        Error::InvalidRadix
-        | Error::InvalidSyntax
-        | Error::NonIntegral
-        | Error::ZeroDivisor
-        | Error::NegativeExponent => Fault::InvalidState,
+        Error::InvalidSyntax | Error::ZeroDivisor | Error::NegativeExponent => Fault::InvalidState,
     }
 }

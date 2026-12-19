@@ -1,0 +1,1 @@
+{LOCAL} decline(null,block); decline(block,block); bytes[0]=55; !inspect(null,block)

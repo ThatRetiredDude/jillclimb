@@ -4,20 +4,29 @@
 use core::num::NonZeroU32;
 use core::ops::Range;
 
+use jillclimb_length::Length;
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, FieldError, Fields, Reader, SnapshotError, Writer};
 use jillclimb_value::ObjectId;
 
 const LAST_COUNTER: f64 = 9_007_199_254_740_992.0;
 
-/// The active native frame takes the cursor from the helper and leaves
-/// an executing marker until it yields or completes. A completed helper
-/// retains no user objects.
+/// Only next and return can advance an existing iterator helper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    Next,
+    Return,
+}
+
+/// A lazy helper retains its own captures while a native frame executes. A buffered helper
+/// keeps its capture while reading so only its own history can advance.
+/// A completed helper retains no user objects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Suspended(Cursor),
     Buffered(Buffered),
-    Executing,
+    Reading(Buffered),
+    Executing(Active),
     Completed,
 }
 
@@ -43,7 +52,7 @@ impl State {
             }
         };
         let cursor = match self {
-            Self::Executing => return Ok(false),
+            Self::Executing(_) | Self::Reading(_) => return Ok(false),
             Self::Completed => return Ok(true),
             Self::Buffered(buffer) => {
                 if !captured(buffer.iterator, buffer.next, buffer.yielded())? {
@@ -53,10 +62,10 @@ impl State {
             }
             Self::Suspended(cursor) => cursor,
         };
-        if !cursor.valid() || !captured(cursor.iterator, cursor.next, cursor.yielded)? {
+        if !captured(cursor.iterator, cursor.next, cursor.position.yielded())? {
             return Ok(false);
         }
-        let callback = match cursor.operation {
+        let callback = match cursor.position.fields().0 {
             Operation::Map(f) | Operation::Filter(f) | Operation::FlatMap(f) => f,
             Operation::Inner {
                 mapper,
@@ -83,7 +92,7 @@ impl State {
         W: Writer,
     {
         let cursor = match self {
-            Self::Executing => return Err(SnapshotError::Invalid),
+            Self::Executing(_) | Self::Reading(_) => return Err(SnapshotError::Invalid),
             Self::Completed => return out.named_u8("iterator_state", 0),
             Self::Buffered(buffer) => {
                 out.named_u8("iterator_state", 3)?;
@@ -91,14 +100,18 @@ impl State {
             }
             Self::Suspended(cursor) => cursor,
         };
-        out.named_u8("iterator_state", if cursor.yielded { 2 } else { 1 })?;
+        out.named_u8(
+            "iterator_state",
+            if cursor.position.yielded() { 2 } else { 1 },
+        )?;
         out.named_u32("iterator_id", cursor.iterator.index())?;
         out.named_flag("has_next", cursor.next.is_some())?;
         if let Some(next) = cursor.next {
             out.named_u32("next_id", next.index())?;
         }
-        out.named_u64("count_bits", cursor.count.to_bits())?;
-        match cursor.operation {
+        let (operation, count) = cursor.position.fields();
+        out.named_u64("count_bits", count.to_bits())?;
+        match operation {
             Operation::Take => out.named_u8("operation", 0),
             Operation::Drop => out.named_u8("operation", 1),
             Operation::Map(f) => {
@@ -153,17 +166,12 @@ impl State {
         let Captured { iterator, next } = Captured::read(input)?;
         let count = f64::from_bits(input.named_u64("count_bits")?);
         let operation = Operation::read(input)?;
-        let cursor = Cursor {
+        let position = Position::parse(operation, count, yielded).ok_or(SnapshotError::Invalid)?;
+        Ok(Self::Suspended(Cursor {
             iterator,
             next,
-            count,
-            operation,
-            yielded,
-        };
-        if !cursor.valid() {
-            return Err(SnapshotError::Invalid);
-        }
-        Ok(Self::Suspended(cursor))
+            position,
+        }))
     }
 }
 
@@ -171,48 +179,267 @@ impl State {
 pub struct Cursor {
     pub iterator: ObjectId,
     pub next: Option<ObjectId>,
-    pub operation: Operation,
-    /// Next callback index or remaining take/drop count.
-    pub count: f64,
-    pub yielded: bool,
+    pub position: Position,
 }
 
-impl Cursor {
-    fn valid(self) -> bool {
-        let n = self.count;
-        if n.is_sign_negative() || n.is_nan() || (n.is_finite() && n % 1.0 != 0.0) {
-            return false;
-        }
-        let callback_count = if self.yielded {
-            n > 0.0 && n <= LAST_COUNTER
-        } else {
-            n == 0.0
+/// Store the fixed outer capture without duplicating the flattened inner
+/// record. A second full Cursor variant would enlarge every heap slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Active {
+    iterator: ObjectId,
+    next: Option<ObjectId>,
+    operation: ActiveOp,
+}
+
+impl Active {
+    pub fn new(cursor: Cursor) -> Self {
+        let operation = match cursor.position {
+            Position::Start(Start::Take(n)) => ActiveOp::Take(n),
+            Position::Yielded(Yielded::Take(n)) => ActiveOp::Take(n.limit()),
+            Position::Start(Start::Drop(_)) | Position::Yielded(Yielded::Dropped) => ActiveOp::Drop,
+            Position::Start(Start::Map(f)) => ActiveOp::Map(f, Advanced::FIRST),
+            Position::Yielded(Yielded::Map(f, n)) => ActiveOp::Map(f, n.advance()),
+            Position::Start(Start::Filter(f)) | Position::Yielded(Yielded::Filter(f, _)) => {
+                ActiveOp::Filter(f)
+            }
+            Position::Start(Start::FlatMap(f))
+            | Position::Yielded(Yielded::Inner(Inner { mapper: f, .. }, _)) => ActiveOp::FlatMap(f),
         };
-        match self.operation {
-            Operation::Take => {
-                let bound = if self.yielded {
-                    LAST_COUNTER - 1.0
-                } else {
-                    LAST_COUNTER
-                };
-                n < bound || n.is_infinite()
-            }
-            Operation::Drop => {
-                if self.yielded {
-                    n == 0.0
-                } else {
-                    n < LAST_COUNTER || n.is_infinite()
+        Self {
+            iterator: cursor.iterator,
+            next: cursor.next,
+            operation,
+        }
+    }
+
+    pub fn advance(self, step: LazyYield) -> Option<Cursor> {
+        let position = match (self.operation, step) {
+            (ActiveOp::Take(n), LazyYield::One) => Yielded::Take(n.decrement()?),
+            (ActiveOp::Drop, LazyYield::One) => Yielded::Dropped,
+            (ActiveOp::Map(f, n), LazyYield::One) => Yielded::Map(f, n),
+            (ActiveOp::Filter(f), LazyYield::Filter(index)) => Yielded::Filter(f, index),
+            (
+                ActiveOp::FlatMap(mapper),
+                LazyYield::Inner {
+                    iterator,
+                    next,
+                    index,
+                },
+            ) => Yielded::Inner(
+                Inner {
+                    mapper,
+                    iterator,
+                    next,
+                },
+                index,
+            ),
+            _ => return None,
+        };
+        Some(Cursor {
+            iterator: self.iterator,
+            next: self.next,
+            position: Position::Yielded(position),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ActiveOp {
+    Take(Limit),
+    Drop,
+    Map(ObjectId, Advanced),
+    Filter(ObjectId),
+    FlatMap(ObjectId),
+}
+
+/// A native frame cannot supply the outer source, next method or callback.
+#[derive(Clone, Copy, Debug)]
+pub enum LazyYield {
+    One,
+    Filter(Advanced),
+    Inner {
+        iterator: ObjectId,
+        next: ObjectId,
+        index: Advanced,
+    },
+}
+
+/// A filter that rejected an item or a flatMap between inner iterators
+/// has advanced its counter, but cannot suspend the helper at that point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Position {
+    Start(Start),
+    Yielded(Yielded),
+}
+
+impl Position {
+    fn parse(op: Operation, n: f64, yielded: bool) -> Option<Self> {
+        if n.is_sign_negative() || n.is_nan() || (n.is_finite() && n % 1.0 != 0.0) {
+            return None;
+        }
+        if yielded {
+            let action = match op {
+                Operation::Take if n < LAST_COUNTER - 1.0 || n.is_infinite() => {
+                    Yielded::Take(Remaining(n))
                 }
-            }
-            Operation::Map(_) | Operation::Filter(_) => callback_count,
-            Operation::FlatMap(_) => !self.yielded && callback_count,
-            Operation::Inner { .. } => self.yielded && callback_count,
+                Operation::Drop if n == 0.0 => Yielded::Dropped,
+                Operation::Map(f) => Yielded::Map(f, Advanced::parse(n)?),
+                Operation::Filter(f) => Yielded::Filter(f, Advanced::parse(n)?),
+                Operation::Inner {
+                    mapper,
+                    iterator,
+                    next,
+                } => Yielded::Inner(
+                    Inner {
+                        mapper,
+                        iterator,
+                        next,
+                    },
+                    Advanced::parse(n)?,
+                ),
+                Operation::Take | Operation::Drop | Operation::FlatMap(_) => return None,
+            };
+            return Some(Self::Yielded(action));
+        }
+        let action = match op {
+            Operation::Take if n < LAST_COUNTER || n.is_infinite() => Start::Take(Limit(n)),
+            Operation::Drop if n < LAST_COUNTER || n.is_infinite() => Start::Drop(Limit(n)),
+            Operation::Map(f) if n == 0.0 => Start::Map(f),
+            Operation::Filter(f) if n == 0.0 => Start::Filter(f),
+            Operation::FlatMap(f) if n == 0.0 => Start::FlatMap(f),
+            Operation::Take
+            | Operation::Drop
+            | Operation::Map(_)
+            | Operation::Filter(_)
+            | Operation::FlatMap(_)
+            | Operation::Inner { .. } => return None,
+        };
+        Some(Self::Start(action))
+    }
+
+    pub const fn yielded(self) -> bool {
+        matches!(self, Self::Yielded(_))
+    }
+
+    const fn fields(self) -> (Operation, f64) {
+        match self {
+            Self::Start(start) => match start {
+                Start::Take(n) => (Operation::Take, n.0),
+                Start::Drop(n) => (Operation::Drop, n.0),
+                Start::Map(f) => (Operation::Map(f), 0.0),
+                Start::Filter(f) => (Operation::Filter(f), 0.0),
+                Start::FlatMap(f) => (Operation::FlatMap(f), 0.0),
+            },
+            Self::Yielded(action) => match action {
+                Yielded::Take(n) => (Operation::Take, n.0),
+                Yielded::Dropped => (Operation::Drop, 0.0),
+                Yielded::Map(f, n) => (Operation::Map(f), n.0),
+                Yielded::Filter(f, n) => (Operation::Filter(f), n.0),
+                Yielded::Inner(
+                    Inner {
+                        mapper,
+                        iterator,
+                        next,
+                    },
+                    index,
+                ) => (
+                    Operation::Inner {
+                        mapper,
+                        iterator,
+                        next,
+                    },
+                    index.0,
+                ),
+            },
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Operation {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    Take(Limit),
+    Drop(Limit),
+    Map(ObjectId),
+    Filter(ObjectId),
+    FlatMap(ObjectId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Yielded {
+    Take(Remaining),
+    Dropped,
+    Map(ObjectId, Advanced),
+    Filter(ObjectId, Advanced),
+    Inner(Inner, Advanced),
+}
+
+/// Keep the advanced index beside these three IDs in each variant.
+/// Nesting the aligned counter here adds padding to every heap slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inner {
+    pub mapper: ObjectId,
+    pub iterator: ObjectId,
+    pub next: ObjectId,
+}
+
+/// Infinity or a nonnegative integral limit strictly below 2^53.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limit(f64);
+
+impl Limit {
+    pub const ZERO: Self = Self(0.0);
+    pub const INFINITY: Self = Self(f64::INFINITY);
+
+    pub fn finite(n: Length) -> Self {
+        Self(n.number())
+    }
+
+    pub const fn number(self) -> f64 {
+        self.0
+    }
+
+    pub fn decrement(self) -> Option<Remaining> {
+        if self.0 == 0.0 {
+            None
+        } else {
+            Some(Remaining(self.0 - 1.0))
+        }
+    }
+}
+
+/// At least one item was taken. Finite counts are at most 2^53 - 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Remaining(f64);
+
+impl Remaining {
+    pub const fn limit(self) -> Limit {
+        Limit(self.0)
+    }
+}
+
+/// The index after a callback. Binary64 addition saturates at 2^53.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Advanced(f64);
+
+impl Advanced {
+    pub const FIRST: Self = Self(1.0);
+
+    fn parse(n: f64) -> Option<Self> {
+        (n > 0.0 && n <= LAST_COUNTER).then_some(Self(n))
+    }
+
+    pub const fn number(self) -> f64 {
+        self.0
+    }
+
+    pub fn advance(self) -> Self {
+        Self(self.0 + 1.0)
+    }
+}
+
+/// Wire operation. The tag alone does not establish a valid yield point.
+#[derive(Clone, Copy, Debug)]
+enum Operation {
     Take,
     Drop,
     Map(ObjectId),

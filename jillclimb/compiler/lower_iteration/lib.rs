@@ -5,11 +5,11 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    Cleanup, Condition, Constant, Declaration, Emitter, Handler, Instruction, Jump, Pass,
-    PatternMode, Pending, Register, Slot, Target, Task,
+    Condition, Constant, Declaration, Emitter, Exhausted, Handler, Instruction, Jump, Pass,
+    PatternMode, Register, ScopeEntry, Slot, Target, Task,
 };
-use jillclimb_lower_iterator::{IteratorKind, Protocol};
-use jillclimb_lower_try::Resources;
+use jillclimb_lower_iterator::{ForOf, IteratorKind};
+use jillclimb_lower_try::{Cleanup, Resources};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -102,9 +102,9 @@ impl Head {
     {
         let object = pass.after(dst)?;
         if matches!(self.binding, Binding::Lexical(_)) {
-            pass.emit(Instruction::EnterScope)?;
+            let exit = pass.enter_scope(ScopeEntry::Lexical)?;
             jillclimb_lower_pattern::declare(pass, self.target, Declaration::Let)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            pass.push(dst, Task::Leave(exit))?;
         }
         pass.push(object, Task::Node(self.rhs))?;
         if let Binding::Initializer(init) = self.binding {
@@ -137,24 +137,33 @@ impl Head {
         let entry = pass.jump()?;
         let exit = pass.jump()?;
         let call = matches!(self.binding, Binding::Call);
-        let protected = if call || self.iterator.is_some() {
-            Some(pass.jump()?)
+        let (repeat, region) = if let Some(kind) = self.iterator {
+            let close = pass.jump()?;
+            pass.patch(entry, pass.current())?;
+            let regs = ForOf::new(pass, dst, kind)?;
+            let (repeat, done) = regs.enter(pass)?;
+            // Only failures after retrieving a value enter this region.
+            let scopes = pass.scopes()?;
+            let handler = pass.handler(dst, scopes)?;
+            let close = Cleanup::new(close, regs.value());
+            let region = if call {
+                Region::Call {
+                    done: Some(done),
+                    close,
+                    handler,
+                }
+            } else {
+                Region::Iterate {
+                    kind,
+                    done,
+                    close,
+                    handler,
+                }
+            };
+            (repeat, Some(region))
         } else {
-            None
-        };
-        pass.patch(entry, pass.current())?;
-        let (repeat, path, iterator) = if let Some(kind) = self.iterator {
-            let regs = Registers::new(pass, dst)?;
-            pass.load(regs.body, Constant::Undefined)?;
-            Protocol::new(pass, regs.object, regs.callee)?
-                .with_kind(kind)
-                .open()?;
-            let repeat = pass.current();
-            let mut protocol = Protocol::new(pass, regs.object, regs.callee)?.with_kind(kind);
-            let done = protocol.advance(regs.value)?;
-            protocol.value(regs.value)?;
-            (repeat, regs.value, Some((kind, done)))
-        } else {
+            let error = if call { Some(pass.jump()?) } else { None };
+            pass.patch(entry, pass.current())?;
             let value = pass.after(dst)?;
             let cursor = pass.begin_cursor()?;
             pass.load(dst, Constant::Undefined)?;
@@ -176,45 +185,23 @@ impl Head {
                 enumerator: cursor,
             })?;
             pass.emit(done)?;
-            (repeat, value, None)
-        };
-        let Some(entry) = protected else {
-            return Ok(Tail {
-                repeat,
-                exit,
-                region: None,
-            });
-        };
-        // A throwing next, done or value precedes any treatment of the
-        // target. Only failures after retrieving a value enter this region.
-        let scopes = pass.scopes()?;
-        let handler = pass.handler(dst, scopes)?;
-        pass.push(
-            dst,
-            Task::Iteration(Cleanup {
-                entry,
-                dispatch: None,
-                path,
-            }),
-        )?;
-        let region = if call {
-            Region::Call {
-                error: entry,
-                handler,
-                done: iterator.map(|(_, done)| done),
-            }
-        } else {
-            let (kind, done) = iterator.ok_or(Fault::InvalidState)?;
-            Region::Iterate {
-                kind,
-                done,
-                handler,
-            }
+            let region = if let Some(error) = error {
+                let scopes = pass.scopes()?;
+                let handler = pass.handler(dst, scopes)?;
+                Some(Region::Call {
+                    done: None,
+                    close: Cleanup::new(error, value),
+                    handler,
+                })
+            } else {
+                None
+            };
+            (repeat, region)
         };
         Ok(Tail {
             repeat,
             exit,
-            region: Some(region),
+            region,
         })
     }
 
@@ -230,9 +217,9 @@ impl Head {
         W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_try::Step>,
     {
-        let (mut body, value) = if self.iterator.is_some() {
-            let regs = Registers::new(pass, dst)?;
-            (regs.body, regs.value)
+        let (mut body, value) = if let Some(kind) = self.iterator {
+            let regs = ForOf::new(pass, dst, kind)?;
+            (regs.body(), regs.value())
         } else {
             (dst, pass.after(dst)?)
         };
@@ -243,9 +230,9 @@ impl Head {
             } else {
                 Declaration::Const
             };
-            pass.emit(Instruction::EnterScope)?;
+            let exit = pass.enter_scope(ScopeEntry::Lexical)?;
             jillclimb_lower_pattern::declare(pass, self.target, binding)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            pass.push(dst, Task::Leave(exit))?;
             if matches!(kind, Kind::Using | Kind::AwaitUsing) {
                 // Dispose even on a local continue, before leaving the
                 // iteration scope or calling the iterator's return method.
@@ -257,11 +244,11 @@ impl Head {
             PatternMode::Assign
         };
         pass.push(body, Task::Node(self.body))?;
-        if let Some(Region::Call { error, handler, .. }) = tail.region {
+        if let Some(Region::Call { close, handler, .. }) = tail.region {
             // §14.7.5.7 replaces every guest completion of the call with
             // ReferenceError before IteratorClose, even a generator return.
             pass.push(value, Task::Emit(Instruction::InvalidAssignmentTarget))?;
-            pass.push(value, Task::Patch(error.into()))?;
+            pass.push(value, Task::Patch(close.entry().into()))?;
             pass.push(value, Task::Patch(handler.into()))?;
             return pass.push(value, Task::Node(self.target));
         }
@@ -285,6 +272,30 @@ impl Tail {
         self.exit
     }
 
+    /// Preserve the exit's value below the loop's temporaries and route
+    /// it through this loop's cleanup. Plain enumeration has no cleanup.
+    pub fn unwind<W, F>(
+        &mut self,
+        pass: &mut Pass<'_, W, F>,
+        outer: Register,
+        dst: Register,
+    ) -> Result<Register, Fault<Infallible>>
+    where
+        W: Emitter,
+        F: Slot<Task>,
+    {
+        let Some(Region::Iterate { close, .. } | Region::Call { close, .. }) = &mut self.region
+        else {
+            return Ok(dst);
+        };
+        pass.emit(Instruction::Move {
+            dst: outer,
+            src: dst,
+        })?;
+        close.route(pass)?;
+        Ok(outer)
+    }
+
     pub fn finish<W, F>(
         self,
         pass: &mut Pass<'_, W, F>,
@@ -301,14 +312,7 @@ impl Tail {
             pass.end_cursor()?;
             return pass.patch(self.exit, pass.current());
         };
-        let slot = pass.pop()?.ok_or(Fault::InvalidState)?;
-        let Some((outer, Task::Iteration(close))) = slot.extract() else {
-            return Err(Fault::InvalidState);
-        };
-        if dst != outer {
-            return Err(Fault::InvalidState);
-        }
-        let (kind, done, handler) = match region {
+        let (kind, done, handler, close) = match region {
             Region::Call { done, .. } => {
                 if let Some(done) = done {
                     pass.patch(done, pass.current())?;
@@ -322,27 +326,24 @@ impl Tail {
                 kind,
                 done,
                 handler,
-            } => (kind, done, handler),
+                close,
+            } => (kind, done, handler, close),
         };
-        let regs = Registers::new(pass, dst)?;
+        let regs = ForOf::new(pass, dst, kind)?;
         pass.patch(handler, pass.current())?;
-        Protocol::new(pass, regs.object, regs.callee)?
-            .with_kind(kind)
-            .close_on_throw(dst)?;
+        regs.close_on_throw(pass)?;
 
         // An unlabeled break closes and then finishes normally. Outward
         // transfers have a saved path and resume further cleanup instead.
         pass.patch(self.exit, pass.current())?;
-        if close.dispatch.is_some() {
-            pass.load(close.path, Constant::Null)?;
+        if let Some((path, _)) = close.continuation() {
+            pass.load(path, Constant::Null)?;
         }
-        pass.patch(close.entry, pass.current())?;
-        Protocol::new(pass, regs.object, regs.callee)?
-            .with_kind(kind)
-            .close()?;
-        if let Some(target) = close.dispatch {
+        pass.patch(close.entry(), pass.current())?;
+        regs.close(pass)?;
+        if let Some((path, target)) = close.continuation() {
             pass.emit(Instruction::Branch {
-                test: close.path,
+                test: path,
                 when: Condition::NotNullish,
                 target,
             })?;
@@ -350,7 +351,7 @@ impl Tail {
         pass.patch(done, pass.current())?;
         pass.emit(Instruction::Move {
             dst,
-            src: regs.body,
+            src: regs.body(),
         })?;
         Ok(())
     }
@@ -360,12 +361,13 @@ impl Tail {
 enum Region {
     Iterate {
         kind: IteratorKind,
-        done: Pending,
+        done: Exhausted,
+        close: Cleanup,
         handler: Handler,
     },
     Call {
-        done: Option<Pending>,
-        error: Jump,
+        done: Option<Exhausted>,
+        close: Cleanup,
         handler: Handler,
     },
 }
@@ -376,33 +378,4 @@ enum Binding {
     Call,
     Initializer(Id),
     Lexical(Id),
-}
-
-struct Registers {
-    object: Register,
-    body: Register,
-    value: Register,
-    callee: Register,
-}
-
-impl Registers {
-    fn new<W, F>(pass: &mut Pass<'_, W, F>, dst: Register) -> Result<Self, Fault<Infallible>>
-    where
-        W: Emitter,
-        F: Slot<Task>,
-    {
-        // A body may clobber its completion register and all higher ones.
-        // Keep the iterator and its cached next method below that register.
-        let object = pass.after(dst)?;
-        let next = pass.after(object)?;
-        let body = pass.after(next)?;
-        let value = pass.after(body)?;
-        let callee = pass.after(value)?;
-        Ok(Self {
-            object,
-            body,
-            value,
-            callee,
-        })
-    }
 }

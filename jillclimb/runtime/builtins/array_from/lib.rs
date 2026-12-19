@@ -1,14 +1,15 @@
-//! ECMAScript Array factories. The VM retains the arguments,
-//! including the mapper and its receiver, across guest callbacks.
+//! Array factories. Only Array.of reads the variadic VM argument window
+//! after a callback. Array.from and Array.fromAsync keep their original inputs.
 #![no_std]
 
 use core::pin::pin;
 
 use jillclimb_array_write::Action;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{Heap, HeapHost, index_units};
-use jillclimb_intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_iterator_record::{Await, Progress, Record};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter, index_units};
+use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
+use jillclimb_iterator_record::{Acquisition, Progress, Record};
+use jillclimb_jobs::AwaitOutput;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
@@ -16,16 +17,46 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-type Step = CallStep<Resume>;
+type Step = CallStep<Phase>;
 
-pub type Operation<R = Resume> = jillclimb_async_step::AsyncStep<R>;
+/// Factories can call or await. Only the outer async builtin can
+/// settle a promise or return it to the caller.
+#[derive(Debug)]
+pub enum Operation<R: Copy = AsyncResume> {
+    Run(CallStep<R>),
+    Await(Value, R),
+}
+
+impl<R: Copy> Operation<R> {
+    const fn synchronous<E>(self) -> Result<CallStep<R>, Fault<E>> {
+        match self {
+            Self::Run(step) => Ok(step),
+            Self::Await(..) => Err(Fault::InvalidState),
+        }
+    }
+
+    pub fn map_resume<T>(self, map: impl FnOnce(R) -> T) -> Operation<T>
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Run(step) => Operation::Run(step.map_resume(map)),
+            Self::Await(value, next) => Operation::Await(value, map(next)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Method {
+    From,
+    Of,
+}
 
 /// The host and realm are borrowed only for the duration of one native step.
 pub struct Factory<'a, H: HeapHost, C> {
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
-    call: Call<'a>,
     is_constructor: C,
 }
 
@@ -38,37 +69,45 @@ where
         host: &'a H,
         budget: &'a mut Budget,
         heap: &'a mut Heap<H>,
-        call: Call<'a>,
         is_constructor: C,
     ) -> Self {
         Self {
             host,
             budget,
             heap,
-            call,
             is_constructor,
         }
     }
 
-    pub async fn begin(&mut self, method: ArrayMethod) -> Result<Step, Fault<H::Error>> {
+    pub async fn begin(
+        &mut self,
+        method: Method,
+        call: Call<'_>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        self.heap.check_payer(self.budget)?;
         self.budget.charge_fuel(self.host, 1).await?;
-        if self.call.new_target.is_some() {
-            return Ok(Step::Complete(TYPE_ERROR));
+        if call.new_target.is_some() {
+            return Ok(CallStep::Complete(TYPE_ERROR));
         }
-        if method == ArrayMethod::Of {
-            let length = Length::new(self.call.args.len()).ok_or(Fault::Overflow)?;
-            return pin!(self.construct(Plan::Ready(Input::Arguments(length), Mode::Sync)))
-                .await?
-                .synchronous();
+        let constructor = candidate(call.receiver);
+        match method {
+            Method::From => {}
+            Method::Of => {
+                let length = Length::new(call.args.len()).ok_or(Fault::Overflow)?;
+                let mut engine = self.engine(Mapping::Absent, call.args);
+                let step = pin!(engine.construct(
+                    constructor,
+                    Plan::Ready(Input::Arguments(length), Mode::Sync)
+                ))
+                .await?;
+                return engine.save(&step)?.synchronous();
+            }
         }
-        if method != ArrayMethod::From {
-            return Err(Fault::InvalidState);
-        }
-        if !self.valid_mapper()? {
-            return Ok(Step::Complete(TYPE_ERROR));
-        }
+        let Some(mapping) = Mapping::parse(self.heap, call.args)? else {
+            return Ok(CallStep::Complete(TYPE_ERROR));
+        };
+        let items = call.arg(0);
         let key = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Iterator)?);
-        let items = self.call.arg(0);
         let step = pin!(jillclimb_proxy_trap::read_key_v(
             self.host,
             self.budget,
@@ -77,60 +116,144 @@ where
             key
         ))
         .await?;
-        if let CallStep::Complete(BuiltinStep::Return(method)) = step {
-            pin!(self.method(method)).await?.synchronous()
+        let mut engine = self.engine(mapping, &[]);
+        let step = if let CallStep::Complete(BuiltinStep::Return(method)) = step {
+            pin!(engine.method(constructor, items, method)).await?
         } else {
-            Ok(step.map_resume(|()| Resume(Phase::Method)))
-        }
+            Operation::Run(step.map_resume(|()| Phase::Method(constructor, items)))
+        };
+        engine.save(&step)?.synchronous()
     }
 
     pub async fn resume(
         &mut self,
         resume: Resume,
+        args: &[Value],
         result: Result<Value, Value>,
-    ) -> Result<Step, Fault<H::Error>> {
-        pin!(self.proceed(resume, result)).await?.synchronous()
+    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        pin!(self.advance(resume, args, result))
+            .await?
+            .synchronous()
     }
 
-    /// Validate mapping before looking up either iterator method.
-    pub fn valid_mapper(&self) -> Result<bool, Fault<H::Error>> {
-        let map = self.call.arg(1);
-        Ok(matches!(map, Value::Undefined) || self.callable(map)?.is_some())
-    }
-
-    /// Array.fromAsync opens its iterator before constructing the target.
-    /// The caller supplies an async iterator or its async-from-sync wrapper.
+    /// The iterator's next method is captured before constructing the target.
     pub async fn start_async(
         &mut self,
+        inputs: Inputs,
         record: Option<Record>,
+        output: AwaitOutput,
     ) -> Result<Operation, Fault<H::Error>> {
-        match record {
+        self.heap.check_payer(self.budget)?;
+        self.heap.await_callbacks(output)?;
+        let source = inputs.0.enter(self.heap)?;
+        let mut engine = self.engine(source.mapper, &[]);
+        let step = match record {
             Some(iter) => {
-                pin!(self.construct(Plan::Ready(Input::Iterable(iter), Mode::Async))).await
+                pin!(engine.construct(
+                    source.constructor,
+                    Plan::Ready(Input::Iterable(iter), Mode::Async)
+                ))
+                .await?
             }
-            None => pin!(self.indexed(Mode::Async)).await,
-        }
+            None => pin!(engine.indexed(source.constructor, source.items, Mode::Async)).await?,
+        };
+        Ok(step.map_resume(|phase| AsyncResume {
+            phase,
+            mapper: source.mapper,
+            output,
+        }))
     }
 
     pub async fn proceed(
         &mut self,
-        resume: Resume,
+        resume: AsyncResume,
         result: Result<Value, Value>,
     ) -> Result<Operation, Fault<H::Error>> {
+        self.heap.await_callbacks(resume.output)?;
+        let mut engine = self.engine(resume.mapper, &[]);
+        let step = pin!(engine.proceed(resume.phase, result)).await?;
+        Ok(step.map_resume(|phase| AsyncResume { phase, ..resume }))
+    }
+
+    async fn advance(
+        &mut self,
+        resume: Resume,
+        args: &[Value],
+        result: Result<Value, Value>,
+    ) -> Result<Operation<Resume>, Fault<H::Error>> {
+        let saved = resume.0.enter(self.heap)?;
+        if let Some(length) = saved.next.arguments()
+            && args.len() != length.get()
+        {
+            return Err(Fault::InvalidState);
+        }
+        let mut engine = self.engine(saved.mapper, args);
+        let step = pin!(engine.proceed(saved.next, result)).await?;
+        engine.save(&step)
+    }
+
+    const fn engine<'b>(&'b mut self, mapper: Mapping, args: &'b [Value]) -> Engine<'b, H, C> {
+        Engine {
+            host: self.host,
+            budget: self.budget,
+            heap: self.heap,
+            mapper,
+            args,
+            is_constructor: &self.is_constructor,
+        }
+    }
+}
+
+struct Engine<'a, H: HeapHost, C> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+    args: &'a [Value],
+    mapper: Mapping,
+    is_constructor: &'a C,
+}
+
+impl<H, C> Engine<'_, H, C>
+where
+    H: HeapHost,
+    C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
+{
+    fn save(&mut self, step: &Operation<Phase>) -> Result<Operation<Resume>, Fault<H::Error>> {
+        let mut capture = |next| {
+            self.heap
+                .suspend_getter(Saved {
+                    next,
+                    mapper: self.mapper,
+                })
+                .map(Resume)
+        };
+        Ok(match *step {
+            Operation::Run(call) => Operation::Run(call.try_map_resume(capture)?),
+            Operation::Await(value, next) => Operation::Await(value, capture(next)?),
+        })
+    }
+
+    async fn proceed(
+        &mut self,
+        resume: Phase,
+        result: Result<Value, Value>,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
+        self.heap.check_payer(self.budget)?;
         self.budget.charge_fuel(self.host, 1).await?;
         let (Ok(value) | Err(value)) = result;
         self.heap.check_value(value)?;
-        if result.is_err() && !matches!(resume.0, Phase::Iterate(..)) {
+        if result.is_err() && !matches!(resume, Phase::Iterate(..) | Phase::Close(..)) {
             let thrown = BuiltinStep::Throw(value);
-            if let Phase::Map(cursor) | Phase::Mapped(cursor) | Phase::Define(cursor, _) = resume.0
-            {
+            if let Phase::Map(cursor) | Phase::Mapped(cursor) | Phase::Define(cursor, _) = resume {
                 return self.fail(cursor, thrown);
             }
             return Ok(Operation::Run(Step::Complete(thrown)));
         }
-        let (cursor, item) = match resume.0 {
-            Phase::Method => return pin!(self.method(value)).await,
-            Phase::Length(items, mode, next) => {
+        let (cursor, item) = match resume {
+            Phase::Method(constructor, items) => {
+                return pin!(self.method(constructor, items, value)).await;
+            }
+            Phase::Length(constructor, items, mode, next) => {
                 let step = pin!(jillclimb_array_length::resume(
                     self.host,
                     self.budget,
@@ -139,34 +262,40 @@ where
                     result
                 ))
                 .await?;
-                return pin!(self.length(items, mode, step)).await;
+                return pin!(self.length(constructor, items, mode, step)).await;
             }
             Phase::Construct(input) => return pin!(self.created(input, value)).await,
             Phase::Open(target, next) => {
                 let progress = next.resume(self.host, self.budget, self.heap, result)?;
                 return self.open(target, progress);
             }
-            Phase::Iterate(cursor, next, awaiting) => {
+            Phase::Close(cursor, next, awaiting) => {
                 if awaiting && result.is_ok() {
-                    let after = Resume(Phase::Iterate(cursor, next, false));
+                    let after = Phase::Close(cursor, next, false);
                     return Ok(Operation::Await(value, after));
                 }
-                // IteratorClose can suppress a new exception. Always pass
-                // either completion through the iterator's continuation.
+                // The original throw takes precedence even when return rejects.
+                let step = next.resume(self.host, self.budget, self.heap, result)?;
+                return Ok(cursor.closing(step));
+            }
+            Phase::Iterate(cursor, next, awaiting) => {
+                if awaiting && result.is_ok() {
+                    let after = Phase::Iterate(cursor, next, false);
+                    return Ok(Operation::Await(value, after));
+                }
                 let progress = next.resume(self.host, self.budget, self.heap, result)?;
                 match progress {
                     Progress::Done => return pin!(self.finish(cursor.target, cursor.index)).await,
-                    Progress::Step(_) => return cursor.pending(progress),
+                    Progress::Step(step) => return Ok(cursor.pending(step)),
                     // A sync wrapper already unwrapped its element. A genuine
                     // async iterator supplies its element unchanged.
                     Progress::Value(value) => (cursor, Item::Map(value)),
-                    Progress::Opened(_) => return Err(Fault::InvalidState),
                 }
             }
             Phase::Get(cursor) => (cursor, Item::Read(value)),
             Phase::Value(cursor) => (cursor, Item::Map(value)),
             Phase::Map(cursor) if cursor.mode == Mode::Async => {
-                return Ok(Operation::Await(value, Resume(Phase::Mapped(cursor))));
+                return Ok(Operation::Await(value, Phase::Mapped(cursor)));
             }
             Phase::Map(cursor) | Phase::Mapped(cursor) => (cursor, Item::Write(value)),
             Phase::Define(cursor, write) => {
@@ -195,18 +324,28 @@ where
         Ok(None)
     }
 
-    async fn method(&mut self, method: Value) -> Result<Operation, Fault<H::Error>> {
+    async fn method(
+        &mut self,
+        constructor: Option<ObjectId>,
+        items: Value,
+        method: Value,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         if !matches!(method, Value::Undefined | Value::Null) {
             let Some(callee) = self.callable(method)? else {
                 return Ok(Operation::Run(Step::Complete(TYPE_ERROR)));
             };
-            return pin!(self.construct(Plan::Method(callee))).await;
+            return pin!(self.construct(constructor, Plan::Method(callee, items))).await;
         }
-        pin!(self.indexed(Mode::Sync)).await
+        pin!(self.indexed(constructor, items, Mode::Sync)).await
     }
 
-    async fn indexed(&mut self, mode: Mode) -> Result<Operation, Fault<H::Error>> {
-        let mut items = Receiver::new(self.call.arg(0)).ok_or(Fault::InvalidState)?;
+    async fn indexed(
+        &mut self,
+        constructor: Option<ObjectId>,
+        source: Value,
+        mode: Mode,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
+        let mut items = Receiver::new(source).ok_or(Fault::InvalidState)?;
         let step = pin!(jillclimb_array_length::of(
             self.host,
             self.budget,
@@ -214,33 +353,42 @@ where
             &mut items
         ))
         .await?;
-        pin!(self.length(items, mode, step)).await
+        pin!(self.length(constructor, items, mode, step)).await
     }
 
     async fn length(
         &mut self,
+        constructor: Option<ObjectId>,
         items: Receiver,
         mode: Mode,
         step: jillclimb_array_length::Step,
-    ) -> Result<Operation, Fault<H::Error>> {
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         match step {
             jillclimb_array_length::Step::Invoke(step) => {
                 Ok(Operation::Run(step.map_resume(|next| {
-                    Resume(Phase::Length(items, mode, next))
+                    Phase::Length(constructor, items, mode, next)
                 })))
             }
             jillclimb_array_length::Step::Length(length) => {
-                pin!(self.construct(Plan::Ready(Input::Indexed(items, length), mode))).await
+                pin!(self.construct(
+                    constructor,
+                    Plan::Ready(Input::Indexed(items, length), mode)
+                ))
+                .await
             }
         }
     }
 
-    async fn construct(&mut self, input: Plan) -> Result<Operation, Fault<H::Error>> {
+    async fn construct(
+        &mut self,
+        constructor: Option<ObjectId>,
+        input: Plan,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         let length = match input {
             Plan::Ready(Input::Arguments(length) | Input::Indexed(_, length), _) => Some(length),
-            Plan::Ready(Input::Iterable(_), _) | Plan::Method(_) => None,
+            Plan::Ready(Input::Iterable(_), _) | Plan::Method(..) => None,
         };
-        if let Value::Object(callee) = self.call.receiver
+        if let Some(callee) = constructor
             && callee != self.heap.intrinsic(Intrinsic::Array)?
             && (self.is_constructor)(self.budget, self.heap, callee)?
         {
@@ -253,7 +401,7 @@ where
                 receiver: Value::Undefined,
                 new_target: Some(callee),
                 args: Source::Values(args),
-                resume: Resume(Phase::Construct(input)),
+                resume: Phase::Construct(input),
             }));
         }
         if let Plan::Ready(Input::Arguments(_), _) = input {
@@ -262,7 +410,7 @@ where
                 self.host,
                 self.budget,
                 self.heap,
-                self.call.args,
+                self.args,
                 proto
             ))
             .await?;
@@ -283,21 +431,25 @@ where
         pin!(self.created(input, target)).await
     }
 
-    async fn created(&mut self, input: Plan, value: Value) -> Result<Operation, Fault<H::Error>> {
+    async fn created(
+        &mut self,
+        input: Plan,
+        value: Value,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         let Value::Object(target) = value else {
             return Err(Fault::InvalidState);
         };
         let (input, mode) = match input {
-            Plan::Method(method) => {
+            Plan::Method(method, items) => {
                 // Use the method captured before construction.
                 let progress = Record::from_method(
                     self.host,
                     self.budget,
                     self.heap,
-                    self.call.arg(0),
+                    items,
                     Value::Object(method),
                 )?;
-                return self.open(target, progress);
+                return self.open(target, Acquisition::Step(progress));
             }
             Plan::Ready(input, mode) => (input, mode),
         };
@@ -314,12 +466,16 @@ where
         .await
     }
 
-    fn open(&mut self, target: ObjectId, progress: Progress) -> Result<Operation, Fault<H::Error>> {
+    fn open(
+        &mut self,
+        target: ObjectId,
+        progress: Acquisition,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         match progress {
-            Progress::Step(step) => Ok(Operation::Run(
-                step.map_resume(|next| Resume(Phase::Open(target, next))),
+            Acquisition::Step(step) => Ok(Operation::Run(
+                step.map_resume(|next| Phase::Open(target, next)),
             )),
-            Progress::Opened(record) => {
+            Acquisition::Opened(record) => {
                 let index = Length::new(0).ok_or(Fault::InvalidState)?;
                 let cursor = Cursor {
                     target,
@@ -329,23 +485,26 @@ where
                 };
                 self.next(cursor, record)
             }
-            Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
         }
     }
 
-    fn next(&mut self, cursor: Cursor, record: Record) -> Result<Operation, Fault<H::Error>> {
+    fn next(
+        &mut self,
+        cursor: Cursor,
+        record: Record,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         if cursor.index == Length::MAX {
             return self.fail(cursor, TYPE_ERROR);
         }
         let progress = record.step(self.host, self.budget, self.heap)?;
-        cursor.pending(progress)
+        Ok(cursor.pending(progress))
     }
 
     async fn copy(
         &mut self,
         mut cursor: Cursor,
         mut item: Item,
-    ) -> Result<Operation, Fault<H::Error>> {
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         loop {
             self.budget.charge_fuel(self.host, 1).await?;
             let index = cursor.index.get();
@@ -356,7 +515,7 @@ where
                         return pin!(self.finish(cursor.target, end)).await;
                     }
                     Input::Arguments(_) => {
-                        Item::Write(*self.call.args.get(index).ok_or(Fault::InvalidState)?)
+                        Item::Write(*self.args.get(index).ok_or(Fault::InvalidState)?)
                     }
                     Input::Indexed(mut source, end) => {
                         let mut digits = [0; 20];
@@ -365,9 +524,7 @@ where
                             pin!(source.get(self.host, self.budget, self.heap, name)).await?;
                         cursor.input = Input::Indexed(source, end);
                         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                            return Ok(Operation::Run(
-                                step.map_resume(|()| Resume(Phase::Get(cursor))),
-                            ));
+                            return Ok(Operation::Run(step.map_resume(|()| Phase::Get(cursor))));
                         };
                         Item::Read(value)
                     }
@@ -375,15 +532,15 @@ where
             }
             let value = match item {
                 Item::Read(value) if cursor.mode == Mode::Async => {
-                    return Ok(Operation::Await(value, Resume(Phase::Value(cursor))));
+                    return Ok(Operation::Await(value, Phase::Value(cursor)));
                 }
                 Item::Read(value) | Item::Map(value) => {
-                    if let Value::Object(callee) = self.call.arg(1) {
+                    if let Mapping::Present { callee, receiver } = self.mapper {
                         return Ok(Operation::Run(Step::Call {
                             callee,
-                            receiver: self.call.arg(2),
+                            receiver,
                             args: Arguments::Two([value, Value::Number(cursor.index.number())]),
-                            resume: Resume(Phase::Map(cursor)),
+                            resume: Phase::Map(cursor),
                         }));
                     }
                     value
@@ -405,7 +562,7 @@ where
                     return self.fail(cursor, error);
                 }
                 return Ok(Operation::Run(
-                    step.map_resume(|write| Resume(Phase::Define(cursor, write))),
+                    step.map_resume(|write| Phase::Define(cursor, write)),
                 ));
             }
             cursor = cursor.advanced()?;
@@ -413,19 +570,23 @@ where
         }
     }
 
-    fn fail(&mut self, cursor: Cursor, error: BuiltinStep) -> Result<Operation, Fault<H::Error>> {
+    fn fail(
+        &mut self,
+        cursor: Cursor,
+        error: BuiltinStep,
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         let Input::Iterable(record) = cursor.input else {
             return Ok(Operation::Run(Step::Complete(error)));
         };
-        let progress = record.close(self.host, self.budget, self.heap, error)?;
-        cursor.pending(progress)
+        let step = record.close(self.host, self.budget, self.heap, error)?;
+        Ok(cursor.closing(step))
     }
 
     async fn finish(
         &mut self,
         target: ObjectId,
         length: Length,
-    ) -> Result<Operation, Fault<H::Error>> {
+    ) -> Result<Operation<Phase>, Fault<H::Error>> {
         let step = pin!(jillclimb_array_write::length(
             self.host,
             self.budget,
@@ -435,47 +596,126 @@ where
         ))
         .await?;
         Ok(Operation::Run(if let Some(step) = step {
-            step.map_resume(|write| Resume(Phase::Finish(target, write)))
+            step.map_resume(|write| Phase::Finish(target, write))
         } else {
             returned(target)
         }))
     }
 }
 
+/// Inputs kept while the async protocol retrieves the iterator.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Inputs(PendingGetter<Operands>);
 
-impl Resume {
-    /// Project the parts of a factory that can survive an await.
-    pub fn parked(self) -> Option<Parked> {
-        let (cursor, point) = if let Phase::Iterate(cursor, next, false) = self.0 {
-            let Input::Iterable(record) = cursor.input else {
-                return None;
-            };
-            (cursor, AwaitPoint::Iterator(record, next.parked()?))
-        } else if let Phase::Value(cursor) | Phase::Mapped(cursor) = self.0 {
-            let mapped = matches!(self.0, Phase::Mapped(_));
-            let point = match cursor.input {
-                Input::Indexed(source, length) => AwaitPoint::Indexed {
-                    source,
-                    length,
-                    mapped,
-                },
-                Input::Iterable(record) if mapped => AwaitPoint::Mapped(record),
-                Input::Arguments(_) | Input::Iterable(_) => return None,
-            };
-            (cursor, point)
-        } else {
-            return None;
-        };
-        if cursor.mode != Mode::Async {
-            return None;
+impl Inputs {
+    pub fn new<H>(heap: &mut Heap<H>, call: Call<'_>) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if call.new_target.is_some() {
+            return Ok(None);
         }
-        Some(Parked {
-            target: cursor.target,
-            index: cursor.index,
-            point,
-        })
+        let Some(mapper) = Mapping::parse(heap, call.args)? else {
+            return Ok(None);
+        };
+        let source = Operands {
+            constructor: candidate(call.receiver),
+            items: call.arg(0),
+            mapper,
+        };
+        Ok(Some(Self(heap.suspend_getter(source)?)))
+    }
+
+    pub fn items<H>(self, heap: &Heap<H>) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(self.0.enter(heap)?.items)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(PendingGetter<Saved>);
+
+/// Only asynchronous copies have an await point to restore.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncResume {
+    phase: Phase,
+    mapper: Mapping,
+    output: AwaitOutput,
+}
+
+impl AsyncResume {
+    /// Retain the mapper and output identity across relocation. Rebuild
+    /// only the factory phases that can park in a native frame.
+    pub fn gc_parked(mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result<Self> {
+        self.output.gc(gc)?;
+        let mut parked = self.phase.parked(self.output).ok_or(Fault::InvalidState)?;
+        parked.target = gc.object(parked.target)?;
+        match &mut parked.point {
+            AwaitPoint::Indexed { source, .. } => {
+                *source = Receiver::new(gc.value(source.value())?).ok_or(Fault::InvalidState)?;
+            }
+            AwaitPoint::Iterator(capture, after) => {
+                capture.iterator = gc.object(capture.iterator)?;
+                capture.next = gc.object(capture.next)?;
+                if let After::CloseThrow(reason) = after {
+                    *reason = gc.value(*reason)?;
+                }
+            }
+        }
+        if let Mapping::Present { callee, receiver } = &mut self.mapper {
+            *callee = gc.object(*callee)?;
+            *receiver = gc.value(*receiver)?;
+        }
+        self.phase = parked.next();
+        Ok(self)
+    }
+
+    pub fn parked<H>(self, heap: &Heap<H>) -> Result<Option<Parked>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.await_callbacks(self.output)?;
+        Ok(self.phase.parked(self.output))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Saved {
+    next: Phase,
+    mapper: Mapping,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Operands {
+    constructor: Option<ObjectId>,
+    items: Value,
+    mapper: Mapping,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mapping {
+    Absent,
+    Present { callee: ObjectId, receiver: Value },
+}
+
+impl Mapping {
+    fn parse<H>(heap: &Heap<H>, args: &[Value]) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mapper = args.get(1).copied().unwrap_or_default();
+        if matches!(mapper, Value::Undefined) {
+            return Ok(Some(Self::Absent));
+        }
+        if let Value::Object(callee) = mapper
+            && heap.kind(callee)?.is_callable()
+        {
+            let receiver = args.get(2).copied().unwrap_or_default();
+            return Ok(Some(Self::Present { callee, receiver }));
+        }
+        Ok(None)
     }
 }
 
@@ -483,32 +723,85 @@ impl Resume {
 /// states must complete or call a guest before the VM can park them.
 #[derive(Clone, Copy, Debug)]
 pub struct Parked {
-    pub target: ObjectId,
-    pub index: Length,
-    pub point: AwaitPoint,
+    output: AwaitOutput,
+    target: ObjectId,
+    index: Length,
+    point: AwaitPoint,
 }
 
 impl Parked {
-    pub fn resume(self) -> Option<Resume> {
-        let input = match self.point {
-            AwaitPoint::Indexed { source, length, .. } => {
-                if self.index.get() >= length.get() {
+    /// Check local reachability before admitting a parked copy. The
+    /// snapshot reader still checks ownership, callability and arguments.
+    pub fn new(
+        target: ObjectId,
+        index: Length,
+        point: AwaitPoint,
+        output: AwaitOutput,
+    ) -> Option<Self> {
+        match point {
+            AwaitPoint::Indexed { length, .. } => {
+                if index.get() >= length.get() {
                     return None;
                 }
-                Input::Indexed(source, length)
             }
-            AwaitPoint::Iterator(record, _) | AwaitPoint::Mapped(record) => {
-                record.next_method()?;
+            AwaitPoint::Iterator(_, after) => {
                 // At the safe-integer ceiling the next iteration can
                 // only close with a TypeError.
-                if !matches!(
-                    self.point,
-                    AwaitPoint::Iterator(_, Await::Close(TYPE_ERROR))
-                ) && self.index == Length::MAX
-                {
+                if !matches!(after, After::CloseType) && index == Length::MAX {
                     return None;
                 }
-                Input::Iterable(record)
+            }
+        }
+        Some(Self {
+            output,
+            target,
+            index,
+            point,
+        })
+    }
+
+    pub const fn output(self) -> AwaitOutput {
+        self.output
+    }
+
+    pub const fn target(self) -> ObjectId {
+        self.target
+    }
+    pub const fn index(self) -> Length {
+        self.index
+    }
+    pub const fn point(self) -> AwaitPoint {
+        self.point
+    }
+
+    /// Restore the mapper from the frame's argument slots. An await of
+    /// its return value is unreachable if the call had no mapper.
+    pub fn resume<H>(self, heap: &Heap<H>, args: &[Value]) -> Result<AsyncResume, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.await_callbacks(self.output)?;
+        let mapper = Mapping::parse(heap, args)?.ok_or(Fault::InvalidState)?;
+        if matches!(mapper, Mapping::Absent)
+            && matches!(
+                self.point,
+                AwaitPoint::Iterator(_, After::Mapped) | AwaitPoint::Indexed { mapped: true, .. }
+            )
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(AsyncResume {
+            phase: self.next(),
+            mapper,
+            output: self.output,
+        })
+    }
+
+    const fn next(self) -> Phase {
+        let input = match self.point {
+            AwaitPoint::Indexed { source, length, .. } => Input::Indexed(source, length),
+            AwaitPoint::Iterator(capture, _) => {
+                Input::Iterable(Record::captured(capture.iterator, Some(capture.next)))
             }
         };
         let cursor = Cursor {
@@ -517,14 +810,24 @@ impl Parked {
             input,
             mode: Mode::Async,
         };
-        let phase = match self.point {
+        match self.point {
             AwaitPoint::Indexed { mapped: false, .. } => Phase::Value(cursor),
-            AwaitPoint::Indexed { mapped: true, .. } | AwaitPoint::Mapped(_) => {
+            AwaitPoint::Indexed { mapped: true, .. } | AwaitPoint::Iterator(_, After::Mapped) => {
                 Phase::Mapped(cursor)
             }
-            AwaitPoint::Iterator(_, next) => Phase::Iterate(cursor, next.resume(), false),
-        };
-        Some(Resume(phase))
+            AwaitPoint::Iterator(_, After::Next) => Phase::Iterate(
+                cursor,
+                jillclimb_iterator_record::Resume::after_next(),
+                false,
+            ),
+            AwaitPoint::Iterator(_, After::CloseType) => cursor.after_return(TYPE_ERROR),
+            AwaitPoint::Iterator(_, After::CloseReference) => {
+                cursor.after_return(BuiltinStep::Error(ErrorKind::Reference))
+            }
+            AwaitPoint::Iterator(_, After::CloseThrow(reason)) => {
+                cursor.after_return(BuiltinStep::Throw(reason))
+            }
+        }
     }
 }
 
@@ -535,23 +838,127 @@ pub enum AwaitPoint {
         length: Length,
         mapped: bool,
     },
-    Iterator(Record, Await),
-    Mapped(Record),
+    Iterator(Captured, After),
+}
+
+/// A parked iterable copy has already called its captured next method.
+#[derive(Clone, Copy, Debug)]
+pub struct Captured {
+    pub iterator: ObjectId,
+    pub next: ObjectId,
+}
+
+impl Captured {
+    fn new(record: Record) -> Option<Self> {
+        Some(Self {
+            iterator: record.iterator(),
+            next: record.next_method()?,
+        })
+    }
+}
+
+/// Only these abrupt completions can lead to an awaited return method.
+#[derive(Clone, Copy, Debug)]
+pub enum After {
+    Next,
+    Mapped,
+    CloseType,
+    CloseReference,
+    CloseThrow(Value),
+}
+
+impl After {
+    const fn closing(failure: BuiltinStep) -> Option<Self> {
+        match failure {
+            BuiltinStep::Error(ErrorKind::Type) => Some(Self::CloseType),
+            BuiltinStep::Error(ErrorKind::Reference) => Some(Self::CloseReference),
+            BuiltinStep::Throw(reason) => Some(Self::CloseThrow(reason)),
+            BuiltinStep::Error(_) | BuiltinStep::Return(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Method,
-    Length(Receiver, Mode, jillclimb_array_length::Resume),
+    Method(Option<ObjectId>, Value),
+    Length(
+        Option<ObjectId>,
+        Receiver,
+        Mode,
+        jillclimb_array_length::Resume,
+    ),
     Construct(Plan),
-    Open(ObjectId, jillclimb_iterator_record::Resume),
+    Open(ObjectId, jillclimb_iterator_record::Opening),
     Iterate(Cursor, jillclimb_iterator_record::Resume, bool),
+    Close(Cursor, jillclimb_iterator_record::Closing, bool),
     Get(Cursor),
     Value(Cursor),
     Map(Cursor),
     Mapped(Cursor),
     Define(Cursor, jillclimb_array_write::Resume),
     Finish(ObjectId, jillclimb_array_write::Resume),
+}
+
+impl Phase {
+    const fn arguments(self) -> Option<Length> {
+        if let Self::Construct(Plan::Ready(Input::Arguments(end), _))
+        | Self::Define(
+            Cursor {
+                input: Input::Arguments(end),
+                ..
+            },
+            _,
+        ) = self
+        {
+            Some(end)
+        } else {
+            None
+        }
+    }
+
+    /// Project the parts of a factory that can survive an await.
+    fn parked(self, output: AwaitOutput) -> Option<Parked> {
+        let (cursor, point) = if let Self::Iterate(cursor, next, false) = self {
+            let Input::Iterable(record) = cursor.input else {
+                return None;
+            };
+            if !next.can_park() {
+                return None;
+            }
+            (
+                cursor,
+                AwaitPoint::Iterator(Captured::new(record)?, After::Next),
+            )
+        } else if let Self::Close(cursor, next, false) = self {
+            let Input::Iterable(record) = cursor.input else {
+                return None;
+            };
+            (
+                cursor,
+                AwaitPoint::Iterator(Captured::new(record)?, After::closing(next.parked()?)?),
+            )
+        } else if let Self::Value(cursor) | Self::Mapped(cursor) = self {
+            let mapped = matches!(self, Self::Mapped(_));
+            let point = match cursor.input {
+                Input::Indexed(source, length) => AwaitPoint::Indexed {
+                    source,
+                    length,
+                    mapped,
+                },
+                Input::Iterable(record) if mapped => {
+                    AwaitPoint::Iterator(Captured::new(record)?, After::Mapped)
+                }
+                Input::Arguments(_) | Input::Iterable(_) => return None,
+            };
+            (cursor, point)
+        } else {
+            return None;
+        };
+        if cursor.mode != Mode::Async {
+            return None;
+        }
+        Parked::new(cursor.target, cursor.index, point, output)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -563,6 +970,14 @@ struct Cursor {
 }
 
 impl Cursor {
+    const fn after_return(self, original: BuiltinStep) -> Phase {
+        Phase::Close(
+            self,
+            jillclimb_iterator_record::Closing::after_return(original),
+            false,
+        )
+    }
+
     fn advanced<E>(mut self) -> Result<Self, Fault<E>> {
         self.index = self
             .index
@@ -573,14 +988,18 @@ impl Cursor {
         Ok(self)
     }
 
-    fn pending<E>(self, progress: Progress) -> Result<Operation, Fault<E>> {
-        let Progress::Step(step) = progress else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(Operation::Run(step.map_resume(|next| {
+    fn closing(self, step: CallStep<jillclimb_iterator_record::Closing>) -> Operation<Phase> {
+        Operation::Run(step.map_resume(|next| {
+            let awaiting = self.mode == Mode::Async && next.parked().is_some();
+            Phase::Close(self, next, awaiting)
+        }))
+    }
+
+    fn pending(self, step: CallStep<jillclimb_iterator_record::Resume>) -> Operation<Phase> {
+        Operation::Run(step.map_resume(|next| {
             let awaiting = self.mode == Mode::Async && next.awaits_result();
-            Resume(Phase::Iterate(self, next, awaiting))
-        })))
+            Phase::Iterate(self, next, awaiting)
+        }))
     }
 }
 
@@ -593,7 +1012,7 @@ enum Mode {
 /// Only Array.from defers opening the iterator until after construction.
 #[derive(Clone, Copy, Debug)]
 enum Plan {
-    Method(ObjectId),
+    Method(ObjectId, Value),
     Ready(Input, Mode),
 }
 
@@ -609,6 +1028,14 @@ enum Item {
     Read(Value),
     Map(Value),
     Write(Value),
+}
+
+const fn candidate(receiver: Value) -> Option<ObjectId> {
+    if let Value::Object(id) = receiver {
+        Some(id)
+    } else {
+        None
+    }
 }
 
 const fn returned(target: ObjectId) -> Step {

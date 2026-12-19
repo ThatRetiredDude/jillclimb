@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "relative_call_test",
@@ -9,4 +10,36 @@ host_test(
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
     ],
+)
+
+host_test(
+    name = "operands_test",
+    size = "small",
+    src = "operands.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/relative_call",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "resume_clients",
+    src = "resume_clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/relative_call",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+exports_files(
+    ["cases/observable_inputs.js"],
+    visibility = ["//tests/suites/fuel_pump:__pkg__"],
 )

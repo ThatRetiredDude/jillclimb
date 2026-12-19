@@ -1,0 +1,6 @@
+const bytes = new Uint8Array({bytes:?});
+const options = {{ builtins: ["unknown", "js-string", "js-string"] }};
+function checkOptions() {{
+  return !WebAssembly.validate(bytes, options)
+    && WebAssembly.validate(bytes, {{ builtins: ["js-string"] }});
+}}

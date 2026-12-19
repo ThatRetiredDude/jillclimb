@@ -53,6 +53,8 @@ macro_rules! storage {
     };
 }
 
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
+
 // This test scheduler admits one suspended evaluation at a time.
 struct Scheduler<'a> {
     memory: &'a SharedMemory<'a>,
@@ -218,10 +220,7 @@ fn setup<'a>(
         panic!("expected buffer");
     };
     if bind {
-        jillclimb_host::run(realm.bind_shared(&id, SharedId::new(0))).unwrap();
-    }
-    drop(id);
-    if bind {
+        jillclimb_host::run(realm.bind_shared(id, SharedId::new(0))).unwrap();
         realm.join_wait_queue(queue).unwrap();
     }
     realm
@@ -241,7 +240,7 @@ fn subscriptions_are_durable_and_movable() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -301,7 +300,7 @@ fn matching_and_timeouts() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -338,7 +337,7 @@ fn full_queue_preserves_sleeper() {
     let mut slots = [WaitSlot::default()];
     let queue = WaitQueue::new(&mut slots);
     let mut words = [AtomicU64::new(0)];
-    let memory = SharedMemory::new(&mut words, 8, None)
+    let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
         .unwrap()
         .with_waiters(&queue)
         .unwrap();
@@ -382,7 +381,7 @@ fn full_queue_preserves_sleeper() {
 fn zero_wait_slots_are_recoverable() {
     let queue = WaitQueue::new(&mut []);
     let mut words = [AtomicU64::new(0)];
-    let memory = SharedMemory::new(&mut words, 8, None)
+    let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
         .unwrap()
         .with_waiters(&queue)
         .unwrap();
@@ -396,7 +395,7 @@ fn zero_wait_slots_are_recoverable() {
     for _ in 0..2 {
         let result = run(pin!(realm.execute(&wait)));
         assert!(
-            matches!(result, Err(ExecutionError::Exception(Value::Object(_)))),
+            matches!(result, Err(ExecutionError::Exception(value)) if value.object().is_some()),
             "{result:?}"
         );
         assert_eq!(run(pin!(realm.poll_timeout())).unwrap(), Timeout::Idle);
@@ -416,7 +415,7 @@ fn interrupted_suspension() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -536,7 +535,7 @@ fn compare_after_clock_suspension() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -595,7 +594,7 @@ fn timeout_and_remote_notify_have_one_winner() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -667,7 +666,7 @@ fn cancellation_after_notify_preserves_remote_selection() {
         let mut slots: [WaitSlot; 2] = Default::default();
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let memory = SharedMemory::new(&mut words, 8, None)
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -720,5 +719,55 @@ fn cancellation_after_notify_preserves_remote_selection() {
             ),
             Value::Number(2.0)
         );
+    }
+}
+
+/// A parked waiter delays collection. Either delivery must collect before
+/// publishing the turn, relocate owned roots, and enqueue the reaction once.
+#[test]
+fn collection_after_delivery() {
+    let policy = Policy::permissive();
+    let pressure = script(include_str!("suspend_cases/collection_after_delivery.js"));
+    for remote in [false, true] {
+        let mut slots = [WaitSlot::default()];
+        let queue = WaitQueue::new(&mut slots);
+        let mut words = [AtomicU64::new(0)];
+        let memory = SharedMemory::new(&BLOCKS, &mut words, 8, None)
+            .unwrap()
+            .with_waiters(&queue)
+            .unwrap();
+        let host = Scheduler::new(&memory);
+        let owner = setup(&host, &policy, &queue, true);
+        let peer = setup(&host, &policy, &queue, true);
+        eval(
+            &owner,
+            include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner.js"),
+        );
+        let old = run(pin!(owner.execute_object(&pressure))).unwrap().unwrap();
+        let owned = owner.retain_object(old).unwrap();
+        let expected = if remote {
+            assert_eq!(
+                eval(
+                    &peer,
+                    include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_2.js")
+                ),
+                Value::Number(1.0)
+            );
+            assert!(run(pin!(owner.run_next_job())).unwrap());
+            include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_3.js")
+        } else {
+            host.timer.now.fetch_add(1, SeqCst);
+            assert_eq!(run(pin!(owner.poll_timeout())).unwrap(), Timeout::Fired);
+            include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_4.js")
+        };
+        assert!(matches!(
+            owner.retain_object(old),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        let current = owner.object_handle(&owned).unwrap();
+        assert_ne!(old.id(), current.id());
+        assert!(run(pin!(owner.run_next_job())).unwrap());
+        assert!(!run(pin!(owner.run_next_job())).unwrap());
+        assert_eq!(eval(&owner, expected), Value::Boolean(true));
     }
 }

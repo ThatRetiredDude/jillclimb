@@ -5,14 +5,13 @@
 use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
-use jillclimb_binary::to_uint32;
 use jillclimb_call::ErrorKind;
 use jillclimb_duration::Unit;
 use jillclimb_heap::HeapHost;
 use jillclimb_policy::Fault;
-use jillclimb_temporal::Slots;
+use jillclimb_temporal::{FractionDigits, Slots, Temporal};
 use jillclimb_temporal_format::{Display, Options, Precision};
-use jillclimb_temporal_math::{Rounding, RoundingMode};
+use jillclimb_temporal_math::{Increment, Rounding, RoundingMode};
 use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance};
 use jillclimb_temporal_read::{Cast, Request};
 use jillclimb_value::{ObjectId, Value};
@@ -24,49 +23,118 @@ const MAX_UNITS: usize =
         jillclimb_temporal_format::MAX_UNITS
     };
 
-/// The VM completes each getter and coercion before supplying its value.
-/// Only the receiver's class and resolved options survive guest calls.
+/// Only a completed option sequence can publish the formatted string.
+pub enum Progress {
+    Read(Read),
+    Ready(Ready),
+}
+
+impl Progress {
+    /// `toJSON` supplies undefined regardless of arguments.
+    pub fn new(class: Class, receiver: Value, options: Value) -> Result<Self, ErrorKind> {
+        let Value::Object(receiver) = receiver else {
+            return Err(ErrorKind::Type);
+        };
+        let object = jillclimb_temporal_object::options(options)?;
+        let plan = Plan {
+            receiver,
+            class,
+            options: Options::default(),
+            mode: RoundingMode::Trunc,
+            smallest: Smallest::Unset,
+        };
+        let Some(object) = object else {
+            return Ok(Self::Ready(Ready(plan)));
+        };
+        Ok(Self::next(plan, object, Field::order(class)))
+    }
+
+    const fn next(plan: Plan, object: ObjectId, fields: &'static [Field]) -> Self {
+        match fields.split_first() {
+            Some((&field, remaining)) => Self::Read(Read {
+                plan,
+                object,
+                field,
+                remaining,
+            }),
+            None => Self::Ready(Ready(plan)),
+        }
+    }
+}
+
+/// The VM completes one getter and coercion before supplying its value.
 #[derive(Clone, Copy, Debug)]
-pub struct State {
-    class: Class,
-    object: Option<ObjectId>,
+pub struct Read {
+    plan: Plan,
+    object: ObjectId,
+    field: Field,
     remaining: &'static [Field],
+}
+
+impl Read {
+    pub const fn request(&self) -> Request {
+        self.field.request(self.object)
+    }
+
+    pub fn accept<H>(
+        mut self,
+        cx: &mut Context<'_, H>,
+        value: Value,
+    ) -> Result<Progress, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        self.plan.accept(self.field, cx, value)?;
+        Ok(Progress::next(self.plan, self.object, self.remaining))
+    }
+}
+
+pub struct Ready(Plan);
+
+impl Ready {
+    /// Recheck the original host slot after guest calls. A different receiver
+    /// supplied on resume cannot redirect a completed option sequence.
+    pub async fn finish<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        let plan = self.0;
+        let receiver = cx
+            .instance(Value::Object(plan.receiver))?
+            .ok_or(Fault::InvalidState)?;
+        if receiver.class() != plan.class {
+            return Err(Fault::InvalidState.into());
+        }
+        let options = Options {
+            precision: plan.precision()?,
+            ..plan.options
+        };
+        let scratch = pin!([0; MAX_UNITS]);
+        let text =
+            render(receiver, options, plan.mode, scratch.get_mut()).ok_or(ErrorKind::Range)?;
+        Ok(pin!(cx.text(text)).await?)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Plan {
+    class: Class,
+    receiver: ObjectId,
     options: Options,
     mode: RoundingMode,
     smallest: Smallest,
 }
 
-impl State {
-    /// `toJSON` supplies undefined regardless of arguments.
-    pub fn new(class: Class, options: Value) -> Result<Self, ErrorKind> {
-        let object = jillclimb_temporal_object::options(options)?;
-        Ok(Self {
-            class,
-            object,
-            remaining: if object.is_some() {
-                Field::order(class)
-            } else {
-                &[]
-            },
-            options: Options::default(),
-            mode: RoundingMode::Trunc,
-            smallest: Smallest::Unset,
-        })
-    }
-
-    pub fn next(&self) -> Option<Request> {
-        Some(self.remaining.first()?.request(self.object?))
-    }
-
-    pub fn accept<H>(
+impl Plan {
+    fn accept<H>(
         &mut self,
+        field: Field,
         cx: &mut Context<'_, H>,
         value: Value,
     ) -> Result<(), Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
-        let (&field, rest) = self.remaining.split_first().ok_or(Fault::InvalidState)?;
         if !matches!(value, Value::Undefined) {
             match field {
                 Field::Calendar => {
@@ -82,12 +150,9 @@ impl State {
                 }
                 Field::Digits => {
                     if let Value::Number(n) = value {
-                        // Floor(n) is in 0..=9 exactly when 0 <= n < 10.
-                        if !(0.0..10.0).contains(&n) {
-                            return Err(ErrorKind::Range.into());
-                        }
-                        let digits = u8::try_from(to_uint32(n)).map_err(|_| Fault::InvalidState)?;
-                        self.options.precision = Precision::Digits(digits);
+                        self.options.precision = Precision::Digits(
+                            FractionDigits::from_number(n).ok_or(ErrorKind::Range)?,
+                        );
                     } else {
                         cx.keyword(value, &[("auto", ())])?;
                     }
@@ -130,30 +195,7 @@ impl State {
                 }
             }
         }
-        self.remaining = rest;
         Ok(())
-    }
-
-    /// Publish a string only after the last option and successful rounding.
-    pub async fn finish<H>(
-        &self,
-        cx: &mut Context<'_, H>,
-        receiver: Instance,
-    ) -> Result<Value, Error<H::Error>>
-    where
-        H: HeapHost + BigIntHost,
-    {
-        if !self.remaining.is_empty() || receiver.class() != self.class {
-            return Err(Fault::InvalidState.into());
-        }
-        let options = Options {
-            precision: self.precision()?,
-            ..self.options
-        };
-        let scratch = pin!([0; MAX_UNITS]);
-        let text =
-            render(receiver, options, self.mode, scratch.get_mut()).ok_or(ErrorKind::Range)?;
-        Ok(pin!(cx.text(text)).await?)
     }
 
     fn precision(&self) -> Result<Precision, ErrorKind> {
@@ -165,10 +207,10 @@ impl State {
             }
             Smallest::Unit(Unit::Minute) if self.class == Class::Duration => Err(ErrorKind::Range),
             Smallest::Unit(Unit::Minute) => Ok(Precision::Minute),
-            Smallest::Unit(Unit::Second) => Ok(Precision::Digits(0)),
-            Smallest::Unit(Unit::Millisecond) => Ok(Precision::Digits(3)),
-            Smallest::Unit(Unit::Microsecond) => Ok(Precision::Digits(6)),
-            Smallest::Unit(Unit::Nanosecond) => Ok(Precision::Digits(9)),
+            Smallest::Unit(Unit::Second) => Ok(Precision::Digits(FractionDigits::SECOND)),
+            Smallest::Unit(Unit::Millisecond) => Ok(Precision::Digits(FractionDigits::MILLISECOND)),
+            Smallest::Unit(Unit::Microsecond) => Ok(Precision::Digits(FractionDigits::MICROSECOND)),
+            Smallest::Unit(Unit::Nanosecond) => Ok(Precision::Digits(FractionDigits::NANOSECOND)),
         }
     }
 }
@@ -232,18 +274,18 @@ fn render(
     scratch: &mut [u16; MAX_UNITS],
 ) -> Option<&[u16]> {
     let (round, digits) = match options.precision {
-        Precision::Auto => (Rounding::fraction(None, mode)?, None),
-        Precision::Digits(n) => (Rounding::fraction(Some(n), mode)?, Some(n)),
+        Precision::Auto => (Rounding::fraction(None, mode), None),
+        Precision::Digits(n) => (Rounding::fraction(Some(n), mode), Some(n)),
         Precision::Minute => (
             Rounding {
                 unit: Unit::Minute,
                 mode,
-                increment: 1,
+                increment: Increment::ONE,
             },
             None,
         ),
     };
-    let slots = match receiver {
+    let original = match receiver {
         Instance::Duration(d) => {
             return jillclimb_duration_string::format(
                 round.duration_format(d)?,
@@ -251,14 +293,20 @@ fn render(
                 scratch.first_chunk_mut()?,
             );
         }
-        Instance::Value(v) => v.slots(),
+        Instance::Value(v) => v,
     };
-    let rounded = match slots {
+    let rounded = match original.slots() {
         Slots::Instant(i) => Slots::Instant(round.instant(i)?),
         Slots::PlainTime(time) => Slots::PlainTime(round.time(time)?),
         Slots::PlainDateTime(dt, c) => Slots::PlainDateTime(round.date_time(dt)?, c),
         Slots::ZonedDateTime(i, z, c) => Slots::ZonedDateTime(round.instant(i)?, z, c),
-        Slots::PlainDate(..) | Slots::PlainMonthDay(..) | Slots::PlainYearMonth(..) => slots,
+        Slots::PlainDate(..) | Slots::PlainMonthDay(..) | Slots::PlainYearMonth(..) => {
+            return jillclimb_temporal_format::format(
+                original,
+                options,
+                scratch.first_chunk_mut()?,
+            );
+        }
     };
-    jillclimb_temporal_format::format(rounded, options, scratch.first_chunk_mut()?)
+    jillclimb_temporal_format::format(Temporal::new(rounded)?, options, scratch.first_chunk_mut()?)
 }

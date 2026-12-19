@@ -3,11 +3,11 @@
 
 use core::pin::pin;
 
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, ascii_string, to_number};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, NumberMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_primitive::Hint;
@@ -20,12 +20,12 @@ const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::
 
 /// Captured state for a guest conversion or prototype getter.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Convert(jillclimb_primitive::Resume, Input),
-    Prototype(f64, ObjectId),
+    Convert(PendingIntegers<(jillclimb_primitive::Resume, Input)>),
+    Prototype(f64, jillclimb_constructor_prototype::Lookup),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,7 +42,7 @@ impl Input {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        integers: &BigInts<H>,
+        integers: &mut BigInts<H>,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -50,7 +50,13 @@ impl Input {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|state| Resume(Next::Convert(state, self))));
+                let state = match step {
+                    CallStep::Complete(result) => return Ok(CallStep::Complete(result)),
+                    CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+                };
+                let saved = integers.suspend((state, self))?;
+                let pending = heap.suspend_getter(Next::Convert(saved))?;
+                return Ok(step.map_resume(|_| Resume(pending)));
             };
             let mut args = [value, Value::Undefined];
             let mut receiver = Value::Undefined;
@@ -146,13 +152,15 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     method: NumberMethod,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != NumberMethod::Constructor {
         return Ok(TYPE);
@@ -204,36 +212,33 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     state: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge_fuel(host, 1).await?;
-    match state.0 {
-        Next::Convert(state, input) => {
+    let next = state.0.enter(heap)?;
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
+    match next {
+        Next::Convert(saved) => {
+            let (state, input) = saved.enter(integers)?;
+            budget.charge_fuel(host, 1).await?;
             let step = pin!(jillclimb_primitive::resume(
                 host, budget, heap, state, result
             ))
             .await?;
             pin!(input.advance(host, budget, heap, integers, step)).await
         }
-        Next::Prototype(number, target) => {
+        Next::Prototype(number, lookup) => {
+            budget.charge_fuel(host, 1).await?;
             let value = match result {
                 Ok(value) => value,
                 Err(reason) => return Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
             };
-            let Some(prototype) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                target,
-                value,
-                Intrinsic::NumberPrototype,
-            )?
-            else {
+            let Some(prototype) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE);
             };
             pin!(wrap(host, budget, heap, number, prototype)).await
@@ -252,6 +257,7 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     let step = pin!(complete(host, budget, heap, method, call)).await?;
     let CallStep::Complete(result) = step else {
         return Err(Fault::Unsupported);
@@ -284,9 +290,10 @@ where
             .await?;
             return match step {
                 Step::Ready(proto) => pin!(wrap(host, budget, heap, number, proto)).await,
-                Step::Invoke(step) => {
-                    Ok(step.map_resume(|()| Resume(Next::Prototype(number, target))))
-                }
+                Step::Invoke(step) => step.try_map_resume(|lookup| {
+                    heap.suspend_getter(Next::Prototype(number, lookup))
+                        .map(Resume)
+                }),
             };
         }
         Outcome::Localized(number) => {
@@ -390,7 +397,7 @@ where
             };
             if method == NumberMethod::ToString {
                 let base = jillclimb_binary::to_integer_saturating(count.unwrap_or(10.0));
-                let Ok(radix @ 2..=36) = u8::try_from(base) else {
+                let Some(radix) = jillclimb_number::Radix::new(base) else {
                     return Ok(RANGE_ERROR);
                 };
                 let text = jillclimb_number::radix(number, radix, bytes)
@@ -483,15 +490,15 @@ where
     if matches!(radix, 0 | 10) {
         return jillclimb_bigint_ops::to_number(host, budget, integers, id);
     }
-    if !(2..=36).contains(&radix) {
+    let Some(radix) = jillclimb_number::Radix::new(i64::from(radix)) else {
         return Ok(f64::NAN);
-    }
+    };
     pin!(jillclimb_bigint_format::with_decimal(
         host,
         budget,
         integer,
         |meter, units| {
-            jillclimb_number_parse::parse_int(units, radix, || {
+            jillclimb_number_parse::parse_int_prefix(units, Some(radix), || {
                 meter.charge(host, Resource::Fuel, 1)
             })
         }

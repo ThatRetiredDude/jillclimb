@@ -43,6 +43,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/typed_transform",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/constructors",
+        "//jillclimb/runtime/frame_slots",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

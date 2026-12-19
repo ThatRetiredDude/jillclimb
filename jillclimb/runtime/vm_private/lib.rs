@@ -11,7 +11,10 @@ use jillclimb_call::{Arguments, ErrorKind, Source};
 use jillclimb_cursor::Cursor;
 use jillclimb_environment::{EnvironmentAccess, EnvironmentArena, EnvironmentId, ScopeBuffer};
 use jillclimb_functions::{Closure, Invocation};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, PrivateBinding, PrivateElement, PrivateSet};
+use jillclimb_heap::{
+    Heap, HeapHost, ObjectKind, PrivateBinding, PrivateDeclaration, PrivateElement,
+    PrivateFunctions, PrivateSet,
+};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::Definition;
 use jillclimb_policy::{Fault, Host};
@@ -35,9 +38,10 @@ impl Private {
         context: &Cursor,
         name: ConstantId,
         receiver: Value,
+        programs: &Programs<H>,
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
         B: AsRef<[u8]>,
     {
         let id = bindings.private_operand(program, name)?;
@@ -56,21 +60,19 @@ impl Private {
                 if Some(class.code) != context.code || class.scope != context.current {
                     return Err(Fault::InvalidState);
                 }
-                let meta = class
-                    .method(program, function, kind.method_kind())
+                let program = programs.invocation(budget, heap, class.code)?;
+                class
+                    .method(&program, function, kind.method_kind())
                     .ok_or(Fault::InvalidState)?;
-                let closure = Closure {
-                    code: class.code,
-                    function,
-                    environment: class.scope,
-                };
+                let closure =
+                    Closure::capture(programs, budget, class.code, function, class.scope)?;
                 let definition = Definition::Private {
                     class: object,
                     id,
                     spelling: class.spelling,
                     kind,
                 };
-                if pin!(definition.install(host, budget, heap, closure, meta)).await? {
+                if pin!(definition.install(host, budget, heap, closure)).await? {
                     Step::Next
                 } else {
                     Step::Error(ErrorKind::Type)
@@ -78,8 +80,7 @@ impl Private {
             }
             Self::Add(value) => {
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let field = PrivateElement::Field(value);
-                if heap.add_private(host, budget, object, id, field)? {
+                if heap.add_private_field(host, budget, object, id, value)? {
                     Step::Next
                 } else {
                     Step::Error(ErrorKind::Type)
@@ -87,13 +88,21 @@ impl Private {
             }
             Self::Get(dst) => match heap.private(host, budget, object, id)? {
                 Some(PrivateElement::Field(value)) => Step::Write(dst, value),
-                Some(PrivateElement::Method(method)) => Step::Write(dst, Value::Object(method)),
-                Some(PrivateElement::Accessor { get: Some(get), .. }) => {
-                    accessor(get, receiver, Arguments::None, Some(dst))
-                }
-                None | Some(PrivateElement::Accessor { get: None, .. }) => {
-                    Step::Error(ErrorKind::Type)
-                }
+                Some(PrivateElement::Functions(f)) => match f {
+                    PrivateFunctions::Single(PrivateDeclaration::Method(id)) => {
+                        Step::Write(dst, Value::Object(id))
+                    }
+                    PrivateFunctions::Single(PrivateDeclaration::Get(id)) => {
+                        accessor(id, receiver, Arguments::None, Some(dst))
+                    }
+                    PrivateFunctions::Single(PrivateDeclaration::Set(_)) => {
+                        Step::Error(ErrorKind::Type)
+                    }
+                    PrivateFunctions::Pair(pair) => {
+                        accessor(pair.getter(), receiver, Arguments::None, Some(dst))
+                    }
+                },
+                None => Step::Error(ErrorKind::Type),
             },
             Self::Set(value) => match heap.set_private(host, budget, object, id, value)? {
                 PrivateSet::Written => Step::Next,
@@ -197,17 +206,15 @@ where
         Ok(())
     };
     match element {
-        PrivateElement::Method(id) => check(id, MethodKind::ClassMethod),
-        PrivateElement::Accessor { get, set } => {
-            if let Some(id) = get {
-                check(id, MethodKind::ClassGetter)?;
-            }
-            if let Some(id) = set {
-                check(id, MethodKind::ClassSetter)?;
-            }
-            Ok(())
+        PrivateFunctions::Single(PrivateDeclaration::Method(id)) => {
+            check(id, MethodKind::ClassMethod)
         }
-        PrivateElement::Field(_) => Err(Fault::InvalidState),
+        PrivateFunctions::Single(PrivateDeclaration::Get(id)) => check(id, MethodKind::ClassGetter),
+        PrivateFunctions::Single(PrivateDeclaration::Set(id)) => check(id, MethodKind::ClassSetter),
+        PrivateFunctions::Pair(pair) => {
+            check(pair.getter(), MethodKind::ClassGetter)?;
+            check(pair.setter(), MethodKind::ClassSetter)
+        }
     }
 }
 

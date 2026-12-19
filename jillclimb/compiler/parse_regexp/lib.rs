@@ -71,8 +71,6 @@ impl<'a> Patterns<'a> {
     where
         H: Cancellation,
     {
-        budget.poll(host).map_err(Stop::fault)?;
-        let slots = self.extent.view(slots)?;
         for node in self.nodes {
             budget
                 .spend(host, Resource::ParseWork, 1)
@@ -119,11 +117,13 @@ where
     else {
         return Ok(());
     };
-    let (mut storage, mut reservation) = pin!(patterns.extent.reserve(host, budget)).await?;
-    let result = patterns.check(host, &mut reservation, storage.as_mut());
+    let mut storage = pin!(patterns.extent.reserve(host, budget)).await?;
+    let result = match storage.view(host) {
+        Ok((slots, guard)) => patterns.check(host, guard, slots),
+        Err(error) => Err(error),
+    };
     // Releasing host storage can signal cancellation, even after a syntax error.
     drop(storage);
-    drop(reservation);
     let syntax = result.map_err(Fault::widen)?;
     budget.poll(host).map_err(Stop::fault)?;
     match syntax {

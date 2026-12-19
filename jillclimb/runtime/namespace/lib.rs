@@ -71,10 +71,9 @@ pub fn compatible(current: Value, descriptor: Partial) -> bool {
     }
     match descriptor.change {
         Change::Generic => true,
-        Change::Accessor { .. } => false,
-        Change::Data { value, writable } => {
-            writable != Some(false) && value.is_none_or(|value| value.same_value(current))
-        }
+        Change::Getter(_) | Change::Setter(_) | Change::Accessors { .. } => false,
+        Change::Writable(writable) => writable,
+        Change::Data { value, writable } => writable != Some(false) && value.same_value(current),
     }
 }
 

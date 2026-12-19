@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "heap_test",
@@ -6,10 +7,14 @@ host_test(
     deps = [
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/date",
         "//jillclimb/runtime/builtins/date_style",
         "//jillclimb/runtime/builtins/display_style",
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/duration_style",
+        "//jillclimb/runtime/builtins/iterator_buffered",
+        "//jillclimb/runtime/builtins/iterator_builtin",
+        "//jillclimb/runtime/builtins/iterator_lazy",
         "//jillclimb/runtime/builtins/iterator_state",
         "//jillclimb/runtime/builtins/list_format",
         "//jillclimb/runtime/builtins/list_style",
@@ -21,15 +26,22 @@ host_test(
         "//jillclimb/runtime/builtins/relative_style",
         "//jillclimb/runtime/builtins/temporal",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/collection",
         "//jillclimb/runtime/disposal",
         "//jillclimb/runtime/enumerate",
         "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/heap_record",
         "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/module_jobs",
+        "//jillclimb/runtime/module_owner",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
+        "//jillclimb/runtime/prototype_setter",
         "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/utf16",
         "//jillclimb/runtime/value",
     ],
 )
@@ -46,4 +58,24 @@ host_test(
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
     ],
+)
+
+compile_fail_test(
+    name = "declaration_clients",
+    src = "declaration_clients.rs",
+    deps = [
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "private_clients",
+    src = "private_clients.rs",
+    deps = ["//jillclimb/runtime/private_element"],
 )

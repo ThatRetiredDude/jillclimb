@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb::{Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource};
+use jillclimb::{Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource, live};
 
 struct Services;
 
@@ -37,15 +37,17 @@ fn overflow_at_each_guard_boundary() {
         for initial in [0, 1] {
             for reclaim in [true, false] {
                 let mut meter = Budget::new(&policy);
-                let mut outer = meter.reserve(&Services, bytes, 1).unwrap();
-                let mut inner = outer.reserve(&Services, bytes, initial).unwrap();
+                let mut outer = meter.reserve(&Services, live::MemoryBytes, 1).unwrap();
+                let mut inner = outer
+                    .reserve(&Services, live::MemoryBytes, initial)
+                    .unwrap();
                 let result = if reclaim {
                     inner.reclaim_storage(usize::MAX)
                 } else {
                     inner.grow(&Services, usize::MAX)
                 };
                 assert_eq!(result, Err(Fault::Overflow));
-                assert_eq!(inner.storage_bytes(), Some(initial));
+                assert_eq!(inner.storage_bytes(), initial);
                 assert_eq!(inner.used(bytes), 1 + initial);
                 drop(inner);
                 assert_eq!(outer.used(bytes), 1);
@@ -58,57 +60,26 @@ fn overflow_at_each_guard_boundary() {
     }
 }
 
-/// A non-memory reservation must reject storage before invoking the host.
-/// Cumulative work cannot enter the refundable reservation path at all.
+/// Replacing a borrowed meter is a type error. A plain release still
+/// needs a runtime check against the protected balance of both guards.
 #[test]
-fn resource_kinds_are_not_interchangeable() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        for &resource in Resource::ALL {
-            if resource == Resource::MemoryBytes {
-                continue;
-            }
-            let mut meter = Budget::new(&policy);
-            meter.charge(&Services, resource, 1).unwrap();
-            if resource.is_live() {
-                let mut guard = meter.reserve(&Services, resource, 1).unwrap();
-                let mut called = false;
-                let result = finish(guard.extend_storage(&Services, 1, || {
-                    called = true;
-                    ready(Ok::<_, fmt::Error>([0u8]))
-                }));
-                assert_eq!(result, Err(Fault::InvalidState));
-                assert!(!called);
-                assert_eq!(guard.used(resource), 2);
-            } else {
-                assert_eq!(
-                    meter.reserve(&Services, resource, 0).unwrap_err(),
-                    Fault::InvalidState
-                );
-            }
-            assert_eq!(meter.check(&Services), Err(Fault::InvalidState));
-            assert_eq!(meter.used(resource), 1);
-            assert_eq!(meter.used(Resource::MemoryBytes), 0);
-        }
-    }
-}
-
-/// If a caller replaces the underlying meter, cleanup must fail closed on
-/// underflow without refunding charges that cannot cover the enclosing guard.
-#[test]
-fn nested_cleanup_detects_inconsistent_accounting() {
+fn nested_release_preserves_protected_charges() {
     let bytes = Resource::MemoryBytes;
     for policy in [Policy::default(), Policy::permissive()] {
         let mut meter = Budget::new(&policy);
-        let mut outer = meter.reserve(&Services, bytes, 2).unwrap();
-        let mut inner = outer.reserve(&Services, bytes, 1).unwrap();
-        *inner = Budget::new(&policy);
-        inner.charge(&Services, bytes, 1).unwrap();
+        let mut outer = meter.reserve(&Services, live::MemoryBytes, 2).unwrap();
+        let mut inner = outer.reserve(&Services, live::MemoryBytes, 1).unwrap();
+        assert_eq!(
+            inner.release::<fmt::Error>(live::MemoryBytes, 1),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(inner.used(bytes), 3);
         drop(inner);
         assert_eq!(outer.check(&Services), Err(Fault::InvalidState));
-        assert_eq!(outer.used(bytes), 1);
+        assert_eq!(outer.used(bytes), 2);
         drop(outer);
         assert_eq!(meter.check(&Services), Err(Fault::InvalidState));
-        assert_eq!(meter.used(bytes), 1);
+        assert_eq!(meter.used(bytes), 0);
     }
 }
 
@@ -156,32 +127,44 @@ fn embedding_error_sources() {
     }
 }
 
-/// A host that replaces a borrowed meter can make a new allocation fit the
-/// meter but overflow the old reservation. Reject the transfer, drop the
-/// buffer and preserve the first failure through both guards' cleanup.
+/// Overflow must stop the request before allocation. A malformed host
+/// buffer must be dropped without transferring its temporary reservation.
 #[test]
 fn failed_transfer_drops_temporary_storage() {
     let bytes = Resource::MemoryBytes;
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(bytes, Limit::Unlimited);
         let mut meter = Budget::new(&policy);
-        // This creates only a logical reservation. The host allocates one slot.
-        let mut guard = meter.reserve(&Services, bytes, usize::MAX).unwrap();
-        *guard = Budget::new(&policy);
+        // Only the accounting limit is exercised. No backing store is needed.
+        let mut guard = meter
+            .reserve(&Services, live::MemoryBytes, usize::MAX)
+            .unwrap();
         let slot = Arc::new(42_u8);
-        let request = || ready(Ok::<_, fmt::Error>([Arc::clone(&slot)]));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let request = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ready(Ok::<_, fmt::Error>([Arc::clone(&slot)]))
+        };
         assert_eq!(
             finish(guard.extend_storage(&Services, 1, request)),
             Err(Fault::Overflow)
         );
         assert_eq!(Arc::strong_count(&slot), 1);
-        assert_eq!(guard.used(bytes), 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(guard.used(bytes), usize::MAX);
         drop(guard);
+        assert_eq!(meter.used(bytes), 0);
         assert_eq!(meter.check(&Services), Err(Fault::Overflow));
 
         policy.set(bytes, Limit::Finite(size_of_val(&slot)));
         let mut fresh = Budget::new(&policy);
-        let mut guard = fresh.reserve(&Services, bytes, 0).unwrap();
+        let mut guard = fresh.reserve(&Services, live::MemoryBytes, 0).unwrap();
+        assert_eq!(
+            finish(guard.extend_storage(&Services, 0, request)),
+            Err(Fault::Capacity)
+        );
+        assert_eq!(Arc::strong_count(&slot), 1);
+        assert_eq!(guard.used(bytes), 0);
         let buffer = finish(guard.extend_storage(&Services, 1, request)).unwrap();
         assert!(Arc::ptr_eq(&buffer[0], &slot));
         assert_eq!(guard.used(bytes), size_of_val(&slot));

@@ -8,5 +8,8 @@ interpreter_library(
         "//tests/conformance/fingerprint:__pkg__",
         "//tests/suites/number:__pkg__",
     ],
-    deps = ["//jillclimb/runtime/builtins/decimal"],
+    deps = [
+        "//jillclimb/compiler/character",
+        "//jillclimb/runtime/builtins/decimal",
+    ],
 )

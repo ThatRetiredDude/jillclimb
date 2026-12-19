@@ -1,13 +1,38 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "wasm_operands",
     src = "test.rs",
     compile_data = glob(["cases/*.wat"]),
     deps = [
+        "//extensions/wasm/definitions",
         "//extensions/wasm/operands",
+        "//extensions/wasm/snapshot",
         "//jillclimb",
         "//tests/suites/wasm_host",
+        "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)
+
+compile_fail_test(
+    name = "eq_clients",
+    src = "clients.rs",
+    deps = ["//willclimb"],
+)
+
+compile_fail_test(
+    name = "metadata_clients",
+    src = "metadata_clients.rs",
+    deps = [
+        "//extensions/wasm/definitions",
+        "//extensions/wasm/execution",
+        "//extensions/wasm/metadata",
+        "//extensions/wasm/operands",
+        "//extensions/wasm/snapshot",
+        "//extensions/wasm/values",
+        "//jillclimb",
         "//willclimb",
     ],
 )

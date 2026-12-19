@@ -1,7 +1,14 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "language_tag_test",
     src = "language_tag_test.rs",
+    deps = ["//jillclimb/runtime/builtins/language_tag"],
+)
+
+compile_fail_test(
+    name = "language_tag_clients",
+    src = "clients.rs",
     deps = ["//jillclimb/runtime/builtins/language_tag"],
 )

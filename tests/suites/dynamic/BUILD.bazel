@@ -8,7 +8,6 @@ host_test(
     compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
-        "//jillclimb/compiler/lower",
         "//jillclimb/compiler/parser",
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/dynamic",
@@ -54,5 +53,16 @@ host_test(
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "entry_test",
+    src = "entry.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/policy",
     ],
 )

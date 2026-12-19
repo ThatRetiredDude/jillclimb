@@ -3,9 +3,13 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::ops::{Deref, DerefMut};
 
-use jillclimb_policy::Fault;
+use climb_identity::{Handoff, Identity, Issuer, Stamp};
+use jillclimb_policy::{Budget, Cancellation, Fault, Stop};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
+
+static TRACES: Issuer = Issuer::new();
 
 pub type Result<T = ()> = core::result::Result<T, Fault<Infallible>>;
 
@@ -48,24 +52,133 @@ impl Space {
 
 #[derive(Clone, Copy, Default)]
 pub struct GcSlot {
-    next: Option<(Space, u32)>,
+    state: Visit,
     link: Option<(Space, u32)>,
-    mapped: Option<u32>,
     child: Option<(Space, u32)>,
-    sibling: Option<(Space, u32)>,
+    sibling: Sibling,
 }
 
-pub struct Gc<'a> {
+// The tail is already owned. Treating it as detached lets a second
+// attachment overwrite a live sibling chain or join unrelated owners.
+#[derive(Clone, Copy, Default)]
+enum Sibling {
+    #[default]
+    Detached,
+    Last,
+    Next(Space, u32),
+}
+
+// A pending node holds its worklist successor. After visiting the node
+// the same space can hold its dense index, private until plan succeeds.
+#[derive(Clone, Copy, Default)]
+enum Visit {
+    #[default]
+    Unmarked,
+    Pending(Option<(Space, u32)>),
+    NeedsEdges,
+    Tracing,
+    Visited,
+    Planned(u32),
+}
+
+impl Visit {
+    const fn mapped(self, original: u32, marking: bool) -> Option<u32> {
+        match self {
+            Self::Unmarked => None,
+            Self::Planned(index) if !marking => Some(index),
+            Self::Pending(..)
+            | Self::NeedsEdges
+            | Self::Tracing
+            | Self::Visited
+            | Self::Planned(_) => Some(original),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Binding {
+    Available,
+    Bound,
+    // Work popped without an owner cannot be vouched for retroactively.
+    Unbound,
+}
+
+/// A generator's links identify one layout of its job table.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RequestIndices(Identity);
+
+impl RequestIndices {
+    pub const fn initial(arena: Identity) -> Self {
+        Self(arena)
+    }
+}
+
+impl core::fmt::Debug for RequestIndices {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RequestIndices")
+    }
+}
+
+/// One borrowed arena holds its key through relocation. Only this
+/// issuer can create a key, and a plan admits each arena space once.
+pub struct TraceKey {
+    plan: Stamp,
+    space: Space,
+}
+
+impl TraceKey {
+    /// A worklist pop discovers a record. Only its own arena can
+    /// acknowledge that the record supplied its outgoing edges.
+    pub fn visit(
+        &self,
+        id: u32,
+        gc: &mut Gc<'_>,
+        scan: impl FnOnce(&mut Gc<'_>) -> Result,
+    ) -> Result {
+        if !gc.marking || !self.matches(gc) {
+            return Err(Fault::InvalidState);
+        }
+        let offset = gc.offset(self.space, id)?;
+        let slot = gc.slots.get_mut(offset).ok_or(Fault::Capacity)?;
+        if !matches!(slot.state, Visit::NeedsEdges) {
+            return Err(Fault::InvalidState);
+        }
+        // A failed scan may already have installed reverse links. Retire
+        // the incomplete workspace instead of repeating those side effects.
+        slot.state = Visit::Tracing;
+        scan(gc)?;
+        let slot = gc.slots.get_mut(offset).ok_or(Fault::Capacity)?;
+        slot.state = Visit::Visited;
+        Ok(())
+    }
+
+    pub fn planned(&self, gc: &Gc<'_>) -> bool {
+        !gc.marking && self.matches(gc)
+    }
+
+    fn matches(&self, gc: &Gc<'_>) -> bool {
+        gc.trace.is_some_and(|key| key.matches(&TRACES, self.plan))
+    }
+}
+
+/// The owner stores an empty tail. Scanners and frame decoders borrow the
+/// unsized view so they cannot replace an admitted plan during relocation.
+pub struct Gc<'a, Tail: ?Sized = [()]> {
     slots: &'a mut [GcSlot],
     lengths: [usize; 8],
     starts: [usize; 8],
     head: Option<(Space, u32)>,
     marking: bool,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
+    cursors: Option<Handoff>,
+    trace: Option<Identity>,
+    requests: Option<RequestIndices>,
+    bound: [Binding; Space::ALL.len()],
+    cancelled: Cancel<'a>,
     work: usize,
+    _tail: Tail,
 }
 
-impl<'a> Gc<'a> {
+impl<'a> Gc<'a, [(); 0]> {
     pub fn new(
         slots: &'a mut [GcSlot],
         lengths: [usize; 8],
@@ -92,14 +205,146 @@ impl<'a> Gc<'a> {
             starts,
             head: None,
             marking: true,
-            cancelled,
+            cursors: None,
+            trace: None,
+            requests: None,
+            bound: [Binding::Available; Space::ALL.len()],
+            cancelled: Cancel(cancelled),
             work: total,
+            _tail: [],
+        })
+    }
+}
+
+impl<'a> Deref for Gc<'a, [(); 0]> {
+    type Target = Gc<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self
+    }
+}
+
+impl DerefMut for Gc<'_, [(); 0]> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self
+    }
+}
+
+impl Gc<'_> {
+    pub fn cancellation(&self) -> &impl Cancellation {
+        &self.cancelled
+    }
+
+    /// Only relocated continuations may use the new heap indices. The
+    /// frame walk precedes heap compaction, so both need the same handoff.
+    pub fn cursor_owner(&mut self, owner: Identity) -> Result<Identity> {
+        let cursors = match self.cursors {
+            Some(cursors) if cursors.origin() == owner => cursors,
+            Some(_) => return Err(Fault::InvalidState),
+            None => {
+                let cursors = Handoff::new(owner).ok_or(Fault::Overflow)?;
+                self.cursors = Some(cursors);
+                cursors
+            }
+        };
+        if self.marking {
+            Ok(owner)
+        } else {
+            Ok(cursors.current())
+        }
+    }
+
+    /// Check before marking roots on behalf of a table that must bind next.
+    pub fn check_bind(&self, space: Space, len: usize) -> Result {
+        let index = space.ordinal();
+        if !self.marking
+            || !matches!(self.bound.get(index), Some(Binding::Available))
+            || self.lengths.get(index) != Some(&len)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// Distinguish even equal extents from two arenas on the same meter.
+    /// Allocate one identity per collection, independent of the number
+    /// of stores that must hold exclusive borrows during the trace.
+    pub fn bind(&mut self, space: Space, len: usize) -> Result<TraceKey> {
+        if space == Space::Job {
+            return self.bind_jobs(len, None);
+        }
+        self.bind_space(space, len)
+    }
+
+    fn bind_space(&mut self, space: Space, len: usize) -> Result<TraceKey> {
+        self.check_bind(space, len)?;
+        let bound = self
+            .bound
+            .get_mut(space.ordinal())
+            .ok_or(Fault::InvalidState)?;
+        let key = match self.trace {
+            Some(key) => key,
+            None => TRACES.issue().ok_or(Fault::Overflow)?,
+        };
+        self.trace = Some(key);
+        *bound = Binding::Bound;
+        Ok(TraceKey {
+            plan: key.stamp(),
+            space,
         })
     }
 
-    pub fn check(&mut self) -> Result {
+    /// A generator's request links live outside the job rows. Associate
+    /// them even if the caller visits a root before binding the queue.
+    pub fn request_links(&mut self, indices: RequestIndices) -> Result<RequestIndices> {
+        let bound = self
+            .bound
+            .get(Space::Job.ordinal())
+            .ok_or(Fault::InvalidState)?;
+        if self.marking && self.requests.is_none() && matches!(bound, Binding::Available) {
+            self.requests = Some(indices);
+        }
+        if self.requests != Some(indices) {
+            return Err(Fault::InvalidState);
+        }
+        // Every plan binds at most one job table. Its fresh identity
+        // names the dense layout without issuing another serial.
+        if self.marking {
+            Ok(indices)
+        } else {
+            self.trace.map(RequestIndices).ok_or(Fault::InvalidState)
+        }
+    }
+
+    /// An earlier root and the table supplying its slots must agree.
+    pub fn bind_jobs(&mut self, len: usize, indices: Option<RequestIndices>) -> Result<TraceKey> {
+        if self.requests.is_some() && self.requests != indices {
+            return Err(Fault::InvalidState);
+        }
+        let key = self.bind_space(Space::Job, len)?;
+        self.requests = indices;
+        Ok(key)
+    }
+
+    fn tick(&mut self) -> Result {
         self.work = self.work.checked_add(1).ok_or(Fault::Overflow)?;
-        if (self.cancelled)() {
+        Ok(())
+    }
+
+    /// Count the same work and latch even a transient cancellation while
+    /// rewriting storage charged to this account.
+    pub fn check_budget(&mut self, budget: &mut Budget) -> Result {
+        self.tick()?;
+        budget.poll(&self.cancelled).map_err(Stop::fault)
+    }
+
+    pub fn check(&mut self) -> Result {
+        self.tick()?;
+        self.poll()
+    }
+
+    pub fn poll(&self) -> Result {
+        if self.cancelled.is_cancelled() {
             return Err(Fault::Cancelled);
         }
         Ok(())
@@ -131,15 +376,22 @@ impl<'a> Gc<'a> {
             .slots
             .get(self.offset(space, id)?)
             .ok_or(Fault::Capacity)?
-            .mapped)
+            .state
+            .mapped(id, self.marking))
     }
 
     /// Ownership sometimes runs opposite to the direction of a stored link.
     /// Register those edges before draining the mark stack.
     pub fn link(&mut self, from: Space, id: u32, to: Space, other: u32) -> Result {
+        // A failed pop would strand the owner after removing it from the
+        // worklist. Reject an invalid destination while the link is free.
+        self.offset(to, other)?;
         let offset = self.offset(from, id)?;
         let slot = self.slots.get_mut(offset).ok_or(Fault::Capacity)?;
-        if slot.link.is_some_and(|prev| prev != (to, other)) {
+        if !self.marking
+            || !matches!(slot.state, Visit::Unmarked | Visit::Pending(..))
+            || slot.link.is_some_and(|prev| prev != (to, other))
+        {
             return Err(Fault::InvalidState);
         }
         slot.link = Some((to, other));
@@ -151,12 +403,22 @@ impl<'a> Gc<'a> {
     pub fn attach(&mut self, space: Space, id: u32, owner: Space, parent: u32) -> Result {
         let a = self.offset(space, id)?;
         let b = self.offset(owner, parent)?;
-        let sibling = self
-            .slots
-            .get_mut(b)
-            .ok_or(Fault::Capacity)?
-            .child
-            .replace((space, id));
+        if !self.marking
+            || !matches!(
+                self.slots.get(a).ok_or(Fault::Capacity)?.sibling,
+                Sibling::Detached
+            )
+        {
+            return Err(Fault::InvalidState);
+        }
+        let owner = self.slots.get_mut(b).ok_or(Fault::Capacity)?;
+        if !matches!(owner.state, Visit::Unmarked | Visit::Pending(..)) {
+            return Err(Fault::InvalidState);
+        }
+        let sibling = match owner.child.replace((space, id)) {
+            Some((kind, index)) => Sibling::Next(kind, index),
+            None => Sibling::Last,
+        };
         self.slots.get_mut(a).ok_or(Fault::Capacity)?.sibling = sibling;
         Ok(())
     }
@@ -165,54 +427,101 @@ impl<'a> Gc<'a> {
         self.check()?;
         let offset = self.offset(space, id)?;
         let slot = self.slots.get_mut(offset).ok_or(Fault::Capacity)?;
-        if let Some(mapped) = slot.mapped {
+        if let Some(mapped) = slot.state.mapped(id, self.marking) {
             return Ok(mapped);
         }
         if !self.marking {
             return Err(Fault::InvalidState);
         }
-        slot.mapped = Some(id);
-        slot.next = self.head;
-        self.head = Some((space, id));
+        slot.state = Visit::Pending(self.head.replace((space, id)));
         Ok(id)
+    }
+
+    /// Discover the edge behind its owner. Even if a later poll fails,
+    /// the owner stays at the head with all discovered records reachable.
+    fn follow(&mut self, owner: usize, space: Space, id: u32) -> Result {
+        self.check()?;
+        let target = self.offset(space, id)?;
+        if owner == target {
+            return Ok(());
+        }
+        let [owner, target] = self
+            .slots
+            .get_disjoint_mut([owner, target])
+            .map_err(|_| Fault::Capacity)?;
+        let Visit::Pending(next) = &mut owner.state else {
+            return Err(Fault::InvalidState);
+        };
+        if matches!(target.state, Visit::Unmarked) {
+            target.state = Visit::Pending(next.replace((space, id)));
+        }
+        Ok(())
     }
 
     pub fn pop(&mut self) -> Result<Option<(Space, u32)>> {
         let Some((space, id)) = self.head else {
             return Ok(None);
         };
-        let slot = self
-            .slots
-            .get(self.offset(space, id)?)
-            .ok_or(Fault::Capacity)?;
-        self.head = slot.next;
+        let offset = self.offset(space, id)?;
+        let slot = self.slots.get(offset).ok_or(Fault::Capacity)?;
         let mut child = slot.child;
         if let Some((to, other)) = slot.link {
-            self.index(to, other)?;
+            self.follow(offset, to, other)?;
         }
         while let Some((kind, index)) = child {
-            let offset = self.offset(kind, index)?;
-            child = self
-                .slots
-                .get_mut(offset)
-                .ok_or(Fault::Capacity)?
-                .sibling
-                .take();
-            self.index(kind, index)?;
+            let target = self.offset(kind, index)?;
+            child = match self.slots.get(target).ok_or(Fault::Capacity)?.sibling {
+                Sibling::Detached => return Err(Fault::InvalidState),
+                Sibling::Last => None,
+                Sibling::Next(kind, index) => Some((kind, index)),
+            };
+            self.follow(offset, kind, index)?;
         }
+        let bound = self
+            .bound
+            .get_mut(space.ordinal())
+            .ok_or(Fault::InvalidState)?;
+        let slot = self.slots.get_mut(offset).ok_or(Fault::Capacity)?;
+        let Visit::Pending(next) = slot.state else {
+            return Err(Fault::InvalidState);
+        };
+        slot.state = match bound {
+            // Integer rows have no outgoing edges.
+            Binding::Bound if space != Space::BigInt => Visit::NeedsEdges,
+            Binding::Bound => Visit::Visited,
+            Binding::Available | Binding::Unbound => {
+                *bound = Binding::Unbound;
+                Visit::Visited
+            }
+        };
+        self.head = next;
         Ok(Some((space, id)))
     }
 
     pub fn plan(&mut self) -> Result {
+        if self.requests.is_some()
+            && !matches!(self.bound.get(Space::Job.ordinal()), Some(Binding::Bound))
+        {
+            return Err(Fault::InvalidState);
+        }
+        if !self.marking || self.head.is_some() {
+            return Err(Fault::InvalidState);
+        }
         for (start, len) in self.starts.into_iter().zip(self.lengths) {
             let end = start.checked_add(len).ok_or(Fault::Overflow)?;
             let mut next = 0u32;
             for offset in start..end {
                 self.check()?;
                 let slot = self.slots.get_mut(offset).ok_or(Fault::Capacity)?;
-                if slot.mapped.is_some() {
-                    slot.mapped = Some(next);
-                    next = next.checked_add(1).ok_or(Fault::Overflow)?;
+                match slot.state {
+                    Visit::Unmarked => {}
+                    Visit::Pending(..) | Visit::NeedsEdges | Visit::Tracing => {
+                        return Err(Fault::InvalidState);
+                    }
+                    Visit::Visited | Visit::Planned(_) => {
+                        slot.state = Visit::Planned(next);
+                        next = next.checked_add(1).ok_or(Fault::Overflow)?;
+                    }
                 }
             }
         }
@@ -254,5 +563,13 @@ impl<'a> Gc<'a> {
             Value::BigInt(id) => Value::BigInt(self.bigint(id)?),
             Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => value,
         })
+    }
+}
+
+struct Cancel<'a>(&'a (dyn Fn() -> bool + Sync));
+
+impl Cancellation for Cancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        (self.0)()
     }
 }

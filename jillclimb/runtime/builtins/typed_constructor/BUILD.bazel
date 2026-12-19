@@ -3,7 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "typed_constructor",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = ["//jillclimb/runtime/builtins/typed_factory:__pkg__"],
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/binary",

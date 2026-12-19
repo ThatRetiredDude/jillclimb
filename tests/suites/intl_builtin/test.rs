@@ -8,10 +8,10 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -55,8 +55,8 @@ impl HeapHost for Storage {
 
 struct Fixture {
     host: Storage,
-    budget: Budget,
-    heap: Heap<Storage>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Storage>,
 }
 
 impl Fixture {
@@ -231,6 +231,42 @@ fn id(value: Value) -> ObjectId {
     id
 }
 
+/// An invalid form completes before string allocation. Neither normalization
+/// entry point may interpret that form or charge fuel to another heap's payer.
+#[test]
+fn normalize_requires_the_heap_payer() {
+    let policy = Policy::default();
+    let mut js = Fixture::new(&policy);
+    let mut other = Fixture::new(&policy);
+    let input = js.units(&[0x41, 0x30a]);
+    let fuel = other.budget.used(Resource::Fuel);
+    let call = Call {
+        receiver: input,
+        args: &[input],
+        new_target: None,
+    };
+    let step = ready(jillclimb_intl_builtin::normalize(
+        &js.host,
+        &mut other.budget,
+        &mut js.heap,
+        call,
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    let text = jillclimb_coerce::Text::converted::<io::Error>(input).unwrap();
+    let step = ready(jillclimb_intl_builtin::normalize_text(
+        &js.host,
+        &mut other.budget,
+        &mut js.heap,
+        text,
+        Some(input),
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    assert_eq!(other.budget.used(Resource::Fuel), fuel);
+    assert_eq!(js.normalize(input, input).unwrap(), RANGE_ERROR);
+    let composed = result(js.normalize(input, Value::Undefined).unwrap());
+    assert_eq!(composed, js.units(&[0xc5]));
+}
+
 /// NFC is the default. Lone surrogates survive normalization, and
 /// nullish receivers and invalid forms have distinct guest errors.
 #[test]
@@ -286,11 +322,19 @@ fn refused_normalization() {
     }
 }
 
-/// An inconsistent writable view can either shorten or lengthen the measured
-/// normalization. Neither mismatch may publish output or refund spent fuel.
+/// Reject a redirected buffer before normalization writes, whether the
+/// substitute shortens, lengthens or preserves the measured output size.
+/// Also check the second pass when the same backing changes its contents.
+/// Both failures must leave the heap intact and spent fuel charged.
 #[test]
 fn changed_normalization_length() {
-    struct Changing<'a>(&'a AtomicU16);
+    #[derive(Clone, Copy)]
+    enum View {
+        Redirect,
+        InPlace,
+        Saved,
+    }
+    struct Changing<'a>(&'a AtomicU16, View);
 
     impl Host for Changing<'_> {
         type Error = TryReserveError;
@@ -311,6 +355,7 @@ fn changed_normalization_length() {
         async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
             assert_eq!(count, 4);
             Ok(Units {
+                view: self.1,
                 replacement: self.0,
                 stable: [0; 4],
                 changed: [0; 4],
@@ -319,6 +364,7 @@ fn changed_normalization_length() {
     }
 
     struct Units<'a> {
+        view: View,
         replacement: &'a AtomicU16,
         stable: [u16; 4],
         changed: [u16; 4],
@@ -326,6 +372,9 @@ fn changed_normalization_length() {
 
     impl AsRef<[u16]> for Units<'_> {
         fn as_ref(&self) -> &[u16] {
+            if matches!(self.view, View::Saved) && self.replacement.load(Relaxed) != 0 {
+                return &self.changed;
+            }
             &self.stable
         }
     }
@@ -333,19 +382,39 @@ fn changed_normalization_length() {
     impl AsMut<[u16]> for Units<'_> {
         fn as_mut(&mut self) -> &mut [u16] {
             let replacement = self.replacement.load(Relaxed);
-            if replacement == 0 {
-                return &mut self.stable;
+            match self.view {
+                View::Saved => {
+                    self.stable[1] = self.changed[1];
+                    self.view = View::InPlace;
+                    &mut self.stable
+                }
+                View::Redirect | View::InPlace if replacement == 0 => &mut self.stable,
+                View::Redirect => {
+                    self.changed = self.stable;
+                    self.changed[1] = replacement;
+                    &mut self.changed
+                }
+                View::InPlace => {
+                    // Save the original unit for the next writable loan.
+                    self.changed = self.stable;
+                    self.stable[1] = replacement;
+                    self.view = View::Saved;
+                    &mut self.stable
+                }
             }
-            self.changed = self.stable;
-            self.changed[1] = replacement;
-            &mut self.changed
         }
     }
 
     for policy in [Policy::default(), Policy::permissive()] {
-        for (original, changed) in [(0x41, 0x30a), (0x30a, 0x41)] {
+        for (view, original, changed) in [
+            (View::Redirect, 0x41, 0x30a),
+            (View::Redirect, 0x30a, 0x41),
+            (View::Redirect, 0x41, 0x42),
+            (View::InPlace, 0x41, 0x30a),
+            (View::InPlace, 0x30a, 0x41),
+        ] {
             let replacement = AtomicU16::new(0);
-            let host = Changing(&replacement);
+            let host = Changing(&replacement, view);
             let mut budget = Budget::new(&policy);
             let mut heap = Heap::new();
             ready(heap.reserve(&host, &mut budget, 2, 4)).unwrap();
@@ -367,15 +436,28 @@ fn changed_normalization_length() {
                 call,
             ))
             .unwrap_err();
-            if changed == 0x30a {
-                assert!(matches!(error, Fault::InvalidState));
-            } else {
+            if matches!(view, View::InPlace) && original == 0x30a {
                 assert!(matches!(error, Fault::Capacity));
+            } else {
+                assert!(matches!(error, Fault::InvalidState));
+            }
+            assert!(budget.used(Resource::Fuel) > fuel);
+            if matches!(view, View::InPlace) {
+                // The old spelling from a different address cannot repair the view.
+                assert!(matches!(heap.string(input), Err(Fault::InvalidState)));
+                replacement.store(0, Relaxed);
+                assert_eq!(heap.string(input).unwrap()[1], changed);
+                // Repair the same inline cell without publishing a new string.
+                assert!(matches!(
+                    heap.write_string(&host, &mut budget, None, 0, |_, _, _| Err(
+                        Fault::Unsupported
+                    )),
+                    Err(Fault::Unsupported)
+                ));
             }
             assert_eq!(heap.slot_count().unwrap(), slots);
             assert_eq!(heap.string(input).unwrap(), source);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert!(budget.used(Resource::Fuel) > fuel);
 
             replacement.store(0, Relaxed);
             let step = ready(jillclimb_intl_builtin::normalize(
@@ -700,8 +782,8 @@ fn limited_result() {
     check_iterator_limits("", 0);
 }
 
-/// Recheck stored iterator links and reject offsets inside a grapheme,
-/// inside a surrogate pair or past the end, without advancing the cursor.
+/// Invalid live links and historical offsets fail before publication.
+/// The original iterator still traverses combining and surrogate pairs.
 #[test]
 fn invalid_iterator_state() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -714,37 +796,45 @@ fn invalid_iterator_state() {
         let valid = js.invoke(IntlMethod::Segment, s, &[text]);
         let iterator = js.invoke(IntlMethod::Iterator, valid, &[]);
         ready(js.heap.reserve(&js.host, &mut js.budget, 6, 0)).unwrap();
-        let wrong = js
-            .heap
-            .create_object(
-                &js.host,
-                &mut js.budget,
-                ObjectKind::Segments {
-                    segmenter: id(valid),
-                    input,
-                },
-                None,
-            )
-            .unwrap();
-        for (segments, index) in [
-            (id(s), 0),
-            (wrong, 0),
-            (id(valid), 1),
-            (id(valid), 3),
-            (id(valid), usize::MAX),
-        ] {
-            let kind = ObjectKind::SegmentIterator { segments, index };
-            let it = js
-                .heap
-                .create_object(&js.host, &mut js.budget, kind, None)
-                .unwrap();
-            let slots = js.heap.slot_count().unwrap();
+        let slots = js.heap.slot_count().unwrap();
+        assert!(matches!(
+            js.heap
+                .create_segment_iterator(&js.host, &mut js.budget, id(s), None),
+            Err(Fault::InvalidState)
+        ));
+        for kind in [
+            ObjectKind::Segmenter {
+                locale: input,
+                granularity: input,
+            },
+            ObjectKind::Segments {
+                segmenter: id(valid),
+                input,
+            },
+            ObjectKind::SegmentIterator {
+                segments: id(s),
+                index: 0,
+            },
+        ]
+        .into_iter()
+        .chain(
+            [1, 2, 3, usize::MAX].map(|index| ObjectKind::SegmentIterator {
+                segments: id(valid),
+                index,
+            }),
+        ) {
             assert!(matches!(
-                js.method(IntlMethod::Next, Value::Object(it), &[]),
+                js.heap.create_object(&js.host, &mut js.budget, kind, None),
                 Err(Fault::InvalidState)
             ));
             assert_eq!(js.heap.slot_count().unwrap(), slots);
-            assert_eq!(js.heap.kind(it).unwrap(), kind);
+        }
+        for target in [s, valid, iterator] {
+            assert!(matches!(
+                js.heap
+                    .replace_kind(&js.host, &mut js.budget, id(target), ObjectKind::Ordinary),
+                Err(Fault::InvalidState)
+            ));
         }
         for index in [0.0, 2.0] {
             let row = js.invoke(IntlMethod::Next, iterator, &[]);
@@ -1063,9 +1153,13 @@ fn locale_objects() {
         ("0", Value::Null),
         ("toString", Value::Null),
     ]);
-    js.heap
-        .set_kind(id(object), ObjectKind::Locale(text))
-        .unwrap();
+    ready(js.heap.reserve(&js.host, &mut js.budget, 1, 0)).unwrap();
+    let object = Value::Object(
+        js.heap
+            .batch()
+            .commit_locale(&js.host, &mut js.budget, text, Some(id(object)))
+            .unwrap(),
+    );
     let list = js.object(&[("length", Value::Number(2.0)), ("0", object), ("1", tag)]);
     for argument in [object, list] {
         let supported = js.invoke(IntlMethod::SupportedLocalesOf, Value::Null, &[argument]);

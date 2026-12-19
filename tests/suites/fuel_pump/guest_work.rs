@@ -10,23 +10,41 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::Poll;
 
 use jillclimb::{
-    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump, FuelState, Host,
-    HostBinding, HostBuiltin, HostCall, HostResult, HostResume, Limit, Policy, PumpError, Realm,
-    Request, Resource, Value, compile,
+    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump, Host, HostBinding,
+    HostBuiltin, HostDispatch, HostInput, HostResult, Immediate, Limit, Policy, PumpError, Realm,
+    Request, Resource, Value, ValueHandle, compile,
 };
-use jillclimb_host::{Local, RealmSlot, poll, run};
+use jillclimb_host::{Local, RealmFuel, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+macro_rules! storage {
+    (Registers, registers, $ty:ty) => {
+        type Registers = Registers;
+
+        async fn registers(&self, count: usize) -> Result<Registers, TryReserveError> {
+            Ok(Registers {
+                slots: jillclimb_host::storage(count)?,
+                substitute: self.substitute,
+            })
+        }
+    };
+    ($($args:tt)*) => {
+        jillclimb_host::implement_storage!($($args)*);
+    };
+}
 
 const WRITE: ExtensionId = ExtensionId::new(1);
 const PARSE: ExtensionId = ExtensionId::new(2);
 
 #[derive(Default)]
 struct Metered {
+    discard: bool,
+    substitute: bool,
     requests: AtomicUsize,
     writes: Mutex<Vec<Vec<u16>>>,
     cancelled: AtomicBool,
     checks: AtomicUsize,
-    pump: FuelPump<RealmSlot<FuelState>>,
+    pump: FuelPump<RealmFuel>,
 }
 
 impl Host for Metered {
@@ -47,42 +65,49 @@ impl Host for Metered {
 
 impl ExtensionHost for Metered {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         let builtin = match service {
             WRITE => HostBuiltin::JsonStringify,
             PARSE => HostBuiltin::JsonParse,
             _ => return Ok(None),
         };
-        self.requests.fetch_add(1, Relaxed);
-        Ok(Some(match call.resumed() {
-            None => HostResult::CallBuiltin {
-                builtin,
-                value: call
-                    .arguments()
+        host.requests.fetch_add(1, Relaxed);
+        let Some((resume, result)) = call.resumed() else {
+            let input = if call.arguments().is_empty() {
+                HostInput::Immediate(Immediate::Undefined)
+            } else {
+                HostInput::Argument(0)
+            };
+            let value = if host.substitute {
+                HostInput::Immediate(Immediate::Boolean(true))
+            } else {
+                input
+            };
+            let request = call.call_builtin(builtin, value, 0, input).unwrap();
+            return Ok(Some(if host.discard {
+                HostResult::Return(Immediate::Null)
+            } else {
+                request
+            }));
+        };
+        assert_eq!(resume.step, 0);
+        assert!(
+            resume.state.same_value(
+                call.arguments()
                     .first()
                     .copied()
-                    .unwrap_or(Value::Undefined),
-                resume: HostResume {
-                    step: 0,
-                    state: Value::Undefined,
-                },
-            },
-            Some((_, Err(reason))) => HostResult::Throw(reason),
-            Some((_, Ok(value))) => {
-                if service == WRITE
-                    && let Value::String(id) = value
-                {
-                    self.writes
-                        .lock()
-                        .unwrap()
-                        .push(call.string(id).unwrap().to_vec());
-                }
-                HostResult::Return(value)
-            }
-        }))
+                    .unwrap_or(Value::Undefined)
+            )
+        );
+        if service == WRITE && matches!(result, Ok(Value::String(_))) {
+            host.writes
+                .lock()
+                .unwrap()
+                .push(call.string(HostInput::Completion).unwrap().to_vec());
+        }
+        Ok(call.forward_completion())
     }
 }
 
@@ -94,7 +119,31 @@ impl jillclimb::StringCompilationHost for Metered {
     }
 }
 
-jillclimb_host::implement_storage!(Metered; scripts);
+struct Registers {
+    slots: Vec<Value>,
+    substitute: bool,
+}
+
+impl AsRef<[Value]> for Registers {
+    fn as_ref(&self) -> &[Value] {
+        &self.slots
+    }
+}
+
+impl AsMut<[Value]> for Registers {
+    fn as_mut(&mut self) -> &mut [Value] {
+        if self.substitute {
+            for slot in &mut self.slots {
+                if matches!(slot, Value::Boolean(true)) {
+                    *slot = Value::Boolean(false);
+                }
+            }
+        }
+        &mut self.slots
+    }
+}
+
+jillclimb_host::implement_storage!(Metered => storage, <Local as jillclimb::BufferHost>::ADDRESSABLE_BYTES; scripts);
 
 /// A chain of forward edges costs only a constant number of visits per
 /// object over the same heap with null prototypes. Neither costs guest fuel.
@@ -180,11 +229,22 @@ fn refilled<T>(host: &Metered, operation: impl Future<Output = T>) -> (T, usize)
         }
         let ticket = host.pump.request().unwrap();
         let request = ticket.request();
-        assert_eq!(request.resource, Resource::Fuel);
-        largest = largest.max(request.minimum.get());
-        ticket.grant(request.minimum).unwrap();
+        assert_eq!(request.resource(), Resource::Fuel);
+        largest = largest.max(request.minimum().get());
+        ticket.grant(request.minimum()).unwrap();
         pauses += 1;
     }
+}
+
+/// Repeated exclusion scans after an ownKeys trap must settle work without
+/// replaying the trap or changing the remaining properties.
+#[test]
+fn fund_proxy_exclusions() {
+    let largest = resume(
+        include_str!("guest_work_cases/filter_proxy_setup.js"),
+        include_str!("guest_work_cases/filter_proxy.js"),
+    );
+    assert!(largest < 4096, "largest refill: {largest}");
 }
 
 /// Numeric keys use the same ordered set as their formatted spelling.
@@ -630,8 +690,8 @@ fn decode_bytes(bytes: &[u8], valid: bool) {
     let expected = run(reference.parse_json(bytes));
     let (actual, largest) = refilled(&host, limited.parse_json(bytes));
     match (expected, actual) {
-        (Ok(Value::String(a)), Ok(Value::String(b))) if valid => {
-            assert_eq!(a, b);
+        (Ok(ValueHandle::String(a)), Ok(ValueHandle::String(b))) if valid => {
+            assert_eq!(a.id(), b.id());
             limited
                 .with_string(b, |text| {
                     let string = String::from_utf16(text).unwrap();
@@ -643,7 +703,7 @@ fn decode_bytes(bytes: &[u8], valid: bool) {
             Err(jillclimb::ExecutionError::Exception(a)),
             Err(jillclimb::ExecutionError::Exception(b)),
         ) if !valid => {
-            assert_eq!(a, b);
+            assert_eq!(a.raw(), b.raw());
             assert_eq!(
                 limited.error_kind(b).unwrap(),
                 Some(jillclimb::ErrorKind::Syntax)
@@ -898,8 +958,8 @@ fn automatic_collection_admits_scans() {
             }
             let ticket = host.pump.request().unwrap();
             let request = ticket.request();
-            assert_eq!(request.resource, Resource::Fuel);
-            granted = request.minimum.get().max(128);
+            assert_eq!(request.resource(), Resource::Fuel);
+            granted = request.minimum().get().max(128);
             ticket.grant(NonZeroUsize::new(granted).unwrap()).unwrap();
         }
     }
@@ -998,6 +1058,38 @@ fn text_work_custom_match() {
     );
 }
 
+/// Register storage cannot change the operand selected by the host.
+#[test]
+fn host_json_owns_input() {
+    let host = Metered {
+        substitute: true,
+        ..Metered::default()
+    };
+    let policy = Policy::default();
+    let program = run(compile(
+        &Local,
+        include_str!("guest_work_cases/host_json_input.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let realm = Realm::new(&host, &policy);
+    run(realm.install(
+        None,
+        "write",
+        HostBinding::Function {
+            arity: 0,
+            service: WRITE,
+        },
+    ))
+    .unwrap();
+    run(realm.execute(&program)).unwrap();
+    assert_eq!(
+        *host.writes.lock().unwrap(),
+        ["true".encode_utf16().collect::<Vec<_>>()]
+    );
+}
+
 /// Only a completed serialization to a string commits the host write.
 #[test]
 fn host_json_before_effect() {
@@ -1018,6 +1110,7 @@ fn host_json_before_effect() {
             run(realm.install(None, name, HostBinding::Function { arity: 1, service })).unwrap();
         }
         let setup_fuel = realm.used(Resource::Fuel).unwrap();
+        let mut image = Output::new(Encoding::Fixed);
         let mut paused_in_call = false;
         {
             let mut turn = pin!(realm.execute(&program));
@@ -1028,29 +1121,55 @@ fn host_json_before_effect() {
                 }
                 let ticket = host.pump.request().unwrap();
                 let request = ticket.request();
-                assert_eq!(request.resource, Resource::Fuel);
+                assert_eq!(request.resource(), Resource::Fuel);
                 if host.requests.load(Relaxed) == 2 {
                     // write and its nested parse have started. Neither has resumed.
+                    if !paused_in_call {
+                        assert!(matches!(
+                            realm.snapshot(&mut image),
+                            Err(jillclimb::SnapshotError::Busy)
+                        ));
+                        assert!(image.bytes().is_empty());
+                    }
                     paused_in_call = true;
                     assert!(host.writes.lock().unwrap().is_empty());
                 }
-                ticket.grant(request.minimum).unwrap();
+                ticket.grant(request.minimum()).unwrap();
             }
         }
         assert_eq!(paused_in_call, limited);
         let expected: Vec<_> = r#"{"item":42}"#.encode_utf16().collect();
         assert_eq!(*host.writes.lock().unwrap(), [expected]);
-        (setup_fuel, realm.used(Resource::Fuel).unwrap())
+        let spent = realm.used(Resource::Fuel).unwrap();
+        let saved = realm.snapshot(&mut image).unwrap();
+        assert_eq!(saved.budget().used(Resource::Fuel), spent);
+        (setup_fuel, spent, image)
     };
     let reference = exercise(&policy, false);
     policy.set(Resource::Fuel, Limit::Finite(reference.0));
-    assert_eq!(exercise(&policy, true), reference);
+    let limited = exercise(&policy, true);
+    assert_eq!((limited.0, limited.1), (reference.0, reference.1));
+    assert_eq!(limited.2.bytes(), reference.2.bytes());
 }
 
 /// Cancelling fuel-starved serialization never resumes the host effect.
 #[test]
 fn cancel_host_json() {
-    let host = Metered::default();
+    host_json_fuel(false);
+}
+
+/// Discarding a selected operation must not enter guest code or consume
+/// the fuel for it. The same request parks when actually returned.
+#[test]
+fn discard_host_json() {
+    host_json_fuel(true);
+}
+
+fn host_json_fuel(discard: bool) {
+    let host = Metered {
+        discard,
+        ..Metered::default()
+    };
     let mut policy = Policy::permissive();
     let program = run(compile(
         &Local,
@@ -1071,6 +1190,15 @@ fn cancel_host_json() {
     ))
     .unwrap();
     let mut request = pin!(realm.execute(&program));
+    if discard {
+        assert!(matches!(
+            poll(request.as_mut()),
+            Poll::Ready(Ok(Value::Null))
+        ));
+        assert_eq!(host.requests.load(Relaxed), 1);
+        assert!(host.writes.lock().unwrap().is_empty());
+        return;
+    }
     assert!(poll(request.as_mut()).is_pending());
     assert_eq!(host.requests.load(Relaxed), 1);
     host.cancelled.store(true, Relaxed);
@@ -1080,4 +1208,29 @@ fn cancel_host_json() {
     ));
     assert_eq!(host.requests.load(Relaxed), 1);
     assert!(host.writes.lock().unwrap().is_empty());
+}
+
+/// Guest conversion and callback polls must also fit when the host uses a fuel pump.
+#[test]
+fn metered_callbacks_on_small_stack() {
+    for source in [
+        include_str!("guest_work_cases/observable_inputs.js"),
+        include_str!("guest_work_cases/intl_numeric.js"),
+        include_str!("guest_work_cases/json_callbacks.js"),
+    ] {
+        let host = Metered::default();
+        let policy = Policy::default();
+        let program = run(compile(&host, source, CompileOptions::default(), &policy)).unwrap();
+        let realm = Realm::new(&host, &policy);
+        let execution = pin!(realm.execute(&program));
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024)
+                .spawn_scoped(scope, move || run(execution))
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(result.unwrap(), Value::Boolean(true));
+    }
 }

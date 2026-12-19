@@ -6,6 +6,7 @@
 use std::convert::Infallible;
 use std::fmt::Debug;
 
+use jillclimb_civil_time::{OffsetMatch, Time, UtcOffset};
 use jillclimb_gregorian::Date;
 use jillclimb_temporal_parse::{Goal, Offset, Parsed, calendar, offset, parse, time_zone};
 
@@ -72,25 +73,23 @@ fn precision_and_separators() {
     let input = units("-0004000229t23:12:60,987654321-012345.5[!Europe/London][u-ca=GREGORY]");
     let parsed = parse(&input, Goal::Zoned, UNLIMITED).unwrap().unwrap();
     assert_eq!(parsed.date, Date::new(-400, 2, 29).unwrap());
-    assert_eq!(parsed.time, Some(83_579_987_654_321));
+    assert_eq!(parsed.time.map(Time::nanoseconds), Some(83_579_987_654_321));
     assert_eq!(
         parsed.offset,
-        Offset::Numeric {
-            nanoseconds: -5_025_500_000_000,
-            has_seconds: true
-        }
+        Offset::Numeric(OffsetMatch::Exact(
+            UtcOffset::from_nanoseconds(-5_025_500_000_000).unwrap()
+        ))
     );
     assert_eq!(parsed.zone, Some(units("Europe/London").as_slice()));
     assert_eq!(parsed.calendar, Some(units("GREGORY").as_slice()));
     let input = units("20000229 01-02:03:04.5");
     let parsed = parse(&input, Goal::Instant, UNLIMITED).unwrap().unwrap();
-    assert_eq!(parsed.time, Some(3_600_000_000_000));
+    assert_eq!(parsed.time.map(Time::nanoseconds), Some(3_600_000_000_000));
     assert_eq!(
         parsed.offset,
-        Offset::Numeric {
-            nanoseconds: -7_384_500_000_000,
-            has_seconds: true
-        }
+        Offset::Numeric(OffsetMatch::Exact(
+            UtcOffset::from_nanoseconds(-7_384_500_000_000).unwrap()
+        ))
     );
     check(
         Goal::DateTime,
@@ -286,10 +285,13 @@ fn extract_identifiers() {
         );
     }
     assert_eq!(
-        offset(&units("-23:59:59,999999999")),
+        offset(&units("-23:59:59,999999999")).map(UtcOffset::nanoseconds),
         Some(-86_399_999_999_999)
     );
-    assert_eq!(offset(&units("+000000.000000001")), Some(1));
+    assert_eq!(
+        offset(&units("+000000.000000001")).map(UtcOffset::nanoseconds),
+        Some(1)
+    );
     for text in [
         "",
         "Z",
@@ -371,4 +373,32 @@ fn interrupted_alternatives() {
     });
     let invalid = units("20000101T12Z[UTC][!x=y]");
     interrupt_each(invalid.len(), 3, None, |poll| time_zone(&invalid, poll));
+}
+
+/// Writing seconds, even zero seconds, forbids rounded matching against
+/// historical sub-minute offsets. Check every signed minute and both zeroes.
+#[test]
+fn explicit_seconds_require_exact_matching() {
+    for sign in ['-', '+'] {
+        for hour in 0..24 {
+            for minute in 0..60 {
+                let text = format!("1970-01-01T00:00{sign}{hour:02}:{minute:02}");
+                let numeric = |suffix: &str| {
+                    let input = units(&format!("{text}{suffix}"));
+                    let parsed = parse(&input, Goal::Instant, UNLIMITED).unwrap().unwrap();
+                    let Offset::Numeric(value) = parsed.offset else {
+                        panic!("missing numeric offset")
+                    };
+                    value
+                };
+                let rounded = numeric("");
+                let exact = numeric(":00");
+                assert_eq!(exact.offset(), rounded.offset());
+                let historical = numeric(":29").offset();
+                assert!(rounded.matches(historical));
+                assert!(!exact.matches(historical));
+                assert!(!rounded.matches(numeric(":30").offset()));
+            }
+        }
+    }
 }

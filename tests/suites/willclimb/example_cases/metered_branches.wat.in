@@ -1,0 +1,1 @@
+(module (func (export "run") block i32.const -1 br_table {labels} 0 end))

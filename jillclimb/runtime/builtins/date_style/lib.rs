@@ -9,6 +9,7 @@ use jillclimb_time_zone::Zone;
 use jillclimb_zone_rules::Rules;
 
 pub use jillclimb_calendar::Calendar;
+pub use jillclimb_civil_time::MinuteOffset as Offset;
 pub use jillclimb_date_language::Language;
 pub use jillclimb_numbering_system::System as NumberingSystem;
 
@@ -504,14 +505,18 @@ impl Fraction {
 /// retains its own identifier even though it has the same offset as UTC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimeZone {
-    Named(Identifier),
+    Named(Zone),
     Offset(Offset),
 }
 
 impl TimeZone {
-    pub const UTC: Self = Self::Named(Identifier(Zone::UTC.token()));
+    pub const UTC: Self = Self::Named(Zone::UTC);
     pub const WIDTH: usize = Zone::WIDTH;
     pub const VERSION: u32 = Zone::VERSION;
+
+    pub const fn named(zone: Zone) -> Self {
+        Self::Named(zone)
+    }
 
     /// Preserve the case-normalized identifier for `resolvedOptions`.
     pub fn parse(input: &[u16]) -> Option<Self> {
@@ -519,25 +524,24 @@ impl TimeZone {
             return Some(Self::Offset(offset));
         }
         let zone = Zone::parse(input)?;
-        Some(Self::Named(Identifier(zone.token())))
+        Some(Self::named(zone))
     }
 
     /// Require an available identifier from the exact data revision.
     pub fn from_token(version: u32, token: u16) -> Option<Self> {
         let zone = Zone::from_token(version, token)?;
-        Some(Self::Named(Identifier(zone.token())))
+        Some(Self::named(zone))
     }
 
     /// Named aliases of UTC use its labels. Numeric zero uses the offset format.
     pub fn is_utc(self) -> bool {
-        matches!(self, Self::Named(id) if id.primary() == Some(Zone::UTC))
+        matches!(self, Self::Named(id) if id.primary() == Zone::UTC.primary())
     }
 
     pub const fn from_minutes(minutes: i16) -> Option<Self> {
-        if minutes.unsigned_abs() < 1440 {
-            Some(Self::Offset(Offset(minutes)))
-        } else {
-            None
+        match Offset::new(minutes) {
+            Some(offset) => Some(Self::Offset(offset)),
+            None => None,
         }
     }
 
@@ -563,16 +567,16 @@ impl TimeZone {
             .checked_mul(60)?
             .checked_add(minutes)?
             .checked_mul(sign)?;
-        Some(Offset(minutes))
+        Offset::new(minutes)
     }
 
     /// Historical offsets can contain seconds. Query the pinned rules
     /// for each instant using the same version as the name table.
     pub fn offset_seconds(self, millis: i64) -> Option<i32> {
         match self {
-            Self::Offset(offset) => i32::from(offset.0).checked_mul(60),
+            Self::Offset(offset) => i32::from(offset.offset_minutes()).checked_mul(60),
             Self::Named(id) => {
-                let zone = id.primary()?;
+                let zone = id.primary();
                 let ns = i128::from(millis).checked_mul(1_000_000)?;
                 Some(Rules::new(zone).offset_seconds(ns))
             }
@@ -583,11 +587,8 @@ impl TimeZone {
 impl Display for TimeZone {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         let minutes = match *self {
-            Self::Named(id) => {
-                let zone = Zone::from_token(Self::VERSION, id.token()).ok_or(fmt::Error)?;
-                return out.write_str(zone.name());
-            }
-            Self::Offset(offset) => offset.0,
+            Self::Named(id) => return out.write_str(id.name()),
+            Self::Offset(offset) => offset.offset_minutes(),
         };
         let sign = if minutes < 0 { '-' } else { '+' };
         let minutes = minutes.unsigned_abs();
@@ -597,31 +598,6 @@ impl Display for TimeZone {
             minutes.div_euclid(60),
             minutes.rem_euclid(60)
         )
-    }
-}
-
-/// A verified Zone or Link from the pinned identifier table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Identifier(u16);
-
-impl Identifier {
-    pub const fn token(self) -> u16 {
-        self.0
-    }
-
-    /// Historical offsets and metazone labels follow the primary identity.
-    pub fn primary(self) -> Option<Zone> {
-        Some(Zone::from_token(Zone::VERSION, self.0)?.primary())
-    }
-}
-
-/// A minute offset with magnitude less than one day.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Offset(i16);
-
-impl Offset {
-    pub const fn offset_minutes(self) -> i16 {
-        self.0
     }
 }
 

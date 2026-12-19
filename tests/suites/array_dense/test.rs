@@ -2,14 +2,16 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb_array_dense::Method;
+use jillclimb_array_edit::Method as Edit;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_value::Value;
 
-fn fresh(policy: &Policy, text: bool) -> (Budget, Heap<Local>, Value) {
+fn fresh(policy: &Policy, text: bool) -> (OwnedBudget, OwnedHeap<Local>, Value) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 16;
@@ -54,9 +56,17 @@ fn arg(receiver: Value) -> Call<'static> {
 fn immutable_indices() {
     for policy in [Policy::default(), Policy::permissive()] {
         for method in [
-            ArrayMethod::Reverse,
-            ArrayMethod::Fill,
-            ArrayMethod::CopyWithin,
+            Edit::Reverse,
+            Edit::Fill {
+                value: Value::Number(1.0),
+                start: Value::Number(0.0),
+                end: Value::Undefined,
+            },
+            Edit::CopyWithin {
+                target: Value::Number(1.0),
+                start: Value::Number(0.0),
+                end: Value::Undefined,
+            },
         ] {
             let (mut budget, mut heap, receiver) = fresh(&policy, true);
             let before = heap.slot_count().unwrap();
@@ -66,7 +76,7 @@ fn immutable_indices() {
                     &mut budget,
                     &mut heap,
                     method,
-                    arg(receiver),
+                    receiver,
                 ))
                 .unwrap();
                 assert!(matches!(
@@ -85,19 +95,14 @@ fn immutable_indices() {
 fn copies_are_atomic() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Fuel, Limit::Finite(100_000));
-        for method in [ArrayMethod::ToReversed, ArrayMethod::With] {
+        for method in [Method::ToReversed, Method::With] {
             for text in [false, true] {
                 let mut done = false;
                 for remaining in 0..1024 {
                     let (mut budget, mut heap, receiver) = fresh(&policy, text);
                     let before = heap.slot_count().unwrap();
-                    budget
-                        .charge(
-                            &Local,
-                            Resource::Fuel,
-                            100_000 - remaining - budget.used(Resource::Fuel),
-                        )
-                        .unwrap();
+                    let charge = 100_000 - remaining - budget.used(Resource::Fuel);
+                    budget.charge(&Local, Resource::Fuel, charge).unwrap();
                     let call = arg(receiver);
                     let mut result = ready(jillclimb_array_dense::begin(
                         &Local,
@@ -112,7 +117,6 @@ fn copies_are_atomic() {
                             &Local,
                             &mut budget,
                             &mut heap,
-                            call,
                             &mut [Value::Undefined; 3],
                             resume,
                             Ok(Value::Undefined),
@@ -153,7 +157,7 @@ fn wrong_register_count() {
             &Local,
             &mut budget,
             &mut heap,
-            ArrayMethod::With,
+            Method::With,
             call,
         ))
         .unwrap() else {
@@ -166,7 +170,6 @@ fn wrong_register_count() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                call,
                 &mut registers[..count],
                 resume,
                 Ok(Value::Undefined),
@@ -178,7 +181,6 @@ fn wrong_register_count() {
             &Local,
             &mut budget,
             &mut heap,
-            call,
             &mut registers[..3],
             resume,
             Ok(Value::Undefined),
@@ -189,4 +191,75 @@ fn wrong_register_count() {
             WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::Object(_))))
         ));
     }
+}
+
+/// A dense copy rejects another heap or payer before billing, touching the workspace
+/// or publishing a result. Its original replacement survives a valid retry.
+#[test]
+fn prepared_copy_belongs_to_the_origin() {
+    let policy = Policy::default();
+    let (mut budget, mut heap, source) = fresh(&policy, false);
+    let (mut other, mut foreign, alias) = fresh(&policy, false);
+    assert!(matches!((source, alias), (Value::Object(a), Value::Object(b)) if a == b));
+    let WorkStep::Prepare { resume, .. } = ready(jillclimb_array_dense::begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Method::With,
+        arg(source),
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    let before = foreign.slot_count().unwrap();
+    let fuel = other.used(Resource::Fuel);
+    let mut registers = [Value::Null; 3];
+    let step = ready(jillclimb_array_dense::resume(
+        &Local,
+        &mut other,
+        &mut foreign,
+        &mut registers,
+        resume,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    assert!(registers.iter().all(|v| matches!(v, Value::Null)));
+    assert_eq!(foreign.slot_count().unwrap(), before);
+    assert_eq!(other.used(Resource::Fuel), fuel);
+    let slots = heap.slot_count().unwrap();
+    let rejected = ready(jillclimb_array_dense::begin(
+        &Local,
+        &mut other,
+        &mut heap,
+        Method::With,
+        arg(source),
+    ));
+    assert!(matches!(rejected, Err(Fault::InvalidState)));
+    assert_eq!(other.used(Resource::Fuel), fuel);
+    let step = ready(jillclimb_array_dense::resume(
+        &Local,
+        &mut other,
+        &mut heap,
+        &mut registers,
+        resume,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    assert_eq!(other.used(Resource::Fuel), fuel);
+    assert!(registers.iter().all(|v| matches!(v, Value::Null)));
+    assert_eq!(heap.slot_count().unwrap(), slots);
+    let step = ready(jillclimb_array_dense::resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut registers,
+        resume,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    assert!(matches!(
+        step,
+        WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::Object(_))))
+    ));
+    assert!(matches!(registers[1], Value::Number(0.0)));
 }

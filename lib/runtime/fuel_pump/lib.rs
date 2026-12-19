@@ -13,9 +13,18 @@ use climb_credit::{PumpError, Request};
 
 /// A private, inline slot for one pump. Serialize updates and run each
 /// closure exactly once. Construction and updates must not allocate.
-pub trait FuelLock: Sync {
-    fn new(state: FuelState) -> Self;
-    fn with<T>(&self, edit: impl FnOnce(&mut FuelState) -> T) -> T;
+/// The provider must work for any sendable state, including short borrows.
+/// In particular, it cannot require static lifetimes to erase the state
+/// into a global slot shared by unrelated schedulers.
+pub trait FuelLock {
+    type Slot<S: Send>: Send + Sync;
+
+    fn occupied<S>(state: S) -> Self::Slot<S>
+    where
+        S: Send;
+    fn with<S, T>(slot: &Self::Slot<S>, edit: impl FnOnce(&mut S) -> T) -> T
+    where
+        S: Send;
 }
 
 /// Use one pump per independently executing instance. The host delegates
@@ -25,67 +34,76 @@ pub trait FuelLock: Sync {
 ///
 /// Fuel is cooperative. Synchronous work can continue until the next
 /// suspension point. Enforce wall-clock deadlines separately.
-pub struct FuelPump<L> {
-    slot: L,
+pub struct FuelPump<L: FuelLock> {
+    slot: L::Slot<FuelState>,
 }
 
 impl<L: FuelLock> FuelPump<L> {
     pub fn new() -> Self {
         Self {
-            slot: L::new(FuelState {
+            slot: L::occupied(FuelState {
                 generation: 0,
                 pending: None,
             }),
         }
     }
 
+    fn with<T>(&self, edit: impl FnOnce(&mut FuelState) -> T) -> T {
+        L::with(&self.slot, edit)
+    }
+
     /// Dropping this future withdraws its request and any unclaimed credit.
     /// No allowance or waker carries over to the next task.
     pub async fn refill(&self, request: Request) -> Result<NonZeroUsize, PumpError> {
-        if request.minimum > request.maximum {
-            return Err(PumpError::InvalidState);
-        }
-        self.slot.with(|state| {
+        // Arm withdrawal inside the edit, but keep the guard outside the
+        // host lock even if the provider unwinds after installing the wait.
+        let mut registration = None;
+        self.with(|state| {
             if state.pending.is_some() {
                 return Err(PumpError::Busy);
             }
             state.generation = state.generation.checked_add(1).ok_or(PumpError::Overflow)?;
-            state.pending = Some(Pending {
-                credit: Credit::Waiting(request, 0),
+            state.pending = Some(Pending::Waiting {
+                request,
+                previous: 0,
                 waker: None,
             });
+            registration = Some(Registration(self));
             Ok(())
         })?;
-        let _registration = Registration(&self.slot);
-        poll_fn(|cx| {
+        let result = poll_fn(|cx| {
             // Waker clone, drop and wake may all reenter the host. Only
             // move wakers while locked. Check credit and arm together.
             let mut waker = Some(cx.waker().clone());
-            self.slot.with(|state| {
+            self.with(|state| {
                 let Some(pending) = state.pending.as_mut() else {
                     return Poll::Ready(Err(PumpError::InvalidState));
                 };
-                if let Credit::Funded(granted) = pending.credit {
-                    return Poll::Ready(Ok(granted));
+                match pending {
+                    Pending::Waiting { waker: armed, .. } => {
+                        mem::swap(armed, &mut waker);
+                        Poll::Pending
+                    }
+                    Pending::Funded(granted) => Poll::Ready(Ok(*granted)),
                 }
-                mem::swap(&mut pending.waker, &mut waker);
-                Poll::Pending
             })
         })
-        .await
+        .await;
+        drop(registration);
+        result
     }
 
     /// Observe the remaining credit bounds. A successful grant invalidates
     /// every ticket for these bounds, including concurrent observations.
     pub fn request(&self) -> Option<FuelTicket<'_, L>> {
-        self.slot.with(|state| {
-            let Credit::Waiting(request, _) = state.pending.as_ref()?.credit else {
+        self.with(|state| {
+            let Pending::Waiting { request, .. } = state.pending.as_ref()? else {
                 return None;
             };
             Some(FuelTicket {
-                slot: &self.slot,
+                pump: self,
                 generation: state.generation,
-                request,
+                request: *request,
             })
         })
     }
@@ -93,10 +111,12 @@ impl<L: FuelLock> FuelPump<L> {
     /// Signal cancellation after publishing it through `Host::cancelled`.
     /// The interpreter checks cancellation on both sides of registration.
     pub fn wake(&self) {
-        let waker = self.slot.with(|state| state.pending.as_mut()?.waker.take());
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let mut wake = Notify(None);
+        self.with(|state| {
+            if let Some(Pending::Waiting { waker, .. }) = state.pending.as_mut() {
+                wake.0 = waker.take();
+            }
+        });
     }
 }
 
@@ -107,8 +127,8 @@ impl<L: FuelLock> Default for FuelPump<L> {
 }
 
 /// An observation of a single credit request, bound to its issuing pump.
-pub struct FuelTicket<'p, L> {
-    slot: &'p L,
+pub struct FuelTicket<'p, L: FuelLock> {
+    pump: &'p FuelPump<L>,
     generation: u64,
     request: Request,
 }
@@ -118,69 +138,83 @@ impl<L: FuelLock> FuelTicket<'_, L> {
         self.request
     }
 
+    pub fn grant_minimum(self) -> Result<(), GrantError> {
+        let amount = self.request.minimum();
+        self.grant(amount)
+    }
+
+    pub fn grant_maximum(self) -> Result<(), GrantError> {
+        let amount = self.request.maximum();
+        self.grant(amount)
+    }
+
     /// Commit a positive grant. A partial grant keeps the task parked.
-    /// A failed grant has no effect.
-    pub fn grant(&self, amount: NonZeroUsize) -> Result<(), GrantError> {
-        let waker = self.slot.with(|state| {
+    /// A failed grant leaves the pump unchanged. Observe it again to retry.
+    pub fn grant(self, amount: NonZeroUsize) -> Result<(), GrantError> {
+        let mut wake = Notify(None);
+        self.pump.with(|state| {
             let pending = state.pending.as_mut().ok_or(GrantError::Stale)?;
-            let Credit::Waiting(request, previous) = pending.credit else {
+            let Pending::Waiting {
+                request,
+                previous,
+                waker,
+            } = pending
+            else {
                 return Err(GrantError::Stale);
             };
-            if state.generation != self.generation || request != self.request {
+            if state.generation != self.generation || *request != self.request {
                 return Err(GrantError::Stale);
             }
-            if amount > request.maximum {
-                return Err(GrantError::Overflow);
-            }
-            let granted = amount.checked_add(previous).ok_or(GrantError::Overflow)?;
-            if amount >= request.minimum {
-                pending.credit = Credit::Funded(granted);
-                return Ok(pending.waker.take());
-            }
-            let remaining = |bound: NonZeroUsize| {
-                bound
-                    .get()
-                    .checked_sub(amount.get())
-                    .and_then(NonZeroUsize::new)
-                    .ok_or(GrantError::Overflow)
+            let granted = amount.checked_add(*previous).ok_or(GrantError::Overflow)?;
+            let Some(balance) = request
+                .remaining(amount)
+                .map_err(|_| GrantError::Overflow)?
+            else {
+                wake.0 = waker.take();
+                *pending = Pending::Funded(granted);
+                return Ok(());
             };
-            let balance = Request {
-                resource: request.resource,
-                minimum: remaining(request.minimum)?,
-                maximum: remaining(request.maximum)?,
-            };
-            pending.credit = Credit::Waiting(balance, granted.get());
-            Ok(None)
-        })?;
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        Ok(())
+            *request = balance;
+            *previous = granted.get();
+            Ok(())
+        })
     }
 }
 
 /// Opaque state protected by the embedder's lock.
-pub struct FuelState {
+struct FuelState {
     generation: u64,
     pending: Option<Pending>,
 }
 
-struct Pending {
-    credit: Credit,
-    waker: Option<Waker>,
-}
-
-enum Credit {
-    Waiting(Request, usize),
+enum Pending {
+    Waiting {
+        request: Request,
+        previous: usize,
+        waker: Option<Waker>,
+    },
     Funded(NonZeroUsize),
 }
 
-struct Registration<'a, L: FuelLock>(&'a L);
+/// A committed notification survives unwinding out of the host lock.
+struct Notify(Option<Waker>);
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct Registration<'a, L: FuelLock>(&'a FuelPump<L>);
 
 impl<L: FuelLock> Drop for Registration<'_, L> {
     fn drop(&mut self) {
         // Release the lock before dropping the executor's last waker.
-        drop(self.0.with(|state| state.pending.take()));
+        let mut retired = None;
+        self.0.with(|state| retired = state.pending.take());
+        drop(retired);
     }
 }
 

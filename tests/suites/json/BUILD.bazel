@@ -1,7 +1,19 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "json_test",
     src = "json_test.rs",
     deps = ["//jillclimb/runtime/builtins/json"],
+)
+
+compile_fail_test(
+    name = "json_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/json",
+        "//jillclimb/runtime/builtins/json_output",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/value",
+    ],
 )

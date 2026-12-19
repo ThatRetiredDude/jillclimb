@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_call::BuiltinStep::{Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
@@ -17,10 +17,22 @@ use jillclimb_value::Value;
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Phase);
 
+impl Resume {
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Phase::Convert(next) => next.check_heap(heap),
+            Phase::Integer(formatter) => formatter.enter(heap),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Convert(jillclimb_primitive::Resume),
-    Integer,
+    Integer(PendingGetter<()>),
 }
 
 /// The normal result is suitable for `jillclimb_coerce::Text`, `to_string` or
@@ -56,6 +68,8 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    resume.check_heap(heap)?;
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -67,7 +81,7 @@ where
             .await?;
             converted(host, budget, heap, step)
         }
-        Phase::Integer => {
+        Phase::Integer(_) => {
             budget.charge_fuel(host, 1).await?;
             match result {
                 Ok(value @ Value::String(_)) => Ok(Complete(Return(value))),
@@ -81,7 +95,7 @@ where
 fn converted<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     step: CallStep<jillclimb_primitive::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -90,6 +104,7 @@ where
     if let Complete(Return(value @ Value::BigInt(id))) = step
         && id.index() != 0
     {
+        heap.check_payer(budget)?;
         // This root retains the original native function. Never consult
         // the guest-writable property on BigInt.prototype.
         let callee = heap.intrinsic(Intrinsic::BigIntToString)?;
@@ -104,7 +119,7 @@ where
             callee,
             receiver: value,
             args: Arguments::None,
-            resume: Resume(Phase::Integer),
+            resume: Resume(Phase::Integer(heap.suspend_getter(())?)),
         });
     }
     Ok(step.map_resume(|next| Resume(Phase::Convert(next))))

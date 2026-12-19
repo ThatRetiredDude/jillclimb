@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use jillclimb_bigint::{BigInt, Error};
 use jillclimb_bigint_convert::{
-    ParseError, compare_number, encode_literal, format, format_capacity, from_number, literal,
-    number_capacity, parse, parse_capacity, parse_u64, to_number,
+    FormatError, Integral, ParseError, Radix, compare_number, encode_literal, format,
+    format_capacity, literal, parse, parse_capacity, parse_u64, to_number,
 };
 use jillclimb_host::run;
 
@@ -24,24 +24,21 @@ fn binary64_range() {
             for sign in [0, 1 << 63] {
                 let number = f64::from_bits(sign | (exponent << 52) | fraction);
                 if !number.is_finite() || number.fract() != 0.0 {
-                    assert_eq!(number_capacity(number), Err(Error::NonIntegral));
-                    assert_eq!(
-                        from_number(number, &mut [], &mut unlimited()).unwrap_err(),
-                        Error::NonIntegral
-                    );
+                    assert!(Integral::new(number).is_none());
                     continue;
                 }
-                let len = number_capacity(number).unwrap();
+                let plan = Integral::new(number).unwrap();
+                let len = plan.capacity();
                 assert!(len <= 32);
                 let mut output = [17; 33];
                 if len != 0 {
                     let short = &mut output[..len - 1];
                     assert_eq!(
-                        from_number(number, short, &mut unlimited()).unwrap_err(),
+                        plan.write(short, &mut unlimited()).unwrap_err(),
                         Error::Capacity
                     );
                 }
-                let result = from_number(number, &mut output, &mut unlimited()).unwrap();
+                let result = plan.write(&mut output, &mut unlimited()).unwrap();
                 assert_eq!(result.limbs().len(), len);
                 assert_eq!(result.negative(), number < 0.0);
                 let expected = if number == 0.0 { 0.0 } else { number };
@@ -178,12 +175,13 @@ fn stop_after(mut count: usize) -> impl FnMut() -> Result<(), u8> {
 #[test]
 fn number_interruption() {
     let mut storage = [0; 32];
+    let plan = Integral::new(f64::MAX).unwrap();
     for n in 0..=32 {
         assert_eq!(
-            from_number(f64::MAX, &mut storage, &mut stop_after(n)).unwrap_err(),
+            plan.write(&mut storage, &mut stop_after(n)).unwrap_err(),
             Error::Interrupted(47)
         );
-        let value = from_number(f64::MAX, &mut storage, &mut unlimited()).unwrap();
+        let value = plan.write(&mut storage, &mut unlimited()).unwrap();
         assert_eq!(to_number(value, &mut stop_after(n)), Err(47));
         assert_eq!(compare_number(value, 1.0, &mut stop_after(n)), Err(47));
     }
@@ -224,6 +222,7 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 fn display(value: BigInt<'_>, radix: u8) -> String {
+    let radix = Radix::new(i64::from(radix)).unwrap();
     let mut out = vec![0xffff; format_capacity(value, radix).unwrap()];
     let units = format(value, radix, &mut out, &mut unlimited()).unwrap();
     String::from_utf16(units).unwrap()
@@ -408,14 +407,7 @@ fn bytecode_window() {
 fn output_radices() {
     for radix in 0..=u8::MAX {
         if !(2..=36).contains(&radix) {
-            assert_eq!(
-                format_capacity(BigInt::ZERO, radix),
-                Err(Error::InvalidRadix)
-            );
-            assert_eq!(
-                format(BigInt::ZERO, radix, &mut [], &mut unlimited()),
-                Err(Error::InvalidRadix)
-            );
+            assert_eq!(Radix::new(i64::from(radix)), None);
             continue;
         }
         for number in [0_i128, 1, -1, 4000, -4_294_967_296, i128::MIN, i128::MAX] {
@@ -443,7 +435,10 @@ fn output_radices() {
 fn exact_decimal() {
     let mut words = [0; 32];
     for number in [f64::MAX, -f64::MAX, 1e100, -1e23, 1e20, 1.0] {
-        let value = from_number(number, &mut words, &mut unlimited()).unwrap();
+        let value = Integral::new(number)
+            .unwrap()
+            .write(&mut words, &mut unlimited())
+            .unwrap();
         let digits = display(value, 10);
         assert_eq!(digits, format!("{number:.0}"));
         let mut copy = [0; 32];
@@ -480,27 +475,27 @@ fn text_failures() {
     }
     let value = run(parse(&input, &mut words, &mut stop_after(count))).unwrap();
     assert_eq!(
-        format(value, 10, &mut out[..10], &mut unlimited()),
-        Err(Error::Capacity)
+        format(value, Radix::DECIMAL, &mut out[..10], &mut unlimited()),
+        Err(FormatError::Capacity)
     );
     assert_eq!(
-        format(BigInt::ZERO, 10, &mut [], &mut unlimited()),
-        Err(Error::Capacity)
+        format(BigInt::ZERO, Radix::DECIMAL, &mut [], &mut unlimited()),
+        Err(FormatError::Capacity)
     );
     count = 0;
-    format(value, 10, &mut out, &mut || {
+    format(value, Radix::DECIMAL, &mut out, &mut || {
         count += 1;
         Ok::<(), Infallible>(())
     })
     .unwrap();
     for n in 0..count {
         assert_eq!(
-            format(value, 10, &mut out, &mut stop_after(n)),
-            Err(Error::Interrupted(47))
+            format(value, Radix::DECIMAL, &mut out, &mut stop_after(n)),
+            Err(FormatError::Interrupted(47))
         );
     }
     assert_eq!(
-        format(value, 10, &mut out, &mut stop_after(count)).unwrap(),
+        format(value, Radix::DECIMAL, &mut out, &mut stop_after(count)).unwrap(),
         utf16("-4294967296")
     );
     assert_eq!(parse_capacity(usize::MAX), (usize::MAX >> 3) + 1);
@@ -671,18 +666,17 @@ fn integer_errors_preserve_causes_without_revealing_digits() {
         ),
         (
             jillclimb_bigint::Arithmetic::Divide
-                .capacity(secret, BigInt::ZERO)
-                .unwrap_err(),
+                .plan(secret, BigInt::ZERO)
+                .err()
+                .unwrap(),
             Error::ZeroDivisor,
         ),
-        (format_capacity(secret, 1).unwrap_err(), Error::InvalidRadix),
         (
             parse_u64(&utf16("901927!"), &mut unlimited())
                 .unwrap_err()
                 .into(),
             Error::InvalidSyntax,
         ),
-        (number_capacity(901_927.5).unwrap_err(), Error::NonIntegral),
     ] {
         assert_eq!(error, expected);
         assert!(std::error::Error::source(&error).is_none());
@@ -702,4 +696,28 @@ fn integer_errors_preserve_causes_without_revealing_digits() {
     assert!(!diagnostic.is_empty());
     assert!(!diagnostic.contains("901927"));
     assert!(messages.insert(diagnostic));
+}
+
+/// Keep original work errors available without exposing host data in diagnostics.
+#[test]
+fn format_diagnostics() {
+    use std::error::Error as _;
+    for error in [
+        FormatError::<std::fmt::Error>::Capacity,
+        FormatError::SizeOverflow,
+    ] {
+        assert!(error.source().is_none());
+        assert!(!error.to_string().is_empty());
+        assert!(!format!("{error:?}").is_empty());
+    }
+    let stopped = format(BigInt::ZERO, Radix::DECIMAL, &mut [], &mut || {
+        Err(std::fmt::Error)
+    })
+    .unwrap_err();
+    assert!(stopped.source().unwrap().is::<std::fmt::Error>());
+    assert_eq!(format!("{stopped:?}"), "Interrupted(..)");
+    assert_eq!(
+        stopped.to_string(),
+        Error::Interrupted(std::fmt::Error).to_string()
+    );
 }

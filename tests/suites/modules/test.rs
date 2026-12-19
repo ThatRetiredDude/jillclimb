@@ -206,14 +206,18 @@ fn invalid_metadata() {
     script(&realm, include_str!("cases/invalid_metadata_2.js"));
     run(realm.execute(&module)).unwrap();
     let capture = |s| {
-        run(realm.execute_object(&program(s, Goal::Script)))
+        run(realm.execute_owned_object(&program(s, Goal::Script)))
             .unwrap()
             .unwrap()
     };
-    let previous = capture("first");
+    let previous = capture(include_str!("cases/invalid_metadata_first.js"));
     run(realm.execute(&module)).unwrap();
-    let current = capture("first");
-    let invalid = [previous, capture("globalThis"), capture("access")];
+    let current = capture(include_str!("cases/invalid_metadata_first.js"));
+    let invalid = [
+        previous,
+        capture(include_str!("cases/invalid_metadata_global.js")),
+        capture(include_str!("cases/invalid_metadata_access.js")),
+    ];
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();

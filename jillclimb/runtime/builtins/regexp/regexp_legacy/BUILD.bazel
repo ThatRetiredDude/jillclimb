@@ -3,7 +3,11 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "regexp_legacy",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/regexp/regexp_history:__pkg__",
+        "//tests/suites/regexp/regexp_steps:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/regexp/regexp_history",
         "//jillclimb/runtime/builtins/regexp/regexp_steps",

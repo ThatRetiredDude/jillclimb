@@ -2,17 +2,17 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_replace_call::Resume;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Run {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     registers: Vec<Value>,
     callee: ObjectId,
 }
@@ -94,14 +94,14 @@ impl Run {
     }
 
     fn send(&mut self, resume: Resume, result: Result<Value, Value>) -> WorkStep<Resume> {
-        ready(jillclimb_regexp_replace_call::resume(
+        ready(core::pin::pin!(jillclimb_regexp_replace_call::resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             &mut self.registers,
             resume,
             result,
-        ))
+        )))
         .unwrap()
     }
 
@@ -301,4 +301,58 @@ fn branded_callbacks() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A flags getter cannot reset the same-numbered receiver on another heap.
+#[test]
+fn peer_getter() {
+    let fixture = || {
+        let mut r = Run::new(&Policy::default());
+        let object = r.object();
+        r.property(object, "flags", None);
+        r.property(object, "exec", None);
+        r.property(object, "lastIndex", Some(Value::Number(7.0)));
+        let flags = r.string("g");
+        let step = r.start(object, flags, flags);
+        let CallStep::Call { resume, .. } = r.run(step) else {
+            panic!()
+        };
+        (r, object, flags, resume)
+    };
+    let (mut a, id, flags, resume) = fixture();
+    let (mut b, peer, _, own) = fixture();
+    assert_eq!(id, peer);
+    let key = PropertyKey::String(
+        b.heap
+            .intern_str(&Local, &mut b.budget, "lastIndex")
+            .unwrap(),
+    );
+    for reply in [Ok(flags), Err(Value::Null)] {
+        let spent = b.budget.used(Resource::Fuel);
+        let result = ready(jillclimb_regexp_replace_call::resume(
+            &Local,
+            &mut b.budget,
+            &mut b.heap,
+            &mut b.registers,
+            resume,
+            reply,
+        ));
+        let charged = b.budget.used(Resource::Fuel);
+        let Kind::Data { value, .. } = b
+            .heap
+            .own(&Local, &mut b.budget, peer, key)
+            .unwrap()
+            .unwrap()
+            .kind
+        else {
+            panic!()
+        };
+        assert_eq!(value, Value::Number(7.0));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(charged, spent);
+    }
+    for (r, pending) in [(&mut a, resume), (&mut b, own)] {
+        let step = r.send(pending, Ok(flags));
+        assert!(matches!(r.run(step), CallStep::Call { .. }));
+    }
 }

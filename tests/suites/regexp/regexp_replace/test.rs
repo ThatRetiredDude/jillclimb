@@ -2,17 +2,17 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
 use jillclimb_regexp_instance::LastIndex;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
 }
 
 impl Realm {
@@ -27,16 +27,7 @@ impl Realm {
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, proto)
             .unwrap();
-        let ctor = heap
-            .create_object(
-                &Local,
-                &mut budget,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
-                None,
-            )
-            .unwrap();
-        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
-        heap.initialize_regexp(&Local, &mut budget).unwrap();
+        heap.install_regexp(&Local, &mut budget, None).unwrap();
         Self { budget, heap }
     }
 
@@ -197,10 +188,7 @@ fn indices() {
         sticky,
         "lastIndex",
         Partial {
-            change: Change::Data {
-                value: None,
-                writable: Some(false),
-            },
+            change: Change::Writable(false),
             ..Partial::default()
         },
     );
@@ -378,12 +366,15 @@ fn callback_plan() {
         else {
             panic!()
         };
-        assert_eq!(sequence.count, 3);
+        let (sequence, subject, function, first) = sequence.into_parts();
+        assert_eq!(subject, Value::Number(121.0));
+        assert_eq!(function, callee);
+        assert_eq!(sequence.count.get(), 3);
         assert_eq!(sequence.arguments, 5);
         assert_eq!(sequence.first, 0);
-        let (_, index) = sequence.update.unwrap();
-        assert_eq!(sequence.last_match, 2);
-        assert_eq!((sequence.object, index), (id, 0));
+        let (_, index) = first.update.unwrap();
+        assert_eq!(first.last_match, 2);
+        assert_eq!((sequence.capture(&r.heap).unwrap().object, index), (id, 0));
         assert_eq!(r.index(id), Value::Number(23.0));
         assert_eq!(r.heap.slot_count().unwrap(), slots);
     }

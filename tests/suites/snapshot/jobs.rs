@@ -5,8 +5,8 @@
 use std::pin::pin;
 
 use jillclimb::{
-    Budget, Checkpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    Value, compile,
+    Budget, CapturedCheckpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource,
+    SnapshotError, Value, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -56,7 +56,7 @@ impl Case {
         live: &Realm<'_, Local>,
         policy: &Policy,
         mut codec: Encoding,
-    ) -> (Checkpoint, Checkpoint) {
+    ) -> (CapturedCheckpoint, CapturedCheckpoint) {
         let mut resumed = restart(live, policy, codec);
         for _ in 0..self.steps {
             assert!(run(pin!(live.run_next_job())).unwrap(), "{}", self.name);

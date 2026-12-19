@@ -4,7 +4,7 @@
 use std::collections::TryReserveError;
 use std::sync::Mutex;
 
-use jillclimb::{FuelLock, FuelState, Lock};
+use jillclimb::{FuelLock, Lock};
 
 /// Share fallible, exclusively owned storage between hosts. Each host
 /// provides its own capabilities and cancellation policy. The optional
@@ -116,7 +116,13 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::JobHost for $host {
+            type RequestOwner = jillclimb::RequestOwner;
             $storage!(JobBuffer, job_buffer, jillclimb::JobSlot);
+
+            fn request_arenas() -> &'static jillclimb::RequestArenas {
+                static ARENAS: jillclimb::RequestArenas = jillclimb::RequestArenas::new();
+                &ARENAS
+            }
         }
 
         $crate::implement_storage!(@json $host => $storage $($(; $service)+)?);
@@ -124,6 +130,16 @@ macro_rules! implement_storage {
         $crate::implement_storage!(@stack $host => $storage $($(; $service)+)?);
         $crate::implement_storage!(@callers $host => $storage $($(; $service)+)?);
 
+        $crate::implement_storage!(@roots $host $($(; $service)+)?);
+        $crate::implement_storage!(@runtime $host $($(; $service)+)?);
+    };
+
+    (@service roots) => {};
+    (@roots $host:ty; roots $(; $rest:ident)*) => {};
+    (@roots $host:ty; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@roots $host $(; $rest)*);
+    };
+    (@roots $host:ty) => {
         impl jillclimb::RootHost for $host {
             type Lock<T: Send> = $crate::RealmSlot<T>;
             type RootSlots = Vec<jillclimb::RootSlot>;
@@ -132,8 +148,6 @@ macro_rules! implement_storage {
                 $crate::storage(len).map_err(|_| jillclimb::Fault::Capacity)
             }
         }
-
-        $crate::implement_storage!(@runtime $host $($(; $service)+)?);
     };
 
     (@service runtime) => {};
@@ -367,18 +381,29 @@ impl<T> Lock<T> for RealmSlot<T> {
         Self(Mutex::new(value))
     }
 
-    fn with<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
+    fn with(&self, edit: impl FnOnce(&mut T)) {
         edit(&mut self.0.lock().expect("poisoned realm slot"))
     }
 }
 
-impl FuelLock for RealmSlot<FuelState> {
-    fn new(state: FuelState) -> Self {
-        Self::occupied(state)
+/// Uses a separate realm slot for each scheduler.
+pub struct RealmFuel;
+
+impl FuelLock for RealmFuel {
+    type Slot<S: Send> = RealmSlot<S>;
+
+    fn occupied<S>(state: S) -> RealmSlot<S>
+    where
+        S: Send,
+    {
+        RealmSlot::occupied(state)
     }
 
-    fn with<T>(&self, edit: impl FnOnce(&mut FuelState) -> T) -> T {
-        Lock::with(self, edit)
+    fn with<S, T>(slot: &RealmSlot<S>, edit: impl FnOnce(&mut S) -> T) -> T
+    where
+        S: Send,
+    {
+        edit(&mut slot.0.lock().expect("poisoned realm slot"))
     }
 }
 

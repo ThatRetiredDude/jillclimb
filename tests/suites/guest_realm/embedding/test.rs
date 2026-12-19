@@ -10,8 +10,8 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource,
-    SnapshotReader, Timeout, Value, compile,
+    HostBinding, HostDispatch, HostResult, Immediate, Limit, ObjectHandle, Policy, Program, Realm,
+    RealmSetup, Resource, SnapshotReader, Timeout, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -96,19 +96,18 @@ impl Host for Services {
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         if service == DRAIN {
             return Ok(Some(HostResult::RunPromiseJobs));
         }
         if service == STOP_CALLS {
-            self.stop_calls.store(true, Relaxed);
-            return Ok(Some(HostResult::Return(Value::Undefined)));
+            host.stop_calls.store(true, Relaxed);
+            return Ok(Some(HostResult::Return(Immediate::Undefined)));
         }
         assert_eq!(service, CREATE);
-        self.pause
+        host.pause
             .store(call.arguments() == [Value::Boolean(true)], Relaxed);
         Ok(Some(HostResult::CreateRealm(&SETUP)))
     }
@@ -168,15 +167,25 @@ fn round_trip<'a>(
     host: &'a Services,
     policy: &Policy,
     encoding: Encoding,
-) -> Realm<'a, Services> {
+    object: ObjectHandle,
+) -> (Realm<'a, Services>, ObjectHandle) {
+    let root = realm.retain_object(object).unwrap();
     let mut image = Output::new(encoding);
     let saved = realm.snapshot(&mut image).unwrap();
-    run(Realm::restore(host, policy, &saved, &mut image.input())).unwrap()
+    let copy = run(Realm::restore(host, policy, &saved, &mut image.input())).unwrap();
+    let object = {
+        let restored = copy
+            .restored_object(saved.object(root.key()).unwrap())
+            .unwrap();
+        copy.object_handle(&restored).unwrap()
+    };
+    (copy, object)
 }
 
-fn eval_object(realm: &Realm<'_, Services>, source: &str) -> jillclimb::ObjectId {
-    let value = run(realm.execute(&program(source))).unwrap_or_else(|e| panic!("{source}: {e}"));
-    let Value::Object(id) = value else {
+fn eval_object(realm: &Realm<'_, Services>, source: &str) -> ObjectHandle {
+    let value =
+        run(realm.execute_value(&program(source))).unwrap_or_else(|e| panic!("{source}: {e}"));
+    let ValueHandle::Object(id) = value else {
         panic!("expected an object, got {value:?} from {source}")
     };
     id
@@ -738,7 +747,8 @@ fn deferred_job_retry_after_restore() {
     );
 
     let zero = Services::with_call_limit(0);
-    let blocked = round_trip(&realm, &zero, &policy, Encoding::Fixed);
+    let (blocked, chain) = round_trip(&realm, &zero, &policy, Encoding::Fixed, chain);
+    let chain = blocked.retain_object(chain).unwrap();
     let save = || {
         let mut image = Output::new(Encoding::Fixed);
         blocked.snapshot(&mut image).unwrap();
@@ -751,7 +761,12 @@ fn deferred_job_retry_after_restore() {
             Err(ExecutionError::JobCallLimit)
         ));
         assert_eq!(blocked.used(Resource::Jobs).unwrap(), 2);
-        assert_eq!(blocked.promise_result(chain).unwrap(), None);
+        assert_eq!(
+            blocked
+                .promise_result(blocked.object_handle(&chain).unwrap())
+                .unwrap(),
+            None
+        );
     }
     assert!(
         before.bytes() == save().bytes(),
@@ -763,7 +778,14 @@ fn deferred_job_retry_after_restore() {
     );
 
     let one = Services::with_call_limit(1);
-    let retry = round_trip(&blocked, &one, &policy, Encoding::Varint);
+    let (retry, chain) = round_trip(
+        &blocked,
+        &one,
+        &policy,
+        Encoding::Varint,
+        blocked.object_handle(&chain).unwrap(),
+    );
+    let chain = retry.retain_object(chain).unwrap();
     assert!(run(retry.run_next_job()).unwrap());
     check(
         &retry,
@@ -774,11 +796,16 @@ fn deferred_job_retry_after_restore() {
         &retry,
         include_str!("cases/deferred_job_retry_after_restore_4.js"),
     );
-    assert_eq!(retry.promise_result(chain).unwrap(), None);
+    assert_eq!(
+        retry
+            .promise_result(retry.object_handle(&chain).unwrap())
+            .unwrap(),
+        None
+    );
     assert!(run(retry.run_next_job()).unwrap());
     assert!(matches!(
-        retry.promise_result(chain),
-        Err(ExecutionError::Exception(Value::Number(7.0)))
+        retry.promise_result(retry.object_handle(&chain).unwrap()),
+        Err(ExecutionError::Exception(ValueHandle::Number(7.0)))
     ));
     assert!(!run(retry.run_next_job()).unwrap());
     assert_eq!(retry.used(Resource::Jobs).unwrap(), 0);
@@ -821,7 +848,8 @@ fn deferred_job_keeps_then_method() {
         include_str!("cases/deferred_job_keeps_then_method.js"),
     );
     let limited = Services::with_call_limit(2);
-    let realm = round_trip(&realm, &limited, &policy, Encoding::Fixed);
+    let (realm, result) = round_trip(&realm, &limited, &policy, Encoding::Fixed, result);
+    let result = realm.retain_object(result).unwrap();
     install_drain(&realm);
     let saturated = run(realm.execute(&program(include_str!(
         "cases/deferred_job_keeps_then_method_2.js"
@@ -831,7 +859,12 @@ fn deferred_job_keeps_then_method() {
         include_str!("cases/deferred_job_keeps_then_method_3.js"),
     );
     assert_eq!(realm.used(Resource::Jobs).unwrap(), 2);
-    assert_eq!(realm.promise_result(result).unwrap(), None);
+    assert_eq!(
+        realm
+            .promise_result(realm.object_handle(&result).unwrap())
+            .unwrap(),
+        None
+    );
     assert_eq!(saturated.unwrap(), Value::Undefined);
 
     assert!(run(realm.run_next_job()).unwrap());
@@ -840,8 +873,10 @@ fn deferred_job_keeps_then_method() {
         include_str!("cases/deferred_job_keeps_then_method_4.js"),
     );
     assert_eq!(
-        realm.promise_result(result).unwrap(),
-        Some(Value::Number(7.0))
+        realm
+            .promise_result(realm.object_handle(&result).unwrap())
+            .unwrap(),
+        Some(ValueHandle::Number(7.0))
     );
     assert!(run(realm.run_next_job()).unwrap());
     check(
@@ -866,10 +901,13 @@ fn direct_disposal_after_checkpoint() {
             include_str!("cases/direct_disposal_after_checkpoint_4.js.in"),
             body = body
         );
-        let Value::Object(close) = run(realm.execute(&program(&source))).unwrap() else {
+        let ValueHandle::Object(close) = run(realm.execute_value(&program(&source))).unwrap()
+        else {
             panic!("missing function")
         };
-        let Value::Object(promise) = run(realm.call(close, Value::Undefined, &[])).unwrap() else {
+        let ValueHandle::Object(promise) =
+            run(realm.call(close, ValueHandle::Undefined, &[])).unwrap()
+        else {
             panic!("missing promise")
         };
         while run(realm.run_next_job()).unwrap() {}
@@ -879,7 +917,7 @@ fn direct_disposal_after_checkpoint() {
         );
         assert_eq!(
             realm.promise_result(promise).unwrap(),
-            Some(Value::Undefined)
+            Some(ValueHandle::Undefined)
         );
     }
 }
@@ -989,13 +1027,14 @@ fn direct_reaction_after_restore() {
     let policy = Policy::default();
     let host = Services::default();
     let realm = host.start(&policy);
-    let Value::Object(promise) = run(realm.execute(&program(include_str!(
+    let ValueHandle::Object(promise) = run(realm.execute_value(&program(include_str!(
         "cases/direct_reaction_after_restore.js"
     ))))
     .unwrap() else {
         panic!("missing promise")
     };
     let mut data = Output::new(Encoding::Fixed);
+    let promise = realm.retain_object(promise).unwrap();
     let checkpoint = realm.snapshot(&mut data).unwrap();
     for (limit, expected) in [(1, 0.0), (2, 1.0)] {
         let limited = Services::with_call_limit(limit);
@@ -1006,10 +1045,15 @@ fn direct_reaction_after_restore() {
             &mut data.input(),
         ))
         .unwrap();
+        let promise = realm
+            .restored_object(checkpoint.object(promise.key()).unwrap())
+            .unwrap();
         assert!(run(realm.run_next_job()).unwrap());
         assert_eq!(
-            realm.promise_result(promise).unwrap(),
-            Some(Value::Number(expected))
+            realm
+                .promise_result(realm.object_handle(&promise).unwrap())
+                .unwrap(),
+            Some(ValueHandle::Number(expected))
         );
         check(
             &realm,
@@ -1050,7 +1094,7 @@ fn deferred_await_at_call_limit() {
         );
         assert_eq!(
             realm.promise_result(promise).unwrap(),
-            Some(Value::Boolean(true))
+            Some(ValueHandle::Boolean(true))
         );
     }
 }
@@ -1074,13 +1118,13 @@ fn async_completion_at_call_limit() {
                 "cases/async_completion_at_call_limit_2.js.in"
             )))
             .unwrap(),
-        Some(Value::Number(1.0))
+        Some(ValueHandle::Number(1.0))
     );
     assert!(matches!(
         realm.promise_result(start(include_str!(
             "cases/async_completion_at_call_limit_3.js.in"
         ))),
-        Err(ExecutionError::Exception(Value::Number(2.0)))
+        Err(ExecutionError::Exception(ValueHandle::Number(2.0)))
     ));
     // Neither await nor return can lend its internal frame to a then getter.
     check(
@@ -1096,7 +1140,7 @@ fn async_completion_at_call_limit() {
     ] {
         assert!(matches!(
             realm.promise_result(promise),
-            Err(ExecutionError::Exception(Value::Object(_)))
+            Err(ExecutionError::Exception(ValueHandle::Object(_)))
         ));
         check(
             &realm,
@@ -1115,7 +1159,10 @@ fn native_disposal_at_call_limit() {
         &realm,
         include_str!("cases/native_disposal_at_call_limit.js"),
     );
-    assert_eq!(realm.promise_result(empty).unwrap(), Some(Value::Undefined));
+    assert_eq!(
+        realm.promise_result(empty).unwrap(),
+        Some(ValueHandle::Undefined)
+    );
     let deferred = eval_object(
         &realm,
         include_str!("cases/native_disposal_at_call_limit_2.js"),
@@ -1124,7 +1171,7 @@ fn native_disposal_at_call_limit() {
     assert!(run(realm.run_next_job()).unwrap());
     assert_eq!(
         realm.promise_result(deferred).unwrap(),
-        Some(Value::Undefined)
+        Some(ValueHandle::Undefined)
     );
     assert!(!run(realm.run_next_job()).unwrap());
 
@@ -1139,7 +1186,7 @@ fn native_disposal_at_call_limit() {
     );
     assert!(matches!(
         realm.promise_result(result),
-        Err(ExecutionError::Exception(Value::Object(_)))
+        Err(ExecutionError::Exception(ValueHandle::Object(_)))
     ));
     assert_eq!(realm.promise_result(other).unwrap(), None);
 }
@@ -1153,7 +1200,7 @@ fn native_array_at_call_limit() {
     let promise = eval_object(&realm, include_str!("cases/native_array_at_call_limit.js"));
     assert!(matches!(
         realm.promise_result(promise),
-        Ok(Some(Value::Object(_)))
+        Ok(Some(ValueHandle::Object(_)))
     ));
     let rejected = eval_object(
         &realm,
@@ -1161,7 +1208,7 @@ fn native_array_at_call_limit() {
     );
     assert!(matches!(
         realm.promise_result(rejected),
-        Err(ExecutionError::Exception(Value::Object(_)))
+        Err(ExecutionError::Exception(ValueHandle::Object(_)))
     ));
     check(
         &realm,
@@ -1190,21 +1237,22 @@ fn resume_at_call_limit() {
     let make = program(include_str!("cases/resume_at_call_limit.js"));
     for format in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
         let mut realm = Realm::new(&host, &policy);
-        let Value::Object(function) = run(realm.execute(&make)).unwrap() else {
+        let ValueHandle::Object(function) = run(realm.execute_value(&make)).unwrap() else {
             panic!("missing async function");
         };
-        let Value::Object(promise) = run(realm.call(function, Value::Undefined, &[])).unwrap()
+        let ValueHandle::Object(mut promise) =
+            run(realm.call(function, ValueHandle::Undefined, &[])).unwrap()
         else {
             panic!("missing async result");
         };
         assert_eq!(realm.promise_result(promise).unwrap(), None);
         if let Some(format) = format {
-            realm = round_trip(&realm, &host, &policy, format);
+            (realm, promise) = round_trip(&realm, &host, &policy, format, promise);
         }
         assert!(run(realm.run_next_job()).unwrap());
         assert_eq!(
             realm.promise_result(promise).unwrap(),
-            Some(Value::Number(7.0))
+            Some(ValueHandle::Number(7.0))
         );
         assert!(!run(realm.run_next_job()).unwrap());
     }
@@ -1246,11 +1294,9 @@ fn iterator_disposal_reaction_at_limit() {
         for ready in [false, true] {
             for encoding in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
                 let mut realm = Realm::new(&host, &policy);
-                let result = run(realm.execute_object(&start))
+                let result = run(realm.execute_owned_object(&start))
                     .unwrap()
-                    .expect("missing async result")
-                    .persist()
-                    .unwrap();
+                    .expect("missing async result");
                 check(
                     &realm,
                     include_str!("cases/iterator_disposal_reaction_at_limit_5.js"),
@@ -1258,9 +1304,12 @@ fn iterator_disposal_reaction_at_limit() {
                 if ready {
                     run(realm.execute(&settle)).unwrap();
                 }
+                let mut receiver = realm.object_handle(&result).unwrap();
+                drop(result);
                 if let Some(encoding) = encoding {
-                    realm = round_trip(&realm, &host, &policy, encoding);
+                    (realm, receiver) = round_trip(&realm, &host, &policy, encoding, receiver);
                 }
+                let result = realm.retain_object(receiver).unwrap();
                 if !ready {
                     run(realm.execute(&settle)).unwrap();
                 }
@@ -1272,16 +1321,15 @@ fn iterator_disposal_reaction_at_limit() {
                 );
                 assert_eq!(drained, Value::Boolean(true));
                 assert!(!run(realm.run_next_job()).unwrap());
-                let result = realm.claim(result).unwrap();
-                let Value::Object(id) = result.get().unwrap() else {
-                    panic!("expected async result");
-                };
-                let outcome = realm.promise_result(id);
+                let outcome = realm.promise_result(realm.object_handle(&result).unwrap());
                 assert!(
                     matches!(
                         (success, &outcome),
-                        (true, Ok(Some(Value::Undefined)))
-                            | (false, Err(ExecutionError::Exception(Value::Number(9.0))))
+                        (true, Ok(Some(ValueHandle::Undefined)))
+                            | (
+                                false,
+                                Err(ExecutionError::Exception(ValueHandle::Number(9.0)))
+                            )
                     ),
                     "{outcome:?}"
                 );
@@ -1304,7 +1352,10 @@ fn iterator_disposal_direct_at_limit() {
         &realm,
         include_str!("cases/iterator_disposal_direct_at_limit_2.js"),
     );
-    assert_eq!(realm.promise_result(empty).unwrap(), Some(Value::Undefined));
+    assert_eq!(
+        realm.promise_result(empty).unwrap(),
+        Some(ValueHandle::Undefined)
+    );
 
     let refused = eval_object(
         &realm,
@@ -1318,8 +1369,8 @@ fn iterator_disposal_direct_at_limit() {
         include_str!("cases/iterator_disposal_direct_at_limit_4.js"),
     );
     assert_eq!(
-        run(realm.call(range_error, Value::Undefined, &[reason])).unwrap(),
-        Value::Boolean(true)
+        run(realm.call(range_error, ValueHandle::Undefined, &[reason])).unwrap(),
+        ValueHandle::Boolean(true)
     );
     assert_eq!(realm.promise_result(external).unwrap(), None);
 }
@@ -1332,28 +1383,34 @@ fn iterator_disposal_snapshot_contents() {
     let policy = Policy::default();
     let realm = host.start(&policy);
     let setup = program(include_str!("cases/iterator_disposal_snapshot_contents.js"));
-    let disposer = run(realm.execute_object(&setup)).unwrap().unwrap();
+    let disposer = run(realm.execute_owned_object(&setup)).unwrap().unwrap();
     let receiver = eval_object(
         &realm,
         include_str!("cases/iterator_disposal_snapshot_contents_2.js"),
     );
     let ignored = std::f64::consts::PI.recip();
-    let result = run(realm.call(
-        disposer.get().unwrap(),
-        Value::Object(receiver),
-        &[Value::Number(ignored)],
+    let ValueHandle::Object(promise) = run(realm.call(
+        realm.object_handle(&disposer).unwrap(),
+        ValueHandle::Object(receiver),
+        &[ValueHandle::Number(ignored)],
     ))
-    .unwrap();
-    let promise = realm.retain(result).unwrap();
-    drop(disposer);
+    .unwrap() else {
+        panic!("expected promise");
+    };
     let mut image = Output::new(Encoding::Fixed);
+    let promise = realm.retain_object(promise).unwrap();
+    drop(disposer);
     let saved = realm.snapshot(&mut image).unwrap();
     let restored = run(Realm::restore(&host, &policy, &saved, &mut image.input())).unwrap();
+    let promise = restored
+        .restored_object(saved.object(promise.key()).unwrap())
+        .unwrap();
     assert!(run(restored.run_next_job()).unwrap());
-    let promise = restored.trusted_restored_object(promise.id()).unwrap();
     assert_eq!(
-        restored.promise_result(promise.get().unwrap()).unwrap(),
-        Some(Value::Undefined)
+        restored
+            .promise_result(restored.object_handle(&promise).unwrap())
+            .unwrap(),
+        Some(ValueHandle::Undefined)
     );
 
     let mut input = image.input();
@@ -1414,7 +1471,8 @@ fn check_disposer_lookup(host: &Services, policy: &Policy) {
                 lookup = lookup,
             ),
         );
-        let Value::Object(out) = run(realm.call(disposer, Value::Object(iterator), &[])).unwrap()
+        let ValueHandle::Object(out) =
+            run(realm.call(disposer, ValueHandle::Object(iterator), &[])).unwrap()
         else {
             panic!("missing result");
         };
@@ -1423,11 +1481,14 @@ fn check_disposer_lookup(host: &Services, policy: &Policy) {
         if normal {
             assert_eq!(realm.promise_result(out).unwrap(), None);
             assert!(run(realm.run_next_job()).unwrap());
-            assert_eq!(realm.promise_result(out).unwrap(), Some(Value::Undefined));
+            assert_eq!(
+                realm.promise_result(out).unwrap(),
+                Some(ValueHandle::Undefined)
+            );
         } else {
             assert!(matches!(
                 realm.promise_result(out),
-                Err(ExecutionError::Exception(Value::Number(5.0)))
+                Err(ExecutionError::Exception(ValueHandle::Number(5.0)))
             ));
         }
         assert!(!run(realm.run_next_job()).unwrap());
@@ -1456,20 +1517,21 @@ fn direct_job_proxy_forwarding() {
     let host = Services::default();
     let policy = Policy::default();
     let realm = host.start(&policy);
-    let setup = program(include_str!("cases/direct_job_proxy_forwarding.js"));
-    let chained = run(realm.execute_object(&setup)).unwrap().unwrap();
+    let chained = eval_object(&realm, include_str!("cases/direct_job_proxy_forwarding.js"));
     // One slot remains above the script and drain().
     let limited = Services::with_call_limit(3);
-    let realm = round_trip(&realm, &limited, &policy, Encoding::Fixed);
-    let chained = realm.trusted_restored_object(chained.id()).unwrap();
+    let (realm, chained) = round_trip(&realm, &limited, &policy, Encoding::Fixed, chained);
+    let chained = realm.retain_object(chained).unwrap();
     install_drain(&realm);
     check(
         &realm,
         include_str!("cases/direct_job_proxy_forwarding_2.js"),
     );
     assert_eq!(
-        realm.promise_result(chained.get().unwrap()).unwrap(),
-        Some(Value::Number(7.0))
+        realm
+            .promise_result(realm.object_handle(&chained).unwrap())
+            .unwrap(),
+        Some(ValueHandle::Number(7.0))
     );
     check(
         &realm,
@@ -1498,7 +1560,7 @@ fn forward_at_call_limit() {
         while run(realm.run_next_job()).unwrap() {}
         assert_eq!(
             realm.promise_result(chained).unwrap(),
-            Some(Value::Number(7.0))
+            Some(ValueHandle::Number(7.0))
         );
     }
 }
@@ -1519,7 +1581,7 @@ fn async_from_sync_during_generator_close() {
         while run(realm.run_next_job()).unwrap() {}
         assert!(matches!(
             realm.promise_result(started),
-            Ok(Some(Value::Object(_)))
+            Ok(Some(ValueHandle::Object(_)))
         ));
         let closing = eval_object(
             &realm,
@@ -1548,7 +1610,7 @@ fn async_from_sync_during_generator_close() {
         );
         assert_eq!(
             realm.promise_result(closing).unwrap(),
-            Some(Value::Undefined)
+            Some(ValueHandle::Undefined)
         );
     }
 }
@@ -1570,9 +1632,12 @@ fn settled_lease_denies_the_host_operation() {
         ))
         .unwrap();
         let borrow = eval_object(&realm, include_str!("cases/leased_callback.js"));
-        let Value::Object(result) =
-            run(realm.call(borrow, Value::Undefined, &[Value::Number(f64::from(depth))])).unwrap()
-        else {
+        let ValueHandle::Object(result) = run(realm.call(
+            borrow,
+            ValueHandle::Undefined,
+            &[ValueHandle::Number(f64::from(depth))],
+        ))
+        .unwrap() else {
             panic!("missing scope result")
         };
         while run(realm.run_next_job()).unwrap() {}
@@ -1584,6 +1649,6 @@ fn settled_lease_denies_the_host_operation() {
             "expired proxy invoked the host"
         );
         assert_eq!(refused.unwrap(), Value::Boolean(true));
-        assert_eq!(finished.unwrap(), Some(Value::Undefined));
+        assert_eq!(finished.unwrap(), Some(ValueHandle::Undefined));
     }
 }

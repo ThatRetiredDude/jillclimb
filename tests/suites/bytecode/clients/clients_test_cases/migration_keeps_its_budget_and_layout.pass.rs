@@ -1,0 +1,6 @@
+//@ check-pass
+use jillclimb_bytecode::AssemblyLayout;
+use jillclimb_policy::Budget;
+pub fn meter<'a>(mut plan: AssemblyLayout<'a>, other: &'a mut Budget) {
+    let _ = plan.budget();
+}

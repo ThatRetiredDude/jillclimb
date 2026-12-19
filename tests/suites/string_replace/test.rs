@@ -2,16 +2,17 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
+use jillclimb_string_replace::Method;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
 }
 
 impl Realm {
@@ -44,7 +45,7 @@ impl Realm {
             &Local,
             &mut self.budget,
             &mut self.heap,
-            method,
+            Method::select(method).unwrap(),
             Call {
                 receiver,
                 args,
@@ -156,7 +157,7 @@ fn immediate_dispatch() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                method,
+                Method::select(method).unwrap(),
                 Call {
                     receiver,
                     args: &[needle, callable],
@@ -164,10 +165,7 @@ fn immediate_dispatch() {
                 },
             ))
         };
-        assert!(matches!(
-            dispatch(StringMethod::Match, input, input),
-            Err(Fault::InvalidState)
-        ));
+        assert!(Method::select(StringMethod::Match).is_none());
         for method in [StringMethod::Replace, StringMethod::ReplaceAll] {
             for (receiver, needle) in [(symbol, input), (input, symbol)] {
                 assert_eq!(
@@ -201,7 +199,7 @@ fn resource_bounds() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            StringMethod::Replace,
+            Method::select(StringMethod::Replace).unwrap(),
             Call {
                 receiver: input,
                 args: &args,
@@ -252,7 +250,7 @@ fn empty_search_callbacks() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        method,
+        Method::select(method).unwrap(),
         call,
     ))
     .unwrap();
@@ -260,11 +258,25 @@ fn empty_search_callbacks() {
         panic!("{step:?}")
     };
     let mut registers = [Value::Undefined; 3];
+    // An unrelated heap must not invoke the callback at the same slot.
+    let mut other = Realm::new(&Policy::default());
+    let fuel = other.budget.used(Resource::Fuel);
+    assert!(matches!(
+        ready(jillclimb_string_replace::resume(
+            &Local,
+            &mut other.budget,
+            &mut other.heap,
+            &mut registers,
+            resume,
+            Ok(Value::Undefined)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.budget.used(Resource::Fuel), fuel);
     step = ready(jillclimb_string_replace::resume(
         &Local,
         &mut r.budget,
         &mut r.heap,
-        call,
         &mut registers,
         resume,
         Ok(Value::Undefined),
@@ -287,7 +299,6 @@ fn empty_search_callbacks() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            call,
             &mut registers,
             resume,
             Ok(literal),
@@ -308,9 +319,9 @@ fn returned_object() {
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
     ready(r.heap.reserve(&Local, &mut r.budget, roots + 16, 128)).unwrap();
     r.heap.initialize_roots(&Local, &mut r.budget).unwrap();
-    let symbol = r.heap.create_symbol(&Local, &mut r.budget, None).unwrap();
-    r.heap
-        .install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+    let symbol = r
+        .heap
+        .create_well_known(&Local, &mut r.budget, WellKnownSymbol::ToPrimitive)
         .unwrap();
     let method = StringMethod::Replace;
     let f = r
@@ -343,10 +354,16 @@ fn returned_object() {
         new_target: None,
         args: &args,
     };
-    let WorkStep::Run(CallStep::Call { resume, args, .. }) = ready(
-        jillclimb_string_replace::begin(&Local, &mut r.budget, &mut r.heap, method, call),
-    )
-    .unwrap() else {
+    let WorkStep::Run(CallStep::Call { resume, args, .. }) =
+        ready(jillclimb_string_replace::begin(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            Method::select(method).unwrap(),
+            call,
+        ))
+        .unwrap()
+    else {
         panic!()
     };
     assert_eq!(
@@ -357,7 +374,6 @@ fn returned_object() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        call,
         &mut [],
         resume,
         Ok(Value::Object(obj)),
@@ -393,7 +409,6 @@ fn returned_object() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            call,
             &mut [],
             resume,
             value,
@@ -404,15 +419,17 @@ fn returned_object() {
         };
         assert_eq!(result, expected);
     }
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    let mut denied = Budget::new(&policy);
+    // Even a thrown conversion reply must charge the issuing budget.
+    let Limit::Finite(limit) = r.budget.policy().limit(Resource::Fuel) else {
+        panic!("expected finite policy")
+    };
+    let remaining = limit - r.budget.used(Resource::Fuel);
+    r.budget.spend(&Local, Resource::Fuel, remaining).unwrap();
     assert!(matches!(
         ready(jillclimb_string_replace::resume(
             &Local,
-            &mut denied,
+            &mut r.budget,
             &mut r.heap,
-            call,
             &mut [],
             resume,
             Err(Value::Null)
@@ -442,7 +459,7 @@ fn late_throw() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            method,
+            Method::select(method).unwrap(),
             call,
         ))
         .unwrap() else {
@@ -455,7 +472,6 @@ fn late_throw() {
                     &Local,
                     &mut r.budget,
                     &mut r.heap,
-                    call,
                     &mut scratch[..len],
                     resume,
                     Ok(Value::Undefined)
@@ -468,7 +484,6 @@ fn late_throw() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                call,
                 &mut scratch[..2],
                 resume,
                 Ok(Value::Null),
@@ -481,7 +496,6 @@ fn late_throw() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            call,
             &mut registers,
             resume,
             Ok(Value::Undefined),
@@ -495,7 +509,6 @@ fn late_throw() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                call,
                 &mut registers,
                 resume,
                 outcome,
@@ -542,7 +555,7 @@ fn callback_fuel_boundaries() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            method,
+            Method::select(method).unwrap(),
             call,
         ))?;
         let WorkStep::Prepare { slots: 2, resume } = step else {
@@ -554,7 +567,6 @@ fn callback_fuel_boundaries() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                call,
                 &mut registers,
                 pending,
                 Ok(value),
@@ -638,7 +650,7 @@ fn returned_integer() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        StringMethod::Replace,
+        Method::select(StringMethod::Replace).unwrap(),
         call,
     ))
     .unwrap() else {
@@ -654,7 +666,6 @@ fn returned_integer() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        call,
         &mut [],
         resume,
         Ok(integer),
@@ -671,7 +682,6 @@ fn returned_integer() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        call,
         &mut [],
         resume,
         Ok(digits),
@@ -680,4 +690,63 @@ fn returned_integer() {
         panic!()
     };
     assert_eq!(r.text(result), &b"-123".map(u16::from));
+}
+
+/// Equal local slots never authorize dispatch on a different heap or payer.
+#[test]
+fn replacement_retains_its_heap_through_register_preparation() {
+    let mut a = Realm::new(&Policy::default());
+    let mut b = Realm::new(&Policy::default());
+    let method = StringMethod::ReplaceAll;
+    let receiver = a.string(&[97, 97]);
+    let needle = a.string(&[97]);
+    let callee = a.callback(method);
+    assert_eq!(b.string(&[98, 98]), receiver);
+    b.string(&[97]);
+    assert_eq!(b.callback(StringMethod::Constructor), callee);
+    let call = Call {
+        receiver,
+        new_target: None,
+        args: &[needle, Value::Object(callee)],
+    };
+    let WorkStep::Prepare { slots: 2, resume } = ready(jillclimb_string_replace::begin(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        Method::select(method).unwrap(),
+        call,
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    let mut registers = [Value::Null; 2];
+    let try_step =
+        |budget: &mut Budget, heap: &mut Heap<Local>, resume, registers: &mut [Value]| {
+            ready(jillclimb_string_replace::resume(
+                &Local,
+                budget,
+                heap,
+                registers,
+                resume,
+                Ok(Value::Undefined),
+            ))
+        };
+    let fuel = b.budget.used(Resource::Fuel);
+    let wrong = try_step(&mut b.budget, &mut b.heap, resume, &mut registers);
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    let WorkStep::Run(CallStep::Call { resume, .. }) =
+        try_step(&mut a.budget, &mut a.heap, resume, &mut registers).unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        try_step(&mut b.budget, &mut a.heap, resume, &mut registers),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    assert!(matches!(registers, [Value::Null, Value::Null]));
+    assert!(matches!(
+        try_step(&mut a.budget, &mut a.heap, resume, &mut registers),
+        Ok(WorkStep::Run(CallStep::Call { .. }))
+    ));
 }

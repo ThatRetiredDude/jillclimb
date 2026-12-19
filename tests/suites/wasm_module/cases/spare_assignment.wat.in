@@ -1,0 +1,20 @@
+(module
+  (func (param (ref i31))
+    (local (ref i31) (ref i31) (ref i31) (ref i31) (ref i31) (ref i31))
+    local.get 0
+    local.set 1
+    local.get 0
+    local.set 2
+    block
+      br 0
+      local.get 0
+      local.set 6
+      local.get 0
+      local.set 3
+    end
+    local.get 0
+    local.set 4
+    local.get 0
+    local.set 5
+    local.get @local@
+    drop))

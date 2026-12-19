@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_array_read::Mode;
 use jillclimb_array_visit::Holes;
 use jillclimb_binary::to_integer_saturating;
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
@@ -24,23 +24,23 @@ pub struct Resume(Phase);
 enum Phase {
     Length(Search, jillclimb_array_length::Resume),
     Index(Search, Length, jillclimb_primitive::Resume),
-    Element(Cursor, jillclimb_array_read::Resume),
+    Element(Cursor, jillclimb_array_read::Resume<Receiver>),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Method {
-    At,
-    Includes,
-    IndexOf,
-    LastIndexOf,
+    At(Value),
+    Includes { needle: Value, from: Value },
+    IndexOf { needle: Value, from: Value },
+    LastIndexOf { needle: Value, from: Option<Value> },
 }
 
 impl Method {
     const fn absent(self) -> Step {
         returned(match self {
-            Self::At => Value::Undefined,
-            Self::Includes => Value::Boolean(false),
-            Self::IndexOf | Self::LastIndexOf => Value::Number(-1.0),
+            Self::At(_) => Value::Undefined,
+            Self::Includes { .. } => Value::Boolean(false),
+            Self::IndexOf { .. } | Self::LastIndexOf { .. } => Value::Number(-1.0),
         })
     }
 }
@@ -57,7 +57,6 @@ impl Search {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         step: jillclimb_array_length::Step,
     ) -> Result<Step, Fault<H::Error>>
     where
@@ -71,13 +70,15 @@ impl Search {
         };
         // at converts its argument even with an empty receiver. The
         // other searches return before converting fromIndex in that case.
-        if length.get() == 0 && self.method != Method::At {
+        if length.get() == 0 && !matches!(self.method, Method::At(_)) {
             return Ok(self.method.absent());
         }
         let index = match self.method {
-            Method::At => call.arg(0),
-            Method::LastIndexOf if call.args.len() < 2 => Value::Number(length.number()),
-            Method::Includes | Method::IndexOf | Method::LastIndexOf => call.arg(1),
+            Method::At(index) => index,
+            Method::Includes { from, .. } | Method::IndexOf { from, .. } => from,
+            Method::LastIndexOf { from, .. } => {
+                from.unwrap_or_else(|| Value::Number(length.number()))
+            }
         };
         let step = pin!(jillclimb_primitive::begin(
             host,
@@ -87,7 +88,7 @@ impl Search {
             Hint::Number
         ))
         .await?;
-        pin!(self.index(host, budget, heap, call, length, step)).await
+        pin!(self.index(host, budget, heap, length, step)).await
     }
 
     async fn index<H>(
@@ -95,7 +96,6 @@ impl Search {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         length: Length,
         step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<Step, Fault<H::Error>>
@@ -110,16 +110,16 @@ impl Search {
         };
         let index = to_integer_saturating(number);
         let next = match self.method {
-            Method::At => length.relative_index(index),
-            Method::Includes | Method::IndexOf => Some(length.clamped_index(index)),
-            Method::LastIndexOf => length.last_index(index),
+            Method::At(_) => length.relative_index(index),
+            Method::Includes { .. } | Method::IndexOf { .. } => Some(length.clamped_index(index)),
+            Method::LastIndexOf { .. } => length.last_index(index),
         };
         let cursor = Cursor {
             search: self,
             length,
             next,
         };
-        pin!(cursor.scan(host, budget, heap, call.arg(0), None)).await
+        pin!(cursor.scan(host, budget, heap, None)).await
     }
 }
 
@@ -136,47 +136,49 @@ impl Cursor {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        needle: Value,
-        mut result: Option<(jillclimb_array_read::Resume, Value)>,
+        mut result: Option<(jillclimb_array_read::Resume<Receiver>, Value)>,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let method = self.search.method;
         let mode = match method {
-            Method::At | Method::Includes => Mode::Dense,
-            Method::IndexOf | Method::LastIndexOf => Mode::Sparse,
+            Method::At(_) | Method::Includes { .. } => Mode::Dense,
+            Method::IndexOf { .. } | Method::LastIndexOf { .. } => Mode::Sparse,
         };
-        let reverse = method == Method::LastIndexOf;
+        let reverse = matches!(method, Method::LastIndexOf { .. });
         let mut holes = Holes::default();
         while let Some(index) = self.next
             && index < self.length.get()
         {
             budget.charge_fuel(host, 1).await?;
             let receiver = &mut self.search.receiver;
+            // Match a single step before widening a suspended read. Separate
+            // result temporaries here crowd out the nested property lookup.
             let step = if let Some((next, value)) = result.take() {
-                pin!(next.received(host, budget, heap, receiver, index, value)).await?
+                pin!(next.resume(host, budget, heap, value, receiver)).await
             } else {
                 pin!(jillclimb_array_read::of(
                     host, budget, heap, receiver, index, mode
                 ))
-                .await?
+                .await
             };
             let value = match step {
-                jillclimb_array_read::Step::Absent => None,
-                jillclimb_array_read::Step::Value(value) => Some(value),
-                jillclimb_array_read::Step::Invoke(step) => {
+                Err(fault) => return Err(fault),
+                Ok(jillclimb_array_read::Step::Absent) => None,
+                Ok(jillclimb_array_read::Step::Value(value)) => Some(value),
+                Ok(jillclimb_array_read::Step::Invoke(step)) => {
                     return Ok(step.map_resume(|r| Resume(Phase::Element(self, r))));
                 }
             };
             match method {
-                Method::At => return Ok(returned(value.unwrap_or(Value::Undefined))),
-                Method::Includes => {
+                Method::At(_) => return Ok(returned(value.unwrap_or(Value::Undefined))),
+                Method::Includes { needle, .. } => {
                     if value.unwrap_or(Value::Undefined).same_value_zero(needle) {
                         return Ok(returned(Value::Boolean(true)));
                     }
                 }
-                Method::IndexOf | Method::LastIndexOf => {
+                Method::IndexOf { needle, .. } | Method::LastIndexOf { needle, .. } => {
                     if value == Some(needle) {
                         let index = Length::new(index).ok_or(Fault::InvalidState)?;
                         return Ok(returned(Value::Number(index.number())));
@@ -219,12 +221,12 @@ pub async fn begin<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: Method,
-    call: Call<'_>,
+    receiver: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Some(mut receiver) = Receiver::new(call.receiver) else {
+    let Some(mut receiver) = Receiver::new(receiver) else {
         return Ok(TYPE_ERROR);
     };
     let step = pin!(jillclimb_array_length::of(
@@ -234,7 +236,7 @@ where
         &mut receiver
     ))
     .await?;
-    pin!(Search { receiver, method }.length(host, budget, heap, call, step)).await
+    pin!(Search { receiver, method }.length(host, budget, heap, step)).await
 }
 
 /// The enclosing native frame propagates throws without a resumption.
@@ -243,7 +245,6 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     value: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -259,7 +260,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(search.length(host, budget, heap, call, step)).await
+            pin!(search.length(host, budget, heap, step)).await
         }
         Phase::Index(search, length, next) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -270,10 +271,10 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(search.index(host, budget, heap, call, length, step)).await
+            pin!(search.index(host, budget, heap, length, step)).await
         }
         Phase::Element(cursor, next) => {
-            pin!(cursor.scan(host, budget, heap, call.arg(0), Some((next, value)))).await
+            pin!(cursor.scan(host, budget, heap, Some((next, value)))).await
         }
     }
 }

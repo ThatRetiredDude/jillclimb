@@ -5,9 +5,14 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
+use core::num::NonZeroU64;
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use jillclimb_migration::Chain;
-use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
+use jillclimb_policy::{
+    Account, Budget, Cancellation, Fault, Limit, OwnedBudget, Policy, Resource, Stop,
+};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_policy::Host;
@@ -73,7 +78,7 @@ macro_rules! snapshot_field {
 }
 
 /// New snapshots always use the current realm format.
-pub const SNAPSHOT_VERSION: u32 = 37;
+pub const SNAPSHOT_VERSION: u32 = 38;
 /// First realm format with a migration path to the current writer.
 pub const OLDEST_SNAPSHOT_VERSION: u32 = 26;
 
@@ -92,6 +97,7 @@ const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
         Step::SafeMigration,
         Step::OwnedRoots,
         Step::HostBindings,
+        Step::OwnedStorage,
     ]
 );
 
@@ -160,10 +166,9 @@ pub enum FieldKind {
 pub trait Writer {
     type Error: Error + 'static;
 
-    /// Positional codecs can ignore field names and record boundaries.
-    fn structure(&mut self, _event: Structure) -> Result<(), Self::Error> {
-        Ok(())
-    }
+    /// Only structured codecs borrow the stream for field names and record
+    /// boundaries. Positional codecs have no host callback to poll here.
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = None;
 
     fn write(&mut self, atom: Atom) -> Result<(), Self::Error>;
 }
@@ -174,12 +179,21 @@ pub trait Writer {
 pub trait Reader: Send {
     type Error: Error + 'static;
 
-    /// Positional codecs can ignore field names and record boundaries.
-    fn structure(&mut self, _event: Structure) -> Result<(), Self::Error> {
-        Ok(())
-    }
+    /// Only structured codecs borrow the stream for field names and record
+    /// boundaries. Positional codecs have no host callback to poll here.
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = None;
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error>;
+}
+
+pub type StructureCallback<C, E> = fn(&mut C, Structure) -> Result<(), E>;
+
+#[derive(Clone, Copy, Debug)]
+enum Provenance {
+    Embedded,
+    Owned35,
+    Owned36,
+    Owned37,
 }
 
 /// Host-controlled authorization for restoring a specific snapshot.
@@ -188,19 +202,33 @@ pub trait Reader: Send {
 /// can still be used.
 #[derive(Debug)]
 pub struct Checkpoint {
-    budget: Budget,
+    budget: OwnedBudget,
     bytes: usize,
+    capture: Capture,
+    provenance: Provenance,
 }
 
 impl Checkpoint {
     /// Recover metadata from trusted storage. This authorizes the policy and
     /// spent counters in `budget`. Recorded frames must all belong to idle
     /// suspensions. Never pass counters from the guest stream.
+    /// For v35 realms without programs this selects the main writer.
+    /// For v36 it selects the main writer with durable host roots.
+    /// For v37 it selects the main writer with native host bindings.
+    /// See [`StoredCheckpoint::from_owned_v35`], [`StoredCheckpoint::from_owned_v36`]
+    /// and [`StoredCheckpoint::from_owned_v37`] for the storage previews.
     pub fn from_trusted_parts<H>(
         host: &H,
         budget: &Budget,
         bytes: usize,
-    ) -> Result<Self, Fault<Infallible>>
+    ) -> Result<StoredCheckpoint, Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        Self::record(host, budget, bytes).map(StoredCheckpoint)
+    }
+
+    fn record<H>(host: &H, budget: &Budget, bytes: usize) -> Result<Self, Fault<Infallible>>
     where
         H: Cancellation,
     {
@@ -211,9 +239,14 @@ impl Checkpoint {
                 .spend(host, resource, budget.used(resource))
                 .map_err(Stop::fault)?;
         }
+        // A new checkpoint owns a new meter, even for the same bytes and
+        // counters. Do not encode this process-local identity in the stream.
+        let capture = Capture(saved.account().ok_or(Fault::Overflow)?);
         Ok(Self {
             budget: saved,
             bytes,
+            capture,
+            provenance: Provenance::Embedded,
         })
     }
 
@@ -226,6 +259,274 @@ impl Checkpoint {
     /// Sum of logical field widths, independent of the embedder's encoding.
     pub const fn bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+/// Realm-local identity. Authenticate this with the exact checkpoint before
+/// using it to rebind a host function. Freed identities are never reassigned.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct HandleId(u64);
+
+impl HandleId {
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+    pub const fn index(self) -> u64 {
+        self.0
+    }
+}
+
+/// One live handle namespace. A payer can fund multiple tables.
+pub struct RootIssuer {
+    attached: AtomicBool,
+    account: Account,
+    table: NonZeroU64,
+}
+
+impl RootIssuer {
+    pub fn issue(budget: &mut Budget) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX >> u8::BITS);
+        let n = NEXT
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .ok()?;
+        Some(Self {
+            account: budget.account()?,
+            table: NonZeroU64::new(n)?,
+            attached: AtomicBool::new(false),
+        })
+    }
+
+    pub const fn binding(&self) -> RootBinding<'_> {
+        RootBinding(self)
+    }
+
+    pub const fn stamp(&self) -> RootStamp {
+        let [bytes @ .., _] = self.table.get().to_le_bytes();
+        RootStamp(bytes)
+    }
+
+    pub const fn account(&self) -> Account {
+        self.account
+    }
+}
+
+/// Seven bytes of table identity fit beside the tag of a host-stored value.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RootStamp([u8; size_of::<u64>() - 1]);
+
+/// A heap can verify the issuing table without gaining the issuer
+/// that creates handle keys. Restoring a table issues a fresh binding.
+pub struct RootBinding<'a>(&'a RootIssuer);
+
+/// Only one heap may hold this association. A heap duplicate starts unbound.
+pub struct HeapRoots(RootStamp);
+
+impl RootBinding<'_> {
+    /// Reject an existing foreign association before spending on an entry.
+    /// An unbound issuer can still be claimed before the final atomic attach.
+    pub fn can_attach<E>(
+        &self,
+        budget: &Budget,
+        target: Option<&HeapRoots>,
+    ) -> Result<(), Fault<E>> {
+        self.0.account.check(budget)?;
+        match target {
+            Some(owner) if owner.0 == self.0.stamp() => Ok(()),
+            None if !self.0.attached.load(Relaxed) => Ok(()),
+            Some(_) | None => Err(Fault::InvalidState),
+        }
+    }
+
+    pub fn attach<E>(
+        self,
+        budget: &Budget,
+        target: &mut Option<HeapRoots>,
+    ) -> Result<(), Fault<E>> {
+        self.0.account.check(budget)?;
+        let stamp = self.0.stamp();
+        if let Some(owner) = target {
+            if owner.0 != stamp {
+                return Err(Fault::InvalidState);
+            }
+        } else {
+            if self.0.attached.swap(true, Relaxed) {
+                return Err(Fault::InvalidState);
+            }
+            *target = Some(HeapRoots(stamp));
+        }
+        Ok(())
+    }
+}
+
+/// A persistent root identified in the table that issued it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RootKey {
+    table: NonZeroU64,
+    id: HandleId,
+}
+
+impl RootKey {
+    pub const fn new(owner: &RootIssuer, id: HandleId) -> Self {
+        Self {
+            table: owner.table,
+            id,
+        }
+    }
+
+    pub const fn id(self) -> HandleId {
+        self.id
+    }
+
+    pub fn local(self, owner: &RootIssuer) -> Option<HandleId> {
+        (self.table == owner.table).then_some(self.id)
+    }
+}
+
+/// An in-memory capture accepts only roots from the source realm.
+#[derive(Debug)]
+pub struct CapturedCheckpoint {
+    checkpoint: Checkpoint,
+    table: NonZeroU64,
+    roots: u64,
+}
+
+impl CapturedCheckpoint {
+    /// Identities issued after the capture are outside its root table.
+    pub fn object(&self, object: RootKey) -> Option<SavedObject> {
+        (self.table == object.table && object.id.index() < self.roots).then_some(SavedObject {
+            capture: self.checkpoint.capture,
+            id: object.id,
+        })
+    }
+}
+
+impl Deref for CapturedCheckpoint {
+    type Target = Checkpoint;
+
+    fn deref(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
+}
+
+/// Metadata reconstructed from authenticated storage, without a live issuer.
+#[derive(Debug)]
+pub struct StoredCheckpoint(Checkpoint);
+
+impl StoredCheckpoint {
+    /// Authorize a realm from the v35 writer with owned storage and bytecode
+    /// v24. Authenticate the writer, budget and extent together with the
+    /// stream. A realm with no retained program can still contain charged
+    /// buffers or jobs but has no embedded bytecode version to distinguish
+    /// the two v35 layouts. Never infer the writer from live counters.
+    pub fn from_owned_v35<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+    ) -> Result<Self, Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        let mut checkpoint = Checkpoint::record(host, budget, bytes)?;
+        checkpoint.provenance = Provenance::Owned35;
+        Ok(Self(checkpoint))
+    }
+
+    /// Select the v36 writer with owned storage and no garbage collector.
+    /// Both v36 writers exported bytecode v25. Authenticate the writer's
+    /// identity with the entire stream before choosing its migration.
+    pub fn from_owned_v36<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+    ) -> Result<Self, Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        let mut checkpoint = Checkpoint::record(host, budget, bytes)?;
+        checkpoint.provenance = Provenance::Owned36;
+        Ok(Self(checkpoint))
+    }
+
+    /// Select the v37 writer with owned storage and durable roots but no
+    /// native host bindings. Both v37 writers exported bytecode v25.
+    /// Authenticate the writer identity with the checkpoint and stream.
+    pub fn from_owned_v37<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+    ) -> Result<Self, Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        let mut checkpoint = Checkpoint::record(host, budget, bytes)?;
+        checkpoint.provenance = Provenance::Owned37;
+        Ok(Self(checkpoint))
+    }
+
+    /// Only select root IDs authenticated with the checkpoint and stream.
+    pub const fn trusted_object(&self, id: HandleId) -> SavedObject {
+        SavedObject {
+            capture: self.0.capture,
+            id,
+        }
+    }
+
+    /// Stable slots are meaningful only before collection in a legacy image.
+    pub const fn trusted_legacy_object(&self, id: ObjectId) -> SavedObject<ObjectId> {
+        SavedObject {
+            capture: self.0.capture,
+            id,
+        }
+    }
+}
+
+impl Deref for StoredCheckpoint {
+    type Target = Checkpoint;
+
+    fn deref(&self) -> &Checkpoint {
+        &self.0
+    }
+}
+
+/// A host object carried across one specific capture, not a live grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SavedObject<I = HandleId> {
+    capture: Capture,
+    id: I,
+}
+
+impl<I: Copy> SavedObject<I> {
+    /// Store the identity alongside the authenticated checkpoint and stream.
+    pub const fn id(self) -> I {
+        self.id
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Capture(Account);
+
+/// Modern roots and pre-collection slots belong to distinct domains.
+#[derive(Clone, Copy)]
+pub struct RestoredObjects {
+    capture: Capture,
+    legacy_slots: Option<u32>,
+}
+
+impl RestoredObjects {
+    pub const fn new(checkpoint: &Checkpoint, legacy_slots: Option<u32>) -> Self {
+        Self {
+            capture: checkpoint.capture,
+            legacy_slots,
+        }
+    }
+
+    pub fn resolve(self, object: SavedObject) -> Option<HandleId> {
+        (self.capture == object.capture && self.legacy_slots.is_none()).then_some(object.id)
+    }
+
+    pub fn legacy(self, object: SavedObject<ObjectId>) -> Option<ObjectId> {
+        (self.capture == object.capture && object.id.index() < self.legacy_slots?)
+            .then_some(object.id)
     }
 }
 
@@ -252,10 +553,9 @@ impl Atom {
 
 pub struct Encoder<'a, H, W> {
     host: &'a H,
-    writer: &'a mut W,
+    output: Option<Output<'a, W>>,
     live: &'a Budget,
     status: Result<(), Stop>,
-    bytes: usize,
 }
 
 impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
@@ -294,9 +594,8 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         }
         let mut stream = Self {
             host,
-            writer,
+            output: Some(Output { writer, bytes: 0 }),
             status: Ok(()),
-            bytes: 0,
             live,
         };
         stream.begin(name)?;
@@ -314,6 +613,25 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         Self::start(host, writer, live, SNAPSHOT_VERSION, parked, "realm")
     }
 
+    /// Storage emitted into this stream must be charged to this meter.
+    pub const fn budget(&self) -> &Budget {
+        self.live
+    }
+
+    /// Only the realm holding the lease may attach its live object domain.
+    pub fn finish_realm(
+        self,
+        owner: &RootIssuer,
+        roots: u64,
+    ) -> Result<CapturedCheckpoint, SnapshotError<H::Error, W::Error>> {
+        owner.account.check(self.live)?;
+        Ok(CapturedCheckpoint {
+            checkpoint: self.finish()?,
+            table: owner.table,
+            roots,
+        })
+    }
+
     pub const fn spent_fuel(&self) -> usize {
         self.live.used(Resource::Fuel)
     }
@@ -321,10 +639,8 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.check()?;
         self.end()?;
-        Ok(
-            Checkpoint::from_trusted_parts(self.host, self.live, self.bytes)
-                .map_err(Fault::widen)?,
-        )
+        let output = self.output.ok_or(SnapshotError::Incomplete)?;
+        Ok(Checkpoint::record(self.host, self.live, output.bytes).map_err(Fault::widen)?)
     }
 
     pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, W::Error>> {
@@ -334,16 +650,27 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
 
     fn write(&mut self, atom: Atom) -> Result<(), SnapshotError<H::Error, W::Error>> {
         self.check()?;
-        let Some(bytes) = self.bytes.checked_add(atom.width()) else {
+        let output = self.output.take().ok_or(SnapshotError::Incomplete)?;
+        let Some(bytes) = output.bytes.checked_add(atom.width()) else {
             self.status = Err(Stop::Overflow);
             return Err(Stop::Overflow.into());
         };
-        self.bytes = bytes;
-        self.writer.write(atom).map_err(SnapshotError::Codec)
+        let written = output.write(atom, bytes).map_err(SnapshotError::Codec)?;
+        self.check()?;
+        self.output = Some(written);
+        Ok(())
     }
 
     fn structure(&mut self, event: Structure) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        self.writer.structure(event).map_err(SnapshotError::Codec)
+        self.status?;
+        let output = self.output.take().ok_or(SnapshotError::Incomplete)?;
+        if let Some(report) = W::STRUCTURE {
+            self.check()?;
+            report(output.writer, event).map_err(SnapshotError::Codec)?;
+            self.check()?;
+        }
+        self.output = Some(output);
+        Ok(())
     }
 
     pub fn begin(&mut self, name: &'static str) -> Result<(), SnapshotError<H::Error, W::Error>> {
@@ -410,12 +737,41 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
     }
 }
 
+/// A writer and its committed logical extent. A refusal may occur in
+/// the middle of an atom, so only a successful write returns the pair.
+struct Output<'a, W> {
+    writer: &'a mut W,
+    bytes: usize,
+}
+
+impl<W: Writer> Output<'_, W> {
+    fn write(self, atom: Atom, bytes: usize) -> Result<Self, W::Error> {
+        self.writer.write(atom)?;
+        Ok(Self { bytes, ..self })
+    }
+}
+
+// The two v35 realm writers always re-exported every retained program in
+// their own bytecode format, including programs imported from older caches.
+// Program headers precede all fields and stores that differ between writers.
+#[derive(Clone, Copy, PartialEq)]
+enum ProgramWriter {
+    Standard,
+    First35,
+    Owned35,
+    Owned36,
+    Owned37,
+    Disposal35,
+}
+
 pub struct Decoder<'a, H, R> {
+    program_writer: ProgramWriter,
     host: &'a H,
-    reader: &'a mut R,
+    reader: Option<&'a mut R>,
     status: Result<(), Stop>,
     remaining: usize,
     checkpoint: &'a Checkpoint,
+    receiver: Account,
     expected_memory: usize,
     upgrades: &'static [Step],
 }
@@ -428,7 +784,10 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         checkpoint: &'a Checkpoint,
         ceiling: &Policy,
         version: u32,
-    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+    ) -> Result<(Self, OwnedBudget), SnapshotError<H::Error, R::Error>> {
+        if !matches!(checkpoint.provenance, Provenance::Embedded) {
+            return Err(SnapshotError::Version);
+        }
         let (mut stream, budget) = Self::open(host, reader, checkpoint, ceiling)?;
         stream.begin("standalone")?;
         if stream.named_u32("version")? != version {
@@ -444,7 +803,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         reader: &'a mut R,
         checkpoint: &'a Checkpoint,
         ceiling: &Policy,
-    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+    ) -> Result<(Self, OwnedBudget), SnapshotError<H::Error, R::Error>> {
         let (mut stream, budget) = Self::open(host, reader, checkpoint, ceiling)?;
         stream.begin("realm")?;
         let version = stream.named_u32("version")?;
@@ -453,6 +812,16 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             return Err(SnapshotError::Version);
         }
         stream.upgrades = UPGRADES.from(version).ok_or(SnapshotError::Version)?;
+        stream.program_writer = match (version, checkpoint.provenance) {
+            (35, Provenance::Embedded) => ProgramWriter::First35,
+            (35, Provenance::Owned35) => ProgramWriter::Owned35,
+            (_, Provenance::Embedded) => ProgramWriter::Standard,
+            (36, Provenance::Owned36) => ProgramWriter::Owned36,
+            (37, Provenance::Owned37) => ProgramWriter::Owned37,
+            (_, Provenance::Owned35 | Provenance::Owned36 | Provenance::Owned37) => {
+                return Err(SnapshotError::Version);
+            }
+        };
         Ok((stream, budget))
     }
 
@@ -463,16 +832,18 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         reader: &'a mut R,
         checkpoint: &'a Checkpoint,
         ceiling: &Policy,
-    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
-        let budget = inherit(host, &checkpoint.budget, ceiling)?;
+    ) -> Result<(Self, OwnedBudget), SnapshotError<H::Error, R::Error>> {
+        let mut budget = inherit(host, checkpoint.budget(), ceiling)?;
         let stream = Self {
             host,
-            reader,
+            reader: Some(reader),
+            receiver: budget.account().ok_or(Fault::Overflow)?,
             status: Ok(()),
             remaining: checkpoint.bytes,
             checkpoint,
-            expected_memory: checkpoint.budget.used(Resource::MemoryBytes),
+            expected_memory: checkpoint.budget().used(Resource::MemoryBytes),
             upgrades: &[],
+            program_writer: ProgramWriter::Standard,
         };
         Ok((stream, budget))
     }
@@ -489,8 +860,38 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         self.upgrades.contains(&Step::JobSources)
     }
 
+    /// Read the writer discriminator from the authenticated program itself.
+    /// The empty v35 realm is identical for both writers. A v35 program must
+    /// select one layout consistently across the entire realm.
+    pub fn bytecode_version(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
+        let previous = self.program_writer;
+        let (version, writer) = self.decode_fields(|input| {
+            let version = input.named_u32("bytecode_version")?;
+            let writer = match (previous, version) {
+                (ProgramWriter::Standard, _) => ProgramWriter::Standard,
+                (ProgramWriter::Owned36 | ProgramWriter::Owned37, 25) => previous,
+                (ProgramWriter::First35 | ProgramWriter::Owned35, 24) => ProgramWriter::Owned35,
+                (ProgramWriter::First35 | ProgramWriter::Disposal35, 25) => {
+                    ProgramWriter::Disposal35
+                }
+                _ => return Err(SnapshotError::Version),
+            };
+            Ok((version, writer))
+        })?;
+        self.program_writer = writer;
+        Ok(version)
+    }
+
+    pub fn legacy_storage(&self) -> bool {
+        !matches!(
+            self.program_writer,
+            ProgramWriter::Owned35 | ProgramWriter::Owned36 | ProgramWriter::Owned37
+        ) && self.upgrades.contains(&Step::OwnedStorage)
+    }
+
     pub fn legacy_disposal(&self) -> bool {
-        self.upgrades.contains(&Step::SafeMigration)
+        self.program_writer == ProgramWriter::Owned35
+            || self.upgrades.contains(&Step::SafeMigration)
     }
 
     pub fn requires_mirror_owner(&self) -> bool {
@@ -498,11 +899,12 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 
     pub fn legacy_gc(&self) -> bool {
-        self.upgrades.contains(&Step::OwnedRoots)
+        self.program_writer == ProgramWriter::Owned36 || self.upgrades.contains(&Step::OwnedRoots)
     }
 
     pub fn supports_host_bindings(&self) -> bool {
-        !self.upgrades.contains(&Step::HostBindings)
+        self.program_writer != ProgramWriter::Owned37
+            && !self.upgrades.contains(&Step::HostBindings)
     }
 
     pub fn supports_compact_roots(&self) -> bool {
@@ -510,7 +912,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 
     pub fn legacy_adapter_origin(&self) -> bool {
-        self.upgrades.contains(&Step::SafeMigration)
+        self.legacy_disposal()
     }
 
     /// Before v29 an empty realm serialized no locale flag. A disabled
@@ -543,9 +945,29 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         }
     }
 
+    /// Retain the receiving host and payer for effects that require both
+    /// complete accounting and a successful end-of-stream check.
+    pub fn finish_restore(
+        self,
+        budget: &'a mut Budget,
+    ) -> Result<CompletedRestore<'a, H>, SnapshotError<H::Error, R::Error>> {
+        self.reconcile(budget)?;
+        let host = self.host;
+        self.finish()?;
+        Ok(CompletedRestore { host, budget })
+    }
+
     pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.check()?;
+        if self.remaining != 0 {
+            return Err(SnapshotError::Incomplete);
+        }
         self.end()?;
-        self.fields(Fields::check_end)
+        let reader = self.reader.take().ok_or(SnapshotError::Incomplete)?;
+        if reader.read().map_err(SnapshotError::Codec)?.is_some() {
+            return Err(SnapshotError::Trailing);
+        }
+        self.check()
     }
 
     /// Check minimum payload lengths before requesting host buffers.
@@ -559,26 +981,33 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         Ok(())
     }
 
+    /// Equal checkpoints still fund independent receiving instances.
+    pub fn is_receiver(&self, account: Account) -> bool {
+        self.receiver == account
+    }
+
     /// Usage from the trusted checkpoint after migration. A restored section must
     /// charge the destination budget for its actual live records.
     pub const fn expected(&self, resource: Resource) -> usize {
         if matches!(resource, Resource::MemoryBytes) {
             self.expected_memory
         } else {
-            self.checkpoint.budget.used(resource)
+            self.checkpoint.budget().used(resource)
         }
     }
 
-    /// v28 adds an owner index to every retained slot, including spare capacity.
+    /// v28 indexed parked frames. v35 binds rows to their backing allocation.
     /// Replace only the table's contribution to the checkpoint. The allocation
     /// still has to fit both the saved policy and the receiver's ceiling.
-    pub fn require_frame_table<Previous, Current>(
+    pub fn require_frame_table<Unindexed, Indexed, Current>(
         &mut self,
         budget: &Budget,
         capacity: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
         if self.upgrades.contains(&Step::IndexParkedFrames) {
-            self.reprice_store::<Previous, Current>(budget, capacity)
+            self.reprice_store::<Unindexed, Current>(budget, capacity)
+        } else if self.legacy_storage() {
+            self.reprice_store::<Indexed, Current>(budget, capacity)
         } else {
             self.require_store::<Current>(budget, capacity)
         }
@@ -614,6 +1043,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         budget: &Budget,
         additional: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.receiver.check(budget)?;
         let total = budget
             .used(Resource::MemoryBytes)
             .checked_add(additional)
@@ -638,6 +1068,8 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
 
     /// Compare every live and cumulative resource before exposing a realm.
     pub fn reconcile(&self, budget: &Budget) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        // Matching counters alone could hide a different receiving ceiling.
+        self.receiver.check(budget)?;
         for &resource in Resource::ALL {
             if budget.used(resource) != self.expected(resource) {
                 return Err(SnapshotRecordError::Usage(resource).into());
@@ -670,28 +1102,47 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     /// Decode one record without carrying host or codec payloads through
     /// its nested field readers. The first codec failure stays here until
     /// the record returns, even if a callback ignores the failure.
-    pub fn fields<'s, T>(
-        &'s mut self,
-        read: impl FnOnce(&mut Fields<'s, H, R>) -> Result<T, FieldError>,
+    /// A fresh borrow per callback prevents exchanging fields between
+    /// decoders. A refused read cannot resume at an unknown codec offset.
+    pub fn fields<T>(
+        &mut self,
+        read: impl FnOnce(&mut Fields<'_, H, R>) -> Result<T, FieldError>,
     ) -> Result<T, SnapshotError<H::Error, R::Error>> {
+        self.check()?;
+        self.decode_fields(|fields| {
+            let record = read(fields)?;
+            fields.traversal.check()?;
+            Ok(record)
+        })
+    }
+
+    /// Core field readers already poll around each codec loan. Only
+    /// external record callbacks need their own entry and return polls.
+    fn decode_fields<T>(
+        &mut self,
+        read: impl FnOnce(&mut Fields<'_, H, R>) -> Result<T, FieldError>,
+    ) -> Result<T, SnapshotError<H::Error, R::Error>> {
+        self.status?;
+        let reader = self.reader.take().ok_or(SnapshotError::Incomplete)?;
         let mut fields = Fields {
-            reader: self.reader,
+            reader: Ok(Some(&mut *reader)),
             remaining: &mut self.remaining,
             traversal: Traversal {
                 host: self.host,
                 status: &mut self.status,
             },
-            codec: None,
         };
         let result = read(&mut fields);
-        if let Some(error) = fields.codec {
-            return Err(SnapshotError::Codec(error));
-        }
-        result.map_err(FieldError::widen)
+        let accepted = fields.reader.map_err(SnapshotError::Codec)?;
+        let record = result.map_err(FieldError::widen)?;
+        (*fields.traversal.status)?;
+        accepted.ok_or(SnapshotError::Incomplete)?;
+        self.reader = Some(reader);
+        Ok(record)
     }
 
     fn structure(&mut self, event: Structure) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.fields(|fields| fields.structure(event))
+        self.decode_fields(|fields| fields.structure(event))
     }
 
     pub fn begin(&mut self, name: &'static str) -> Result<(), SnapshotError<H::Error, R::Error>> {
@@ -715,33 +1166,61 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 
     pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::u8)
+        self.decode_fields(|fields| Fields::u8(fields))
     }
 
     pub fn u16(&mut self) -> Result<u16, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::u16)
+        self.decode_fields(|fields| Fields::u16(fields))
     }
 
     pub fn u32(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::u32)
+        self.decode_fields(|fields| Fields::u32(fields))
     }
 
     pub fn u64(&mut self) -> Result<u64, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::u64)
+        self.decode_fields(|fields| Fields::u64(fields))
     }
 
     pub fn flag(&mut self) -> Result<bool, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::flag)
+        self.decode_fields(|fields| Fields::flag(fields))
     }
 
     pub fn size(&mut self) -> Result<usize, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::size)
+        self.decode_fields(|fields| Fields::size(fields))
     }
 
     /// Handles returned here are unresolved. Check their bounds and slot
     /// kinds before making the restored instance available to the embedder.
     pub fn value(&mut self) -> Result<Value, SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::value)
+        self.decode_fields(|fields| Fields::value(fields))
+    }
+}
+
+/// The receiver of a reconciled, fully consumed stream. Section-specific
+/// link checks and host authentication remain the caller's responsibility.
+pub struct CompletedRestore<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H: Host> CompletedRestore<'a, H> {
+    /// Keep the reconciled charges intact until authorization ends.
+    pub const fn receiver(&self) -> (&'a H, &Budget) {
+        (self.host, self.budget)
+    }
+
+    pub fn check(&mut self) -> Result<(), Fault<H::Error>> {
+        self.budget.check(self.host)
+    }
+
+    /// Consult the receiving host without lending the reconciled payer.
+    pub fn check_grant(
+        &mut self,
+        capability: jillclimb_policy::Capability,
+        granted: impl FnOnce(&H) -> bool,
+    ) -> Result<(), Fault<Infallible>> {
+        self.budget
+            .check_grant(self.host, capability, || granted(self.host))
     }
 }
 
@@ -771,99 +1250,102 @@ enum Step {
     OwnedRoots,
     // Earlier writers have no stable function keys or native host methods.
     HostBindings,
+    // v38 binds parked frames, job slots and backing stores to their owners.
+    // The stream is unchanged; the live allocations can have different sizes.
+    OwnedStorage,
 }
 
 /// A single synchronous read borrows the framed stream and its cancellation state.
 /// Nested parsers borrow this view even when the codec error is large.
 pub struct Fields<'a, H, R: Reader> {
-    reader: &'a mut R,
+    reader: Result<Option<&'a mut R>, R::Error>,
     remaining: &'a mut usize,
     traversal: Traversal<'a, H>,
-    codec: Option<R::Error>,
 }
 
 impl<H: Host, R: Reader> Fields<'_, H, R> {
-    fn check_end(&mut self) -> Result<(), FieldError> {
-        self.traversal.check()?;
-        if *self.remaining != 0 {
-            return Err(SnapshotError::Incomplete);
-        }
-        if self.codec(Reader::read)?.is_some() {
-            return Err(SnapshotError::Trailing);
-        }
-        self.traversal.check()?;
-        Ok(())
-    }
-
-    fn codec<T>(
+    /// Return the reader only when the atom fits the trusted extent and
+    /// its type and value match the requested field.
+    fn read<T>(
         &mut self,
-        call: impl FnOnce(&mut R) -> Result<T, R::Error>,
+        decode: impl FnOnce(Atom) -> Result<T, SnapshotRecordError>,
     ) -> Result<T, FieldError> {
-        if self.codec.is_some() {
-            return Err(SnapshotError::Codec(()));
-        }
-        match call(self.reader) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                self.codec = Some(error);
-                Err(SnapshotError::Codec(()))
-            }
-        }
-    }
-
-    fn read(&mut self) -> Result<Atom, FieldError> {
         self.traversal.check()?;
+        let reader = self.reader.as_mut().map_err(|_| SnapshotError::Codec(()))?;
+        let input = reader.take().ok_or(SnapshotError::Incomplete)?;
         if *self.remaining == 0 {
             return Err(SnapshotError::Incomplete);
         }
-        let atom = self.codec(Reader::read)?.ok_or(SnapshotError::Incomplete)?;
-        *self.remaining = self
+        let atom = match input.read() {
+            Ok(Some(atom)) => atom,
+            Ok(None) => return Err(SnapshotError::Incomplete),
+            Err(error) => {
+                self.reader = Err(error);
+                return Err(SnapshotError::Codec(()));
+            }
+        };
+        let remaining = self
             .remaining
             .checked_sub(atom.width())
             .ok_or(SnapshotError::Incomplete)?;
-        Ok(atom)
+        let value = decode(atom)?;
+        self.traversal.check()?;
+        *self.remaining = remaining;
+        *reader = Some(input);
+        Ok(value)
     }
 
     fn structure(&mut self, event: Structure) -> Result<(), FieldError> {
-        self.codec(|reader| reader.structure(event))
+        let reader = self.reader.as_mut().map_err(|_| SnapshotError::Codec(()))?;
+        let input = reader.as_deref_mut().ok_or(SnapshotError::Incomplete)?;
+        if let Some(report) = R::STRUCTURE {
+            self.traversal.check()?;
+            if let Err(error) = report(input, event) {
+                self.reader = Err(error);
+                return Err(SnapshotError::Codec(()));
+            }
+            self.traversal.check()?;
+        }
+        Ok(())
     }
 
     named_fields!(read_field, FieldError);
 
     pub fn u8(&mut self) -> Result<u8, FieldError> {
-        let Atom::U8(n) = self.read()? else {
-            return Err(SnapshotRecordError::FieldType.into());
-        };
-        Ok(n)
+        self.read(|atom| match atom {
+            Atom::U8(value) => Ok(value),
+            Atom::U16(_) | Atom::U32(_) | Atom::U64(_) => Err(SnapshotRecordError::FieldType),
+        })
     }
 
     pub fn u16(&mut self) -> Result<u16, FieldError> {
-        let Atom::U16(n) = self.read()? else {
-            return Err(SnapshotRecordError::FieldType.into());
-        };
-        Ok(n)
+        self.read(|atom| match atom {
+            Atom::U16(value) => Ok(value),
+            Atom::U8(_) | Atom::U32(_) | Atom::U64(_) => Err(SnapshotRecordError::FieldType),
+        })
     }
 
     pub fn u32(&mut self) -> Result<u32, FieldError> {
-        let Atom::U32(n) = self.read()? else {
-            return Err(SnapshotRecordError::FieldType.into());
-        };
-        Ok(n)
+        self.read(|atom| match atom {
+            Atom::U32(value) => Ok(value),
+            Atom::U8(_) | Atom::U16(_) | Atom::U64(_) => Err(SnapshotRecordError::FieldType),
+        })
     }
 
     pub fn u64(&mut self) -> Result<u64, FieldError> {
-        let Atom::U64(n) = self.read()? else {
-            return Err(SnapshotRecordError::FieldType.into());
-        };
-        Ok(n)
+        self.read(|atom| match atom {
+            Atom::U64(value) => Ok(value),
+            Atom::U8(_) | Atom::U16(_) | Atom::U32(_) => Err(SnapshotRecordError::FieldType),
+        })
     }
 
     pub fn flag(&mut self) -> Result<bool, FieldError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(SnapshotRecordError::Flag.into()),
-        }
+        self.read(|atom| match atom {
+            Atom::U8(0) => Ok(false),
+            Atom::U8(1) => Ok(true),
+            Atom::U8(_) => Err(SnapshotRecordError::Flag),
+            Atom::U16(_) | Atom::U32(_) | Atom::U64(_) => Err(SnapshotRecordError::FieldType),
+        })
     }
 
     fn size(&mut self) -> Result<usize, FieldError> {
@@ -1068,7 +1550,7 @@ where
     *status
 }
 
-fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Stop>
+fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<OwnedBudget, Stop>
 where
     H: Host,
 {
@@ -1083,10 +1565,8 @@ where
         policy.set(resource, limit);
     }
     let mut budget = Budget::new(&policy);
-    for &resource in Resource::ALL {
-        if !resource.is_live() {
-            budget.spend(host, resource, old.used(resource))?;
-        }
+    for &resource in Resource::WORK {
+        budget.spend(host, resource, old.used(resource))?;
     }
     Ok(budget)
 }

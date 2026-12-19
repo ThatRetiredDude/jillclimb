@@ -56,20 +56,17 @@ where
     } else {
         ProxyKind::Function
     };
-    let kind = ObjectKind::Proxy {
-        kind,
-        slots: Some(ProxySlots { target, handler }),
-    };
+    let slots = ProxySlots { target, handler };
     let object = match method {
         ProxyMethod::Constructor => {
             pin!(heap.reserve(host, budget, 1, 0)).await?;
-            heap.create_object(host, budget, kind, None)?
+            heap.create_proxy(host, budget, kind, slots)?
         }
         ProxyMethod::Revocable => {
             // Three objects, four properties and up to five strings.
             pin!(heap.reserve(host, budget, 12, "lengthnameproxyrevoke".len())).await?;
             let mut batch = heap.batch();
-            let object = revocable(host, budget, &mut batch, kind)?;
+            let object = revocable(host, budget, &mut batch, kind, slots)?;
             budget.check(host)?;
             batch.commit();
             object
@@ -82,20 +79,15 @@ fn revocable<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    kind: ObjectKind,
+    kind: ProxyKind,
+    slots: ProxySlots,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let function = heap.intrinsic(Intrinsic::FunctionPrototype)?;
     let object = heap.intrinsic(Intrinsic::ObjectPrototype)?;
-    let proxy = heap.create_object(host, budget, kind, None)?;
-    let revoke = heap.create_object(
-        host,
-        budget,
-        ObjectKind::ProxyRevoker(Some(proxy)),
-        Some(function),
-    )?;
+    let (proxy, revoke) = heap.create_revocable_proxy(host, budget, kind, slots, Some(function))?;
     let result = heap.create_object(host, budget, ObjectKind::Ordinary, Some(object))?;
     let empty = heap.intern_str(host, budget, "")?;
     for (id, name, value) in [

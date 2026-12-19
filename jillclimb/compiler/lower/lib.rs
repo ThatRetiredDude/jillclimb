@@ -6,11 +6,10 @@ use core::error::Error;
 use core::pin::pin;
 
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
-    Sections,
+    AssemblyLayout, Builder, CodeHost, CompileOptions, Constant, Instruction, Program, Register,
 };
 use jillclimb_lower_binding::Scope;
-use jillclimb_lower_core::{Emitter, Exit, Pass, Slot, Task};
+use jillclimb_lower_core::{Emitter, Pass, Slot, Task};
 use jillclimb_lower_function::{InferredName, Name};
 use jillclimb_lower_ref::ResultUse;
 use jillclimb_policy::{Budget, Fault};
@@ -31,9 +30,9 @@ macro_rules! steps {
                 fn make(dst:Register, step:$step) -> Self {
                     Self(Step::$kind(dst, step))
                 }
-                fn extract(self)->Option<(Register,$step)> {
-                    if let Step::$kind(dst, step) = self.0 {
-                        Some((dst, step))
+                fn select(&mut self)->Option<(Register,&mut $step)> {
+                    if let Step::$kind(dst, step) = &mut self.0 {
+                        Some((*dst, step))
                     } else {
                         None
                     }
@@ -79,6 +78,24 @@ where
 #[derive(Clone, Copy)]
 pub struct LowerFrame(Step);
 
+impl jillclimb_lower_core::Frame for LowerFrame {
+    fn scope_exit(self) -> Option<jillclimb_lower_core::ScopeExit> {
+        match self.0 {
+            Step::Core(_, Task::Leave(exit)) => Some(exit),
+            Step::Class(_, step) => step.scope_exit(),
+            Step::Core(..)
+            | Step::Expression(..)
+            | Step::Function(..)
+            | Step::Literal(..)
+            | Step::Pattern(..)
+            | Step::Reference(..)
+            | Step::Statement(..)
+            | Step::Try(..)
+            | Step::Member(..) => None,
+        }
+    }
+}
+
 impl Default for LowerFrame {
     fn default() -> Self {
         Self::make(COMPLETION, Task::Finish)
@@ -109,16 +126,15 @@ pub async fn lower<'s, H>(
 where
     H: LowerAccess,
 {
-    let source = source.into();
-    let Some((root, children)) = nodes.split_last() else {
-        return Err(Fault::InvalidState);
-    };
-    if !matches!(
-        (root.kind, options.goal),
-        (Kind::Script, Goal::Script | Goal::Eval) | (Kind::Module, Goal::Module)
-    ) {
-        return Err(Fault::InvalidState);
-    }
+    let tree = pin!(jillclimb_lower_core::Postorder::read(
+        host,
+        budget,
+        source.into(),
+        options,
+        nodes
+    ))
+    .await
+    .map_err(Fault::widen)?;
     let slots = nodes.len();
     let (mut storage, mut memory) =
         pin!(budget.storage(host, slots, || host.lowering_provider().lower_frames(slots)))
@@ -133,153 +149,144 @@ where
         return Err(Fault::Capacity);
     }
 
-    let strict = options.strict || options.goal == Goal::Module;
-    let (layout, sections) = match pin!(run(
-        Pass::<Builder<H>, _>::new(host, &mut memory, source, strict, children, frames, None),
-        root,
-    ))
-    .await
-    {
-        Ok(plan) => plan,
-        Err(error) => return Err(error.widen()),
-    };
-    let (mut builder, mut code) = pin!(Builder::with_sections(
+    let mut sizing = Pass::<Builder<H, &mut [u8]>, _>::new(host, &mut memory, tree, frames, None);
+    start(&mut sizing).map_err(Fault::widen)?;
+    let (layout, sections) = pin!(sizing.run(resume)).await.map_err(Fault::widen)?;
+    let staged = pin!(Builder::assemble(
         host,
-        &mut memory,
-        source,
-        options,
-        layout,
-        sections
+        AssemblyLayout::current(&mut memory, layout),
+        tree.source(),
+        tree.options(),
+        sections,
+        async |budget, builder| {
+            let mut emission = Pass::new(host, budget, tree, frames, Some(builder));
+            start(&mut emission).map_err(Fault::widen)?;
+            pin!(emission.run(resume)).await.map_err(Fault::widen)?;
+            Ok::<_, Fault<H::CodeError>>(())
+        },
     ))
     .await?;
-    if let Err(error) = pin!(run(
-        Pass::new(
-            host,
-            &mut code,
-            source,
-            strict,
-            children,
-            frames,
-            Some(&mut builder),
-        ),
-        root,
-    ))
-    .await
-    {
-        return Err(error.widen());
-    }
-    let program = pin!(builder.finish(host, &mut code)).await?;
-    code.keep();
-    Ok(program)
+    // Host destructors may unwind or cancel after successful verification.
+    drop(storage);
+    staged.finish()
 }
 
 /// Both passes operate on reserved storage. Widen their faults at the
 /// boundary where a storage request can return a host error.
-async fn run<W>(
-    mut pass: Pass<'_, W, LowerFrame>,
-    root: &Node,
-) -> Result<(Layout, Sections), Fault<Infallible>>
+fn start<W>(pass: &mut Pass<'_, W, LowerFrame>) -> Result<(), Fault<Infallible>>
 where
     W: Emitter,
 {
+    let root = pass.root();
     pass.push(COMPLETION, Task::Finish)?;
     let scope = if root.kind == Kind::Module {
         Scope::Module
     } else {
         Scope::Script
     };
-    scope.start(&mut pass, COMPLETION, *root)?;
-    loop {
-        pass.guest_step().await?;
-        let Some(LowerFrame(step)) = pass.pop()? else {
-            break;
-        };
-        match step {
-            Step::Class(dst, step) => jillclimb_lower_class::resume(&mut pass, dst, step)?,
-            Step::Member(dst, step) => jillclimb_lower_member::resume(&mut pass, dst, step)?,
-            Step::Statement(dst, step) => jillclimb_lower_stmt::resume(&mut pass, dst, step)?,
-            Step::Try(dst, step) => jillclimb_lower_try::resume(&mut pass, dst, step)?,
-            Step::Expression(dst, step) => jillclimb_lower_expr::resume(&mut pass, dst, step)?,
-            Step::Function(dst, step) => jillclimb_lower_function::resume(&mut pass, dst, step)?,
-            Step::Literal(dst, step) => jillclimb_lower_literal::resume(&mut pass, dst, step)?,
-            Step::Pattern(dst, step) => jillclimb_lower_pattern::resume(&mut pass, dst, step)?,
-            Step::Reference(dst, step) => step.resume(&mut pass, dst)?,
-            Step::Core(dst, task) => match task {
-                Task::Finish => {
-                    if root.kind == Kind::Module {
-                        pass.load(dst, Constant::Undefined)?;
-                    }
-                    pass.emit(Instruction::Return { src: dst })?;
+    scope.start(pass, COMPLETION, *root)
+}
+
+// Keep setup and the core-task scratch off the native stack while a
+// specialized lowering step runs inside a guest Function constructor.
+fn resume<W>(
+    pass: &mut Pass<'_, W, LowerFrame>,
+    LowerFrame(step): LowerFrame,
+) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+{
+    match step {
+        Step::Class(dst, step) => jillclimb_lower_class::resume(pass, dst, step),
+        Step::Member(dst, step) => jillclimb_lower_member::resume(pass, dst, step),
+        Step::Statement(dst, step) => jillclimb_lower_stmt::resume(pass, dst, step),
+        Step::Try(dst, step) => jillclimb_lower_try::resume(pass, dst, step),
+        Step::Expression(dst, step) => jillclimb_lower_expr::resume(pass, dst, step),
+        Step::Function(dst, step) => jillclimb_lower_function::resume(pass, dst, step),
+        Step::Literal(dst, step) => jillclimb_lower_literal::resume(pass, dst, step),
+        Step::Pattern(dst, step) => jillclimb_lower_pattern::resume(pass, dst, step),
+        Step::Reference(dst, step) => step.resume(pass, dst),
+        Step::Core(dst, task) => task_step(pass, dst, task),
+    }
+}
+
+fn task_step<W>(
+    pass: &mut Pass<'_, W, LowerFrame>,
+    dst: Register,
+    task: Task,
+) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+{
+    match task {
+        Task::Finish => {
+            if pass.root().kind == Kind::Module {
+                pass.load(dst, Constant::Undefined)?;
+            }
+            pass.emit(Instruction::Return { src: dst })?;
+        }
+        Task::Statements(id, mut resources) => {
+            // The lexical names already exist. Calls preceding
+            // the first using can still be tail calls (§15.10.2).
+            let dst = if resources == Some(id) {
+                resources = None;
+                jillclimb_lower_try::resources(
+                    pass,
+                    dst,
+                    jillclimb_lower_try::Resources::Statements(id),
+                )?
+            } else {
+                dst
+            };
+            if let Some(next) = pass.node(id)?.next {
+                pass.push(dst, Task::Statements(next, resources))?;
+            }
+            pass.push(dst, Task::Node(id))?;
+        }
+        Task::FunctionBody(id, parameter_expressions) => {
+            let body = pass.take(id)?;
+            Scope::Function {
+                parameter_expressions,
+            }
+            .start(pass, dst, body)?;
+        }
+        Task::Named(id, name) => {
+            named(pass, dst, id, InferredName::Fixed(name))?;
+        }
+        Task::Computed(id, key) => {
+            named(pass, dst, id, InferredName::Computed(key))?;
+        }
+        Task::Node(id) | Task::Discard(id) => {
+            let (id, result) = if matches!(task, Task::Discard(_)) {
+                (pass.ungroup(id)?, ResultUse::Discard)
+            } else {
+                (id, ResultUse::Value)
+            };
+            let node = pass.take(id)?;
+            if node.legacy == Legacy::Overridden {
+                // The early checks cover all definitions, but only
+                // the last one creates a function (§10.2.11, §16.1.7).
+                let start = usize::try_from(node.subtree_start).map_err(|_| Fault::Overflow)?;
+                if start >= id.index() || !jillclimb_lower_function::is_declaration(node.kind) {
+                    return Err(Fault::InvalidState);
                 }
-                Task::Statements(id, mut resources) => {
-                    // The lexical names already exist. Calls preceding
-                    // the first using can still be tail calls (§15.10.2).
-                    let dst = if resources == Some(id) {
-                        resources = None;
-                        jillclimb_lower_try::resources(
-                            &mut pass,
-                            dst,
-                            jillclimb_lower_try::Resources::Statements(id),
-                        )?
-                    } else {
-                        dst
-                    };
-                    if let Some(next) = pass.node(id)?.next {
-                        pass.push(dst, Task::Statements(next, resources))?;
-                    }
-                    pass.push(dst, Task::Node(id))?;
+                for index in start..id.index() {
+                    pass.charge(1)?;
+                    pass.take(Id::new(index).ok_or(Fault::Overflow)?)?;
                 }
-                Task::FunctionBody(id, parameter_expressions) => {
-                    let body = pass.take(id)?;
-                    Scope::Function {
-                        parameter_expressions,
-                    }
-                    .start(&mut pass, dst, body)?;
-                }
-                Task::Named(id, name) => {
-                    named(&mut pass, dst, id, InferredName::Fixed(name))?;
-                }
-                Task::Computed(id, key) => {
-                    named(&mut pass, dst, id, InferredName::Computed(key))?;
-                }
-                Task::Node(id) | Task::Discard(id) => {
-                    let (id, result) = if matches!(task, Task::Discard(_)) {
-                        (pass.ungroup(id)?, ResultUse::Discard)
-                    } else {
-                        (id, ResultUse::Value)
-                    };
-                    let node = pass.take(id)?;
-                    if node.legacy == Legacy::Overridden {
-                        // The early checks cover all definitions, but only
-                        // the last one creates a function (§10.2.11, §16.1.7).
-                        let start =
-                            usize::try_from(node.subtree_start).map_err(|_| Fault::Overflow)?;
-                        if start >= id.index()
-                            || !jillclimb_lower_function::is_declaration(node.kind)
-                        {
-                            return Err(Fault::InvalidState);
-                        }
-                        for index in start..id.index() {
-                            pass.charge(1)?;
-                            pass.take(Id::new(index).ok_or(Fault::Overflow)?)?;
-                        }
-                    } else {
-                        definition(&mut pass, dst, node, InferredName::Anonymous, result)?;
-                    }
-                }
-                Task::Patch(branch) => pass.patch(branch, pass.current())?,
-                Task::Pattern(id, mode) => {
-                    jillclimb_lower_pattern::start(&mut pass, dst, id, mode)?
-                }
-                Task::Abrupt(exit) => jillclimb_lower_try::unwind(&mut pass, dst, exit)?,
-                Task::Iteration(_) => return Err(Fault::InvalidState),
-                Task::Emit(instruction) => {
-                    pass.emit(instruction)?;
-                }
-            },
+            } else {
+                definition(pass, dst, node, InferredName::Anonymous, result)?;
+            }
+        }
+        Task::Patch(branch) => pass.patch(branch, pass.current())?,
+        Task::Pattern(id, mode) => jillclimb_lower_pattern::start(pass, dst, id, mode)?,
+        Task::Return => jillclimb_lower_stmt::return_value(pass, dst)?,
+        Task::Leave(exit) => exit.emit(pass)?,
+        Task::Emit(instruction) => {
+            pass.emit(instruction)?;
         }
     }
-    pass.finish()
+    Ok(())
 }
 
 /// Parentheses preserve name inference. A compound expression consumes the
@@ -352,7 +359,7 @@ where
         return jillclimb_lower_module::item(pass, dst, node);
     }
     if node.kind == Kind::Return {
-        pass.push(dst, Task::Abrupt(Exit::Return))?;
+        pass.push(dst, Task::Return)?;
         return if let Some(value) = node.first_child {
             if jillclimb_lower_expr::async_generator(pass, node)? {
                 pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;

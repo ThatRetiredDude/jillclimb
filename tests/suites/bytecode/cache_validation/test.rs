@@ -223,7 +223,7 @@ fn hoisted_function_and_export() {
             let result = run(Realm::new(&Local, &policy).execute(code));
             assert!(matches!(
                 result,
-                Err(ExecutionError::Exception(Value::Number(42.0)))
+                Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(42.0)
             ));
         }
     }

@@ -7,16 +7,16 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, LAST_INDEX, PendingGetter};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp::{Error, Flags, Pattern, Syntax, Work};
-use jillclimb_regexp_host::{PatternAccess, PatternBuffer, PatternExtent, PatternSlot, fault};
+use jillclimb_regexp_host::{
+    PatternAccess, PatternBuffer, PatternExtent, PatternSlot, PatternStorage, fault,
+};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
-
-const LAST_INDEX: &[u8; 9] = b"lastIndex";
 
 /// Pattern text and validated flags. A parsed pattern borrows the scratch
 /// records only, so the instance can release its string view before mutation.
@@ -47,98 +47,85 @@ impl<'a> PatternSource<'a> {
         Self::new(heap.string(source)?, heap.string(flags)?).ok_or(Fault::InvalidState)
     }
 
-    pub async fn reserve<'b, H>(
+    /// Keep the buffer in the caller's frame. Dropping `storage` releases
+    /// the charge even if borrowing the provider's next view fails.
+    pub async fn reserve<'b, 'n, H>(
         &self,
         host: &H,
         budget: &'b mut Budget,
-    ) -> Result<(Prepared<'a>, PatternBuffer<H>, Reservation<'b>), Fault<H::PatternError>>
+        storage: &'n mut Option<PatternStorage<'b, PatternBuffer<H>>>,
+    ) -> Result<Prepared<'a, 'n>, Fault<H::PatternError>>
     where
         H: PatternAccess,
     {
-        let prepared = match pin!(self.prepare(host, budget)).await {
-            Ok(prepared) => prepared,
-            Err(error) => return Err(error.widen()),
-        };
-        match pin!(prepared.extent.reserve(host, budget)).await {
-            Ok((slots, guard)) => Ok((prepared, slots, guard)),
-            Err(error) => Err(error),
-        }
+        let extent = pin!(self.measure(host, budget))
+            .await
+            .map_err(Fault::widen)?;
+        let buffer = storage.insert(pin!(extent.reserve(host, budget)).await?);
+        let (slots, budget) = buffer.view(host).map_err(Fault::widen)?;
+        Ok(Prepared {
+            source: *self,
+            slots,
+            budget,
+        })
     }
 
-    async fn prepare(
+    async fn measure(
         self,
         host: &impl Cancellation,
         budget: &mut Budget,
-    ) -> Result<Prepared<'a>, Fault<Infallible>> {
+    ) -> Result<PatternExtent, Fault<Infallible>> {
         // Prepay for the full spelling, including the sizing scan.
         let work = PatternExtent::for_units(self.units.len())?;
         budget.fuel(host, work.slots()).await.map_err(Stop::fault)?;
-        let extent = PatternExtent::for_pattern(self.units, self.flags, || budget.poll(host))?;
-        Ok(Prepared {
-            source: self,
-            extent,
-        })
+        PatternExtent::for_pattern(self.units, self.flags, || budget.poll(host))
     }
 }
 
-/// Keep the measured extent with the same borrowed source across suspension.
-pub struct Prepared<'a> {
+/// A single parse of the source used to measure this checked borrow.
+/// The resulting pattern borrows the reservation, never the heap source.
+pub struct Prepared<'a, 'n> {
     source: PatternSource<'a>,
-    extent: PatternExtent,
+    slots: &'n mut [PatternSlot],
+    budget: &'n mut Budget,
 }
 
-impl Prepared<'_> {
-    pub async fn parse_original<'n, H>(
+impl<'n> Prepared<'_, 'n> {
+    pub async fn parse_original(
         self,
-        host: &H,
-        budget: &mut Budget,
-        slots: &'n mut [PatternSlot],
-    ) -> Result<Pattern<'n>, Fault<Infallible>>
-    where
-        H: Cancellation,
-    {
-        pin!(self.parse(host, budget, slots))
-            .await?
-            .ok_or(Fault::InvalidState)
+        host: &impl Cancellation,
+    ) -> Result<(Pattern<'n>, &'n mut Budget), Fault<Infallible>> {
+        let (pattern, budget) = pin!(self.check(host)).await?;
+        Ok((pattern.map_err(|_| Fault::InvalidState)?, budget))
     }
 
     /// Only a syntax error returns `None`. All other failures are terminal.
-    pub async fn parse<'n, H>(
+    pub async fn parse(
         self,
-        host: &H,
-        budget: &mut Budget,
-        slots: &'n mut [PatternSlot],
-    ) -> Result<Option<Pattern<'n>>, Fault<Infallible>>
-    where
-        H: Cancellation,
-    {
-        Ok(pin!(self.check(host, budget, slots)).await?.ok())
+        host: &impl Cancellation,
+    ) -> Result<(Option<Pattern<'n>>, &'n mut Budget), Fault<Infallible>> {
+        let (pattern, budget) = pin!(self.check(host)).await?;
+        Ok((pattern.ok(), budget))
     }
 
-    async fn check<'n, H>(
+    async fn check(
         self,
-        host: &H,
-        budget: &mut Budget,
-        slots: &'n mut [PatternSlot],
-    ) -> Result<Result<Pattern<'n>, Syntax>, Fault<Infallible>>
-    where
-        H: Cancellation,
-    {
-        budget.poll(host).map_err(Stop::fault)?;
-        // The host supplied a new mutable view after reserve checked the
-        // buffer. The pattern borrows this exact view for its whole lifetime.
-        let slots = self.extent.view(slots)?;
-        let work = Fuel { host, budget };
-        match pin!(jillclimb_regexp::parse_runtime(
+        host: &impl Cancellation,
+    ) -> Result<(Result<Pattern<'n>, Syntax>, &'n mut Budget), Fault<Infallible>> {
+        let work = Fuel {
+            host,
+            budget: self.budget,
+        };
+        let result = pin!(jillclimb_regexp::parse_runtime(
             self.source.units,
             self.source.flags,
-            slots,
+            self.slots,
             work
         ))
-        .await
-        {
-            Ok(pattern) => Ok(Ok(pattern)),
-            Err(Error::Syntax(cause)) => Ok(Err(cause)),
+        .await;
+        match result {
+            Ok(pattern) => Ok((Ok(pattern), self.budget)),
+            Err(Error::Syntax(cause)) => Ok((Err(cause), self.budget)),
             Err(error) => Err(fault(error)),
         }
     }
@@ -149,7 +136,7 @@ struct Fuel<'a, H> {
     budget: &'a mut Budget,
 }
 
-impl<H: Cancellation> Work for Fuel<'_, H> {
+impl<H: Cancellation> jillclimb_regexp::Tick for Fuel<'_, H> {
     type Error = Fault<Infallible>;
 
     fn tick(&mut self) -> Result<(), Fault<Infallible>> {
@@ -157,7 +144,9 @@ impl<H: Cancellation> Work for Fuel<'_, H> {
             .spend(self.host, Resource::Fuel, 1)
             .map_err(Stop::fault)
     }
+}
 
+impl<H: Cancellation> Work for Fuel<'_, H> {
     async fn step(&mut self) -> Result<(), Fault<Infallible>> {
         self.budget.fuel(self.host, 1).await.map_err(Stop::fault)
     }
@@ -166,9 +155,9 @@ impl<H: Cancellation> Work for Fuel<'_, H> {
 /// A non-configurable, non-enumerable own data property. Its value may
 /// be any guest value and the guest can make it non-writable.
 pub struct LastIndex {
-    pub key: PropertyKey,
+    name: StringId,
     pub value: Value,
-    pub writable: bool,
+    writable: bool,
 }
 
 impl LastIndex {
@@ -181,10 +170,10 @@ impl LastIndex {
     where
         H: HeapHost,
     {
-        let key = PropertyKey::String(
-            heap.find(host, budget, &LAST_INDEX.map(u16::from))?
-                .ok_or(Fault::InvalidState)?,
-        );
+        let name = heap
+            .find(host, budget, &LAST_INDEX.map(u16::from))?
+            .ok_or(Fault::InvalidState)?;
+        let key = PropertyKey::String(name);
         let Some(Descriptor {
             configurable: false,
             enumerable: false,
@@ -194,10 +183,18 @@ impl LastIndex {
             return Err(Fault::InvalidState);
         };
         Ok(Self {
-            key,
+            name,
             value,
             writable,
         })
+    }
+
+    pub const fn key(&self) -> PropertyKey {
+        PropertyKey::String(self.name)
+    }
+
+    pub const fn writable(&self) -> bool {
+        self.writable
     }
 
     pub fn length<H>(
@@ -216,9 +213,9 @@ impl LastIndex {
     }
 
     /// Strict assignment also fails on a read-only property with the same value.
-    /// Refresh this record after any guest callback.
+    /// A detached observation cannot authorize a write. Resolve the key and
+    /// writability together on the receiving heap.
     pub fn set<H>(
-        &self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -228,17 +225,63 @@ impl LastIndex {
     where
         H: HeapHost,
     {
+        let last = Self::get(host, budget, heap, id)?;
         budget.check(host)?;
-        if !self.writable {
+        if !last.writable {
             return Ok(false);
         }
         heap.define(
             host,
             budget,
             id,
-            self.key,
+            last.key(),
             jillclimb_property::Partial::value(value),
         )
+    }
+}
+
+/// A read outside a private batch that can be used to stage a match.
+/// Collection or restore can reuse both the property and the receiver slot.
+pub struct MatchIndex {
+    receiver: PendingGetter<ObjectId>,
+    index: LastIndex,
+}
+
+impl MatchIndex {
+    pub fn get<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        id: ObjectId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_payer(budget)?;
+        let index = LastIndex::get(host, budget, heap, id)?;
+        let receiver = heap.suspend_getter(id)?;
+        Ok(Self { receiver, index })
+    }
+
+    pub const fn index(&self) -> &LastIndex {
+        &self.index
+    }
+
+    /// Use the result of guest coercion without replacing the observed
+    /// property or its writability.
+    pub const fn converted(&mut self, value: Value) {
+        self.index.value = value;
+    }
+
+    pub fn receiver<H>(&self, heap: &Heap<H>) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let id = self.receiver.enter(heap)?;
+        if heap.string(self.index.name)? != LAST_INDEX.map(u16::from) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(id)
     }
 }
 
@@ -286,9 +329,10 @@ impl Target {
         };
         let syntax = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
         {
-            let (text, mut storage, mut guard) = pin!(text.reserve(host, budget)).await?;
-            match pin!(text.check(host, &mut guard, storage.as_mut())).await {
-                Ok(result) => result.err(),
+            let mut storage = None;
+            let prepared = pin!(text.reserve(host, budget, &mut storage)).await?;
+            match pin!(prepared.check(host)).await {
+                Ok((result, _)) => result.err(),
                 Err(error) => return Err(error.widen()),
             }
         } else {
@@ -353,48 +397,13 @@ impl Target {
         let source = source.intern(host, budget, &mut batch)?;
         let flags = flags.intern(host, budget, &mut batch)?;
         match self {
-            Self::Fresh { prototype, legacy } => {
-                let kind = ObjectKind::RegExp {
-                    source,
-                    flags,
-                    legacy,
-                };
-                let id = batch.create_object(host, budget, kind, Some(prototype))?;
-                let key =
-                    PropertyKey::String(batch.intern(host, budget, &LAST_INDEX.map(u16::from))?);
-                let descriptor = Descriptor {
-                    configurable: false,
-                    enumerable: false,
-                    kind: Kind::Data {
-                        value: Value::Number(0.0),
-                        writable: true,
-                    },
-                };
-                if !batch.define(host, budget, id, key, descriptor.into())? {
-                    return Err(Fault::InvalidState);
-                }
-                budget.check(host)?;
-                batch.commit();
-                Ok(Ok(id))
-            }
+            Self::Fresh { prototype, legacy } => batch
+                .commit_matcher(host, budget, Some(prototype), source, flags, legacy)
+                .map(Ok),
             Self::Recompile(id) => {
-                let ObjectKind::RegExp { legacy, .. } = batch.kind(id)? else {
-                    return Err(Fault::InvalidState);
-                };
-                let kind = ObjectKind::RegExp {
-                    source,
-                    flags,
-                    legacy,
-                };
-                let last = LastIndex::get(host, budget, &batch, id)?;
-                if last.writable {
-                    let reset = (id, last.key, Value::Number(0.0));
-                    batch.commit_set_kind(host, budget, reset, id, kind)?;
+                if batch.commit_recompile(host, budget, id, source, flags)? {
                     Ok(Ok(id))
                 } else {
-                    // Annex B replaces the matcher before setting lastIndex,
-                    // even if strict assignment to that property throws.
-                    batch.commit_kind(host, budget, id, kind)?;
                     Ok(Err(Rejection::Type))
                 }
             }

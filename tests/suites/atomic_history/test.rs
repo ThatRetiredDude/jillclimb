@@ -10,9 +10,13 @@ use std::sync::atomic::AtomicU64;
 use std::task::{Context, Waker};
 use std::thread;
 
-use jillclimb::{CompileOptions, Policy, Program, Realm, SharedId, SharedMemory, Value, compile};
+use jillclimb::{
+    CompileOptions, Policy, Program, Realm, SharedId, SharedMemory, ValueHandle, compile,
+};
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
+
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
 
 const SETUP: &str = include_str!("cases/setup.js");
 
@@ -119,8 +123,8 @@ fn script(source: &str) -> Program<Vec<u8>> {
     .unwrap()
 }
 
-fn numbers<const N: usize>(realm: &Realm<'_, Probe<'_>>, value: Value) -> [u64; N] {
-    let Value::String(id) = value else {
+fn numbers<const N: usize>(realm: &Realm<'_, Probe<'_>>, value: ValueHandle) -> [u64; N] {
+    let ValueHandle::String(id) = value else {
         panic!("expected a trace")
     };
     let trace = realm
@@ -137,22 +141,22 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
     let init = script(&format!(include_str!("cases/race.js.in"), case.start >> 32));
     let mut a = [AtomicU64::new(0)];
     let mut b = [AtomicU64::new(0)];
-    let first = SharedMemory::new(&mut a, 8, None).unwrap();
-    let second = SharedMemory::new(&mut b, 8, None).unwrap();
+    let first = SharedMemory::new(&BLOCKS, &mut a, 8, None).unwrap();
+    let second = SharedMemory::new(&BLOCKS, &mut b, 8, None).unwrap();
     let hosts = [Probe::new(&first, &second), Probe::new(&first, &second)];
     let realms = hosts.each_ref().map(|host| Realm::new(host, policy));
     for (i, key) in [0, second_key].into_iter().enumerate() {
         let Some(buffer) = run(realms[i].execute_object(&setup)).unwrap() else {
             panic!("expected shared buffer")
         };
-        jillclimb_host::run(realms[i].bind_shared(&buffer, SharedId::new(key))).unwrap();
-        run(realms[i].execute(&init)).unwrap();
+        jillclimb_host::run(realms[i].bind_shared(buffer, SharedId::new(key))).unwrap();
+        run(realms[i].execute_value(&init)).unwrap();
         hosts[i].arm(Purpose::BigInt, Action::Pause);
     }
     let [left, right] = case.programs();
     let mut tasks = [
-        pin!(realms[0].execute(&left)),
-        pin!(realms[1].execute(&right)),
+        pin!(realms[0].execute_value(&left)),
+        pin!(realms[1].execute_value(&right)),
     ];
     // Both loads must sample the initial value before either can commit.
     for task in &mut tasks {
@@ -173,7 +177,7 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
         });
         handles.map(|handle| handle.join().unwrap())
     });
-    let result = run(realms[0].execute(&script(include_str!("cases/race.js")))).unwrap();
+    let result = run(realms[0].execute_value(&script(include_str!("cases/race.js")))).unwrap();
     let [lo, hi] = numbers(&realms[0], result);
     assert!(u32::try_from(lo).is_ok() && u32::try_from(hi).is_ok());
     History {

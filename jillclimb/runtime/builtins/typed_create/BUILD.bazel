@@ -23,5 +23,6 @@ interpreter_library(
         "//jillclimb/runtime/to_object",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
+        "//jillclimb/runtime/view_reference",
     ],
 )

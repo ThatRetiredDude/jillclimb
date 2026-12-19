@@ -244,3 +244,16 @@ fn weekday_mapping() {
         assert_eq!(jillclimb_language_tag::weekday_number(&text), None);
     }
 }
+
+/// Neither the transformed base nor the first keyword ends suffix validation.
+#[test]
+fn nested_base_and_duplicate_keywords_require_a_complete_tag() {
+    for suffix in ["-a0", "-U-ca", "-a", "-x", "-x-"] {
+        let text = units(&format!("en-t-de-u-ca-gregory-ca-buddhist{suffix}"));
+        assert!(parse(&text).is_none(), "{suffix}");
+    }
+    let text = units("en-t-de-u-ca-gregory-ca-buddhist-x-a0");
+    let tag = parse(&text).unwrap();
+    let value = tag.keyword(Keyword::Calendar, || Ok::<_, ()>(())).unwrap();
+    assert_eq!(value.unwrap(), units("gregory"));
+}

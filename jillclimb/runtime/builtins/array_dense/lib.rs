@@ -5,21 +5,30 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost, index_units};
-use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter, index_units};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 
-const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
 
-type Step = WorkStep<Resume>;
+type Step = WorkStep<Phase>;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume {
+    inputs: PendingGetter<Inputs>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inputs {
+    index: Value,
+    item: Value,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -30,9 +39,9 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Method {
+pub enum Method {
     With,
-    Reversed,
+    ToReversed,
 }
 
 impl Method {
@@ -41,7 +50,7 @@ impl Method {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
+        index: Value,
         receiver: Receiver,
         step: jillclimb_array_length::Step,
     ) -> Result<Step, Fault<H::Error>>
@@ -52,7 +61,7 @@ impl Method {
             jillclimb_array_length::Step::Length(length) => length,
             jillclimb_array_length::Step::Invoke(step) => {
                 return Ok(Step::Run(
-                    step.map_resume(|r| Resume(Phase::Length(receiver, self, r))),
+                    step.map_resume(|r| Phase::Length(receiver, self, r)),
                 ));
             }
         };
@@ -62,20 +71,20 @@ impl Method {
                     host,
                     budget,
                     heap,
-                    call.arg(0),
+                    index,
                     Hint::Number
                 ))
                 .await?;
                 replacement(host, budget, heap, receiver, length, step)
             }
-            Self::Reversed if length.get() == 0 => {
+            Self::ToReversed if length.get() == 0 => {
                 let result = pin!(jillclimb_array_species::array_create(
                     host, budget, heap, 0, None
                 ))
                 .await?;
                 Ok(Step::Run(CallStep::Complete(result)))
             }
-            Self::Reversed => Ok(Cursor::prepare(receiver, length, Order::Reverse)),
+            Self::ToReversed => Ok(Cursor::prepare(receiver, length, Order::Reverse)),
         }
     }
 }
@@ -102,7 +111,7 @@ impl Cursor {
         };
         Step::Prepare {
             slots: length,
-            resume: Resume(Phase::Prepared(cursor)),
+            resume: Phase::Prepared(cursor),
         }
     }
 
@@ -137,9 +146,7 @@ impl Cursor {
                 let key = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
                 let step = pin!(self.receiver.get(host, budget, heap, key)).await?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(Step::Run(
-                        step.map_resume(|()| Resume(Phase::Element(self))),
-                    ));
+                    return Ok(Step::Run(step.map_resume(|()| Phase::Element(self))));
                 };
                 value
             };
@@ -165,25 +172,19 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: ArrayMethod,
+    method: Method,
     call: Call<'_>,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
+        return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     }
-    let method = if method == ArrayMethod::With {
-        Method::With
-    } else if method == ArrayMethod::ToReversed {
-        Method::Reversed
-    } else {
-        return Err(Fault::Unsupported);
-    };
     let Some(mut receiver) = Receiver::new(call.receiver) else {
-        return Ok(TYPE_ERROR);
+        return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     };
     let step = pin!(jillclimb_array_length::of(
         host,
@@ -192,23 +193,37 @@ where
         &mut receiver
     ))
     .await?;
-    pin!(method.length(host, budget, heap, call, receiver, step)).await
+    let index = call.arg(0);
+    let step = pin!(method.length(host, budget, heap, index, receiver, step)).await?;
+    if let Step::Run(CallStep::Complete(done)) = step {
+        return Ok(WorkStep::Run(CallStep::Complete(done)));
+    }
+    let inputs = heap.suspend_getter(Inputs {
+        index,
+        item: call.arg(1),
+    })?;
+    Ok(step.map_resume(|phase| Resume { inputs, phase }))
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let inputs = resume.inputs.enter(heap)?;
+    heap.check_payer(budget)?;
+    let bind = |phase| Resume {
+        inputs: resume.inputs,
+        phase,
+    };
     budget.charge_fuel(host, 1).await?;
-    let slots = match resume.0 {
+    let slots = match resume.phase {
         Phase::Length(..) | Phase::Index(..) => 0,
         Phase::Prepared(cursor) | Phase::Element(cursor) => cursor.length,
     };
@@ -219,11 +234,13 @@ where
         Ok(value) => value,
         Err(reason) => {
             heap.check_value(reason)?;
-            return Ok(Step::Run(CallStep::Complete(BuiltinStep::Throw(reason))));
+            return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+                reason,
+            ))));
         }
     };
     heap.check_value(value)?;
-    let (cursor, returned) = match resume.0 {
+    let (cursor, returned) = match resume.phase {
         Phase::Length(receiver, method, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
@@ -233,7 +250,9 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(method.length(host, budget, heap, call, receiver, step)).await;
+            let step =
+                pin!(method.length(host, budget, heap, inputs.index, receiver, step)).await?;
+            return Ok(step.map_resume(bind));
         }
         Phase::Index(receiver, length, next) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -244,7 +263,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return replacement(host, budget, heap, receiver, length, step);
+            return Ok(replacement(host, budget, heap, receiver, length, step)?.map_resume(bind));
         }
         Phase::Prepared(cursor) => {
             if !matches!(value, Value::Undefined) {
@@ -254,7 +273,8 @@ where
         }
         Phase::Element(cursor) => (cursor, Some(value)),
     };
-    pin!(cursor.run(host, budget, heap, call.arg(1), registers, returned)).await
+    let step = pin!(cursor.run(host, budget, heap, inputs.item, registers, returned)).await?;
+    Ok(step.map_resume(bind))
 }
 
 fn replacement<H>(
@@ -270,11 +290,11 @@ where
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
         return Ok(Step::Run(
-            step.map_resume(|r| Resume(Phase::Index(receiver, length, r))),
+            step.map_resume(|r| Phase::Index(receiver, length, r)),
         ));
     };
     let Some(number) = jillclimb_coerce::to_number(host, budget, heap, value)? else {
-        return Ok(TYPE_ERROR);
+        return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     };
     let Some(index) = length.relative_index(jillclimb_binary::to_integer_saturating(number)) else {
         return Ok(RANGE_ERROR);

@@ -12,15 +12,29 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Atom, Capability, Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError,
-    ExtensionHost, Fault, FuelPump, FuelState, Goal, Host, Limit, ModuleKey, ModuleLoader,
-    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, ReferrerId,
-    Request, Resource, SnapshotError, SnapshotReader, SnapshotWriter, Value, compile, export_cache,
+    ExtensionHost, Fault, FuelPump, Goal, Host, Limit, ModuleKey, ModuleLoader, ModuleRequest,
+    ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, ReferrerId, Request, Resource,
+    SnapshotError, SnapshotReader, SnapshotWriter, Value, ValueHandle, compile, export_cache,
     import_cache,
 };
-use jillclimb_host::{Local, RealmSlot, run};
+use jillclimb_host::{Local, RealmFuel, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
+    (ModuleStateBuffer, module_state_buffer, $element:ty) => {
+        type ModuleStateBuffer = ModuleRows<$element>;
+        async fn module_state_buffer(
+            &self,
+            count: usize,
+        ) -> Result<Self::ModuleStateBuffer, Self::Error> {
+            if count > 1 {
+                pause(&self.pause_edges).await;
+            }
+            jillclimb_host::storage(count)
+                .map(ModuleRows)
+                .map_err(Into::into)
+        }
+    };
     (JobBuffer, job_buffer, $element:ty) => {
         type JobBuffer = Vec<$element>;
         async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
@@ -33,12 +47,56 @@ macro_rules! storage {
     };
 }
 
+thread_local! {
+    static STOP_ON_READ: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static STOPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SWAP_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Even successful calls reserve space for this error in unoptimized builds.
 // Smaller payloads hid an overflow when a restored import ran Array.push.
 const PAYLOAD: usize = 64 - size_of::<TryReserveError>();
 const DRAIN: jillclimb::ExtensionId = jillclimb::ExtensionId::new(0);
 const ADAPTER: jillclimb::ExtensionId = jillclimb::ExtensionId::new(1);
 const _: () = assert!(size_of::<Diagnostic>() == 64);
+
+#[derive(PartialEq)]
+enum StopAt {
+    Append,
+    Visit,
+    Finish,
+}
+
+struct ModuleRows<T>(Vec<T>);
+
+impl<T> AsRef<[T]> for ModuleRows<T> {
+    fn as_ref(&self) -> &[T] {
+        if let Some(count) = STOP_AFTER.get() {
+            STOP_AFTER.set(count.checked_sub(1));
+            if count == 0 {
+                STOPPED.set(true);
+            }
+        }
+        if STOP_ON_READ.get() == Some(0) {
+            STOPPED.set(true);
+        }
+        &self.0
+    }
+}
+
+impl<T> AsMut<[T]> for ModuleRows<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        STOPPED.set(false);
+        if let Some(remaining) = STOP_ON_READ.get() {
+            STOP_ON_READ.set(remaining.checked_sub(1));
+        }
+        if SWAP_ROWS.replace(false) {
+            self.0.swap(0, 1);
+        }
+        &mut self.0
+    }
+}
 
 #[derive(Debug)]
 #[repr(C, align(16))]
@@ -70,12 +128,14 @@ impl Error for Diagnostic {
 
 struct Services {
     checks: AtomicUsize,
-    pump: FuelPump<RealmSlot<FuelState>>,
+    pump: FuelPump<RealmFuel>,
     pause_job: AtomicBool,
+    pause_edges: AtomicBool,
     enabled: jillclimb_host::Imports,
     fallback: jillclimb_host::Imports,
     replaced: AtomicBool,
     cancel: AtomicBool,
+    cancel_imports: AtomicBool,
     strings: bool,
 }
 
@@ -85,10 +145,12 @@ impl Services {
             checks: AtomicUsize::new(0),
             pump: FuelPump::new(),
             pause_job: AtomicBool::new(false),
+            pause_edges: AtomicBool::new(false),
             enabled: jillclimb_host::Imports::new(true),
             fallback: jillclimb_host::Imports::default(),
             replaced: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            cancel_imports: AtomicBool::new(false),
             strings: false,
         }
     }
@@ -114,16 +176,15 @@ impl Host for Services {
 
     fn cancelled(&self) -> bool {
         self.checks.fetch_add(1, Relaxed);
-        self.cancel.load(Relaxed)
+        self.cancel.load(Relaxed) || STOPPED.get()
     }
 }
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        service: jillclimb::ExtensionId,
-        call: jillclimb::HostCall<'_, Self>,
-    ) -> Result<Option<jillclimb::HostResult>, Self::Error> {
+        request: jillclimb::HostDispatch<'_, Self>,
+    ) -> Result<Option<jillclimb::HostResult<'_, Self>>, Self::Error> {
+        let (_, service, call) = request.into_parts();
         if service == ADAPTER {
             // Only installation uses this stub. JSTag has one externref.
             const SIGNATURE: f64 = 16.0;
@@ -133,7 +194,9 @@ impl ExtensionHost for Services {
                 [Value::Number(SIGNATURE), ..] => -1.0,
                 _ => 0.0,
             };
-            return Ok(Some(jillclimb::HostResult::Return(Value::Number(status))));
+            return Ok(Some(jillclimb::HostResult::Return(
+                jillclimb::Immediate::Number(status),
+            )));
         }
         Ok((service == DRAIN).then_some(jillclimb::HostResult::RunPromiseJobs))
     }
@@ -143,6 +206,9 @@ impl jillclimb::ImportHost for Services {
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {
+        if self.cancel_imports.load(Relaxed) {
+            self.cancel.store(true, Relaxed);
+        }
         if self.replaced.load(Relaxed) {
             &self.fallback
         } else {
@@ -155,6 +221,7 @@ jillclimb_host::implement_storage!(Services => storage; imports, scripts);
 
 #[derive(Default)]
 struct Loader {
+    root_identities: AtomicUsize,
     shared: bool,
     other: Option<ModuleResolution>,
     calls: AtomicUsize,
@@ -168,6 +235,9 @@ struct Loader {
 
 impl ModuleLoader for Loader {
     fn identity(&self, key: ModuleKey) -> Option<jillclimb::ModuleIdentity> {
+        if key == ModuleKey(0) {
+            self.root_identities.fetch_add(1, Relaxed);
+        }
         self.shared
             .then_some(jillclimb::ModuleIdentity(u64::from(key.0)))
     }
@@ -333,8 +403,18 @@ fn program(goal: Goal, source: &str) -> Program<Vec<u8>> {
     .unwrap()
 }
 
+// Finish polling the cached program before reserving the restore or job
+// future on the same small native stack.
+fn execute_cached(realm: &Realm<'_, Services>, copy: &Program<Vec<u8>>) -> Value {
+    run(pin!(realm.execute(copy))).unwrap()
+}
+
 fn script(realm: &Realm<'_, Services>, source: &str) -> Value {
-    run(pin!(realm.execute(&program(Goal::Script, source)))).unwrap()
+    script_value(realm, source).raw()
+}
+
+fn script_value(realm: &Realm<'_, Services>, source: &str) -> ValueHandle {
+    run(pin!(realm.execute_value(&program(Goal::Script, source)))).unwrap()
 }
 
 /// Only the oldest job can be inspected. Guest coercions run once, and
@@ -354,10 +434,7 @@ fn pending_request_is_lazy_and_owned() {
             &mut export_cache(&code),
         ))
         .unwrap();
-        assert_eq!(
-            run(pin!(realm.execute(&copy))).unwrap(),
-            Value::Number(110.0)
-        );
+        assert_eq!(execute_cached(&realm, &copy), Value::Number(110.0));
         drop(copy);
         assert!(realm.pending_module(|_| ()).unwrap().is_none());
         assert!(run(pin!(realm.run_next_job())).unwrap());
@@ -390,6 +467,55 @@ fn pending_request_is_lazy_and_owned() {
     }
 }
 
+/// Module delivery collects under pressure before another job or snapshot.
+#[test]
+fn collect_after_import() {
+    let host = Services::new();
+    let policy = Policy::permissive();
+    let realm = Realm::new(&host, &policy);
+    let loader = Loader::default();
+    let code = [program(
+        Goal::Module,
+        include_str!("cases/collect_after_import.js"),
+    )];
+    let borrowed = script_value(
+        &realm,
+        include_str!("cases/restore_requires_a_fresh_grant.js"),
+    )
+    .object()
+    .unwrap();
+    let promise = realm.retain_object(borrowed).unwrap();
+    assert!(run_load(&realm, &code, &loader).unwrap());
+    assert!(matches!(
+        realm.promise_result(borrowed),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let current = realm.object_handle(&promise).unwrap();
+    assert_eq!(realm.promise_result(current).unwrap(), None);
+
+    // A queued namespace and the host's promise root must relocate together.
+    let mut out = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    let restored = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut out.input()
+    )))
+    .unwrap();
+    let retained = restored
+        .restored_object(checkpoint.object(promise.key()).unwrap())
+        .unwrap();
+    for (realm, promise) in [(&realm, &promise), (&restored, &retained)] {
+        assert!(run_job(realm).unwrap());
+        let value = realm
+            .promise_result(realm.object_handle(promise).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(value.object().is_some());
+    }
+}
+
 /// Identical module images have distinct referrers. Even after collection
 /// moves the source, each job presents the inspected identity for a fresh grant.
 #[test]
@@ -407,7 +533,7 @@ fn referrer_identity() {
         let mut previous = None;
         for key in [ModuleKey(1), ModuleKey(2)] {
             let closure = realm
-                .retain(script(
+                .retain(script_value(
                     &realm,
                     include_str!("cases/referrer_identity_closure.js"),
                 ))
@@ -428,6 +554,14 @@ fn referrer_identity() {
             previous = Some(id);
         }
         assert_eq!(loader.calls.load(Relaxed), 4);
+        // Without a sharing grant each referrer evaluates the leaf once.
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/rejected_async_dependency_precedes_later_siblings_5.js")
+            ),
+            Value::Number(2.0)
+        );
     }
 }
 
@@ -446,6 +580,19 @@ fn restore_requires_a_fresh_grant() {
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
         let other = Services::new();
+        // A late cancellation must not publish a restored import grant.
+        other.cancel_imports.store(true, Relaxed);
+        assert!(matches!(
+            run(pin!(Realm::restore(
+                &other,
+                &policy,
+                &checkpoint,
+                &mut output.input()
+            ))),
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+        other.cancel_imports.store(false, Relaxed);
+        other.cancel.store(false, Relaxed);
         other.enabled.set(false);
         let restored = run(pin!(Realm::restore(
             &other,
@@ -468,6 +615,12 @@ fn restore_requires_a_fresh_grant() {
             &mut output.input()
         )))
         .unwrap();
+        // A restored script at the same index cannot match a stale loader key.
+        let previous = realm.pending_module(|r| r.referrer_id().unwrap()).unwrap();
+        let current = restored
+            .pending_module(|r| r.referrer_id().unwrap())
+            .unwrap();
+        assert_ne!(previous, current);
         assert_eq!(
             restored
                 .pending_module(|r| String::from_utf16(r.specifier()).unwrap())
@@ -519,10 +672,10 @@ fn import_permission_is_fixed_across_fuel_waits() {
     let mut cx = Context::from_waker(Waker::noop());
     assert!(job.as_mut().poll(&mut cx).is_pending());
     let ticket = host.pump.request().unwrap();
-    assert_eq!(ticket.request().resource, Resource::Fuel);
+    assert_eq!(ticket.request().resource(), Resource::Fuel);
     assert_eq!(loader.calls.load(Relaxed), 0);
     host.enabled.set(false);
-    ticket.grant(ticket.request().maximum).unwrap();
+    ticket.grant_maximum().unwrap();
     assert!(run(job).unwrap());
     assert_eq!(loader.calls.load(Relaxed), 1);
 
@@ -560,6 +713,8 @@ fn generated_referrers() {
         Goal::Module,
         include_str!("cases/generated_referrers_3.js"),
     )];
+    // A freshly linked import can also coerce a BigInt key before its
+    // reaction runs. Dispatch it through the host's pinned FIFO step.
     let callers = [program(
         Goal::Module,
         include_str!("cases/generated_referrers_4.js"),
@@ -581,7 +736,7 @@ fn generated_referrers() {
                 ))
                 .unwrap();
                 let realm = Realm::new(&host, &policy);
-                run(pin!(realm.execute(&copy))).unwrap();
+                execute_cached(&realm, &copy);
                 drop(copy);
                 let mut output = Output::new(encoding);
                 let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -608,7 +763,7 @@ fn generated_referrers() {
                                     Some(source),
                                     "goal={goal:?}, index={index}"
                                 );
-                                assert_eq!(request.referrer().options().goal, expected);
+                                assert_eq!(request.referrer().options().goal, expected.into());
                                 assert!(
                                     request.specifier().iter().copied().eq("dep".encode_utf16())
                                 );
@@ -665,26 +820,25 @@ fn detached_generator_has_no_loader_authority() {
     };
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
-        let Value::Object(ctor) = script(
-            &realm,
-            include_str!("cases/detached_generator_has_no_loader_authority.js"),
-        ) else {
-            panic!()
-        };
-        let body = script(
-            &realm,
-            include_str!("cases/detached_generator_has_no_loader_authority_2.js"),
-        );
-        let Value::Object(first) = run(pin!(realm.call(ctor, Value::Undefined, &[body]))).unwrap()
-        else {
-            panic!()
-        };
-        let Value::Object(second) = run(pin!(realm.call(first, Value::Undefined, &[]))).unwrap()
-        else {
-            panic!()
-        };
+        let make = |source| run(pin!(realm.execute_value(&program(Goal::Script, source)))).unwrap();
+        let ctor = make(include_str!(
+            "cases/detached_generator_has_no_loader_authority.js"
+        ))
+        .object()
+        .unwrap();
+        let body = make(include_str!(
+            "cases/detached_generator_has_no_loader_authority_2.js"
+        ));
+        let first = run(pin!(realm.call(ctor, ValueHandle::Undefined, &[body])))
+            .unwrap()
+            .object()
+            .unwrap();
+        let second = run(pin!(realm.call(first, ValueHandle::Undefined, &[])))
+            .unwrap()
+            .object()
+            .unwrap();
         assert!(matches!(
-            run(pin!(realm.call(second, Value::Undefined, &[]))),
+            run(pin!(realm.call(second, ValueHandle::Undefined, &[]))),
             Err(ExecutionError::Fault(Fault::MissingCapability(
                 Capability::ModuleLoader
             )))
@@ -850,9 +1004,10 @@ fn promise_job_cannot_borrow_checkpoint_authority() {
         }
     )))
     .unwrap();
-    let promise = script(&realm, include_str!("cases/promise_with_import.js"));
-    let handler = script(&realm, include_str!("cases/bind_eval.js"));
-    let Value::Object(then) = script(&realm, include_str!("cases/promise_then.js")) else {
+    let promise = script_value(&realm, include_str!("cases/promise_with_import.js"));
+    let handler = script_value(&realm, include_str!("cases/bind_eval.js"));
+    let ValueHandle::Object(then) = script_value(&realm, include_str!("cases/promise_then.js"))
+    else {
         panic!()
     };
     run(pin!(realm.call(then, promise, &[handler]))).unwrap();
@@ -890,18 +1045,18 @@ fn disposal_preserves_reaction_source() {
             }
         )))
         .unwrap();
-        let observer = script(
+        let observer = script_value(
             &realm,
             include_str!("cases/disposal_preserves_reaction_source_3.js"),
         );
         if ready {
             script(&realm, release);
         }
-        let Value::Object(start) = script(&realm, launch) else {
+        let ValueHandle::Object(start) = script_value(&realm, launch) else {
             panic!()
         };
-        let result = run(pin!(realm.call(start, Value::Undefined, &[]))).unwrap();
-        let Value::Object(then) = script(
+        let result = run(pin!(realm.call(start, ValueHandle::Undefined, &[]))).unwrap();
+        let ValueHandle::Object(then) = script_value(
             &realm,
             include_str!("cases/disposal_preserves_reaction_source_4.js"),
         ) else {
@@ -986,6 +1141,8 @@ fn repeated_loads_share_live_bindings() {
         assert_eq!(loader.calls.load(Relaxed), 0);
         drain(&realm, &programs, &loader);
         assert_eq!(loader.calls.load(Relaxed), 2);
+        // Both the fresh cyclic graph and its reuse sample the root identity once.
+        assert_eq!(loader.root_identities.load(Relaxed), 2);
         assert_eq!(loader.links.load(Relaxed), 4);
         assert_eq!(
             script(
@@ -1031,7 +1188,11 @@ fn repeated_loads_share_live_bindings() {
 /// from another graph. Rejection preserves the job for a consistent retry.
 #[test]
 fn cached_import_requires_the_original_dependencies() {
-    for shared in [false, true] {
+    for (shared, goal) in [
+        (false, Goal::Script),
+        (true, Goal::Script),
+        (true, Goal::Module),
+    ] {
         let registry = [
             program(
                 Goal::Module,
@@ -1059,10 +1220,11 @@ fn cached_import_requires_the_original_dependencies() {
             shared,
             ..Loader::default()
         };
-        script(
-            &live,
-            include_str!("cases/cached_import_requires_the_original_dependencies_4.js"),
-        );
+        // A standalone module is itself an evaluated, dependency-free root.
+        // Checking its ID instead of the cached wrapper would skip the leaf.
+        script(&live, include_str!("cases/cached_import_bindings.js"));
+        let caller = program(goal, include_str!("cases/cached_import_caller.js"));
+        run(pin!(live.execute(&caller))).unwrap();
         drain(&live, &registry, &loader);
         script(
             &live,
@@ -1295,7 +1457,7 @@ fn namespace_then_assimilation() {
         &realm,
         include_str!("cases/namespace_then_assimilation_2.js"),
     );
-    assert!(run(pin!(realm.run_next_module_job(&programs, &loader))).unwrap());
+    assert!(run_load(&realm, &programs, &loader).unwrap());
     assert_eq!(
         script(
             &realm,
@@ -1317,10 +1479,10 @@ fn namespace_then_assimilation() {
                 &mut output.input()
             )))
             .unwrap();
-            while run(pin!(replay.run_next_job())).unwrap() {}
+            while run_job(&replay).unwrap() {}
             assert_eq!(script(&replay, finished), Value::Boolean(true));
         }
-        if !run(pin!(realm.run_next_job())).unwrap() {
+        if !run_job(&realm).unwrap() {
             break;
         }
     }
@@ -1393,8 +1555,7 @@ fn suspended_resolver_reentry_and_retry() {
         );
         let mut cx = Context::from_waker(Waker::noop());
         loader.fail.store(true, Relaxed);
-        let Err(ExecutionError::Fault(Fault::Host(error))) =
-            run(pin!(realm.run_next_module_job(&programs, &loader)))
+        let Err(ExecutionError::Fault(Fault::Host(error))) = run_load(&realm, &programs, &loader)
         else {
             panic!("lost loader error");
         };
@@ -1709,13 +1870,13 @@ fn asynchronous_imports_share_one_evaluation() {
         let host = Services::new();
         let loader = Loader::default();
         let realm = Realm::new(&host, &policy);
-        let Value::Object(p) = script(
+        let ValueHandle::Object(p) = script_value(
             &realm,
             include_str!("cases/asynchronous_imports_share_one_evaluation_2.js"),
         ) else {
             panic!("missing import promise")
         };
-        let Value::Object(q) = script(
+        let ValueHandle::Object(q) = script_value(
             &realm,
             include_str!("cases/asynchronous_imports_share_one_evaluation_3.js"),
         ) else {
@@ -1747,7 +1908,7 @@ fn asynchronous_imports_share_one_evaluation() {
         }
         assert!(run_job(&realm).unwrap());
         let namespace = realm.promise_result(p).unwrap().unwrap();
-        assert!(matches!(namespace, Value::Object(_)));
+        assert!(matches!(namespace, ValueHandle::Object(_)));
         assert_eq!(realm.promise_result(q).unwrap(), None);
         assert!(run_job(&realm).unwrap());
         assert_eq!(realm.promise_result(q).unwrap(), Some(namespace));
@@ -1766,7 +1927,7 @@ fn asynchronous_imports_share_one_evaluation() {
             ),
             Value::Number(42.0)
         );
-        let Value::Object(third) = script(
+        let ValueHandle::Object(third) = script_value(
             &realm,
             include_str!("cases/asynchronous_imports_share_one_evaluation_6.js"),
         ) else {
@@ -1799,7 +1960,7 @@ fn asynchronous_import_reads_live_then_once() {
         Goal::Module,
         include_str!("cases/asynchronous_import_reads_live_then_once.js"),
     )];
-    let Value::Object(p) = script(
+    let ValueHandle::Object(p) = script_value(
         &realm,
         include_str!("cases/restore_requires_a_fresh_grant.js"),
     ) else {
@@ -1816,7 +1977,10 @@ fn asynchronous_import_reads_live_then_once() {
         include_str!("cases/asynchronous_import_reads_live_then_once_2.js"),
     );
     assert!(run_job(&realm).unwrap());
-    assert_eq!(realm.promise_result(p).unwrap(), Some(Value::Number(22.0)));
+    assert_eq!(
+        realm.promise_result(p).unwrap(),
+        Some(ValueHandle::Number(22.0))
+    );
     assert!(!run_job(&realm).unwrap());
 }
 
@@ -1843,7 +2007,7 @@ fn asynchronous_import_rejections() {
             include_str!("cases/asynchronous_import_rejections_3.js"),
         );
         for _ in 0..2 {
-            let Value::Object(p) = script(
+            let ValueHandle::Object(p) = script_value(
                 &realm,
                 include_str!("cases/asynchronous_imports_share_one_evaluation_6.js"),
             ) else {
@@ -1853,7 +2017,7 @@ fn asynchronous_import_rejections() {
             assert_eq!(realm.promise_result(p).unwrap(), None);
             drain(&realm, &programs, &loader);
             assert!(
-                matches!(realm.promise_result(p), Err(ExecutionError::Exception(v)) if v == reason)
+                matches!(realm.promise_result(p), Err(ExecutionError::Exception(v)) if v.raw() == reason)
             );
         }
         assert_eq!(
@@ -2199,9 +2363,11 @@ fn asynchronous_import_link_validation() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
         let request = |source| {
-            run(pin!(realm.execute_object(&program(Goal::Script, source))))
-                .unwrap()
-                .unwrap()
+            run(pin!(
+                realm.execute_owned_object(&program(Goal::Script, source))
+            ))
+            .unwrap()
+            .unwrap()
         };
         let a = request(include_str!("cases/restore_requires_a_fresh_grant.js"));
         let b = request(include_str!("cases/asynchronous_import_link_validation.js"));
@@ -2246,8 +2412,8 @@ fn asynchronous_import_link_validation() {
                             + 1
                     }
                 };
-                let p = owner(a.get().unwrap().index());
-                let q = owner(b.get().unwrap().index());
+                let p = owner(realm.object_handle(&a).unwrap().id().index());
+                let q = owner(realm.object_handle(&b).unwrap().id().index());
                 assert_ne!(tape[p + 1], tape[q + 1]);
                 let mut changes = vec![
                     (p, tape[q]),
@@ -2291,11 +2457,21 @@ fn asynchronous_import_link_validation() {
                     &mut out.input()
                 )))
                 .unwrap();
-                let a = restored.trusted_restored_object(a.id()).unwrap();
-                let b = restored.trusted_restored_object(b.id()).unwrap();
                 drain(&restored, &[], &loader);
-                let first = restored.promise_result(a.get().unwrap()).unwrap().unwrap();
-                let second = restored.promise_result(b.get().unwrap()).unwrap().unwrap();
+                let a = restored
+                    .restored_object(checkpoint.object(a.key()).unwrap())
+                    .unwrap();
+                let b = restored
+                    .restored_object(checkpoint.object(b.key()).unwrap())
+                    .unwrap();
+                let first = restored
+                    .promise_result(restored.object_handle(&a).unwrap())
+                    .unwrap()
+                    .unwrap();
+                let second = restored
+                    .promise_result(restored.object_handle(&b).unwrap())
+                    .unwrap()
+                    .unwrap();
                 assert_ne!(first, second);
             }
         }
@@ -2768,14 +2944,14 @@ fn failed_shared_modules_keep_the_reason() {
     let host = Services::new();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
-    let token = script(
+    let token = script_value(
         &realm,
         include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
     );
-    let token = realm.retain(token).unwrap();
+    let token = realm.retain_object(token.object().unwrap()).unwrap();
     assert!(
         matches!(run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))),
-        Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap())
+        Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == realm.value_handle(token.as_value()).unwrap())
     );
     let mut image = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -2786,8 +2962,10 @@ fn failed_shared_modules_keep_the_reason() {
         &mut image.input()
     )))
     .unwrap();
-    let saved_token = copy.claim(token.id()).unwrap();
-    for (r, token) in [(&realm, &token), (&copy, &saved_token)] {
+    let replay = copy
+        .restored_object(checkpoint.object(token.key()).unwrap())
+        .unwrap();
+    for (r, token) in [(&realm, &token), (&copy, &replay)] {
         script(
             r,
             include_str!("cases/failed_shared_modules_keep_the_reason_4.js"),
@@ -2795,7 +2973,7 @@ fn failed_shared_modules_keep_the_reason() {
         drain(r, &registry, &loader);
         assert!(
             matches!(run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))),
-            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap())
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == r.value_handle(token.as_value()).unwrap())
         );
         assert_eq!(
             script(
@@ -2832,11 +3010,11 @@ fn rejected_async_dependency_precedes_later_siblings() {
     let host = Services::new();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
-    let token = script(
+    let token = script_value(
         &realm,
         include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
     );
-    let token = realm.retain(token).unwrap();
+    let token = realm.retain_object(token.object().unwrap()).unwrap();
     script(
         &realm,
         include_str!("cases/rejected_async_dependency_precedes_later_siblings_4.js"),
@@ -2851,11 +3029,13 @@ fn rejected_async_dependency_precedes_later_siblings() {
         &mut image.input()
     )))
     .unwrap();
-    let saved_token = copy.claim(token.id()).unwrap();
-    for (r, token) in [(&realm, &token), (&copy, &saved_token)] {
+    let replay = copy
+        .restored_object(checkpoint.object(token.key()).unwrap())
+        .unwrap();
+    for (r, token) in [(&realm, &token), (&copy, &replay)] {
         assert!(matches!(
             run(pin!(r.execute_module(ModuleKey(2), &registry, &loader))),
-            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap()
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == r.value_handle(token.as_value()).unwrap()
         ));
         assert_eq!(
             script(
@@ -2931,8 +3111,8 @@ fn funded_referrer_search() {
         }
         assert_eq!(loader.calls.load(Relaxed), 0);
         let ticket = host.pump.request().unwrap();
-        assert_eq!(ticket.request().resource, Resource::Fuel);
-        ticket.grant(ticket.request().minimum).unwrap();
+        assert_eq!(ticket.request().resource(), Resource::Fuel);
+        ticket.grant_minimum().unwrap();
     }
     assert_eq!(loader.calls.load(Relaxed), 1);
     assert!(peak < 128, "peak: {peak}");
@@ -3000,6 +3180,1204 @@ fn module_growth(goal: Goal, source: &str) {
     );
 }
 
+/// Dropping a partial registration refunds its storage and permits a retry.
+/// Abandoning a visit or refusing its paired completion leaves the same
+/// linked module eligible for a first visit, with no published reverse index.
+#[test]
+fn uncommitted_visit_leaves_the_graph_linked() {
+    check_registration(&Policy::permissive(), None);
+}
+
+/// The provider's writable view can clear a stop raised by its readable view.
+#[test]
+fn module_append_latches_a_provider_stop() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_registration(&policy, Some(StopAt::Append));
+    }
+}
+
+#[test]
+fn module_visit_latches_a_provider_stop_before_publishing_the_program() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_registration(&policy, Some(StopAt::Visit));
+    }
+}
+
+#[test]
+fn module_completion_latches_a_provider_stop_before_retiring_the_entry() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_registration(&policy, Some(StopAt::Finish));
+    }
+}
+
+fn check_registration(policy: &Policy, stop: Option<StopAt>) {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::{FreshPromise, Heap, OwnedHeap};
+    use jillclimb_module_graph::{DependencyEdges, Graph};
+    use jillclimb_module_state::{Modules, Outcome};
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let loader = Loader {
+        shared: stop == Some(StopAt::Visit),
+        ..Loader::default()
+    };
+    let root = ModuleKey(0);
+    let sources = [
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked_2.js"),
+        ),
+    ];
+    let mut budget = Budget::new(policy);
+    let mut env = Environments::<Services>::new();
+    let mut programs = Programs::new();
+    let mut storage = if loader.shared {
+        run(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap()
+    } else {
+        OwnedHeap::new()
+    };
+    let heap: &mut Heap<Services> = &mut storage;
+    let mut scratch = jillclimb_module_graph::Scratch::empty();
+    let evaluation = run(Graph::Entry(root, &sources, &loader).link(
+        &host,
+        &mut budget,
+        &mut env,
+        &mut programs,
+        &mut scratch,
+        async move |_| Ok(heap),
+    ))
+    .unwrap_or_else(|_| panic!("module link failed"));
+    let mut other = Budget::new(&Policy::permissive());
+    let mut foreign = Modules::new();
+    assert!(matches!(
+        run(foreign.register(&host, &mut other, &programs, &evaluation)),
+        Err(Fault::InvalidState)
+    ));
+    // An empty edge table still borrows a funded source registry, even
+    // when a later edge query supplies a different payer.
+    assert!(matches!(
+        foreign.retained_edges(&programs, &other),
+        Err(Fault::InvalidState)
+    ));
+    let empty = foreign.retained_edges(&programs, &budget).unwrap();
+    assert!(matches!(
+        empty.edge(&host, &mut other, evaluation.entry().code(), 0),
+        Err(Fault::InvalidState)
+    ));
+    // An unfunded scheduler and heap must not borrow a peer's scope
+    // through an otherwise matching local module number.
+    assert!(matches!(
+        foreign.prior(
+            &host,
+            &mut other,
+            evaluation.entry().code(),
+            &OwnedHeap::new(),
+            &env,
+            false
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::MemoryBytes), 0);
+    assert_eq!(other.used(Resource::Fuel), 0);
+    let mut modules = Modules::new();
+    let before = budget.used(Resource::MemoryBytes);
+    let fuel = budget.used(Resource::Fuel);
+    if stop == Some(StopAt::Append) {
+        // The storage grant and the prefix copy each take one writable view.
+        STOP_ON_READ.set(Some(2));
+        let result = run(modules.register(&host, &mut budget, &programs, &evaluation));
+        STOP_ON_READ.set(None);
+        STOPPED.set(false);
+        assert!(matches!(result, Err(Fault::Cancelled)), "{result:?}");
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert!(budget.used(Resource::Fuel) > fuel);
+        assert!(matches!(
+            run(modules.register(&host, &mut budget, &programs, &evaluation)),
+            Err(Fault::Cancelled)
+        ));
+        return;
+    }
+    host.pause_edges.store(true, Relaxed);
+    {
+        let mut registration = pin!(modules.register(&host, &mut budget, &programs, &evaluation));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(registration.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(budget.used(Resource::Fuel) > fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+    run(modules.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+    let code = evaluation.cycle::<Diagnostic>(ModuleKey(1)).unwrap();
+    // Saved edge checks cannot use a peer's fuel, even after a valid admission.
+    let parent = evaluation.entry().code();
+    let scope = evaluation.entry().scope();
+    assert!(matches!(
+        modules.retained_edges(&programs, &other),
+        Err(Fault::InvalidState)
+    ));
+    let edges = modules.retained_edges(&programs, &budget).unwrap();
+    assert!(matches!(
+        edges.edge(&host, &mut other, parent, 0),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), 0);
+    assert_eq!(
+        edges.edge(&host, &mut budget, parent, 0).unwrap(),
+        Some(code)
+    );
+    if stop == Some(StopAt::Visit) {
+        let visit = modules
+            .begin(&host, &mut budget, code, code, true)
+            .unwrap()
+            .unwrap();
+        // Skip the lookup. Stop immediately before the paired writable view.
+        STOP_AFTER.set(Some(1));
+        let result = visit.started(&host, &mut budget, &mut programs, Outcome::Done);
+        STOPPED.set(false);
+        let published = programs.shared(code).unwrap().unwrap().outcome().is_some();
+        assert!(
+            matches!(result, Err(Fault::Cancelled)),
+            "{result:?}, published {published}"
+        );
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        assert!(!published);
+        return;
+    }
+    let mut damaged = Modules::new();
+    run(damaged.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+    // A reordered write view must not redirect a paired completion.
+    let visit = damaged
+        .begin(&host, &mut budget, code, code, true)
+        .unwrap()
+        .unwrap();
+    SWAP_ROWS.set(true);
+    let attempt = visit.started(&host, &mut budget, &mut programs, Outcome::Done);
+    assert!(
+        matches!(attempt, Err(Fault::InvalidState)),
+        "redirected {attempt:?}"
+    );
+    scratch.finish::<Diagnostic>(&mut budget).unwrap();
+    assert!(matches!(
+        modules.begin(&host, &mut other, code, code, true),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), 0);
+    assert!(
+        modules
+            .begin(&host, &mut budget, code, code, true)
+            .unwrap()
+            .is_some()
+    );
+    let visit = modules
+        .begin(&host, &mut budget, code, code, true)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        visit.started(&host, &mut budget, &mut Programs::new(), Outcome::Done),
+        Err(Fault::InvalidState)
+    ));
+    // The same payer and identical program numbers still do not confer
+    // permission to publish a result to a different program table.
+    let mut unrelated = Programs::new();
+    for source in &sources {
+        run(unrelated.retain(&host, &mut budget, source)).unwrap();
+    }
+    // Identical retained code IDs and the same account cannot replace the edge registry.
+    assert!(matches!(
+        modules.retained_edges(&unrelated, &budget),
+        Err(Fault::InvalidState)
+    ));
+    unrelated
+        .share(
+            &host,
+            &mut budget,
+            code,
+            jillclimb::ModuleIdentity(7),
+            jillclimb::ObjectId::new(0),
+        )
+        .unwrap();
+    let visit = modules
+        .begin(&host, &mut budget, code, code, true)
+        .unwrap()
+        .unwrap();
+    let attempt = visit.started(&host, &mut budget, &mut unrelated, Outcome::Done);
+    assert!(unrelated.shared(code).unwrap().unwrap().outcome().is_none());
+    assert!(matches!(attempt, Err(Fault::InvalidState)));
+    let visit = modules
+        .begin(&host, &mut budget, code, code, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        visit
+            .started(&host, &mut budget, &mut programs, Outcome::Done)
+            .unwrap(),
+        Ok(Value::Undefined)
+    );
+    assert!(
+        modules
+            .begin(&host, &mut budget, code, code, true)
+            .unwrap()
+            .is_none()
+    );
+    // A peer's settled promise at the same index must not retire a running entry.
+    run(storage.reserve(&host, &mut budget, 1, 0)).unwrap();
+    let state = if stop == Some(StopAt::Finish) {
+        FreshPromise::Completed(Ok(()))
+    } else {
+        FreshPromise::Pending
+    };
+    let pending = storage
+        .create_promise(&host, &mut budget, state, None)
+        .unwrap();
+    let mut peer = OwnedHeap::<Services>::new();
+    for _ in 0..=pending.index() {
+        run(peer.reserve(&host, &mut other, 1, 0)).unwrap();
+        peer.create_promise(&host, &mut other, FreshPromise::Completed(Ok(())), None)
+            .unwrap();
+    }
+    env.start_module(&host, &mut budget, scope, parent.0, pending)
+        .unwrap();
+    let visit = modules
+        .begin(&host, &mut budget, parent, parent, false)
+        .unwrap()
+        .unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        visit.dependencies(&host, &mut budget, &peer, &env),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    let _ = visit
+        .started(&host, &mut budget, &mut programs, Outcome::Running(pending))
+        .unwrap();
+    let mut scan = modules.scan();
+    let active = scan.next(&host, &mut budget).unwrap().unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        active.advance(&host, &mut budget, &mut peer, &env),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    let mut scan = modules.scan();
+    let active = scan.next(&host, &mut budget).unwrap().unwrap();
+    if stop == Some(StopAt::Finish) {
+        // Skip the lookup of the pending header.
+        STOP_AFTER.set(Some(1));
+        let result = active.advance(&host, &mut budget, &mut storage, &env);
+        STOPPED.set(false);
+        let cancelled = matches!(result, Err(Fault::Cancelled));
+        let retired = modules.nested_jobs().is_some();
+        assert!(cancelled, "entry retired {retired}");
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        assert!(!retired);
+        return;
+    }
+    active
+        .advance(&host, &mut budget, &mut storage, &env)
+        .unwrap();
+    assert!(modules.scan().next(&host, &mut budget).unwrap().is_some());
+}
+
+/// Registering newer code first cannot hide its header from binary search.
+#[test]
+fn reordered_registration_preserves_lookup() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::{Heap, OwnedHeap};
+    use jillclimb_module_graph::{Graph, Scratch};
+    use jillclimb_module_state::Modules;
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let loader = Loader::default();
+    let sources = [
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked_2.js"),
+        ),
+    ];
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut env = Environments::<Services>::new();
+    let mut programs = Programs::new();
+    let mut storage = OwnedHeap::new();
+    let mut scratch = [Scratch::empty(), Scratch::empty()];
+    let mut evaluations = Vec::new();
+    for temp in &mut scratch {
+        let heap: &mut Heap<Services> = &mut storage;
+        evaluations.push(
+            run(Graph::Entry(ModuleKey(0), &sources, &loader).link(
+                &host,
+                &mut budget,
+                &mut env,
+                &mut programs,
+                temp,
+                async move |_| Ok(heap),
+            ))
+            .unwrap_or_else(|_| panic!("module link failed")),
+        );
+    }
+    let mut modules = Modules::new();
+    run(modules.register(&host, &mut budget, &programs, &evaluations[1])).unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    let result = run(modules.register(&host, &mut budget, &programs, &evaluations[0]));
+    let code = evaluations[1].entry().code();
+    let found = modules.begin(&host, &mut budget, code, code, true);
+    assert!(
+        matches!(found, Ok(Some(_))),
+        "registration {result:?} hid previously registered code"
+    );
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+}
+
+/// A new, unregistered graph cannot turn a cached import into a leaf.
+#[test]
+fn missing_saved_edges_cannot_authorize_a_cached_wrapper() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::Heap;
+    use jillclimb_module_graph::{GrantedRoot, Graph, ImportSite, LinkError, Lookup, Scratch};
+    use jillclimb_module_state::{Modules, Outcome};
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let root = ModuleKey(0);
+    let leaf = ModuleKey(1);
+    let mut loader = Loader {
+        shared: true,
+        other: Some(ModuleResolution::Module(leaf)),
+        ..Loader::default()
+    };
+    let sources = [
+        program(
+            Goal::Module,
+            include_str!("cases/missing_saved_edges_cannot_authorize_a_cached_wrapper.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/missing_saved_edges_cannot_authorize_a_cached_wrapper_2.js"),
+        ),
+    ];
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut env = Environments::<Services>::new();
+    let mut programs = Programs::new();
+    let mut storage = run(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+    let heap: &mut Heap<Services> = &mut storage;
+    let mut scratch = Scratch::empty();
+    let evaluation = run(Graph::Entry(root, &sources, &loader).link(
+        &host,
+        &mut budget,
+        &mut env,
+        &mut programs,
+        &mut scratch,
+        async move |_| Ok(heap),
+    ))
+    .unwrap_or_else(|_| panic!("module link failed"));
+    let mut modules = Modules::new();
+    run(modules.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+    let parent = evaluation.entry().code();
+    for key in [leaf, root] {
+        let code = evaluation.cycle::<Diagnostic>(key).unwrap();
+        let visit = modules
+            .begin(&host, &mut budget, code, code, key != root)
+            .unwrap()
+            .unwrap();
+        visit
+            .started(&host, &mut budget, &mut programs, Outcome::Done)
+            .unwrap()
+            .unwrap();
+    }
+    scratch.finish::<Diagnostic>(&mut budget).unwrap();
+
+    let specifier = "dep".encode_utf16().collect::<Vec<_>>();
+    run(storage.reserve(&host, &mut budget, 1, specifier.len())).unwrap();
+    let name = storage
+        .intern(&host, &mut budget, &specifier)
+        .unwrap()
+        .into();
+    let mut cached = |saved: &Modules<Services>, grant: bool| {
+        loader.other = grant.then_some(ModuleResolution::Module(leaf));
+        let request = ImportSite::new(&programs, &storage, &budget, parent, name)?;
+        let edges = saved.retained_edges(&programs, &budget)?;
+        let root = run(GrantedRoot::resolve(
+            &host,
+            &mut budget,
+            &sources,
+            &loader,
+            request,
+        ))?;
+        run(root.lookup(&edges)).map(|result| matches!(result, Lookup::Cached(_)))
+    };
+    assert!(matches!(
+        cached(&modules, false),
+        Err(LinkError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    let missing = cached(&Modules::new(), false);
+    assert!(
+        matches!(missing, Err(LinkError::Fault(Fault::InvalidState))),
+        "missing edges yielded cached={}",
+        matches!(missing, Ok(true))
+    );
+    assert!(matches!(cached(&modules, true), Ok(true)));
+}
+
+/// A shared payer does not let two module graphs exchange heaps or scopes.
+#[test]
+fn scheduling_requires_the_linked_stores() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::Heap;
+    use jillclimb_module_graph::{Graph, Scratch};
+    use jillclimb_module_state::{Modules, Outcome, Prior, Release, defer};
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let loader = Loader::default();
+    let sources = [
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked_2.js"),
+        ),
+    ];
+    let link = |budget: &mut Budget| {
+        let mut env = Environments::<Services>::new();
+        let mut programs = Programs::new();
+        let mut storage = run(jillclimb_bootstrap::initialize(&host, budget)).unwrap();
+        let heap: &mut Heap<Services> = &mut storage;
+        let mut scratch = Scratch::empty();
+        let evaluation = run(Graph::Entry(ModuleKey(0), &sources, &loader).link(
+            &host,
+            budget,
+            &mut env,
+            &mut programs,
+            &mut scratch,
+            async move |_| Ok(heap),
+        ))
+        .unwrap_or_else(|_| panic!("module link failed"));
+        let mut modules = Modules::new();
+        run(modules.register(&host, budget, &programs, &evaluation)).unwrap();
+        let entry = evaluation.entry();
+        scratch.finish::<Diagnostic>(budget).unwrap();
+        (storage, env, programs, modules, entry)
+    };
+    let mut budget = Budget::new(&Policy::permissive());
+    let (mut heap, mut env, mut programs, mut modules, entry) = link(&mut budget);
+    let (mut peer, mut scopes, other_programs, other, same) = link(&mut budget);
+    let code = entry.code();
+    assert_eq!(code, same.code());
+    let before = budget.used(Resource::Fuel);
+    assert!(matches!(
+        jillclimb_module_graph::ModuleStores::link(&budget, &other_programs, &mut heap, &mut env),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), before);
+    // Deferring on the peer must not install its Promise index in this scope.
+    let slots = peer.slot_count().unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        run(defer(&host, &mut budget, &mut peer, &mut env, entry)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(peer.slot_count().unwrap(), slots);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    assert_eq!(budget.used(Resource::Fuel), before);
+    let promise = run(defer(&host, &mut budget, &mut peer, &mut scopes, same)).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    let slots = peer.slot_count().unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        run(defer(&host, &mut budget, &mut peer, &mut scopes, same)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(peer.slot_count().unwrap(), slots);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    assert!(matches!(
+        modules.prior(&host, &mut budget, code, &heap, &scopes, false),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        other.prior(&host, &mut budget, code, &heap, &scopes, false),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert!(matches!(
+        modules.prior(&host, &mut budget, code, &heap, &env, false),
+        Ok(Prior::Return(None))
+    ));
+    assert!(matches!(
+        other.prior(&host, &mut budget, code, &peer, &scopes, false),
+        Ok(Prior::Return(Some(id))) if id == promise
+    ));
+
+    // Both heaps now contain live promises at the same address.
+    let local = run(defer(&host, &mut budget, &mut heap, &mut env, entry)).unwrap();
+    assert_eq!(local, promise);
+    let visit = modules
+        .begin(&host, &mut budget, code, code, false)
+        .unwrap()
+        .unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        visit.dependencies(&host, &mut budget, &heap, &scopes),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert!(matches!(
+        visit.dependencies(&host, &mut budget, &heap, &env),
+        Ok(jillclimb_module_state::Readiness::Ready)
+    ));
+    assert_eq!(
+        visit
+            .started(&host, &mut budget, &mut programs, Outcome::Running(local))
+            .unwrap(),
+        Ok(Value::Object(local))
+    );
+    let mut scan = modules.scan();
+    let active = scan.next(&host, &mut budget).unwrap().unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        active.advance(&host, &mut budget, &mut peer, &env),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    let mut scan = modules.scan();
+    let active = scan.next(&host, &mut budget).unwrap().unwrap();
+    assert!(matches!(
+        active.advance(&host, &mut budget, &mut heap, &env),
+        Ok(Release::Continue)
+    ));
+}
+
+/// Equal slots on heaps funded by one payer cannot relabel a queued import.
+#[test]
+fn inspect_import_on_its_own_heap() {
+    use jillclimb::Budget;
+    use jillclimb_heap::OwnedHeap;
+    use jillclimb_import_permission::ImportGrant;
+    use jillclimb_jobs::OwnedJobs;
+    use jillclimb_module_state::{pending, request};
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let grant = ImportGrant::sample(&host);
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut programs = Programs::new();
+    let code = run(programs.retain(
+        &host,
+        &mut budget,
+        &program(
+            Goal::Script,
+            include_str!("cases/inspect_import_on_its_own_heap.js"),
+        ),
+    ))
+    .unwrap();
+    let mut queued = |name: &[u16]| {
+        let mut heap = OwnedHeap::<Services>::new();
+        let mut jobs = OwnedJobs::new();
+        run(heap.reserve(&host, &mut budget, 2, name.len())).unwrap();
+        run(jobs.reserve(&host, &mut budget)).unwrap();
+        programs.link_heap(&budget, &mut heap).unwrap();
+        let id = heap.intern(&host, &mut budget, name).unwrap();
+        let shell = heap
+            .create_import_shell(&host, &mut budget, None, Some(code.0))
+            .unwrap();
+        let prepared = shell.prepare(&heap, id.into()).unwrap();
+        heap.enqueue_import(&host, &mut budget, &mut jobs, prepared)
+            .unwrap();
+        (heap, jobs)
+    };
+    let original = b"aa".map(u16::from);
+    let (heap, jobs) = queued(&original);
+    let (peer, peer_jobs) = queued(&b"bb".map(u16::from));
+    let head = pending(&jobs, grant.as_ref()).unwrap().unwrap();
+    let other = pending(&peer_jobs, grant.as_ref()).unwrap().unwrap();
+    assert_eq!(head.import(), other.import());
+    // Even the right heap and queue cannot grant a colliding source index
+    // in a different program table funded by the very same account.
+    let mut other = Programs::new();
+    assert_eq!(
+        run(other.retain(
+            &host,
+            &mut budget,
+            &program(
+                Goal::Script,
+                include_str!("cases/inspect_import_on_its_own_heap_2.js")
+            )
+        ))
+        .unwrap(),
+        code
+    );
+    let fuel = budget.used(Resource::Fuel);
+    let memory = budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        request(&other, &heap, &budget, &head),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        request(&programs, &peer, &budget, &head),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(
+        request(&programs, &heap, &budget, &head)
+            .unwrap()
+            .specifier(),
+        original
+    );
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+}
+
+/// Identical numeric module and namespace IDs cannot transfer a dynamic
+/// cache decision to a second realm, even if both spend the same budget.
+#[test]
+fn import_dispatch_stays_in_its_program_registry() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::Heap;
+    use jillclimb_module_graph::{GrantedRoot, Graph, ImportSite, LinkError, Lookup, Scratch};
+    use jillclimb_module_state::{Modules, Outcome};
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let shared = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let unshared = Loader::default();
+    let sources = [program(
+        Goal::Module,
+        include_str!("cases/cached_import_rechecks_transitive_grants_2.js"),
+    )];
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut link = || {
+        let mut env = Environments::<Services>::new();
+        let mut programs = Programs::new();
+        let mut storage = run(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+        let heap: &mut Heap<Services> = &mut storage;
+        let mut scratch = Scratch::empty();
+        let evaluation = run(Graph::Entry(ModuleKey(0), &sources, &shared).link(
+            &host,
+            &mut budget,
+            &mut env,
+            &mut programs,
+            &mut scratch,
+            async move |_| Ok(heap),
+        ))
+        .unwrap_or_else(|_| panic!("module link failed"));
+        let mut modules = Modules::new();
+        run(modules.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+        let code = evaluation.entry().code();
+        modules
+            .begin(&host, &mut budget, code, code, false)
+            .unwrap()
+            .unwrap()
+            .started(&host, &mut budget, &mut programs, Outcome::Done)
+            .unwrap()
+            .unwrap();
+        scratch.finish::<Diagnostic>(&mut budget).unwrap();
+        (storage, env, programs, modules, code)
+    };
+    let (mut home, mut scopes, mut programs, modules, code) = link();
+    let (mut peer, mut other_scopes, mut other, other_modules, same) = link();
+    assert_eq!(code, same);
+    let specifier = "dep".encode_utf16().collect::<Vec<_>>();
+    // An incorrect payer cannot call the loader on behalf of this registry.
+    run(home.reserve(&host, &mut budget, 1, specifier.len())).unwrap();
+    let name = home.intern(&host, &mut budget, &specifier).unwrap().into();
+    let site = ImportSite::new(&programs, &home, &budget, code, name).unwrap();
+    let mut unfunded = Budget::new(&Policy::permissive());
+    assert!(matches!(
+        run(GrantedRoot::resolve(
+            &host,
+            &mut unfunded,
+            &sources,
+            &shared,
+            site
+        )),
+        Err(LinkError::Fault(Fault::InvalidState))
+    ));
+    assert_eq!(shared.calls.load(Relaxed), 0);
+    // A sibling can use this exact registry and payer. Its own valid
+    // queue must not authorize a cache hit on the installed graph.
+    {
+        let mut sibling = jillclimb_heap::OwnedHeap::<Services>::new();
+        let mut jobs = jillclimb_jobs::OwnedJobs::new();
+        run(sibling.reserve(&host, &mut budget, 2, specifier.len())).unwrap();
+        run(jobs.reserve(&host, &mut budget)).unwrap();
+        programs.link_heap(&budget, &mut sibling).unwrap();
+        let id = sibling.intern(&host, &mut budget, &specifier).unwrap();
+        let shell = sibling
+            .create_import_shell(&host, &mut budget, None, Some(code.0))
+            .unwrap();
+        let prepared = shell.prepare(&sibling, id.into()).unwrap();
+        sibling
+            .enqueue_import(&host, &mut budget, &mut jobs, prepared)
+            .unwrap();
+        let permission = jillclimb_import_permission::ImportGrant::sample(&host);
+        let pending = jillclimb_module_state::pending(&jobs, permission.as_ref())
+            .unwrap()
+            .unwrap();
+        let import = pending.import();
+        let edges = modules.retained_edges(&programs, &budget).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        assert!(matches!(
+            run(edges.authorize(&host, &mut budget, &sources, &shared, &sibling, pending)),
+            Err(LinkError::Fault(Fault::InvalidState))
+        ));
+        assert_eq!(shared.calls.load(Relaxed), 0);
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        assert_eq!(
+            jobs.peek().unwrap(),
+            Some(jillclimb_jobs::Job::Import(import))
+        );
+    }
+    // A valid resolution cannot be looked up in the other registry.
+    let site = ImportSite::new(&programs, &home, &budget, code, name).unwrap();
+    let edges = other_modules.retained_edges(&other, &budget).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    let grant = run(GrantedRoot::resolve(
+        &host,
+        &mut budget,
+        &sources,
+        &shared,
+        site,
+    ))
+    .unwrap_or_else(|_| panic!("resolution failed"));
+    assert!(matches!(
+        run(grant.lookup(&edges)),
+        Err(LinkError::Fault(Fault::InvalidState))
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    for (loader, foreign) in [
+        (&shared, true),
+        (&shared, false),
+        (&unshared, true),
+        (&unshared, false),
+    ] {
+        let site = ImportSite::new(&programs, &home, &budget, code, name).unwrap();
+        let edges = modules.retained_edges(&programs, &budget).unwrap();
+        let grant = run(GrantedRoot::resolve(
+            &host,
+            &mut budget,
+            &sources,
+            loader,
+            site,
+        ))
+        .unwrap_or_else(|_| panic!("resolution failed"));
+        let hit = run(grant.lookup(&edges)).unwrap_or_else(|_| panic!("lookup failed"));
+        let fuel = budget.used(Resource::Fuel);
+        let bytes = budget.used(Resource::MemoryBytes);
+        let (heap, env, destination) = if foreign {
+            (&mut peer, &mut other_scopes, &mut other)
+        } else {
+            (&mut home, &mut scopes, &mut programs)
+        };
+        let heap: &mut Heap<Services> = heap;
+        let mut scratch = Scratch::empty();
+        let result = match hit {
+            Lookup::Cached(load) => {
+                assert!(loader.shared);
+                load.into_load(&budget, heap)
+                    .map(|_| ())
+                    .map_err(LinkError::Fault)
+            }
+            Lookup::Fresh(grant) => {
+                assert!(!loader.shared);
+                run(Graph::Import(grant).link(
+                    &host,
+                    &mut budget,
+                    env,
+                    destination,
+                    &mut scratch,
+                    async move |_| Ok(heap),
+                ))
+                .map(|_| ())
+            }
+        };
+        if foreign {
+            assert!(
+                matches!(result, Err(LinkError::Fault(Fault::InvalidState))),
+                include_str!("cases/import_dispatch_stays_in_its_program_registry_2.js"),
+                loader.shared
+            );
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        } else {
+            assert!(result.is_ok());
+        }
+        scratch.finish::<Diagnostic>(&mut budget).unwrap();
+    }
+
+    // A host cancellation between resolution and lookup cannot be masked by a peer.
+    let edges = modules.retained_edges(&programs, &budget).unwrap();
+    let site = ImportSite::new(&programs, &home, &budget, code, name).unwrap();
+    let grant = run(GrantedRoot::resolve(
+        &host,
+        &mut budget,
+        &sources,
+        &shared,
+        site,
+    ))
+    .unwrap_or_else(|_| panic!("resolution failed"));
+    host.cancel.store(true, Relaxed);
+    assert!(matches!(
+        run(grant.lookup(&edges)),
+        Err(LinkError::Fault(Fault::Cancelled))
+    ));
+}
+
+/// Even the first import must install in the heap that supplied the loader inputs.
+#[test]
+fn first_dynamic_grant_cannot_move_between_sibling_heaps() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::Heap;
+    use jillclimb_module_graph::{GrantedRoot, Graph, ImportSite, LinkError, Lookup, Scratch};
+    use jillclimb_module_state::Modules;
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let loader = Loader::default();
+    let sources = [program(
+        Goal::Module,
+        include_str!("cases/first_dynamic_grant_cannot_move_between_sibling_heaps.js"),
+    )];
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut programs = Programs::new();
+    let code = run(programs.retain(
+        &host,
+        &mut budget,
+        &program(
+            Goal::Script,
+            include_str!("cases/inspect_import_on_its_own_heap.js"),
+        ),
+    ))
+    .unwrap();
+    let mut provision = |name: &[u16]| {
+        let mut storage = run(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+        programs.link_heap(&budget, &mut storage).unwrap();
+        run(storage.reserve(&host, &mut budget, 1, name.len())).unwrap();
+        let id = storage.intern(&host, &mut budget, name).unwrap();
+        (storage, id)
+    };
+    let (mut home, id) = provision(&b"dep".map(u16::from));
+    let (mut peer, same) = provision(&b"bad".map(u16::from));
+    assert_eq!(id, same);
+    let modules = Modules::new();
+    let mut env = Environments::<Services>::new();
+    let mut scratch = Scratch::empty();
+    let lookup = |programs: &Programs<Services>, heap: &Heap<Services>, budget: &mut Budget| {
+        let site = ImportSite::new(programs, heap, budget, code, id.into()).unwrap();
+        let edges = modules.retained_edges(programs, budget).unwrap();
+        let grant = run(GrantedRoot::resolve(&host, budget, &sources, &loader, site))?;
+        run(grant.lookup(&edges))
+    };
+    let mut installed = None;
+    for foreign in [true, false] {
+        let Ok(Lookup::Fresh(root)) = lookup(&programs, &home, &mut budget) else {
+            panic!("expected a fresh import");
+        };
+        let heap: &mut Heap<Services> = if foreign { &mut peer } else { &mut home };
+        let before = [Resource::MemoryBytes, Resource::Modules].map(|r| budget.used(r));
+        let result = run(Graph::Import(root).link(
+            &host,
+            &mut budget,
+            &mut env,
+            &mut programs,
+            &mut scratch,
+            async move |_| Ok(heap),
+        ));
+        if foreign {
+            assert!(
+                matches!(result, Err(LinkError::Fault(Fault::InvalidState))),
+                include_str!("cases/first_dynamic_grant_cannot_move_between_sibling_heaps_2.js"),
+                result.is_ok()
+            );
+            assert_eq!(
+                before,
+                [Resource::MemoryBytes, Resource::Modules].map(|r| budget.used(r))
+            );
+        } else {
+            installed = Some(
+                result
+                    .unwrap_or_else(|_| panic!("retry failed"))
+                    .entry()
+                    .code(),
+            );
+        }
+        scratch.finish::<Diagnostic>(&mut budget).unwrap();
+    }
+    // A cached string exception also resolves at the sibling's index.
+    // Neither a sibling request nor a sibling consumer can reuse this grant.
+    let reason = Value::String(id);
+    programs
+        .record_load(
+            &host,
+            &mut budget,
+            installed.unwrap(),
+            code,
+            id,
+            Err(reason),
+        )
+        .unwrap();
+    assert!(matches!(
+        ImportSite::new(&programs, &peer, &budget, code, same.into()),
+        Err(Fault::InvalidState)
+    ));
+    for foreign in [true, false] {
+        let Ok(Lookup::Cached(hit)) = lookup(&programs, &home, &mut budget) else {
+            panic!("expected a cached import");
+        };
+        let result = hit.into_load(&budget, if foreign { &peer } else { &home });
+        if foreign {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        } else {
+            assert_eq!(result.unwrap().result(), Err(reason));
+        }
+    }
+}
+
+#[test]
+fn foreign_collection_cannot_redirect_a_retained_import() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    use jillclimb_heap::{Heap, OwnedHeap};
+    use jillclimb_module_graph::{DependencyEdges, Graph};
+    use jillclimb_module_state::Modules;
+    use jillclimb_programs::Programs;
+
+    let host = Services::new();
+    let loader = Loader::default();
+    let root = ModuleKey(0);
+    let sources = [
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/uncommitted_visit_leaves_the_graph_linked_2.js"),
+        ),
+    ];
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut env = Environments::<Services>::new();
+    let mut programs = Programs::new();
+    // Omitting the leading script from a plan shifts both live module IDs.
+    let script = program(Goal::Script, include_str!("cases/empty.js"));
+    run(programs.retain(&host, &mut budget, &script)).unwrap();
+    let mut storage = OwnedHeap::new();
+    let heap: &mut Heap<Services> = &mut storage;
+    let mut scratch = jillclimb_module_graph::Scratch::empty();
+    let evaluation = run(Graph::Entry(root, &sources, &loader).link(
+        &host,
+        &mut budget,
+        &mut env,
+        &mut programs,
+        &mut scratch,
+        async move |_| Ok(heap),
+    ))
+    .unwrap_or_else(|_| panic!("module link failed"));
+    let mut modules = Modules::new();
+    run(modules.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+    let code = evaluation.cycle::<Diagnostic>(ModuleKey(1)).unwrap();
+    let parent = evaluation.entry().code();
+    let count = programs.gc_len().unwrap();
+    let mut slots = vec![GcSlot::default(); count];
+    let mut gc = Gc::new(&mut slots, [0, 0, count, 0, 0, 0, 0, 0], &|| false).unwrap();
+    gc.index(Space::Program, parent.0).unwrap();
+    gc.index(Space::Program, code.0).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    assert!(matches!(
+        modules.gc_roots(&mut programs, &mut gc, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+    let mut bound = vec![GcSlot::default(); count];
+    let mut claimed = Gc::new(&mut bound, [0, 0, count, 0, 0, 0, 0, 0], &|| false).unwrap();
+    let _key = claimed.bind(Space::Program, count).unwrap();
+    let work = claimed.work();
+    assert!(matches!(
+        modules.gc_roots(&mut programs, &mut claimed, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(claimed.work(), work);
+    assert!(claimed.pop().unwrap().is_none());
+    let mut working = vec![GcSlot::default(); count];
+    let mut marking = Gc::new(&mut working, [0, 0, count, 0, 0, 0, 0, 0], &|| false).unwrap();
+    let mut peer = Programs::new();
+    for source in [&script, &sources[0], &sources[1]] {
+        run(peer.retain(&host, &mut budget, source)).unwrap();
+    }
+    assert!(matches!(
+        modules.gc_roots(&mut peer, &mut marking, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+    let trace = modules
+        .gc_roots(&mut programs, &mut marking, &mut budget)
+        .unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        trace.compact(&mut gc, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+    assert_eq!(programs.gc_len().unwrap(), count);
+    let edges = modules.retained_edges(&programs, &budget).unwrap();
+    assert_eq!(
+        edges.edge(&host, &mut budget, parent, 0).unwrap(),
+        Some(code)
+    );
+
+    // The host may expose the same allocation with reordered rows.
+    // Refuse them before committing the collection or moving a program.
+    let mut fresh = Gc::new(&mut slots, [0, 0, count, 0, 0, 0, 0, 0], &|| false).unwrap();
+    SWAP_ROWS.set(true);
+    assert!(matches!(
+        modules.gc_roots(&mut programs, &mut fresh, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(programs.gc_len().unwrap(), count);
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+}
+
+/// A peer's completed dependency cannot skip a new private evaluation.
+#[test]
+fn checkpoint_keeps_private_evaluation() {
+    use jillclimb::Budget;
+    use jillclimb_environment::Environments;
+    use jillclimb_heap::{Heap, OwnedHeap};
+    use jillclimb_module_graph::{Graph, Scratch};
+    use jillclimb_module_state::{Modules, Outcome};
+    use jillclimb_programs::Programs;
+    use jillclimb_snapshot::{Decoder, Encoder};
+
+    let host = Services::new();
+    let policy = Policy::default();
+    let create = |text: &str| {
+        let loader = Loader {
+            other: Some(ModuleResolution::Module(ModuleKey(2))),
+            ..Loader::default()
+        };
+        // An asynchronous sibling makes the scheduler retain the dependency.
+        let sources = [
+            program(
+                Goal::Module,
+                include_str!("cases/cached_grants_preserve_dependency_aliases.js"),
+            ),
+            program(Goal::Module, text),
+            program(
+                Goal::Module,
+                include_str!("cases/uncommitted_visit_leaves_the_graph_linked_2.js"),
+            ),
+        ];
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::<Services>::new();
+        let mut programs = Programs::new();
+        let mut storage = OwnedHeap::new();
+        let heap: &mut Heap<Services> = &mut storage;
+        let mut scratch = Scratch::empty();
+        let evaluation = run(Graph::Entry(ModuleKey(0), &sources, &loader).link(
+            &host,
+            &mut budget,
+            &mut env,
+            &mut programs,
+            &mut scratch,
+            async move |_| Ok(heap),
+        ))
+        .unwrap_or_else(|_| panic!("link failed"));
+        let mut modules = Modules::new();
+        run(modules.register(&host, &mut budget, &programs, &evaluation)).unwrap();
+        let code = evaluation.cycle::<Diagnostic>(ModuleKey(1)).unwrap();
+        scratch.finish::<Diagnostic>(&mut budget).unwrap();
+        (storage, env, programs, modules, budget, code)
+    };
+    let (heap, env, programs, mut target, mut owner, code) = create(include_str!(
+        "cases/failed_shared_modules_keep_the_reason.js"
+    ));
+    let (_heap, _env, mut images, mut other, mut peer, id) = create(include_str!("cases/empty.js"));
+    assert_eq!(id, code);
+    let done = other
+        .begin(&host, &mut peer, id, id, true)
+        .unwrap()
+        .unwrap()
+        .started(&host, &mut peer, &mut images, Outcome::Done)
+        .unwrap();
+    assert_eq!(done, Ok(Value::Undefined));
+    assert!(
+        target
+            .begin(&host, &mut owner, code, code, true)
+            .unwrap()
+            .is_some()
+    );
+    let mut sink = Output::new(Encoding::Fixed);
+    let mut out = Encoder::new(&host, &mut sink, &owner, 1).unwrap();
+    programs.write_snapshot(&mut out).unwrap();
+    heap.write_snapshot(&mut out).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    assert!(matches!(
+        other.write_snapshot(&mut out),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+    target.write_snapshot(&mut out).unwrap();
+    let point = out.finish().unwrap();
+    let mut source = sink.input();
+    let (mut input, mut resumed) = Decoder::new(&host, &mut source, &point, &policy, 1).unwrap();
+    let mut programs = run(Programs::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let mut heap = run(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    programs
+        .link_meta(&resumed, &mut input, Some(&mut heap))
+        .unwrap();
+    let mut env = run(Environments::<Services>::read_linked_snapshot(
+        &host,
+        &mut resumed,
+        &mut input,
+        |_| Ok(false),
+        |_, _| Ok(false),
+        |link| {
+            Ok(matches!(
+                link,
+                jillclimb_environment::SnapshotLink::Module(_)
+            ))
+        },
+        |_, _, _| Ok(false),
+    ))
+    .unwrap();
+    let mut modules = run(Modules::read_snapshot(
+        &host,
+        &mut resumed,
+        &mut input,
+        &programs,
+        &mut heap,
+        &mut env,
+        |_, _| Ok(false),
+    ))
+    .unwrap();
+    input.reconcile(&resumed).unwrap();
+    input.finish().unwrap();
+    assert!(
+        modules
+            .begin(&host, &mut resumed, code, code, true)
+            .unwrap()
+            .is_some()
+    );
+}
+
 fn install_bridge_stub(r: &Realm<'_, Services>) {
     run(pin!(r.install(
         None,
@@ -3016,16 +4394,18 @@ fn install_bridge_stub(r: &Realm<'_, Services>) {
 /// JS-only restore. Guest scripts with identical source retain `IteratorClose`.
 #[test]
 fn restored_adapter_sequence() {
-    let source =
-        std::fs::read_to_string("jillclimb/runtime/bytecode/wasm_adapter_v9.raw.js").unwrap();
+    let source = include_str!("cases/wasm_adapter_v9.raw.js");
     let host = Services::new();
     let policy = Policy::default();
-    let code = program(Goal::Script, &source);
+    let code = program(Goal::Script, source);
     for adapter in [false, true] {
         let mut r = Realm::new(&host, &policy);
         install_bridge_stub(&r);
         if adapter {
-            run(pin!(r.install_adapter(&code))).unwrap();
+            run(pin!(r.install_adapter(
+                jillclimb::AdapterSource::new(&code).unwrap()
+            )))
+            .unwrap();
         } else {
             run(pin!(r.execute(&code))).unwrap();
         }
@@ -3054,11 +4434,10 @@ fn restored_adapter_sequence() {
 /// options cannot identify the two affected instruction sites exactly.
 #[test]
 fn unrecognized_legacy_adapter() {
-    let source =
-        std::fs::read_to_string("jillclimb/runtime/bytecode/wasm_adapter_v9.raw.js").unwrap();
+    let source = include_str!("cases/wasm_adapter_v9.raw.js");
     let host = Services::new();
     let policy = Policy::default();
-    for (text, strict) in [(source.trim_end(), false), (source.as_str(), true)] {
+    for (text, strict) in [(source.trim_end(), false), (source, true)] {
         let code = run(pin!(compile(
             &Local,
             text,
@@ -3071,7 +4450,10 @@ fn unrecognized_legacy_adapter() {
         .unwrap();
         let r = Realm::new(&host, &policy);
         install_bridge_stub(&r);
-        run(pin!(r.install_adapter(&code))).unwrap();
+        run(pin!(r.install_adapter(
+            jillclimb::AdapterSource::new(&code).unwrap()
+        )))
+        .unwrap();
         let mut data = Output::new(Encoding::Fixed);
         let saved = r.snapshot(&mut data).unwrap();
         let restored = run(pin!(Realm::restore(

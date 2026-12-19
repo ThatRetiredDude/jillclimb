@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "lane",
+    src = "lib.rs",
+    visibility = [
+        "//tests/suites/wasm_numeric/clients:__pkg__",
+        "//willclimb/runtime/numeric/simd:__pkg__",
+    ],
+    deps = [
+        "//willclimb/runtime/numeric/real",
+        "//willclimb/runtime/value",
+    ],
+)

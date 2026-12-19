@@ -3,11 +3,12 @@
 //! records contain only guest handles. Private links are rebuilt locally.
 #![no_std]
 
-use jillclimb_await_pair::Handlers;
-use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{
+    AsyncGenerator, AwaitHandlers, Heap, HeapHost, JobLinks, JobRealms, ObjectKind,
+};
 use jillclimb_jobs::{
-    Callback, Callbacks, Capture, Function, Job, JobContext, JobHost, Jobs, Promise, Reactions,
-    RealmTarget, Restore, Settlement,
+    Callbacks, Capture, Dormant, Function, Job, JobContext, JobHost, Jobs, OwnedJobs, Promise,
+    Reactions, RealmTarget, Restore, SavedRealm, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, ScriptOrModule};
@@ -36,9 +37,7 @@ pub struct Links<B, S> {
 struct Chains {
     found: u32,
     linked: u32,
-    required_pairs: u32,
-    pairs: u32,
-    paired: Option<ObjectId>,
+    pending_reject: Option<ObjectId>,
 }
 
 impl Chains {
@@ -46,76 +45,64 @@ impl Chains {
         &mut self,
         input: &mut Decoder<'_, H, R>,
         heap: &Heap<H>,
-        first: Element,
+        primary: Element,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         H: HeapHost,
         R: Reader,
     {
         self.found = self.found.checked_add(1).ok_or(SnapshotError::Invalid)?;
-        let Some(group) = first.group() else {
-            return Ok(());
-        };
-        if group.callback.index() >= first.id().index() {
+        // Every allSettled batch issues its own reject handler before
+        // the next batch can issue a primary. Property slots may intervene.
+        if self.pending_reject.is_some() {
             return Err(SnapshotError::Invalid);
         }
-        require_callable(heap, group.callback)?;
-        let mut id = group.last;
+        let head = primary.first();
+        let group = match primary.group() {
+            Some(group) => group,
+            None => element(heap, head)?.group().ok_or(SnapshotError::Invalid)?,
+        };
+        if group.kind() == Kind::AllSettled {
+            self.pending_reject = Some(primary.id());
+        }
+        if primary.id() != head {
+            return Ok(());
+        }
+        require_callable(heap, group.callback())?;
+        let mut id = group.last();
         loop {
             input.check()?;
             self.linked = self.linked.checked_add(1).ok_or(SnapshotError::Invalid)?;
-            if group.kind == Kind::AllSettled {
-                self.required_pairs = self
-                    .required_pairs
-                    .checked_add(1)
-                    .ok_or(SnapshotError::Invalid)?;
-            }
             let item = element(heap, id)?;
-            if item.first() != first.id()
+            if item.first() != head
                 || matches!(
-                    (group.kind, item.result()),
+                    (group.kind(), item.result()),
                     (Kind::All, Some(Err(_))) | (Kind::Any, Some(Ok(_)))
                 )
             {
                 return Err(SnapshotError::Invalid);
             }
-            if id == first.id() {
+            let Some(previous) = item.previous() else {
                 return Ok(());
-            }
-            id = item.previous().ok_or(SnapshotError::Invalid)?;
+            };
+            id = previous;
         }
     }
 
-    /// Both callbacks are issued in one batch. In heap order the
-    /// secondary callbacks therefore refer to strictly increasing owners.
-    fn pair<H, E>(
-        &mut self,
-        heap: &Heap<H>,
-        id: ObjectId,
-        primary: ObjectId,
-    ) -> Result<(), SnapshotError<H::Error, E>>
-    where
-        H: HeapHost,
-    {
-        let first = element(heap, primary)?.first();
-        if primary.index() >= id.index()
-            || self.paired.is_some_and(|p| p.index() >= primary.index())
-            || !matches!(element(heap,first)?.group(), Some(group) if group.kind == Kind::AllSettled)
-        {
+    fn pair<H, E>(&mut self, primary: ObjectId) -> Result<(), SnapshotError<H, E>> {
+        if self.pending_reject.take() != Some(primary) {
             return Err(SnapshotError::Invalid);
         }
-        self.paired = Some(primary);
-        self.pairs = self.pairs.checked_add(1).ok_or(SnapshotError::Invalid)?;
         Ok(())
     }
 }
 
 enum Ready {
-    Reaction,
-    Thenable,
+    Reaction(SavedRealm),
+    Thenable(SavedRealm),
     Import { typed: bool },
     Imported,
-    ImportReaction,
+    ImportReaction(JobContext),
 }
 
 impl Ready {
@@ -124,7 +111,7 @@ impl Ready {
         input: &mut Decoder<'_, H, R>,
         heap: &Heap<H>,
         resolve: &impl Fn(CodeId) -> Result<Option<ScriptOrModule>, Fault<H::Error>>,
-    ) -> Result<(Self, JobContext), SnapshotError<H::Error, R::Error>>
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: HeapHost,
         R: Reader,
@@ -154,19 +141,16 @@ impl Ready {
         } else {
             None
         };
-        let kind = match tag {
-            0 => Self::Reaction,
-            1 => Self::Thenable,
-            2 => Self::Import { typed: false },
-            5 => Self::Import { typed: true },
-            3 => Self::Imported,
-            4 => Self::ImportReaction,
-            _ => return Err(SnapshotError::Invalid),
-        };
-        if source.is_some() && matches!(kind, Self::Import { .. } | Self::Imported) {
-            return Err(SnapshotError::Invalid);
+        let context = JobContext { realm, source };
+        match (tag, realm, source) {
+            (0, _, _) => Ok(Self::Reaction(SavedRealm::new(context))),
+            (1, _, _) => Ok(Self::Thenable(SavedRealm::new(context))),
+            (2, RealmId::PRIMARY, None) => Ok(Self::Import { typed: false }),
+            (5, RealmId::PRIMARY, None) => Ok(Self::Import { typed: true }),
+            (3, RealmId::PRIMARY, None) => Ok(Self::Imported),
+            (4, RealmId::PRIMARY, _) => Ok(Self::ImportReaction(context)),
+            _ => Err(SnapshotError::Invalid),
         }
-        Ok((kind, JobContext { realm, source }))
     }
 
     /// Use the same write sites for the three fixed-width records to keep
@@ -181,7 +165,9 @@ impl Ready {
         W: Writer,
     {
         let (tag, fields) = match job {
-            Job::Reaction { promise, reactions } => {
+            Job::Reaction {
+                promise, reactions, ..
+            } => {
                 out.named_u8(kind, 0)?;
                 out.named_u32("promise_id", promise.index())?;
                 return write_reactions(out, reactions, false);
@@ -190,12 +176,13 @@ impl Ready {
                 resolver,
                 thenable,
                 then,
+                ..
             } => (
                 1,
                 [
                     ("promise_id", resolver.promise().index()),
                     ("thenable_id", thenable.index()),
-                    ("then_id", then.index()),
+                    ("then_id", then.function.index()),
                 ],
             ),
             Job::Import(request) => (
@@ -219,7 +206,7 @@ impl Ready {
                     Err(reason) => out.named_value("rejection", reason),
                 };
             }
-            Job::ImportReaction(reaction) => (
+            Job::ImportReaction { reaction, .. } => (
                 4,
                 [
                     ("promise_id", reaction.evaluation.index()),
@@ -252,24 +239,27 @@ where
     H: HeapHost + JobHost,
     W: Writer,
 {
+    if jobs.needs_source() || heap.check_jobs(jobs, out.budget()).is_err() {
+        return Err(SnapshotError::Invalid);
+    }
     out.begin("jobs")?;
     out.named_size("capacity", jobs.capacity())?;
     let mut ready = jobs.ready_jobs();
     out.named_u32("ready_count", ready.count())?;
-    while let Some(queued) = ready.next(jobs)? {
+    while let Some(queued) = ready.read()? {
         out.begin("job")?;
         let mut kind = "kind";
-        if queued.context.realm != RealmId::PRIMARY {
+        if queued.realm() != RealmId::PRIMARY {
             out.named_u8(kind, REALM_PREFIX)?;
-            out.named_u32("realm_id", queued.context.realm.index())?;
+            out.named_u32("realm_id", queued.realm().index())?;
             kind = "prefixed_kind";
         }
-        if let Some(source) = queued.context.source {
+        if let Some(source) = queued.context().source {
             out.named_u8(kind, SOURCE_PREFIX)?;
             out.named_u32("source_id", source.code().0)?;
             kind = "sourced_kind";
         }
-        Ready::write(out, kind, queued.job)?;
+        Ready::write(out, kind, queued)?;
         out.end()?;
     }
     let slot_count = heap.slot_count()?;
@@ -288,32 +278,23 @@ where
         if !promise.valid_idle(ObjectId::new(slot), out.spent_fuel()) {
             return Err(SnapshotError::Invalid);
         }
-        let mut dormant = promise.dormant();
+        let mut dormant = promise.dormant(jobs);
         if dormant.count() == 0 {
             continue;
         }
         out.begin("queue")?;
         out.named_u32("reaction_count", dormant.count())?;
-        while let Some(job) = dormant.next(jobs)? {
+        while let Some(job) = dormant.read_snapshot()? {
             out.begin("reaction")?;
             match job {
-                Job::Reaction { promise, reactions } => {
-                    if promise.index() != slot {
-                        return Err(SnapshotError::Invalid);
-                    }
+                Dormant::Reaction { reactions, .. } => {
                     write_reactions(out, reactions, true)?;
                 }
-                Job::ImportReaction(reaction) => {
-                    if reaction.evaluation.index() != slot {
-                        return Err(SnapshotError::Invalid);
-                    }
+                Dormant::ImportReaction(reaction) => {
                     // Ordinary dormant records begin with a 0/1 handler flag.
                     out.named_u8("kind", 4)?;
                     out.named_u32("result_promise_id", reaction.promise.index())?;
                     out.named_u32("namespace_id", reaction.namespace.index())?;
-                }
-                Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
-                    return Err(SnapshotError::Invalid);
                 }
             }
             out.end()?;
@@ -341,7 +322,7 @@ pub async fn read_snapshot<H, R>(
         &Heap<H>,
         ObjectId,
     ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
-) -> Result<Jobs<H>, SnapshotError<H::Error, R::Error>>
+) -> Result<OwnedJobs<H>, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,
     R: Reader,
@@ -351,13 +332,15 @@ where
         resolve,
     } = links;
     Jobs::read_snapshot(host, budget, input, timers, |input, ready, jobs| {
+        let mut links = heap.restore_jobs(jobs).map_err(SnapshotError::link)?;
+        let heap = &mut links;
         if ready != 0 {
-            heap.index_job_realms(input)?;
-        }
-        for _ in 0..ready {
-            input.begin("job")?;
-            read_ready(input, heap, jobs, &valid_bigint, &resolve)?;
-            input.end()?;
+            let mut realms = heap.index_job_realms(input)?;
+            for _ in 0..ready {
+                input.begin("job")?;
+                read_ready(input, &mut realms, jobs, &valid_bigint, &resolve)?;
+                input.end()?;
+            }
         }
         let slot_count = heap.slot_count()?;
         let mut chains = Chains::default();
@@ -368,7 +351,10 @@ where
             let id = ObjectId::new(slot);
             let kind = heap.object_at(slot)?;
             if let Some(ObjectKind::Promise(mut promise)) = kind {
-                read_dormant(input, heap, jobs, id, &mut promise)?;
+                if promise.id() != id {
+                    return Err(SnapshotError::Invalid);
+                }
+                read_dormant(input, heap, jobs, &mut promise)?;
                 if promise.unlinked_reaction() {
                     first_unlinked = first_unlinked.min(slot);
                     last_unlinked = slot;
@@ -401,7 +387,7 @@ where
                             check_value(heap, value, &valid_bigint).map_err(SnapshotError::link)?;
                         }
                     }
-                    Function::RejectElement(primary) => chains.pair(heap, id, primary)?,
+                    Function::RejectElement(primary) => chains.pair(primary)?,
                     Function::Finally { ctor, callback, .. } => {
                         require_callable(heap, ctor)?;
                         if !is_constructor(input, heap, ctor)? {
@@ -428,7 +414,7 @@ where
                 return Err(SnapshotError::Invalid);
             }
         }
-        if chains.found != chains.linked || chains.required_pairs != chains.pairs {
+        if chains.found != chains.linked || chains.pending_reject.is_some() {
             return Err(SnapshotError::Invalid);
         }
         // An import or disposal result can predate the promise it awaits.
@@ -450,15 +436,15 @@ where
 
 fn read_dormant<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &mut Heap<H>,
+    heap: &mut JobLinks<'_, H>,
     jobs: &mut Restore<'_, H>,
-    id: ObjectId,
     promise: &mut Promise,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,
     R: Reader,
 {
+    let id = promise.id();
     let reserved = jobs.open_result(promise);
     if promise.result().is_none() && promise.handled() {
         input.begin("queue")?;
@@ -472,8 +458,8 @@ where
             input.begin("reaction")?;
             match input.named_u8("kind")? {
                 tag @ (0 | 1 | DISPOSAL) => {
-                    let reactions = read_reactions(input, heap, id, tag)?;
-                    jobs.reaction(promise, reactions, None)?;
+                    let reactions = read_reactions(input, heap, jobs, id, tag)?;
+                    jobs.dormant_reaction(promise, reactions)?;
                 }
                 4 if heap.realm_of(id)? == RealmId::PRIMARY => {
                     read_import_reaction(input, heap, jobs, promise, None)?
@@ -483,16 +469,16 @@ where
             input.end()?;
         }
         input.end()?;
-        heap.set_kind(id, ObjectKind::Promise(*promise))?;
-    } else if reserved {
-        heap.set_kind(id, ObjectKind::Promise(*promise))?;
+    } else if !reserved {
+        return Ok(());
     }
+    heap.update_promise(jobs, *promise)?;
     Ok(())
 }
 
 fn read_requests<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &mut Heap<H>,
+    heap: &mut JobLinks<'_, H>,
     jobs: &mut Restore<'_, H>,
     id: ObjectId,
     state: AsyncGenerator,
@@ -505,22 +491,16 @@ where
     // Every request creates a fresh capability after receiving its
     // argument. A later request cannot precede an earlier result.
     let mut previous = id;
-    let requests = jobs.read_requests(input, id, |value, callbacks| {
-        let result = heap.reserve_result(callbacks)?;
+    let requests = jobs.read_requests(input, id, |value, request| {
+        let callbacks = request.callbacks();
+        let result = heap.reserve_request_result(request)?;
         if previous.index() >= result.index() || !jillclimb_heap::predates(value, result) {
             return Err(Fault::InvalidState);
         }
         previous = callbacks.reject;
         check_value(heap, value, valid_bigint)
     })?;
-    let state = match state {
-        AsyncGenerator::Executing(_) => AsyncGenerator::Executing(requests),
-        AsyncGenerator::Draining(_) => AsyncGenerator::Draining(requests),
-        AsyncGenerator::SuspendedStart
-        | AsyncGenerator::SuspendedYield
-        | AsyncGenerator::Completed => return Err(SnapshotError::Invalid),
-    };
-    heap.set_kind(id, ObjectKind::AsyncGenerator(state))?;
+    heap.restore_requests(requests, state)?;
     Ok(())
 }
 
@@ -567,7 +547,7 @@ where
 
 fn read_ready<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &mut Heap<H>,
+    heap: &mut JobRealms<'_, H>,
     jobs: &mut Restore<'_, H>,
     valid_bigint: &impl Fn(BigIntId) -> bool,
     resolve: &impl Fn(CodeId) -> Result<Option<ScriptOrModule>, Fault<H::Error>>,
@@ -576,51 +556,47 @@ where
     H: HeapHost + JobHost,
     R: Reader,
 {
-    let (tag, context) = Ready::read(input, heap, resolve)?;
-    let realm = context.realm;
+    let tag = Ready::read(input, heap, resolve)?;
     let id = ObjectId::new(input.named_u32("promise_id")?);
     let mut promise = source(heap, id)?;
     if matches!(
         tag,
-        Ready::Import { .. } | Ready::Imported | Ready::ImportReaction
-    ) && (realm != RealmId::PRIMARY || heap.realm_of(id)? != RealmId::PRIMARY)
+        Ready::Import { .. } | Ready::Imported | Ready::ImportReaction(_)
+    ) && heap.realm_of(id)? != RealmId::PRIMARY
     {
         return Err(SnapshotError::Invalid);
     }
     match tag {
-        Ready::Reaction => {
+        Ready::Reaction(realm) => {
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
             let tag = if input.legacy_disposal() {
                 u8::from(input.named_flag("has_fulfilled")?)
             } else {
                 input.named_u8("reaction_kind")?
             };
-            let reactions = read_reactions(input, heap, id, tag)?;
-            let target = reactions.selected(result).realm_target(id);
-            let mut context = context;
-            if let RealmTarget::Direct(callback) = target
-                && input.legacy_realms()
+            let reactions = read_reactions(input, &mut heap.links(), jobs, id, tag)?;
+            // Before v30, forwarding retained the source promise's realm.
+            let realm = if input.legacy_realms()
+                && let RealmTarget::Direct(callback) = reactions.selected(result).realm_target(id)
             {
-                // Before v30, forwarding captured the source promise's realm.
-                // Check the old link before switching to the selected callback.
-                check_capture(input, heap, realm, RealmTarget::Direct(id))?;
-                context.realm = heap.realm_of(callback)?;
-            }
-            check_capture(input, heap, context.realm, target)?;
-            return jobs.reaction(&mut promise, reactions, Some(context));
+                realm
+                    .forwarded(heap.realm_of(id)?, heap.realm_of(callback)?)
+                    .ok_or(SnapshotError::Invalid)?
+            } else {
+                realm
+            };
+            return jobs.reaction(&mut promise, reactions, realm, |target| {
+                lookup_realm(input.traversal(), heap, target)
+            });
         }
-        Ready::Thenable => {
+        Ready::Thenable(realm) => {
             let thenable = ObjectId::new(input.named_u32("thenable_id")?);
             heap.check_value(Value::Object(thenable))
                 .map_err(SnapshotError::link)?;
             let function = read_callable(input, heap, "then_id")?;
-            let target = RealmTarget::Handler {
-                source: id,
-                function,
-            };
-            check_capture(input, heap, realm, target)?;
-            let then = Callback { function, realm };
-            jobs.thenable(&mut promise, thenable, then, context.source)?;
+            jobs.thenable(&mut promise, thenable, function, realm, |target| {
+                lookup_realm(input.traversal(), heap, target)
+            })?;
         }
         Ready::Import { typed } => {
             // The VM verifies the referrer against its retained programs.
@@ -645,17 +621,23 @@ where
             };
             jobs.imported(&mut promise, result)?;
         }
-        Ready::ImportReaction => {
-            return read_import_reaction(input, heap, jobs, &mut promise, Some(context));
+        Ready::ImportReaction(context) => {
+            return read_import_reaction(
+                input,
+                &mut heap.links(),
+                jobs,
+                &mut promise,
+                Some(context),
+            );
         }
     }
-    heap.set_kind(id, ObjectKind::Promise(promise))?;
+    heap.links().update_promise(jobs, promise)?;
     Ok(())
 }
 
 fn read_import_reaction<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &mut Heap<H>,
+    heap: &mut JobLinks<'_, H>,
     jobs: &mut Restore<'_, H>,
     evaluation: &mut Promise,
     ready: Option<JobContext>,
@@ -673,7 +655,7 @@ where
     // The module scope and load history are checked together once all
     // stores exist. The owner can link exactly once, even across lists.
     jobs.import_reaction(&mut promise, evaluation, namespace, ready)?;
-    heap.set_kind(id, ObjectKind::Promise(promise))?;
+    heap.update_promise(jobs, promise)?;
     Ok(())
 }
 
@@ -696,42 +678,37 @@ where
     Ok(id)
 }
 
-/// A live chain has one possible realm. Revocation can erase its target
-/// before or after enqueueing, so only the realm link remains verifiable.
-fn check_capture<H, R>(
-    input: &mut Decoder<'_, H, R>,
-    heap: &Heap<H>,
-    captured: RealmId,
+fn lookup_realm<H>(
+    mut scan: jillclimb_snapshot::Traversal<'_, H>,
+    heap: &JobRealms<'_, H>,
     target: RealmTarget,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
+) -> Result<Option<RealmId>, Fault<H::Error>>
 where
     H: HeapHost,
-    R: Reader,
 {
-    let expected = if let RealmTarget::Handler { function, .. } = target
+    let mut check = || scan.check().map_err(jillclimb_policy::Stop::fault);
+    if let RealmTarget::Handler { function, .. } = target
         && !matches!(
             heap.object_at(function.index())?,
             Some(ObjectKind::Await { .. })
-        ) {
-        input.check()?;
-        heap.indexed_job_realm(function)?
+        )
+    {
+        check()?;
+        heap.indexed_job_realm(function)
     } else {
-        jillclimb_function_realm::job(heap, target, || input.check())?
-    };
-    if expected.is_some_and(|realm| realm != captured) {
-        return Err(SnapshotError::Invalid);
+        jillclimb_function_realm::job(heap, target, check)
     }
-    Ok(())
 }
 
 fn read_reactions<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &mut Heap<H>,
-    source: ObjectId,
+    heap: &mut JobLinks<'_, H>,
+    jobs: &Restore<'_, H>,
+    source_id: ObjectId,
     tag: u8,
 ) -> Result<Reactions, SnapshotError<H::Error, R::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + JobHost,
     R: Reader,
 {
     let fulfilled = match tag {
@@ -739,15 +716,11 @@ where
         1 => Some(ObjectId::new(input.named_u32("fulfilled_id")?)),
         DISPOSAL if !input.legacy_disposal() => {
             let output = ObjectId::new(input.named_u32("result_promise_id")?);
-            let ObjectKind::Promise(mut promise) =
-                heap.kind(output).map_err(SnapshotError::link)?
-            else {
-                return Err(SnapshotError::Invalid);
-            };
+            let mut promise = source(heap, output)?;
             let reaction = promise
-                .link_disposal(source)
+                .link_disposal(source_id)
                 .ok_or(SnapshotError::Invalid)?;
-            heap.set_kind(output, ObjectKind::Promise(promise))?;
+            heap.update_promise(jobs, promise)?;
             return Ok(reaction);
         }
         _ => return Err(SnapshotError::Invalid),
@@ -758,7 +731,10 @@ where
         None
     };
     if !input.named_flag("has_capability")? {
-        return Handlers::link(heap, source, fulfilled, rejected).map_err(SnapshotError::link);
+        let (Some(owner), Some(reject)) = (fulfilled, rejected) else {
+            return Err(SnapshotError::link(Fault::InvalidState));
+        };
+        return AwaitHandlers::link(heap, source_id, owner, reject).map_err(SnapshotError::link);
     }
     let capability = Callbacks {
         resolve: read_callable(input, heap, "resolve_id")?,
@@ -802,6 +778,9 @@ where
     let ObjectKind::Promise(promise) = heap.kind(id).map_err(SnapshotError::link)? else {
         return Err(SnapshotError::Invalid);
     };
+    if promise.id() != id {
+        return Err(SnapshotError::Invalid);
+    }
     Ok(promise)
 }
 

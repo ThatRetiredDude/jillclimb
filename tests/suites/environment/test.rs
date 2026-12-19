@@ -15,11 +15,11 @@ use jillclimb_environment::{
     Assignment, BindingId, BindingKind, EnvironmentAccess, EnvironmentHost, EnvironmentId,
     EnvironmentSlot, NameSource, TailScopes,
 };
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, live};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
-use jillclimb_value::{ObjectId, StringId, Value};
+use jillclimb_value::{CodeId, ObjectId, StringId, Value};
 
 const GLOBAL: EnvironmentId = EnvironmentId::GLOBAL;
 const X: StringId = StringId::new(0);
@@ -35,6 +35,7 @@ struct TestHost {
     response: Mutex<Response>,
     views: Arc<Mutex<Option<usize>>>,
     exposed: Arc<Mutex<View>>,
+    panic_on_drop: Arc<AtomicBool>,
 }
 
 struct Children(bool);
@@ -98,16 +99,20 @@ impl EnvironmentHost for TestHost {
         buffer.resize(count + 1, EnvironmentSlot::default());
         Ok(Buffer {
             data: buffer,
+            stale: Vec::new(),
             views: Arc::clone(&self.views),
             exposed: Arc::clone(&self.exposed),
+            panic_on_drop: Arc::clone(&self.panic_on_drop),
         })
     }
 }
 
 struct Buffer {
     data: Vec<EnvironmentSlot>,
+    stale: Vec<EnvironmentSlot>,
     views: Arc<Mutex<Option<usize>>>,
     exposed: Arc<Mutex<View>>,
+    panic_on_drop: Arc<AtomicBool>,
 }
 
 impl Buffer {
@@ -121,7 +126,7 @@ impl Buffer {
                 }
                 false
             }
-            View::Original => false,
+            View::Original | View::Capture | View::Stale => false,
             View::ShiftReadOnce => {
                 if !write {
                     *view = View::Original;
@@ -130,6 +135,11 @@ impl Buffer {
             }
             View::ShiftRead => !write,
             View::ShiftWrite => write,
+            View::ShiftBoth => true,
+            View::Pulse => {
+                *self.views.lock().unwrap() = (!write).then_some(0);
+                false
+            }
         };
         if shift {
             1..self.data.len()
@@ -139,8 +149,20 @@ impl Buffer {
     }
 }
 
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        assert!(
+            !self.panic_on_drop.swap(false, Relaxed),
+            "retiring lexical storage"
+        );
+    }
+}
+
 impl AsRef<[EnvironmentSlot]> for Buffer {
     fn as_ref(&self) -> &[EnvironmentSlot] {
+        if matches!(*self.exposed.lock().unwrap(), View::Stale) {
+            return &self.stale;
+        }
         &self.data[self.range(false)]
     }
 }
@@ -151,6 +173,11 @@ impl AsMut<[EnvironmentSlot]> for Buffer {
             *n = n.saturating_sub(1);
         }
         let range = self.range(true);
+        match *self.exposed.lock().unwrap() {
+            View::Capture => self.stale = self.data[range.clone()].to_vec(),
+            View::Stale => return &mut self.stale,
+            _ => {}
+        }
         &mut self.data[range]
     }
 }
@@ -166,6 +193,10 @@ enum View {
     ShiftRead,
     ShiftReadOnce,
     ShiftWrite,
+    ShiftBoth,
+    Pulse,
+    Capture,
+    Stale,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -711,12 +742,17 @@ fn restoring_independent_name_chains_is_atomic() {
         let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let mut batch = env.declarations(scope).unwrap();
         let value = Value::Number(13.0);
-        let binding = batch
+        batch
             .create(&host, &mut budget, X, BindingKind::Mutable, Some(value))
             .unwrap()
             .unwrap();
-        let private = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.private(&host, &mut budget, X).unwrap().unwrap();
         batch.commit(&host, &mut budget).unwrap();
+        let binding = env.own(&host, &mut budget, scope, X).unwrap().unwrap();
+        let private = env
+            .resolve_private(&host, &mut budget, scope, X)
+            .unwrap()
+            .unwrap();
 
         let mut data = Tape::default();
         let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
@@ -1470,6 +1506,16 @@ fn indexed_declarations() {
             env.initialize(&host, &mut budget, id, value).unwrap();
             cells.push((name, id, value));
         }
+        // Sizing the clone must never spend or stop an unrelated account.
+        let mut limited = policy.clone();
+        limited.set(Resource::Fuel, Limit::Finite(1));
+        let mut peer = Budget::new(&limited);
+        assert_eq!(
+            done(env.clone_scope(&host, &mut peer, scope)),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(peer.used(Resource::Fuel), 0);
+        peer.status::<Infallible>().unwrap();
         let sibling = done(env.clone_scope(&host, &mut budget, scope)).unwrap();
         let mut tape = Tape::default();
         let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
@@ -1545,11 +1591,11 @@ fn colliding_lexicals() {
         let mut batch = env.declarations(scope).unwrap();
         let mut cells = Vec::new();
         for name in names {
-            let id = batch
+            batch
                 .create(&host, &mut budget, name, BindingKind::Mutable, None)
                 .unwrap()
                 .unwrap();
-            cells.push((name, id));
+            cells.push(name);
         }
         batch.commit(&host, &mut budget).unwrap();
         let live = budget.used(Resource::Fuel);
@@ -1578,8 +1624,8 @@ fn colliding_lexicals() {
         out.finish().unwrap();
         assert_eq!(data.0, replay.0);
         assert_eq!(staged.used(Resource::Fuel), live);
-        for (name, id) in cells {
-            assert_eq!(env.own(&host, &mut budget, scope, name), Ok(Some(id)));
+        for name in cells {
+            let id = env.own(&host, &mut budget, scope, name).unwrap().unwrap();
             assert_eq!(restored.own(&host, &mut staged, scope, name), Ok(Some(id)));
         }
         assert_eq!(staged.used(Resource::Fuel), budget.used(Resource::Fuel));
@@ -1614,7 +1660,7 @@ fn deepest_name() {
             .unwrap()
             .unwrap();
     }
-    let last = batch
+    batch
         .create(&host, &mut budget, X, BindingKind::Mutable, None)
         .unwrap()
         .unwrap();
@@ -1623,7 +1669,7 @@ fn deepest_name() {
         Ok(None)
     );
     batch.commit(&host, &mut budget).unwrap();
-    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(last)));
+    assert!(env.own(&host, &mut budget, scope, X).unwrap().is_some());
 }
 
 /// A rolled-back spelling must stay absent after its ID is reused for a
@@ -1640,7 +1686,7 @@ fn discarded_name_links() {
         let mut batch = env
             .eval_declarations(&host, &mut budget, child, outer)
             .unwrap();
-        let id = batch
+        batch
             .create(
                 &host,
                 &mut budget,
@@ -1651,7 +1697,7 @@ fn discarded_name_links() {
             .unwrap()
             .unwrap();
         batch.commit(&host, &mut budget).unwrap();
-        id
+        env.own(&host, &mut budget, outer, X).unwrap().unwrap()
     };
     assert!(env.delete(&host, &mut budget, eval).unwrap());
     {
@@ -1900,14 +1946,11 @@ fn derived_receiver() {
                 Err(Fault::InvalidState)
             );
         }
-        *host.views.lock().unwrap() = Some(1);
-        let mut cancelled = Budget::new(&policy);
+        let mut peer = Budget::new(&policy);
         assert_eq!(
-            env.bind_receiver(&host, &mut cancelled, arrow, callee, object),
-            Err(Fault::Cancelled)
+            env.bind_receiver(&host, &mut peer, arrow, callee, object),
+            Err(Fault::InvalidState)
         );
-        *host.views.lock().unwrap() = None;
-        assert_eq!(cancelled.check(&host), Err(Fault::Cancelled));
         assert_eq!(env.this(&host, &mut budget, arrow), Ok(Some(before)));
         assert_eq!(
             env.bind_receiver(&host, &mut budget, arrow, callee, object),
@@ -2213,11 +2256,11 @@ fn declaration_commit_rejects_replaced_scope() {
                 let mut group = env
                     .eval_declarations(&host, &mut budget, scope, variables)
                     .unwrap();
-                let x = group
+                group
                     .create(&host, &mut budget, X, BindingKind::Mutable, None)
                     .unwrap()
                     .unwrap();
-                let y = group
+                group
                     .create(
                         &host,
                         &mut budget,
@@ -2229,12 +2272,14 @@ fn declaration_commit_rejects_replaced_scope() {
                     .unwrap();
                 if retry {
                     group.commit(&host, &mut budget).unwrap();
-                    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(x)));
-                    assert_eq!(env.own(&host, &mut budget, variables, Y), Ok(Some(y)));
+                    assert!(env.own(&host, &mut budget, scope, X).unwrap().is_some());
+                    assert!(env.own(&host, &mut budget, variables, Y).unwrap().is_some());
                 } else {
                     *host.exposed.lock().unwrap() = View::ShiftWrite;
                     assert_eq!(
-                        group.commit_with(|| panic!("published a changed scope")),
+                        group.commit_with(&host, &mut budget, |_| panic!(
+                            "published a changed scope"
+                        )),
                         Err(Fault::InvalidState)
                     );
                     *host.exposed.lock().unwrap() = View::Original;
@@ -2258,8 +2303,12 @@ fn private_lookup_and_export_reject_replaced_slot() {
         let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let inner = env.nest_checked(&host, &mut budget, outer).unwrap();
         let mut group = env.declarations(inner).unwrap();
-        let id = group.private(&host, &mut budget, X).unwrap().unwrap();
+        group.private(&host, &mut budget, X).unwrap().unwrap();
         group.commit(&host, &mut budget).unwrap();
+        let id = env
+            .resolve_private(&host, &mut budget, inner, X)
+            .unwrap()
+            .unwrap();
         *host.exposed.lock().unwrap() = View::ShiftRead;
         assert_eq!(
             env.resolve_private(&host, &mut budget, outer, X),
@@ -2293,9 +2342,17 @@ fn private_search_requires_the_original_slot_and_owner() {
         let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let inner = env.nest_checked(&host, &mut budget, outer).unwrap();
         let mut group = env.declarations(inner).unwrap();
-        let y = group.private(&host, &mut budget, Y).unwrap().unwrap();
-        let x = group.private(&host, &mut budget, X).unwrap().unwrap();
+        group.private(&host, &mut budget, Y).unwrap().unwrap();
+        group.private(&host, &mut budget, X).unwrap().unwrap();
         group.commit(&host, &mut budget).unwrap();
+        let y = env
+            .resolve_private(&host, &mut budget, inner, Y)
+            .unwrap()
+            .unwrap();
+        let x = env
+            .resolve_private(&host, &mut budget, inner, X)
+            .unwrap()
+            .unwrap();
         *host.exposed.lock().unwrap() = View::ShiftReadOnce;
         assert_eq!(env.check_private(y), Err(Fault::InvalidState));
         *host.exposed.lock().unwrap() = View::ShiftReadOnce;
@@ -2368,7 +2425,7 @@ fn grouped_growth() {
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         {
             let future = pin!(env.reserve_with(&host, &mut budget, 1, async |meter| {
-                let _reservation = meter.reserve(&host, Resource::MemoryBytes, 8)?;
+                let _reservation = meter.reserve(&host, live::MemoryBytes, 8)?;
                 pending().await
             }));
             assert!(
@@ -2522,7 +2579,7 @@ fn parameter_mapping_is_atomic() {
         let host = TestHost::default();
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
-        done(env.reserve(&host, &mut budget, 5)).unwrap();
+        done(env.reserve(&host, &mut budget, 6)).unwrap();
         let base = env
             .nest_callee(
                 &host,
@@ -2532,6 +2589,11 @@ fn parameter_mapping_is_atomic() {
                 Value::Null,
                 None,
             )
+            .unwrap();
+        // An unmapped constant visited on the way to X must survive rollback.
+        let z = StringId::new(2);
+        let constant = env
+            .create(&host, &mut budget, base, z, BindingKind::Immutable)
             .unwrap();
         let x = env
             .create(&host, &mut budget, base, X, BindingKind::Mutable)
@@ -2547,13 +2609,26 @@ fn parameter_mapping_is_atomic() {
             env.initialize(&host, &mut budget, id, Value::Null).unwrap();
         }
         let param = ParameterId::new(8).unwrap();
+        // A peer cannot install a parameter alias on this arena's cell.
+        let mut peer = Budget::new(&Policy::default());
+        let result = done(env.map_arguments(
+            &host,
+            &mut peer,
+            base,
+            |_: &mut Budget, name: StringId| Ok((name == X).then_some(param)),
+        ));
+        assert_eq!(env.parameter(x), Ok(None));
+        assert_eq!(result, Err(Fault::InvalidState));
+        assert_eq!(peer.used(Resource::Fuel), 0);
         assert_eq!(
             done(env.map_arguments(
                 &host,
                 &mut budget,
                 base,
                 |_: &mut Budget, name: StringId| {
-                    if name == X {
+                    if name == z {
+                        Ok(None)
+                    } else if name == X {
                         Ok(Some(param))
                     } else {
                         Err(Fault::Host(fmt::Error))
@@ -2562,6 +2637,7 @@ fn parameter_mapping_is_atomic() {
             )),
             Err(Fault::Host(fmt::Error))
         );
+        assert_eq!(env.binding_kind(constant), Ok(BindingKind::Immutable));
         for id in [x, y, nested] {
             assert_eq!(env.get(id).unwrap(), Some(Value::Null));
             assert_eq!(env.parameter(id).unwrap(), None);
@@ -2663,9 +2739,39 @@ fn reject_unmappable_parameter() {
 /// links even though the budget can no longer pay for new work.
 #[test]
 fn interrupted_parameter_mapping() {
-    for cancel in [true, false] {
+    const WORK: usize = 64;
+    struct Refill;
+    impl jillclimb_policy::Cancellation for Refill {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        async fn credit(
+            &self,
+            request: jillclimb_policy::Request,
+        ) -> Result<std::num::NonZeroUsize, jillclimb_policy::PumpError> {
+            Ok(request.minimum())
+        }
+    }
+    enum Interrupted {
+        Cancel,
+        Exhaust,
+        DropAndRetry,
+        ForgetAndRetry,
+        ForgetAndLeave,
+    }
+    use Interrupted::{Cancel, DropAndRetry, Exhaust, ForgetAndLeave, ForgetAndRetry};
+    for interruption in [
+        Cancel,
+        DropAndRetry,
+        Exhaust,
+        ForgetAndRetry,
+        ForgetAndLeave,
+    ] {
+        let cancel = matches!(interruption, Cancel);
         let host = TestHost::default();
-        let mut budget = Budget::new(&Policy::default());
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, Limit::Finite(WORK));
+        let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 3)).unwrap();
         let base = env
@@ -2679,7 +2785,7 @@ fn interrupted_parameter_mapping() {
             )
             .unwrap();
         let mut batch = env.declarations(base).unwrap();
-        let x = batch
+        batch
             .create(
                 &host,
                 &mut budget,
@@ -2689,7 +2795,7 @@ fn interrupted_parameter_mapping() {
             )
             .unwrap()
             .unwrap();
-        let y = batch
+        batch
             .create(
                 &host,
                 &mut budget,
@@ -2700,19 +2806,31 @@ fn interrupted_parameter_mapping() {
             .unwrap()
             .unwrap();
         batch.commit(&host, &mut budget).unwrap();
-        {
-            let mut policy = Policy::default();
-            policy.set(Resource::Fuel, Limit::Finite(1));
-            let mut limited = Budget::new(&policy);
-            limited.start_execution();
-            let mut parked = pin!(env.map_arguments(
+        let x = env.own(&host, &mut budget, base, X).unwrap().unwrap();
+        let y = env.own(&host, &mut budget, base, Y).unwrap().unwrap();
+        let save = |env: &Environments, meter: &Budget| {
+            let mut tape = Tape::default();
+            let mut out = Encoder::new(&host, &mut tape, meter, 1).unwrap();
+            env.write_snapshot(&mut out).unwrap();
+            out.finish().unwrap();
+            tape.0
+        };
+        let original = save(&env, &budget);
+        if matches!(interruption, DropAndRetry | ForgetAndRetry | ForgetAndLeave) {
+            // Leave one unit on the arena payer so the second link parks.
+            let spent = budget.used(Resource::Fuel);
+            budget
+                .charge(&host, Resource::Fuel, WORK - spent - 1)
+                .unwrap();
+            budget.start_execution();
+            let mut parked = Box::pin(env.map_arguments(
                 &host,
-                &mut limited,
+                &mut budget,
                 base,
                 |_: &mut Budget, name: StringId| {
                     assert_eq!(name, X);
                     Ok(jillclimb_value::ParameterId::new(1))
-                }
+                },
             ));
             assert!(
                 parked
@@ -2720,9 +2838,39 @@ fn interrupted_parameter_mapping() {
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
+            if matches!(interruption, ForgetAndRetry | ForgetAndLeave) {
+                // Forgetting a suspended future must not publish a partial mapping.
+                core::mem::forget(parked);
+            } else {
+                drop(parked);
+            }
+            assert_eq!(budget.used(Resource::Fuel), WORK);
+            done(budget.admit_fuel(&Refill, WORK)).unwrap();
+            assert_eq!(save(&env, &budget), original);
         }
+        assert_eq!(env.parameter(x), Ok(None));
         assert_eq!(env.get(x), Ok(Some(Value::Null)));
         assert_eq!(env.parameter_count(), 0);
+        if matches!(interruption, ForgetAndLeave) {
+            env.leave_call(&host, &mut budget, base).unwrap();
+            assert_eq!(env.next_index().unwrap().get(), base.index());
+            continue;
+        }
+        if matches!(interruption, DropAndRetry | ForgetAndRetry) {
+            // Recovery permits a subsequent mapping to publish exactly once.
+            let mapped = jillclimb_value::ParameterId::new(2).unwrap();
+            done(env.map_arguments(
+                &host,
+                &mut budget,
+                base,
+                |_: &mut Budget, name: StringId| Ok((name == X).then_some(mapped)),
+            ))
+            .unwrap();
+            assert_eq!(env.parameter_count(), 1);
+            assert_eq!(env.parameter(x), Ok(Some(mapped)));
+            assert_eq!(env.parameter(y), Ok(None));
+            continue;
+        }
         let result = done(env.map_arguments(
             &host,
             &mut budget,
@@ -2913,7 +3061,7 @@ fn eval_variable_destinations() {
             group.create(&host, &mut budget, X, BindingKind::EvalVar, None),
             Err(Fault::InvalidState)
         );
-        let id = group
+        group
             .create(
                 &host,
                 &mut budget,
@@ -2926,6 +3074,7 @@ fn eval_variable_destinations() {
         assert!(group.variable_conflict(&host, &mut budget, X).unwrap());
         assert!(!group.variable_conflict(&host, &mut budget, Y).unwrap());
         group.commit(&host, &mut budget).unwrap();
+        let id = env.own(&host, &mut budget, nested, X).unwrap().unwrap();
         assert_eq!(env.own(&host, &mut budget, GLOBAL, X), Ok(None));
         assert_eq!(env.own(&host, &mut budget, nested, X), Ok(Some(id)));
         assert_eq!(env.own(&host, &mut budget, base, X), Ok(None));
@@ -2952,24 +3101,24 @@ fn ordered_names() {
     let mut ids = Vec::new();
     for index in 0..64 {
         let name = StringId::new(2 * index);
-        ids.push(
-            group
-                .create(
-                    &host,
-                    &mut budget,
-                    name,
-                    BindingKind::EvalVar,
-                    Some(Value::Null),
-                )
-                .unwrap()
-                .unwrap(),
-        );
+        group
+            .create(
+                &host,
+                &mut budget,
+                name,
+                BindingKind::EvalVar,
+                Some(Value::Null),
+            )
+            .unwrap()
+            .unwrap();
     }
     group.commit(&host, &mut budget).unwrap();
-    for (index, id) in ids.iter().enumerate() {
-        let name = StringId::new(2 * u32::try_from(index).unwrap());
+    for index in 0..64 {
+        let name = StringId::new(2 * index);
         let fuel = budget.used(Resource::Fuel);
-        assert_eq!(env.own(&host, &mut budget, scope, name), Ok(Some(*id)));
+        let id = env.own(&host, &mut budget, scope, name).unwrap().unwrap();
+        assert!(!ids.contains(&id));
+        ids.push(id);
         assert!(budget.used(Resource::Fuel) - fuel <= 9);
         let gap = StringId::new(name.index() + 1);
         assert_eq!(env.own(&host, &mut budget, scope, gap), Ok(None));
@@ -3015,12 +3164,12 @@ fn snapshot_of_deleted_eval_bindings() {
     let child = env.nest_checked(&host, &mut budget, outer).unwrap();
     let create = |env: &mut Environments, meter: &mut Budget| {
         let mut group = env.eval_declarations(&host, meter, child, outer).unwrap();
-        let id = group
+        group
             .create(&host, meter, X, BindingKind::EvalVar, Some(Value::Null))
             .unwrap()
             .unwrap();
         group.commit(&host, meter).unwrap();
-        id
+        env.own(&host, meter, outer, X).unwrap().unwrap()
     };
     let deleted = create(&mut env, &mut budget);
     assert_eq!(
@@ -3418,6 +3567,9 @@ fn indexed_module_scopes() {
         env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let code = i << 24;
         let scope = env.nest_module(&host, &mut budget, code).unwrap();
+        // Evaluation numbers may arrive in reverse order, with equal low bits.
+        env.start_module(&host, &mut budget, scope, code, ObjectId::new(!code))
+            .unwrap();
         modules.push((code, scope));
     }
     let mut tape = Tape::default();
@@ -3447,6 +3599,7 @@ fn indexed_module_scopes() {
                 .unwrap();
             assert_eq!(scope, expected);
             assert_eq!(binding.program(), code);
+            assert_eq!(binding.evaluation(), Some(ObjectId::new(!code)));
             assert!(visits <= u32::BITS + 1, "code: {code}, visits: {visits}");
         }
     }
@@ -3462,6 +3615,11 @@ fn unique_module_results() {
         let mut budget = Budget::new(&policy);
         done(env.reserve(&host, &mut budget, 2)).unwrap();
         let a = env.nest_module(&host, &mut budget, 12).unwrap();
+        let mut peer = Budget::new(&policy);
+        assert_eq!(
+            env.nest_module(&host, &mut peer, 23),
+            Err(Fault::InvalidState)
+        );
         let b = env.nest_module(&host, &mut budget, 23).unwrap();
         let one = ObjectId::new(71);
         let two = ObjectId::new(72);
@@ -3473,6 +3631,29 @@ fn unique_module_results() {
             Err(Fault::InvalidState)
         );
         env.start_module(&host, &mut budget, b, 23, one).unwrap();
+        // Collision and a foreign payer leave both destinations vacant.
+        assert_eq!(
+            env.start_module(&host, &mut budget, a, 12, one),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.start_module(&host, &mut peer, a, 12, two),
+            Err(Fault::InvalidState)
+        );
+        assert!(matches!(
+            env.evaluation_target(&mut peer, a, CodeId(12)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            env.evaluation_target(&mut budget, b, CodeId(12)),
+            Err(Fault::InvalidState)
+        ));
+        // A detached index has no heap on which to issue callbacks.
+        assert!(matches!(
+            env.evaluation_target(&mut budget, b, CodeId(23)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(env.module_evaluation(12, work), Ok(None));
         env.start_module(&host, &mut budget, a, 12, two).unwrap();
         assert_eq!(
             env.start_module(&host, &mut budget, a, 12, one),
@@ -3537,10 +3718,23 @@ fn unique_module_results() {
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
             } else {
                 assert_eq!(seen, [12, 23]);
-                let restored = result.unwrap();
+                let mut restored = result.unwrap();
                 input.finish().unwrap();
                 assert_eq!(restored.module_evaluation(12, work), Ok(Some(two)));
                 assert_eq!(restored.module_evaluation(23, work), Ok(Some(one)));
+                // A rebuilt index rejects even a non-root owner and accepts
+                // a vacant older number without charging additional guest work.
+                done(restored.reserve(&host, &mut staged, 1)).unwrap();
+                let c = restored.nest_module(&host, &mut staged, 24).unwrap();
+                let fuel = staged.used(Resource::Fuel);
+                assert_eq!(
+                    restored.start_module(&host, &mut staged, c, 24, one),
+                    Err(Fault::InvalidState)
+                );
+                restored
+                    .start_module(&host, &mut staged, c, 24, ObjectId::new(10))
+                    .unwrap();
+                assert_eq!(staged.used(Resource::Fuel), fuel);
             }
         }
     }
@@ -3652,15 +3846,12 @@ fn link_module_export() {
             .create(&host, &mut budget, module, X, BindingKind::Mutable)
             .unwrap();
         env.initialize(&host, &mut budget, id, Value::Null).unwrap();
-        let mut stopped = Budget::new(&policy);
-        *host.views.lock().unwrap() = Some(1);
+        let mut peer = Budget::new(&policy);
         assert_eq!(
-            env.link_export(&host, &mut stopped, id, cell),
-            Err(Fault::Cancelled)
+            env.link_export(&host, &mut peer, id, cell),
+            Err(Fault::InvalidState)
         );
-        *host.views.lock().unwrap() = None;
-        assert_eq!(stopped.check(&host), Err(Fault::Cancelled));
-        assert_eq!(env.export(id), Ok(None));
+        assert_eq!(peer.used(Resource::Fuel), 0);
         assert_eq!(env.get(id), Ok(Some(Value::Null)));
         env.link_export(&host, &mut budget, id, cell).unwrap();
         assert_eq!(env.get(id), Err(Fault::InvalidState));
@@ -3678,6 +3869,32 @@ fn link_module_export() {
         );
         assert_eq!(env.parameter(id), Ok(None));
         assert_eq!(env.export(id), Ok(Some(cell)));
+    }
+}
+
+/// Cancellation while lending the export's live view leaves the local cell intact.
+#[test]
+fn cancelled_module_export() {
+    let cell = jillclimb_value::ExportId::new(100).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 2)).unwrap();
+        let module = env.nest_module(&host, &mut budget, 0).unwrap();
+        let id = env
+            .create(&host, &mut budget, module, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, id, Value::Null).unwrap();
+        *host.views.lock().unwrap() = Some(1);
+        assert_eq!(
+            env.link_export(&host, &mut budget, id, cell),
+            Err(Fault::Cancelled)
+        );
+        *host.views.lock().unwrap() = None;
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+        assert_eq!(env.export(id), Ok(None));
+        assert_eq!(env.get(id), Ok(Some(Value::Null)));
     }
 }
 
@@ -3856,16 +4073,20 @@ fn lexical_private_identity() {
     done(env.reserve(&host, &mut budget, 12)).unwrap();
     let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     let mut batch = env.declarations(outer).unwrap();
-    let first = batch.private(&host, &mut budget, X).unwrap().unwrap();
+    batch.private(&host, &mut budget, X).unwrap().unwrap();
     assert_eq!(batch.private(&host, &mut budget, X), Ok(None));
     batch.commit(&host, &mut budget).unwrap();
+    let first = env
+        .resolve_private(&host, &mut budget, outer, X)
+        .unwrap()
+        .unwrap();
     assert_eq!(env.resolve(&host, &mut budget, outer, X), Ok(None));
     assert_eq!(env.environment(first.index()), Err(Fault::InvalidState));
     let heritage = env.nest_checked(&host, &mut budget, outer).unwrap();
     let body = env.nest_checked(&host, &mut budget, heritage).unwrap();
     let mut batch = env.declarations(body).unwrap();
-    let second = batch.private(&host, &mut budget, X).unwrap().unwrap();
-    let public = batch
+    batch.private(&host, &mut budget, X).unwrap().unwrap();
+    batch
         .create(
             &host,
             &mut budget,
@@ -3876,6 +4097,11 @@ fn lexical_private_identity() {
         .unwrap()
         .unwrap();
     batch.commit(&host, &mut budget).unwrap();
+    let second = env
+        .resolve_private(&host, &mut budget, body, X)
+        .unwrap()
+        .unwrap();
+    let public = env.own(&host, &mut budget, body, X).unwrap().unwrap();
     let function = env
         .nest_callee(
             &host,
@@ -3915,8 +4141,9 @@ fn lexical_private_identity() {
         env.check_private(jillclimb_value::PrivateId::new(public.index()).unwrap()),
         Err(Fault::InvalidState)
     );
+    let provisional = jillclimb_value::PrivateId::new(env.next_index().unwrap().get()).unwrap();
     let mut batch = env.declarations(body).unwrap();
-    let provisional = batch.private(&host, &mut budget, Y).unwrap().unwrap();
+    batch.private(&host, &mut budget, Y).unwrap().unwrap();
     *host.views.lock().unwrap() = Some(1);
     assert_eq!(batch.commit(&host, &mut budget), Err(Fault::Cancelled));
     assert_eq!(env.check_private(provisional), Err(Fault::InvalidState));
@@ -3935,13 +4162,21 @@ fn private_scope_restore() {
         done(env.reserve(&host, &mut budget, 6)).unwrap();
         let class = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let mut batch = env.declarations(class).unwrap();
-        let outer = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.private(&host, &mut budget, X).unwrap().unwrap();
         batch.private(&host, &mut budget, Y).unwrap().unwrap();
         batch.commit(&host, &mut budget).unwrap();
+        let outer = env
+            .resolve_private(&host, &mut budget, class, X)
+            .unwrap()
+            .unwrap();
         let inner = env.nest_checked(&host, &mut budget, class).unwrap();
         let mut batch = env.declarations(inner).unwrap();
-        let captured = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.private(&host, &mut budget, X).unwrap().unwrap();
         batch.commit(&host, &mut budget).unwrap();
+        let captured = env
+            .resolve_private(&host, &mut budget, inner, X)
+            .unwrap()
+            .unwrap();
         let function = ObjectId::new(42);
         let activation = env
             .nest_callee(&host, &mut budget, inner, function, Value::Null, None)
@@ -4046,4 +4281,709 @@ fn private_scope_restore() {
         );
         assert_eq!(staged.used(Resource::MemoryBytes), 0);
     }
+}
+
+/// Forgetting a declaration group cannot extend the published arena prefix.
+#[test]
+fn forgotten_declarations_leave_only_published_records() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 5)).unwrap();
+    let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    env.create(&host, &mut budget, scope, X, BindingKind::Mutable)
+        .unwrap();
+    let next = env.next_index().unwrap();
+    let mut batch = env.declarations(scope).unwrap();
+    batch
+        .create(&host, &mut budget, Y, BindingKind::Immutable, None)
+        .unwrap()
+        .unwrap();
+    batch.private(&host, &mut budget, X).unwrap().unwrap();
+    let _ = core::mem::ManuallyDrop::new(batch);
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut restored_budget) =
+        Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let restored = done(Environments::read_snapshot(
+        &host,
+        &mut restored_budget,
+        &mut input,
+        |_| true,
+        |_| false,
+    ))
+    .unwrap();
+    input.reconcile(&restored_budget).unwrap();
+    input.finish().unwrap();
+    for resource in [Resource::Fuel, Resource::MemoryBytes] {
+        assert_eq!(restored_budget.used(resource), budget.used(resource));
+    }
+    assert_eq!(
+        restored.own(&host, &mut restored_budget, scope, Y),
+        Ok(None)
+    );
+    assert_eq!(
+        restored.resolve_private(&host, &mut restored_budget, scope, X),
+        Ok(None)
+    );
+    assert_eq!(env.next_index(), Ok(next));
+    assert_eq!(env.own(&host, &mut budget, scope, Y), Ok(None));
+    assert_eq!(env.resolve_private(&host, &mut budget, scope, X), Ok(None));
+    let id = env
+        .create(&host, &mut budget, scope, Y, BindingKind::Mutable)
+        .unwrap();
+    assert_eq!(env.own(&host, &mut budget, scope, Y), Ok(Some(id)));
+}
+
+/// A shifted writable host view cannot redirect a binding update or
+/// publish staged names on an adjacent lexical scope.
+#[test]
+fn shifted_view_cannot_choose_another_live_record() {
+    const SLOT_BYTES: usize = 56;
+    assert_eq!(size_of::<EnvironmentSlot>(), SLOT_BYTES);
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 8)).unwrap();
+    let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let peer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let x = env
+        .create(&host, &mut budget, scope, X, BindingKind::Mutable)
+        .unwrap();
+    let y = env
+        .create(&host, &mut budget, scope, Y, BindingKind::Mutable)
+        .unwrap();
+    *host.exposed.lock().unwrap() = View::ShiftBoth;
+    let result = env.initialize(&host, &mut budget, x, Value::Null);
+    *host.exposed.lock().unwrap() = View::Original;
+    assert_eq!(env.get(y), Ok(None));
+    assert_eq!(result, Err(Fault::InvalidState));
+    env.initialize(&host, &mut budget, x, Value::Null).unwrap();
+    let mut group = env.declarations(scope).unwrap();
+    group.private(&host, &mut budget, X).unwrap().unwrap();
+    *host.exposed.lock().unwrap() = View::ShiftBoth;
+    assert_eq!(
+        group.commit_with(&host, &mut budget, |_| panic!("published a shifted scope")),
+        Err(Fault::InvalidState)
+    );
+    *host.exposed.lock().unwrap() = View::Original;
+    assert_eq!(env.resolve_private(&host, &mut budget, peer, X), Ok(None));
+    let mut group = env.declarations(scope).unwrap();
+    group.private(&host, &mut budget, X).unwrap().unwrap();
+    group.commit(&host, &mut budget).unwrap();
+    assert!(
+        env.resolve_private(&host, &mut budget, scope, X)
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A matching live balance cannot pay for replacing another arena's scopes.
+#[test]
+fn growth_keeps_the_original_account() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let [mut owner, mut other] = [(), ()].map(|()| Budget::new(&policy));
+        let mut env = Environments::new();
+        let mut second = Environments::new();
+        done(env.reserve(&host, &mut owner, 1)).unwrap();
+        done(second.reserve(&host, &mut other, 1)).unwrap();
+        let child = env.nest_checked(&host, &mut owner, GLOBAL).unwrap();
+        let bytes = owner.used(Resource::MemoryBytes);
+        let fuel = other.used(Resource::Fuel);
+        assert_eq!(other.used(Resource::MemoryBytes), bytes);
+        let result = done(env.reserve(&host, &mut other, 1));
+        assert_eq!(result, Err(Fault::InvalidState));
+        assert_eq!(other.used(Resource::MemoryBytes), bytes);
+        assert_eq!(other.used(Resource::Fuel), fuel);
+        assert_eq!(owner.used(Resource::MemoryBytes), bytes);
+        done(env.reserve(&host, &mut owner, 1)).unwrap();
+        assert_eq!(owner.used(Resource::MemoryBytes), 2 * bytes);
+        assert_eq!(env.outer(child), Ok(Some(GLOBAL)));
+    }
+}
+
+/// A live module index must accept only sequences that restore can rebuild.
+#[test]
+fn module_index_order() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 4)).unwrap();
+    env.nest_module(&host, &mut budget, 1).unwrap();
+    let lower = env.nest_module(&host, &mut budget, 0);
+    env.nest_module(&host, &mut budget, 2).unwrap();
+
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut staged) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut restored = done(Environments::read_linked_snapshot(
+        &host,
+        &mut staged,
+        &mut input,
+        |_| Ok(false),
+        |_, _| Ok(false),
+        |_| Ok(true),
+        |_, _, _| Ok(false),
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(lower, Err(Fault::InvalidState));
+
+    // Restored scopes keep their last index even across rejected writes.
+    done(restored.reserve(&host, &mut staged, 1)).unwrap();
+    for invalid in [0, 1, 2] {
+        assert_eq!(
+            restored.nest_module(&host, &mut staged, invalid),
+            Err(Fault::InvalidState)
+        );
+    }
+    restored.nest_module(&host, &mut staged, u32::MAX).unwrap();
+}
+
+/// A stopped lexical arena cannot publish staged names under a new task.
+#[test]
+fn a_peer_cannot_publish_cancelled_declarations() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let [mut owner, mut peer] = [(), ()].map(|()| Budget::new(&policy));
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut owner, 2)).unwrap();
+        let child = env.nest_checked(&host, &mut owner, GLOBAL).unwrap();
+        let mut group = env.declarations(child).unwrap();
+        group.private(&host, &mut owner, X).unwrap().unwrap();
+        host.cancelled.store(true, Relaxed);
+        assert_eq!(owner.check(&host), Err(Fault::Cancelled));
+        host.cancelled.store(false, Relaxed);
+        let result = group.commit(&host, &mut peer);
+        assert_eq!(env.resolve_private(&host, &mut peer, child, X), Ok(None));
+        assert_eq!(result, Err(Fault::InvalidState));
+    }
+}
+
+/// Refusing foreign staging spends no peer fuel and leaves room to retry.
+#[test]
+fn staged_declarations_keep_the_arena_payer() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let [mut owner, mut peer] = [(), ()].map(|()| Budget::new(&policy));
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut owner, 2)).unwrap();
+        let child = env.nest_checked(&host, &mut owner, GLOBAL).unwrap();
+        let mut group = env.declarations(child).unwrap();
+        assert_eq!(group.private(&host, &mut peer, X), Err(Fault::InvalidState));
+        assert_eq!(
+            group.create(&host, &mut peer, X, BindingKind::Mutable, None),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            group.body_var(&host, &mut peer, X, false),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(peer.used(Resource::Fuel), 0);
+        group.private(&host, &mut owner, X).unwrap().unwrap();
+        group.commit(&host, &mut owner).unwrap();
+        assert!(
+            env.resolve_private(&host, &mut owner, child, X)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// Cancellation while lending the scope must precede any related publication.
+#[test]
+fn a_cancelled_view_cannot_run_the_publisher() {
+    // Check both the single lexical view and the split declaration view.
+    for split in [false, true] {
+        // A write callback can erase a stop raised by the preceding read.
+        for view in [View::Original, View::Pulse, View::ShiftWrite] {
+            let host = TestHost::default();
+            let mut owner = Budget::new(&Policy::default());
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut owner, 3)).unwrap();
+            let parent = env.nest_checked(&host, &mut owner, GLOBAL).unwrap();
+            let child = env.nest_checked(&host, &mut owner, parent).unwrap();
+            let mut group = if split {
+                env.eval_declarations(&host, &mut owner, child, parent)
+                    .unwrap()
+            } else {
+                env.declarations(child).unwrap()
+            };
+            if split {
+                group
+                    .create(&host, &mut owner, X, BindingKind::Mutable, None)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                group.private(&host, &mut owner, X).unwrap().unwrap();
+            }
+            *host.exposed.lock().unwrap() = view;
+            *host.views.lock().unwrap() = Some(1);
+            let result = group.commit_with(&host, &mut owner, |_| {
+                panic!("published after cancellation")
+            });
+            assert_eq!(result, Err(Fault::Cancelled));
+            *host.views.lock().unwrap() = None;
+            *host.exposed.lock().unwrap() = View::Original;
+            assert_eq!(owner.check(&host), Err(Fault::Cancelled));
+            let mut probe = Budget::new(&Policy::default());
+            assert_eq!(env.own(&host, &mut probe, child, X), Ok(None));
+            assert_eq!(env.resolve_private(&host, &mut probe, child, X), Ok(None));
+        }
+    }
+}
+
+/// A peer cannot write a live lexical cell even when both arenas use the same id.
+#[test]
+fn binding_writes_require_the_issuing_payer() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let [mut owner, mut peer] = [(), ()].map(|()| Budget::new(&policy));
+        let mut env = Environments::new();
+        let mut other = Environments::new();
+        done(env.reserve(&host, &mut owner, 1)).unwrap();
+        done(other.reserve(&host, &mut peer, 1)).unwrap();
+        let x = env
+            .create(&host, &mut owner, GLOBAL, X, BindingKind::Mutable)
+            .unwrap();
+        let y = other
+            .create(&host, &mut peer, GLOBAL, Y, BindingKind::Mutable)
+            .unwrap();
+        assert_eq!(x, y);
+        let result = env.initialize(&host, &mut peer, y, Value::Undefined);
+        assert_eq!(env.get(x), Ok(None));
+        assert_eq!(result, Err(Fault::InvalidState));
+        env.initialize(&host, &mut owner, x, Value::Null).unwrap();
+        assert_eq!(
+            env.set(&host, &mut peer, y, Value::Undefined, false),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(env.get(x), Ok(Some(Value::Null)));
+        assert_eq!(
+            env.set(&host, &mut owner, x, Value::Undefined, false),
+            Ok(Assignment::Done)
+        );
+    }
+}
+
+/// Cancellation on the receiver view cannot bind the first super result.
+#[test]
+fn cancelled_receiver() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        // Neither a refused write nor a write that clears the stop permits retry.
+        for view in [View::Original, View::Pulse, View::ShiftWrite] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 2)).unwrap();
+            let callee = ObjectId::new(23);
+            let base = env
+                .nest_derived(&host, &mut budget, GLOBAL, callee, ObjectId::new(12))
+                .unwrap();
+            // A direct receiver makes the last read immediately precede the write.
+            let arrow = if matches!(view, View::Pulse) {
+                base
+            } else {
+                env.nest_checked(&host, &mut budget, base).unwrap()
+            };
+            let before = env.this(&host, &mut budget, arrow).unwrap();
+            *host.views.lock().unwrap() = Some(1);
+            *host.exposed.lock().unwrap() = view;
+            let bind = |env: &mut Environments, budget: &mut Budget| {
+                env.bind_receiver(&host, budget, arrow, callee, ObjectId::new(15))
+            };
+            let first = bind(&mut env, &mut budget);
+            *host.views.lock().unwrap() = None;
+            *host.exposed.lock().unwrap() = View::Original;
+            let retry = bind(&mut env, &mut budget);
+            assert_eq!(
+                (first, retry),
+                (Err(Fault::Cancelled), Err(Fault::Cancelled))
+            );
+            let mut probe = Budget::new(&policy);
+            assert_eq!(env.this(&host, &mut probe, arrow), Ok(before));
+        }
+    }
+}
+
+/// Lending a result claim may cancel without publishing it or changing a prior claim.
+#[test]
+fn cancelled_module_result() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 2)).unwrap();
+        let a = env.nest_module(&host, &mut budget, 12).unwrap();
+        let b = env.nest_module(&host, &mut budget, 23).unwrap();
+        let one = ObjectId::new(71);
+        env.start_module(&host, &mut budget, b, 23, one).unwrap();
+        *host.views.lock().unwrap() = Some(1);
+        assert_eq!(
+            env.start_module(&host, &mut budget, a, 12, ObjectId::new(72)),
+            Err(Fault::Cancelled)
+        );
+        *host.views.lock().unwrap() = None;
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+        let work = || Ok::<_, Fault<fmt::Error>>(());
+        assert_eq!(env.module_evaluation(12, work), Ok(None));
+        assert_eq!(env.module_evaluation(23, work), Ok(Some(one)));
+    }
+}
+
+/// Only the account funding the arena may extend or retire its live prefix.
+#[test]
+fn a_peer_cannot_recycle_a_live_call() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let [mut owner, mut peer] = [(), ()].map(|()| Budget::new(&policy));
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut owner, 3)).unwrap();
+        let base = env
+            .nest_callee(
+                &host,
+                &mut owner,
+                GLOBAL,
+                ObjectId::new(1),
+                Value::Null,
+                None,
+            )
+            .unwrap();
+        let result = env.leave_call(&host, &mut peer, base);
+        assert_eq!(env.outer(base), Ok(Some(GLOBAL)));
+        assert_eq!(result, Err(Fault::InvalidState));
+        assert_eq!(
+            env.enter_private_call(&host, &mut peer, base, None, 0),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.nest_module(&host, &mut peer, 12),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.nest_checked(&host, &mut peer, base),
+            Err(Fault::InvalidState)
+        );
+        let child = env.nest_checked(&host, &mut owner, base).unwrap();
+        assert_eq!(
+            env.discard_empty_lexical(&host, &mut peer, child),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(peer.used(Resource::Fuel), 0);
+        env.discard_empty_lexical(&host, &mut owner, child).unwrap();
+        env.leave_call(&host, &mut owner, base).unwrap();
+        assert_eq!(env.next_index().unwrap().get(), base.index());
+    }
+}
+
+/// Retiring the original scope storage cannot leave growth underfunded.
+#[test]
+fn retiring_storage_keeps_lexical_growth_funded() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 1)).unwrap();
+    let outer = env
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(&host, &mut budget, outer, Value::Null)
+        .unwrap();
+    host.panic_on_drop.store(true, Relaxed);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        done(env.reserve(&host, &mut budget, 1))
+    }))
+    .unwrap_err();
+    let nested = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    assert_eq!(env.resolve(&host, &mut budget, nested, X), Ok(Some(outer)));
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        2 * size_of::<EnvironmentSlot>()
+    );
+    done(env.reserve(&host, &mut budget, 2)).unwrap();
+    assert_eq!(env.get(outer), Ok(Some(Value::Null)));
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        4 * size_of::<EnvironmentSlot>()
+    );
+}
+
+#[test]
+fn collection_reindexes_both_module_tries_without_changing_their_owner() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&policy);
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let a = env.nest_module(&host, &mut budget, 5).unwrap();
+        let b = env.nest_module(&host, &mut budget, 8).unwrap();
+        env.start_module(&host, &mut budget, b, 8, ObjectId::new(3))
+            .unwrap();
+        env.start_module(&host, &mut budget, a, 5, ObjectId::new(7))
+            .unwrap();
+        let owner = env.module_scopes(&budget).unwrap();
+        let paid = budget.used(Resource::MemoryBytes);
+
+        let lengths = [8, env.gc_len().unwrap(), 9, 0, 0, 0, 0, 0];
+        let mut slots = vec![GcSlot::default(); lengths.iter().sum()];
+        let mut gc = Gc::new(&mut slots, lengths, &|| false).unwrap();
+        let trace = env.gc_roots(&mut gc).unwrap();
+        assert_eq!(
+            trace.compact(&mut gc, &mut budget),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(env.gc_len(), Ok(4));
+        let work = || Ok::<_, Fault<<TestHost as Host>::Error>>(());
+        for paid in [false, true] {
+            let mut gc = Gc::new(&mut slots, lengths, &|| false).unwrap();
+            let trace = env.gc_roots(&mut gc).unwrap();
+            while let Some((space, id)) = gc.pop().unwrap() {
+                if space == Space::Environment {
+                    trace.visit(id, &mut gc).unwrap();
+                }
+            }
+            gc.plan().unwrap();
+            assert_eq!(trace.visit(a.index(), &mut gc), Err(Fault::InvalidState));
+            if paid {
+                trace.compact(&mut gc, &mut budget).unwrap();
+            } else {
+                let mut peer = Budget::new(&policy);
+                assert_eq!(trace.compact(&mut gc, &mut peer), Err(Fault::InvalidState));
+                assert!(matches!(env.gc_roots(&mut gc), Err(Fault::InvalidState)));
+                assert_eq!(env.module_evaluation(5, work), Ok(Some(ObjectId::new(7))));
+            }
+        }
+        assert_eq!(env.gc_len(), Ok(3));
+        assert!(env.module_scopes(&budget).unwrap() == owner);
+        assert_eq!(budget.used(Resource::MemoryBytes), paid);
+        assert_eq!(env.module_evaluation(0, work), Ok(Some(ObjectId::new(1))));
+        assert_eq!(env.module_evaluation(1, work), Ok(Some(ObjectId::new(0))));
+        let c = env.nest_module(&host, &mut budget, 2).unwrap();
+        for index in 0..2 {
+            assert_eq!(
+                env.start_module(&host, &mut budget, c, 2, ObjectId::new(index)),
+                Err(Fault::InvalidState)
+            );
+        }
+        env.start_module(&host, &mut budget, c, 2, ObjectId::new(2))
+            .unwrap();
+    }
+}
+
+#[test]
+fn equally_sized_arenas_cannot_exchange_relocation_plans() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut live = Environments::new();
+        let mut peer = Environments::new();
+        done(live.reserve(&host, &mut budget, 1)).unwrap();
+        live.nest_module(&host, &mut budget, 3).unwrap();
+        done(peer.reserve(&host, &mut budget, 1)).unwrap();
+        peer.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let lengths = [0, live.gc_len().unwrap(), 4, 0, 0, 0, 0, 0];
+        let mut buf = vec![GcSlot::default(); lengths.iter().sum()];
+        let mut gc = Gc::new(&mut buf, lengths, &|| false).unwrap();
+        let other = peer.gc_roots(&mut gc).unwrap();
+        let mut local = vec![GcSlot::default(); lengths.iter().sum()];
+        let mut own = Gc::new(&mut local, lengths, &|| false).unwrap();
+        let trace = live.gc_roots(&mut own).unwrap();
+        assert_eq!(trace.visit(0, &mut gc), Err(Fault::InvalidState));
+        while let Some((space, id)) = gc.pop().unwrap() {
+            if space == Space::Environment {
+                other.visit(id, &mut gc).unwrap();
+            }
+        }
+        gc.plan().unwrap();
+        let paid = budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            trace.compact(&mut gc, &mut budget),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(live.gc_len(), Ok(2));
+        assert_eq!(budget.used(Resource::MemoryBytes), paid);
+        other.compact(&mut gc, &mut budget).unwrap();
+        assert_eq!(peer.gc_len(), Ok(1));
+    }
+}
+
+/// Matching read and write views of an old bank cannot initialize a const twice.
+#[test]
+fn immutable_binding_rejects_an_older_bank() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 1)).unwrap();
+    let binding = env
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Immutable)
+        .unwrap();
+    *host.exposed.lock().unwrap() = View::Capture;
+    env.initialize(&host, &mut budget, binding, Value::Boolean(true))
+        .unwrap();
+    *host.exposed.lock().unwrap() = View::Stale;
+    assert_eq!(
+        env.initialize(&host, &mut budget, binding, Value::Boolean(false)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(env.get(binding), Err(Fault::InvalidState));
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    assert_eq!(
+        env.write_snapshot(&mut out),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    );
+    *host.exposed.lock().unwrap() = View::Original;
+    assert_eq!(env.get(binding), Ok(Some(Value::Boolean(true))));
+    done(env.reserve(&host, &mut budget, 8)).unwrap();
+    assert_eq!(env.get(binding), Ok(Some(Value::Boolean(true))));
+}
+
+/// A mutable view cannot clear cancellation raised by its readable counterpart.
+#[test]
+fn assigning_a_binding_observes_both_provider_views() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 1)).unwrap();
+    let binding = env
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(&host, &mut budget, binding, Value::Boolean(true))
+        .unwrap();
+    *host.exposed.lock().unwrap() = View::Pulse;
+    assert_eq!(
+        env.set(&host, &mut budget, binding, Value::Null, false),
+        Err(Fault::Cancelled)
+    );
+    *host.exposed.lock().unwrap() = View::Original;
+    *host.views.lock().unwrap() = None;
+    assert_eq!(env.get(binding), Ok(Some(Value::Boolean(true))));
+    assert_eq!(
+        env.set(&host, &mut budget, binding, Value::Null, false),
+        Err(Fault::Cancelled)
+    );
+}
+
+/// Only a complete relocation can publish a new evaluation promise identity.
+#[test]
+fn interrupted_environment_rebuild() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    let host = TestHost::default();
+    let work = || Ok::<_, Fault<<TestHost as Host>::Error>>(());
+    let mut revoked = false;
+    for stop in 1.. {
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&Policy::default());
+        done(env.reserve(&host, &mut budget, 1)).unwrap();
+        let a = env.nest_module(&host, &mut budget, 0).unwrap();
+        env.start_module(&host, &mut budget, a, 0, ObjectId::new(3))
+            .unwrap();
+        let lengths = [4, env.gc_len().unwrap(), 1, 0, 0, 0, 0, 0];
+        let mut slots = vec![GcSlot::default(); lengths.iter().sum()];
+        let polls = std::sync::atomic::AtomicUsize::new(stop);
+        let cancel = || polls.fetch_add(1, Relaxed) == stop - 1;
+        let mut gc = Gc::new(&mut slots, lengths, &cancel).unwrap();
+        let trace = env.gc_roots(&mut gc).unwrap();
+        while let Some((space, id)) = gc.pop().unwrap() {
+            if space == Space::Environment {
+                trace.visit(id, &mut gc).unwrap();
+            }
+        }
+        gc.plan().unwrap();
+        let paid = budget.used(Resource::MemoryBytes);
+        polls.store(0, Relaxed);
+        let result = trace.compact(&mut gc, &mut budget);
+        let read = env.module_evaluation(0, work);
+        assert_eq!(budget.used(Resource::MemoryBytes), paid);
+        if polls.load(Relaxed) < stop {
+            result.unwrap();
+            assert_eq!(read, Ok(Some(ObjectId::new(0))));
+            break;
+        }
+        assert_eq!(result, Err(Fault::Cancelled));
+        if matches!(read, Err(Fault::InvalidState)) {
+            assert_ne!(stop, 1);
+            revoked = true;
+            assert_eq!(env.gc_len(), Err(Fault::InvalidState));
+            assert_eq!(env.next_index(), Err(Fault::InvalidState));
+            assert_eq!(env.check_payer(&budget), Err(Fault::InvalidState));
+        } else {
+            assert!(!revoked);
+            assert_eq!(read, Ok(Some(ObjectId::new(3))), "poll {stop}");
+        }
+    }
+    assert!(revoked);
+}
+
+/// A cancelled module claim cannot publish a promise or consume its slot.
+#[test]
+fn claiming_a_promise_observes_both_provider_views() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 1)).unwrap();
+    let scope = env.nest_module(&host, &mut budget, 0).unwrap();
+    *host.exposed.lock().unwrap() = View::Pulse;
+    assert_eq!(
+        env.start_module(&host, &mut budget, scope, 0, ObjectId::new(3)),
+        Err(Fault::Cancelled)
+    );
+    *host.exposed.lock().unwrap() = View::Original;
+    *host.views.lock().unwrap() = None;
+    let work = || Ok::<_, Fault<fmt::Error>>(());
+    assert_eq!(env.module_evaluation(0, work), Ok(None));
+    assert_eq!(
+        env.start_module(&host, &mut budget, scope, 0, ObjectId::new(3)),
+        Err(Fault::Cancelled)
+    );
+}
+
+/// A saved lexical binding must come from the table funded by the encoder.
+#[test]
+fn saved_bindings_keep_their_payer() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let [mut owner, mut peer] = [(), ()].map(|()| Budget::new(&policy));
+    let mut target = Environments::new();
+    let mut other = Environments::new();
+    let bind = |env: &mut Environments, payer: &mut Budget, value| {
+        done(env.reserve(&host, payer, 1)).unwrap();
+        let cell = env
+            .create(&host, payer, GLOBAL, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, payer, cell, value).unwrap();
+        cell
+    };
+    let cell = bind(&mut target, &mut owner, Value::Null);
+    assert_eq!(bind(&mut other, &mut peer, Value::Undefined), cell);
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &owner, 1).unwrap();
+    assert!(matches!(
+        other.write_snapshot(&mut out),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+    target.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut resumed) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let restored = done(Environments::read_snapshot(
+        &host,
+        &mut resumed,
+        &mut input,
+        |_| true,
+        |_| false,
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(restored.get(cell), Ok(Some(Value::Null)));
 }

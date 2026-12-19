@@ -1,13 +1,92 @@
 //! Snapshot records can reserve adjacent slots. Derive the owner of
 //! each captured argument or joint iterator input from the checked prefix.
 #![no_std]
+#![forbid(unsafe_code)]
+
+use core::num::NonZeroU32;
 
 use jillclimb_heap_record::Record;
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_object_kind::ObjectKind;
 use jillclimb_policy::{Fault, Host};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_value::ObjectId;
+use jillclimb_value::{ObjectId, RealmId};
+
+/// Host storage can replay an entire row from the same position in another
+/// heap. Keep both addresses private until the borrowed row is authenticated.
+#[derive(Clone, Copy)]
+pub struct GlobalLink<O> {
+    owner: O,
+    realm: RealmId,
+    scope: Option<NonZeroU32>,
+}
+
+impl<O: Copy + Eq> GlobalLink<O> {
+    /// A rollback can reuse the table position. Until the scope commits,
+    /// the host receives only a marker, never a replayable scope address.
+    pub const fn newest(owner: O, realm: RealmId) -> Self {
+        Self {
+            owner,
+            realm,
+            scope: None,
+        }
+    }
+
+    pub const fn committed(owner: O, realm: RealmId, scope: NonZeroU32) -> Self {
+        Self {
+            owner,
+            realm,
+            scope: Some(scope),
+        }
+    }
+
+    pub const fn at(self, index: u32) -> bool {
+        matches!(index.checked_add(1), Some(start) if start == self.realm.index())
+    }
+
+    pub fn resolve<E>(
+        self,
+        owner: Option<O>,
+        newest: Option<(RealmId, NonZeroU32)>,
+        index: u32,
+    ) -> Result<(RealmId, NonZeroU32), Fault<E>> {
+        if owner != Some(self.owner) || !self.at(index) {
+            return Err(Fault::InvalidState);
+        }
+        let (realm, scope) = newest.ok_or(Fault::InvalidState)?;
+        if self.realm == realm {
+            if self.scope.is_some_and(|prior| prior != scope) {
+                return Err(Fault::InvalidState);
+            }
+            return Ok((realm, scope));
+        }
+        let prior = self.scope.ok_or(Fault::InvalidState)?;
+        if self.realm.index() >= realm.index() || prior >= scope {
+            return Err(Fault::InvalidState);
+        }
+        Ok((self.realm, prior))
+    }
+}
+
+/// A vacancy can authorize publication only in its original heap and slot.
+#[derive(Clone, Copy)]
+pub struct RootVacancy<O> {
+    owner: O,
+    index: u32,
+}
+
+impl<O: Copy + Eq> RootVacancy<O> {
+    pub const fn new(owner: O, index: u32) -> Self {
+        Self { owner, index }
+    }
+
+    pub fn check<E>(self, owner: Option<O>, index: u32) -> Result<(), Fault<E>> {
+        if Some(self.owner) != owner || self.index != index {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Capture {
@@ -17,17 +96,18 @@ enum Capture {
 
 /// Read one record at a time. Finish decoding the record before
 /// entering the heap reconstruction frame. No record buffer is needed.
-pub fn read<'a, H, R>(
+pub fn read<'a, H, R, Q>(
     input: &mut Decoder<'a, H, R>,
     slots: usize,
     mut stage: impl FnMut(
         &mut Decoder<'a, H, R>,
-        Record,
+        Record<Q>,
         u32,
         Option<ObjectId>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
+    Q: Copy + Default,
     H: Host,
     R: Reader,
 {

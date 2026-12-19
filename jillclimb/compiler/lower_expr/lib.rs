@@ -4,10 +4,10 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    BinaryOp, Condition, Constant, Emitter, Exit, Forward, ImportPhase, Instruction, Pass, Pending,
+    BinaryOp, Condition, Constant, Emitter, Forward, ImportPhase, Instruction, Pass, Pending,
     Register, Slot, Task, UnaryOp,
 };
-use jillclimb_lower_iterator::{IteratorKind, Protocol};
+use jillclimb_lower_iterator::IteratorKind;
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -30,13 +30,21 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     let token = pass.token(node)?;
-    if matches!(node.kind, Kind::Unary | Kind::Binary | Kind::Conditional) {
+    // Decimal parsing needs scratch space. Do it outside the frames
+    // that build instructions, including when folding a literal sum.
+    if node.kind == Kind::Number {
+        let value = number(pass, token)?;
+        return pass.load(dst, Constant::Number(value));
+    }
+    if node.kind == Kind::Binary {
+        return binary_expression(pass, dst, node, token);
+    }
+    if matches!(node.kind, Kind::Unary | Kind::Conditional) {
         return operator(pass, dst, node, token);
     }
     if matches!(
         node.kind,
-        Kind::Number
-            | Kind::BigInt
+        Kind::BigInt
             | Kind::RegExp
             | Kind::Identifier
             | Kind::String
@@ -142,25 +150,15 @@ where
     W: Emitter,
     F: Slot<Task>,
 {
-    if node.kind == Kind::Number {
-        let value = number(pass, token)?;
-        return pass.load(dst, Constant::Number(value));
-    }
     if node.kind == Kind::BigInt {
         let constant = pass.bigint(token)?;
         pass.emit(Instruction::LoadConstant { dst, constant })?;
         return Ok(());
     }
     if node.kind == Kind::RegExp {
-        let body = token.strip_prefix('/').ok_or(Fault::InvalidState)?;
-        let slash = body
-            .bytes()
-            .rposition(|byte| byte == b'/')
-            .ok_or(Fault::InvalidState)?;
-        let (pattern, suffix) = body.split_at_checked(slash).ok_or(Fault::InvalidState)?;
-        let flags = suffix.strip_prefix('/').ok_or(Fault::InvalidState)?;
-        let pattern = pass.string(pass.encoding().text(pattern).units())?;
-        let flags = pass.string(flags.encode_utf16())?;
+        let literal = pass.regexp_literal(node)?;
+        let pattern = pass.string(literal.pattern())?;
+        let flags = pass.string(literal.letters())?;
         pass.emit(Instruction::RegExp {
             dst,
             pattern,
@@ -211,6 +209,74 @@ where
         .ok_or(Fault::InvalidState)
 }
 
+fn binary_expression<W, F>(
+    pass: &mut Pass<'_, W, F>,
+    dst: Register,
+    node: Node,
+    token: &str,
+) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task> + Slot<Step>,
+{
+    let left = node.first_child.ok_or(Fault::InvalidState)?;
+    let id = pass.node(left)?.next.ok_or(Fault::InvalidState)?;
+    // A pair of numeric literals cannot trigger an observable ToPrimitive.
+    // Consume and meter both nodes in both passes without reassociating.
+    if token == "+" && pass.node(left)?.kind == Kind::Number && pass.node(id)?.kind == Kind::Number
+    {
+        let a = pass.take(left)?;
+        let a = number(pass, pass.token(a)?)?;
+        let b = pass.take(id)?;
+        let b = number(pass, pass.token(b)?)?;
+        return pass.load(dst, Constant::Number(a + b));
+    }
+    schedule_binary(pass, dst, left, id, token)
+}
+
+fn schedule_binary<W, F>(
+    pass: &mut Pass<'_, W, F>,
+    dst: Register,
+    left: Id,
+    id: Id,
+    token: &str,
+) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task> + Slot<Step>,
+{
+    if token == "in" && pass.node(left)?.kind == Kind::PrivateIdentifier {
+        let node = pass.take(left)?;
+        let name = pass.name(node)?;
+        pass.push(
+            dst,
+            Task::Emit(Instruction::HasPrivate {
+                dst,
+                object: dst,
+                name,
+            }),
+        )?;
+        return pass.push(dst, Task::Node(id));
+    }
+    if let Some(when) = skip_condition(token) {
+        pass.push(dst, Step::ShortCircuit(when, id))?;
+    } else {
+        let op = binary(token).ok_or(Fault::Unsupported)?;
+        let right = pass.after(dst)?;
+        pass.push(
+            dst,
+            Task::Emit(Instruction::Binary {
+                dst,
+                op,
+                left: dst,
+                right,
+            }),
+        )?;
+        pass.push(right, Task::Node(id))?;
+    }
+    pass.push(dst, Task::Node(left))
+}
+
 fn operator<W, F>(
     pass: &mut Pass<'_, W, F>,
     dst: Register,
@@ -249,52 +315,6 @@ where
         pass.push(dst, Task::Emit(Instruction::Unary { dst, op, src: dst }))?;
         return pass.push(dst, Task::Node(operand));
     }
-    if node.kind == Kind::Binary {
-        let left = first()?;
-        let id = pass.node(left)?.next.ok_or(Fault::InvalidState)?;
-        // A pair of numeric literals cannot trigger an observable ToPrimitive.
-        // Consume and meter both nodes in both passes without reassociating.
-        if token == "+"
-            && pass.node(left)?.kind == Kind::Number
-            && pass.node(id)?.kind == Kind::Number
-        {
-            let a = pass.take(left)?;
-            let a = number(pass, pass.token(a)?)?;
-            let b = pass.take(id)?;
-            let b = number(pass, pass.token(b)?)?;
-            return pass.load(dst, Constant::Number(a + b));
-        }
-        if token == "in" && pass.node(left)?.kind == Kind::PrivateIdentifier {
-            let node = pass.take(left)?;
-            let name = pass.name(node)?;
-            pass.push(
-                dst,
-                Task::Emit(Instruction::HasPrivate {
-                    dst,
-                    object: dst,
-                    name,
-                }),
-            )?;
-            return pass.push(dst, Task::Node(id));
-        }
-        if let Some(when) = skip_condition(token) {
-            pass.push(dst, Step::ShortCircuit(when, id))?;
-        } else {
-            let op = binary(token).ok_or(Fault::Unsupported)?;
-            let right = pass.after(dst)?;
-            pass.push(
-                dst,
-                Task::Emit(Instruction::Binary {
-                    dst,
-                    op,
-                    left: dst,
-                    right,
-                }),
-            )?;
-            pass.push(right, Task::Node(id))?;
-        }
-        return pass.push(dst, Task::Node(left));
-    }
     if node.kind == Kind::Conditional {
         let test = first()?;
         let yes = pass.node(test)?.next.ok_or(Fault::InvalidState)?;
@@ -315,15 +335,7 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     match step {
-        Step::Delegate(kind) => {
-            let iterator = pass.after(dst)?;
-            let next = pass.after(iterator)?;
-            let result = pass.after(next)?;
-            let callee = pass.after(result)?;
-            Protocol::new(pass, iterator, callee)?
-                .with_kind(kind)
-                .delegate(dst, result)
-        }
+        Step::Delegate(kind) => jillclimb_lower_iterator::delegate(pass, dst, kind),
         Step::Yield => {
             // A normal resume skips the return path. An injected return
             // unwinds all surrounding finally blocks and open iterators.
@@ -331,7 +343,7 @@ where
             let next = pass.forward(Forward::Jump)?;
             pass.patch(suspend, pass.current())?;
             pass.push(dst, Task::Patch(next))?;
-            pass.push(dst, Task::Abrupt(Exit::Return))
+            pass.push(dst, Task::Return)
         }
         Step::ShortCircuit(when, id) => {
             let branch = pass.forward(Forward::Branch { test: dst, when })?;

@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb:__subpackages__",
+        "//tests/suites/buffer_snapshot:__pkg__",
         "//tests/suites/shared_wait:__pkg__",
     ],
     deps = [

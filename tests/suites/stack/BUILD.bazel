@@ -7,8 +7,18 @@ host_test(
         "cases/*.js",
         "cases/*.js.in",
     ]),
+    # glibc can reuse a 128 KiB stack for a later 64 KiB thread.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
     ],
+)
+
+exports_files(
+    [
+        "cases/intl_numeric.js",
+        "cases/json_callbacks.js",
+    ],
+    visibility = ["//tests/suites/fuel_pump:__pkg__"],
 )

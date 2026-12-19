@@ -1,0 +1,1 @@
+(table 1 funcref) (elem (offset global.get 1 global.get 2 i32.add {adds}) func 0)

@@ -18,7 +18,18 @@ try {
 } catch (e) {
   if (e instanceof TypeError) n++;
 }
-n === 7 && h.next().done && Iterator.concat().next().done
+// A missing next is observable only when the opened iterator is stepped.
+const missing = Iterator.concat({
+  [Symbol.iterator]() {
+    return {};
+  },
+});
+try {
+  missing.next();
+} catch (e) {
+  if (e instanceof TypeError) n++;
+}
+n === 8 && missing.next().done && h.next().done && Iterator.concat().next().done
   && Iterator.concat({
     [Symbol.iterator]() {
       throw 1;

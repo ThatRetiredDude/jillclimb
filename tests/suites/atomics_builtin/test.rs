@@ -6,14 +6,14 @@ use jillclimb_atomics_builtin::{Resume, begin, resume};
 use jillclimb_bigint_store::BigInts;
 use jillclimb_binary::ElementType;
 use jillclimb_bootstrap::initialize;
-use jillclimb_buffers::{BufferId, Buffers, MemoryId, MirrorTransfer};
+use jillclimb_buffers::{BufferId, Buffers, MirrorTransfer};
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::ObjectKind;
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{AtomicsMethod as Method, Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_typed_array::{Buffer, TypedArray};
+use jillclimb_typed_array::Buffer;
 use jillclimb_value::{PropertyKey, Value};
 use jillclimb_view_access::Views;
 
@@ -21,26 +21,39 @@ const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
 
 fn realm(policy: &Policy, shape: Buffer, run: impl FnOnce(&mut Views<'_, Local>, Value, BufferId)) {
+    with_element(policy, shape, ElementType::Int32, run);
+}
+
+fn with_element(
+    policy: &Policy,
+    shape: Buffer,
+    element: ElementType,
+    run: impl FnOnce(&mut Views<'_, Local>, Value, BufferId),
+) {
     let mut budget = Budget::new(policy);
     let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 24, 80)).unwrap();
     let mut buffers = Buffers::new();
-    let id = ready(buffers.prepare(&Local, &mut budget, shape))
-        .unwrap()
-        .commit()
-        .unwrap();
-    let buffer = heap
-        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
-        .unwrap();
-    let view = TypedArray::new(ElementType::Int32, shape, 0, None).unwrap();
-    let target = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::TypedArray { buffer, view },
-            None,
-        )
-        .unwrap();
+    let prepared = ready(buffers.prepare(&Local, &mut budget, shape)).unwrap();
+    let buffer = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+    let ObjectKind::ArrayBuffer(id) = heap.kind(buffer).unwrap() else {
+        unreachable!()
+    };
+
+    let target = ready(heap.create_buffer_alias(
+        &Local,
+        &mut budget,
+        &buffers,
+        buffer,
+        jillclimb_heap::BufferAlias::Elements {
+            element,
+            byte_offset: 0,
+            length: None,
+        },
+        None,
+    ))
+    .unwrap()
+    .unwrap();
     run(
         &mut Views {
             host: &Local,
@@ -276,13 +289,8 @@ fn suspended_quota() {
             let value = operand(v);
             let step = start(v, Method::Add, &[array, Value::Number(0.0), value]);
             let next = requested(v, step, value);
-            v.budget
-                .charge(
-                    &Local,
-                    Resource::Fuel,
-                    limit - v.budget.used(Resource::Fuel),
-                )
-                .unwrap();
+            let charge = limit - v.budget.used(Resource::Fuel);
+            v.budget.charge(&Local, Resource::Fuel, charge).unwrap();
             let result = ready(resume(v, None, next, Ok(Value::Number(2.0))));
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert_eq!(v.buffers.get(id).unwrap().1, [0; 4]);
@@ -290,17 +298,44 @@ fn suspended_quota() {
     }
 }
 
+/// A write parked for operand conversion must not modify a peer's equal-index array.
+#[test]
+fn coercion_keeps_the_issuing_heap() {
+    let shape = Buffer::new(4, None).unwrap();
+    realm(&Policy::default(), shape, |owner, array, id| {
+        let value = operand(owner);
+        let step = start(owner, Method::Store, &[array, Value::Number(0.0), value]);
+        let next = requested(owner, step, value);
+        let result = Ok(Value::Number(42.0));
+        realm(&Policy::default(), shape, |peer, target, block| {
+            assert_eq!(target, array);
+            assert_eq!(operand(peer), value);
+            let fuel = peer.budget.used(Resource::Fuel);
+            let step = ready(resume(peer, None, next, result));
+            assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+            assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+            assert_eq!(peer.buffers.get(block).unwrap().1, [0; 4]);
+        });
+        let step = ready(resume(owner, None, next, result)).unwrap();
+        assert_eq!(completed(step), BuiltinStep::Return(Value::Number(42.0)));
+        assert_eq!(owner.buffers.get(id).unwrap().1, [42, 0, 0, 0]);
+    });
+}
+
 /// Even a failed comparison must invalidate the mirror without writing the replacement.
 #[test]
 fn compare_exchange_invalidates_mirror_on_both_outcomes() {
     let shape = Buffer::shared(8, None).unwrap();
     realm(&Policy::default(), shape, |v, array, id| {
-        v.buffers.bind_local_shared(v.budget, None, id).unwrap();
+        ready(v.buffers.bind_local_shared(v.host, v.budget, None, id)).unwrap();
         let mut external = [0; 8];
-        let memory = MemoryId(0);
-        v.buffers
-            .sync(id, true, memory, MirrorTransfer::Initialize(&external))
-            .unwrap();
+        let memory = climb_mirror::memory_id(0).unwrap();
+        climb_buffer_bytes::transfer(
+            v.buffers.bound_mirror(id, true, 8).unwrap(),
+            memory,
+            MirrorTransfer::Initialize(&external),
+        )
+        .unwrap();
         for (expected, replacement) in [(0.0, 0.0), (1.0, 7.0)] {
             let args = [
                 array,
@@ -313,10 +348,48 @@ fn compare_exchange_invalidates_mirror_on_both_outcomes() {
             assert_eq!(v.buffers.get(id).unwrap().1, [0; 8]);
             // A sentinel distinguishes a copy from a skipped transfer even when bytes match.
             external.fill(u8::MAX);
-            v.buffers
-                .sync(id, true, memory, MirrorTransfer::Publish(&mut external))
-                .unwrap();
+            let bound = v.buffers.bound_mirror(id, true, 8).unwrap();
+            let climb_buffer_bytes::Publication::Dirty(write) =
+                climb_buffer_bytes::publication(bound, memory).unwrap()
+            else {
+                panic!("atomic write was not recorded")
+            };
+            write.copy_to(&mut external).unwrap();
             assert_eq!(external, [0; 8]);
         }
     });
+}
+
+/// Both normal and abrupt index replies belong to the saved operand's
+/// integer table, even if a second table has the same payer and ID.
+#[test]
+fn index_reply_keeps_the_saved_integer() {
+    with_element(
+        &Policy::default(),
+        Buffer::new(8, None).unwrap(),
+        ElementType::BigInt64,
+        |v, array, id| {
+            let index = operand(v);
+            let n = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
+            let step = start(v, Method::Store, &[array, index, Value::BigInt(n)]);
+            let next = requested(v, step, index);
+            let mut peer = BigInts::new();
+            assert_eq!(n, ready(peer.intern64(v.host, v.budget, 19, true)).unwrap());
+            std::mem::swap(v.integers, &mut peer);
+            let before = v.budget.used(Resource::Fuel);
+            let offset = Ok(Value::Number(0.0));
+            for reply in [Err(Value::BigInt(n)), offset] {
+                assert!(matches!(
+                    ready(resume(v, None, next, reply)),
+                    Err(Fault::InvalidState)
+                ));
+            }
+            assert_eq!(v.budget.used(Resource::Fuel), before);
+            assert_eq!(v.buffers.get(id).unwrap().1, [0; 8]);
+            std::mem::swap(v.integers, &mut peer);
+            let retry = ready(resume(v, None, next, offset)).unwrap();
+            assert_eq!(completed(retry), BuiltinStep::Return(Value::BigInt(n)));
+            assert_eq!(v.buffers.get(id).unwrap().1, 7_u64.to_le_bytes());
+        },
+    );
 }

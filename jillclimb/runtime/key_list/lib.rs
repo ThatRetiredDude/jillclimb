@@ -3,12 +3,48 @@
 
 use core::pin::pin;
 
-use jillclimb_array_like::{array_from_list, create_index, list_capacity};
-use jillclimb_heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind};
-use jillclimb_key_scope::KeyScope;
-use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_property::Kind;
+use jillclimb_array_like::{ArrayIndex, array_from_list, create_index, list_capacity};
+use jillclimb_heap::{Heap, HeapHost, KeyArray, KeyReply, Keys};
+use jillclimb_key_scope::{BuildingKeys, KeyOwner, KeyScope, Retained};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
+
+/// A suspended invariant check keeps the distinct list and its length
+/// together, but cannot read or publish it until the reply is admitted.
+#[derive(Clone, Copy, Debug)]
+pub struct Reported {
+    keys: KeyReply,
+    length: usize,
+}
+
+impl Reported {
+    pub fn suspend<H, R>(list: List, scope: KeyScope<'_, H, R>) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: KeyOwner,
+    {
+        Ok(Self {
+            keys: scope.suspend(list.keys)?,
+            length: list.length,
+        })
+    }
+
+    pub fn resume<H>(self, budget: &Budget, heap: &mut Heap<H>) -> Result<List, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(List {
+            keys: self.keys.resume(budget, heap)?,
+            length: self.length,
+        })
+    }
+}
+
+impl KeyOwner for Reported {
+    fn retained(&self) -> Retained {
+        Retained::reply(self.keys)
+    }
+}
 
 /// A complete, duplicate-free trap result. Its owner retains the active
 /// scratch frame until all invariant checks and publication have finished.
@@ -73,7 +109,7 @@ impl List {
         let array = array_from_list(host, budget, &mut batch, &[])?;
         let mut keys = self.keys;
         let length = u32::try_from(self.length).map_err(|_| Fault::Overflow)?;
-        for index in 0..length {
+        for index in ArrayIndex::below(length) {
             budget.enter(host).await?;
             let key = keys
                 .next(host, budget, &batch)?
@@ -94,31 +130,28 @@ impl List {
 /// length and indexed reads, including getters and inherited properties.
 #[derive(Clone, Copy, Debug)]
 pub struct Array {
-    id: ObjectId,
-    length: u32,
-    next: u32,
+    array: KeyArray,
 }
 
 impl Array {
-    pub fn new<H>(heap: &Heap<H>, value: Value) -> Result<Self, Fault<H::Error>>
+    pub fn new<H>(heap: &mut Heap<H>, value: Value) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let Value::Object(id) = value else {
             return Err(Fault::InvalidState);
         };
-        let ObjectKind::Array { length, .. } = heap.kind(id)? else {
-            return Err(Fault::InvalidState);
-        };
         Ok(Self {
-            id,
-            length,
-            next: 0,
+            array: KeyArray::open(heap, id)?,
         })
     }
 
+    pub const fn consumed(self) -> u32 {
+        self.array.consumed()
+    }
+
     pub const fn length(self) -> u32 {
-        self.length
+        self.array.length()
     }
 
     /// Acquire the same temporary list used for ordinary own properties.
@@ -133,6 +166,7 @@ impl Array {
     where
         H: HeapHost,
     {
+        self.array.check(heap, budget)?;
         for &value in excluded {
             budget.charge_fuel(host, 1).await?;
             if PropertyKey::from_value(value).is_none() {
@@ -140,20 +174,21 @@ impl Array {
             }
             heap.check_value(value)?;
         }
-        let mut builder = KeyBuilder::begin(host, budget, heap)?;
-        let mut scope = KeyScope::new(builder.keys(), budget, heap)?;
-        let (budget, heap) = scope.parts();
-        'keys: while let Some(key) = self.next(host, budget, heap)? {
+        let mut builder = BuildingKeys::begin(host, budget, heap)?;
+        'keys: loop {
+            let (budget, heap) = builder.read();
+            let Some(key) = self.next(host, budget, heap)? else {
+                break;
+            };
             for &exclude in excluded {
                 budget.charge_fuel(host, 1).await?;
                 if PropertyKey::from_value(exclude) == Some(key) {
                     continue 'keys;
                 }
             }
-            pin!(builder.push(host, budget, heap, key)).await?;
+            pin!(builder.push(key)).await?;
         }
-        budget.check(host)?;
-        scope.transfer()
+        builder.transfer()
     }
 
     /// Internal results are dense arrays of own data properties. Neither
@@ -167,22 +202,6 @@ impl Array {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
-        if self.next == self.length {
-            return Ok(None);
-        }
-        let key = heap
-            .find_index(host, budget, self.next)?
-            .ok_or(Fault::InvalidState)?;
-        let desc = heap
-            .own(host, budget, self.id, PropertyKey::String(key))?
-            .ok_or(Fault::InvalidState)?;
-        let Kind::Data { value, .. } = desc.kind else {
-            return Err(Fault::InvalidState);
-        };
-        heap.check_value(value)?;
-        let key = PropertyKey::from_value(value).ok_or(Fault::InvalidState)?;
-        self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
-        Ok(Some(key))
+        self.array.next(host, budget, heap)
     }
 }

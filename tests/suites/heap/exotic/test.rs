@@ -7,7 +7,7 @@ use jillclimb_heap::{Heap, Integrity, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_property::{Descriptor, Partial};
-use jillclimb_typed_array::{Buffer, TypedArray};
+use jillclimb_typed_array::Buffer;
 use jillclimb_value::{PropertyKey, Value};
 
 /// Integer-indexed names must consult the backing store, even when invalid,
@@ -19,22 +19,23 @@ fn numeric_names_require_buffer() {
     ready(heap.reserve(&Local, &mut budget, 40, 96)).unwrap();
     let shape = Buffer::new(1, None).unwrap();
     let mut buffers = Buffers::new();
-    let id = ready(buffers.prepare(&Local, &mut budget, shape))
-        .unwrap()
-        .commit()
-        .unwrap();
-    let buffer = heap
-        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
-        .unwrap();
-    let view = TypedArray::new(ElementType::Uint8, shape, 0, None).unwrap();
-    let target = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::TypedArray { buffer, view },
-            None,
-        )
-        .unwrap();
+    let prepared = ready(buffers.prepare(&Local, &mut budget, shape)).unwrap();
+    let buffer = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+
+    let target = ready(heap.create_buffer_alias(
+        &Local,
+        &mut budget,
+        &buffers,
+        buffer,
+        jillclimb_heap::BufferAlias::Elements {
+            element: ElementType::Uint8,
+            byte_offset: 0,
+            length: None,
+        },
+        None,
+    ))
+    .unwrap()
+    .unwrap();
     let child = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(target))
         .unwrap();
@@ -76,6 +77,21 @@ fn numeric_names_require_buffer() {
             Err(Fault::Unsupported)
         ));
     }
+    // An ordinary own property cannot become an integer-indexed element
+    // by copying a view, nor may a live view shed its buffer checks.
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "0").unwrap());
+    assert!(heap.define(&Local, &mut budget, child, key, data).unwrap());
+    let view_kind = heap.kind(target).unwrap();
+    assert_eq!(
+        heap.replace_kind(&Local, &mut budget, child, view_kind),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        heap.replace_kind(&Local, &mut budget, target, ObjectKind::Ordinary),
+        Err(Fault::InvalidState)
+    );
+    assert!(heap.own(&Local, &mut budget, child, key).unwrap().is_some());
+    assert!(heap.delete(&Local, &mut budget, child, key).unwrap());
     for name in ["01", "-00", "+0", "length"] {
         let mut batch = heap.batch();
         let key = PropertyKey::String(batch.intern_str(&Local, &mut budget, name).unwrap());

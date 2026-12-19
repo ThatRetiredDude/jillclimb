@@ -4,7 +4,8 @@ interpreter_library(
     name = "regexp_snapshot",
     src = "lib.rs",
     visibility = [
-        "//jillclimb:__subpackages__",
+        "//jillclimb/runtime/vm:__pkg__",
+        "//tests/suites/regexp/regexp_instance:__pkg__",
         "//tests/suites/regexp/regexp_snapshot:__pkg__",
     ],
     deps = [

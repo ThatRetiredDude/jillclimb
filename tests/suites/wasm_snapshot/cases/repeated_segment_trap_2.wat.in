@@ -1,0 +1,3 @@
+(module (import "app" "f" (func))
+        (table 1 funcref) (elem (offset i32.const 0 {adds}) func 0)
+        (func (export "retire") elem.drop 0))

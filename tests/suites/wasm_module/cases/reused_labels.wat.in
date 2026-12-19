@@ -1,0 +1,11 @@
+(module
+  (func (result i64)
+    block (result i32)
+      block
+        block
+        end
+      end
+      {inner}.const 42
+    end
+    drop
+    {outer}.const 8))

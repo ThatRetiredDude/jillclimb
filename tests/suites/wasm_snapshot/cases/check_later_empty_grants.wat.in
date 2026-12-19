@@ -1,0 +1,3 @@
+(module (import "" "m" (memory 0)) (import "" "a" (global i32))
+        (data "Z") (data (i32.const 0) "")
+        (data (offset global.get 0 {adds}) "X") (data (i32.const {last}) "Y"))

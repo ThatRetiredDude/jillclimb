@@ -1,0 +1,18 @@
+const bytes = new Uint8Array({bytes:?});
+let reads = 0;
+const options = {{
+  get builtins() {{
+    ++reads;
+    return [];
+  }},
+}};
+let refused = false;
+try {{
+  WebAssembly.validate(bytes, options);
+}} catch (error) {{
+  refused = error === null;
+}}
+const before = reads;
+const valid = WebAssembly.validate(bytes, options);
+const expected = refused ? 0 : 1;
+before === expected && reads === expected + 1 && valid ? reads : -1;

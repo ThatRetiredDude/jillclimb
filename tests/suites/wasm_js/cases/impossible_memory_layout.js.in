@@ -1,0 +1,5 @@
+const first = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes:?})));
+const huge = new WebAssembly.Module(new Uint8Array({huge:?}));
+try {{ new WebAssembly.Instance(huge); throw 1; }}
+catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+first.exports.read()

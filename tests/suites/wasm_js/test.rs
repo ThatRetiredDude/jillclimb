@@ -4,12 +4,11 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::Ordering::Relaxed;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{CompileOptions, Program, Realm, Value, compile};
 use jillclimb_host::{Local, TickClock, conformance_policy, run};
-use jillclimb_wasm_host::{Stream, wat};
+use jillclimb_wasm_host::{Damage, Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb::{Limit, Limits, Resource};
 
@@ -35,9 +34,63 @@ where
             Poll::Ready(done) => return done,
             Poll::Pending => {
                 let ticket = host.local.pump.request().unwrap();
-                ticket.grant(ticket.request().minimum).unwrap();
+                ticket.grant_minimum().unwrap();
             }
         }
+    }
+}
+
+fn spent(host: &Javascript<'_>) -> usize {
+    host.bridge
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .bound()
+        .unwrap()
+        .snapshot(&mut Stream::default())
+        .unwrap()
+        .store
+        .fuel
+}
+
+/// Each section and decoded name is charged once, including
+/// across refills. Duplicates, empty payloads and section order survive.
+#[test]
+fn custom_section_work() {
+    let mut bytes = wat(include_str!("cases/promise_method_prototypes.wat"));
+    bytes.extend_from_slice(&[0, 3, 1, b'x', 42, 0, 2, 1, b'x']);
+    let setup = program(&format!(
+        include_str!("cases/custom_section_work.js.in"),
+        bytes = bytes
+    ));
+    let read = program(include_str!("cases/custom_section_work.js"));
+    let missing = program(include_str!("cases/custom_section_work_2.js"));
+    let policy = conformance_policy();
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
+    let mut credit = policy.clone();
+    credit.set(Resource::Fuel, Limit::Finite(0));
+    let host = Javascript::new(&wasm, credit, Limits::default());
+    let realm = fund(
+        &wasm,
+        jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+    )
+    .unwrap();
+    fund(&wasm, realm.execute(&setup)).unwrap();
+    // Entry and ToString continuation precede one walk. JavaScript pays
+    // for the result buffers, so both requests visit the same Wasm data.
+    let dispatches = 2;
+    let sections = 2;
+    for script in [&missing, &read] {
+        let before = spent(&host);
+        assert_eq!(
+            fund(&wasm, realm.execute(script)).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            spent(&host) - before,
+            dispatches + sections * (1 + "x".len())
+        );
     }
 }
 
@@ -111,6 +164,125 @@ fn explicit_grant() {
     assert!(run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).is_err());
 }
 
+/// A stop during admission must escape guest catch without consuming an instance.
+#[test]
+fn cancelled_constructor_admission() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use jillclimb::{ExecutionError, Fault};
+    use jillclimb_wasm_js_host::Error;
+
+    for source in [
+        include_str!("cases/cancel_memory.js"),
+        include_str!("cases/cancel_global.js"),
+    ] {
+        let policy = conformance_policy();
+        let wasm = Wasm::default();
+        let mut credit = policy.clone();
+        // One instance for JSTag and one successful guest construction.
+        credit.set(Resource::Modules, Limit::Finite(2));
+        let host = Javascript::new(&wasm, credit, Limits::default());
+        let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+        let code = program(source);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+        // Native descriptor getters suspend and resume. A stop at the
+        // quota check must cost exactly the same as an ordinary refusal.
+        let initial = spent(&host);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(false));
+        let snapshot = || {
+            let mut stream = Stream::default();
+            let saved = host
+                .bridge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bound()
+                .unwrap()
+                .snapshot(&mut stream)
+                .unwrap();
+            (saved, stream)
+        };
+        let (before, records) = snapshot();
+        // The constructor now has a cached definition. Stop when admitting it.
+        wasm.local.faults().next = Some(Damage::CancelLimits);
+        let result = run(realm.execute(&code));
+        assert!(
+            matches!(
+                result,
+                Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
+                    willclimb::Error::Cancelled
+                ))))
+            ),
+            "{result:?}"
+        );
+        wasm.local.cancelled.store(false, Relaxed);
+        // A host fault closes the JS realm. Only dispatch was charged and
+        // the Wasm store can still be saved and recovered on a fresh host.
+        let (saved, stream) = snapshot();
+        let refusal_work = before.store.fuel - initial;
+        assert!(refusal_work > 0);
+        assert_eq!(saved.store.fuel - before.store.fuel, refusal_work);
+        assert_eq!(saved.store.memory, before.store.memory);
+        assert_eq!(stream.0, records.0);
+        let fresh = Wasm::default();
+        fund(
+            &fresh,
+            jillclimb_extension_wasm::Bridge::restore(
+                &mut jillclimb_extension_wasm::RestoreCatalog::new(&fresh),
+                policy,
+                Limits::default(),
+                &saved,
+                &mut jillclimb_wasm_host::Reader(&stream.0),
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// Equal live slots and services in independent heaps must not share a bridge.
+/// Moving the original realm preserves its authority after a foreign call fails.
+#[test]
+fn bridge_owner() {
+    use jillclimb::{ExecutionError, Fault};
+    use jillclimb_extension_wasm::{Bridge, realm};
+    use jillclimb_wasm_js_host::Error;
+
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let origin = run(realm(&host, &policy, SERVICE)).unwrap();
+    let first = host
+        .bridge
+        .lock()
+        .unwrap()
+        .replace(Bridge::new(&wasm, policy.clone(), Limits::default()))
+        .unwrap();
+    let other = run(realm(&host, &policy, SERVICE)).unwrap();
+    let second = host.bridge.lock().unwrap().replace(first).unwrap();
+    let binding = |bridge: &Bridge<'_, Wasm>| {
+        bridge
+            .bound()
+            .unwrap()
+            .snapshot(&mut Stream::default())
+            .unwrap()
+            .binding
+    };
+    assert_eq!(
+        binding(&second),
+        binding(host.bridge.lock().unwrap().as_ref().unwrap())
+    );
+    let probe = program(include_str!("cases/bridge_owner.js"));
+    assert!(matches!(
+        run(other.execute(&probe)),
+        Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
+            willclimb::Error::InvalidState
+        ))))
+    ));
+    let moved = Box::new(origin);
+    assert_eq!(run(moved.execute(&probe)).unwrap(), Value::Boolean(false));
+}
+
 /// Packed character arrays preserve every UTF-16 unit. Failed copies leave
 /// the entire destination intact.
 #[test]
@@ -156,22 +328,30 @@ fn private_binding() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
-    let second = run(realm.install(
-        None,
-        "other",
-        jillclimb::HostBinding::Function {
-            arity: 0,
-            service: SERVICE,
-        },
-    ))
-    .unwrap();
-    assert!(matches!(
-        run(realm.call_object(&second, Value::Undefined, &[])),
-        Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
-            willclimb::Error::InvalidState
-        ))))
-    ));
+    // A public binding must not seize a new bridge. A trusted installation
+    // on the same host can still succeed after that attempt.
+    for installed in [false, true] {
+        let realm = if installed {
+            run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap()
+        } else {
+            Realm::new(&host, &policy)
+        };
+        let second = run(realm.install(
+            None,
+            "other",
+            jillclimb::HostBinding::Function {
+                arity: 0,
+                service: SERVICE,
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(realm.call(second, jillclimb::ValueHandle::Undefined, &[])),
+            Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
+                willclimb::Error::InvalidState
+            ))))
+        ));
+    }
 }
 
 fn construct_in_realms(source: &str) -> Value {
@@ -204,7 +384,18 @@ fn compile_options_order() {
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let check = program(include_str!("cases/compile_options_order.js"));
-    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+    // The optional bridge polls both interpreters. Keep construction and
+    // cleanup on this thread and exercise the complete guest callback path.
+    let task = pin!(realm.execute(&check));
+    let result = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(192 * 1024)
+            .spawn_scoped(scope, move || run(task))
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
 /// A host object with `[[IsHTMLDDA]]` is still an options dictionary, not a
@@ -308,14 +499,17 @@ fn parse_admission() {
                 .unwrap()
                 .as_ref()
                 .unwrap()
+                .bound()
+                .unwrap()
                 .snapshot(&mut Stream::default())
                 .unwrap()
+                .into_parts()
                 .store
         };
         let mut remaining = Limits::default();
-        let start = wasm.local.reservations.load(Relaxed);
+        let start = wasm.local.reservations();
         drop(parse_metered(&wasm, &bytes, &mut remaining, &Layout::default()).unwrap());
-        let before = wasm.local.reservations.load(Relaxed);
+        let before = wasm.local.reservations();
         let initial = snapshot();
         let mut task = pin!(realm.execute(&test));
         let mut cx = Context::from_waker(Waker::noop());
@@ -325,24 +519,17 @@ fn parse_admission() {
             ticket.grant(std::num::NonZeroUsize::MIN).unwrap();
             assert!(task.as_mut().poll(&mut cx).is_pending());
         }
-        assert_eq!(
-            wasm.local.reservations.load(Relaxed),
-            before,
-            "{resource:?}"
-        );
+        assert_eq!(wasm.local.reservations(), before, "{resource:?}");
         let ticket = wasm.local.pump.request().unwrap();
-        assert_eq!(ticket.request().resource, resource);
-        ticket.grant(ticket.request().minimum).unwrap();
+        assert_eq!(ticket.request().resource(), resource);
+        ticket.grant_minimum().unwrap();
         assert_eq!(fund(&wasm, task).unwrap(), Value::Boolean(true));
         // The bridge adds one dispatch unit. All parser work and allocation
         // requests must be identical to one fully funded parse.
         let after = snapshot();
         assert_eq!(after.memory, initial.memory);
         assert_eq!(after.fuel - initial.fuel - 1, usize::MAX - remaining.work);
-        assert_eq!(
-            wasm.local.reservations.load(Relaxed) - before,
-            before - start
-        );
+        assert_eq!(wasm.local.reservations() - before, before - start);
     }
 }
 
@@ -367,6 +554,8 @@ fn validate_with_options_does_not_retain_modules() {
             .unwrap()
             .as_ref()
             .unwrap()
+            .bound()
+            .unwrap()
             .snapshot(&mut Stream::default())
             .unwrap()
     };
@@ -382,6 +571,37 @@ fn validate_with_options_does_not_retain_modules() {
         fund(&wasm, realm.execute(&check)).unwrap(),
         Value::Boolean(true)
     );
+    // A comparison costs one visit plus the namespace byte length.
+    // Rejecting the first import must not inspect or charge the second.
+    let first = 1 + "wasm:js-string".len();
+    let both = first + 1 + "strings".len();
+    for (bytes, accepted, extra) in [("good", true, both), ("bad", false, first)] {
+        let fuel = |source: &str, expected| {
+            let script = program(source);
+            let before = snapshot().store.fuel;
+            assert_eq!(
+                fund(&wasm, realm.execute(&script)).unwrap(),
+                Value::Boolean(expected)
+            );
+            snapshot().store.fuel - before
+        };
+        let plain = format!(
+            include_str!("cases/validate_without_options.js.in"),
+            bytes = bytes
+        );
+        let builtins = format!(
+            include_str!("cases/validate_with_options_does_not_retain_modules_2.js.in"),
+            bytes = bytes
+        );
+        let parse = fuel(&plain, true);
+        // Reading one built-in dispatches options four times, the iterator
+        // eleven times, the key mapper twice and validation once.
+        let options_dispatches = 4 + 11 + 2 + 1;
+        assert_eq!(
+            fuel(&builtins, accepted),
+            parse + options_dispatches + extra
+        );
+    }
     let after = snapshot();
     assert!(after.store.fuel > before.store.fuel);
     assert_eq!(after.modules, before.modules);
@@ -391,6 +611,7 @@ fn validate_with_options_does_not_retain_modules() {
 
 /// A hard instance limit is a catchable bounds error. Neither the realm
 /// nor earlier instances should be lost when another constructor fails.
+/// Both import getters and concrete type checks precede that failure.
 #[test]
 fn instance_admission() {
     let policy = conformance_policy();
@@ -401,9 +622,29 @@ fn instance_admission() {
     let host = Javascript::new(&wasm, credit, Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let bytes = wat(include_str!("cases/instance_admission.wat"));
+    let imports = wat(include_str!("cases/instance_admission_imports.wat"));
     let test = program(&format!(
         include_str!("cases/instance_admission.js.in"),
-        bytes = bytes
+        bytes = bytes,
+        imports = imports
+    ));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Number(42.0));
+}
+
+/// Even without an embedding size limit, impossible Rust allocations
+/// reject at instantiation with a catchable error and leave the realm live.
+#[test]
+fn impossible_memory_layout() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let huge = wat(include_str!("cases/impossible_memory.wat"));
+    let bytes = wat(include_str!("cases/instance_admission.wat"));
+    let test = program(&format!(
+        include_str!("cases/impossible_memory_layout.js.in"),
+        bytes = bytes,
+        huge = huge
     ));
     assert_eq!(run(realm.execute(&test)).unwrap(), Value::Number(42.0));
 }
@@ -468,6 +709,12 @@ fn embedding_limits() {
         input = input
     ));
     assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+    // An overwide memory64 growth refuses without invalidating the view.
+    let test = program(include_str!("cases/overwide_growth.js"));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+    // Oversized table64 writes and growth must leave the table usable.
+    let test = program(include_str!("cases/overwide_table.js"));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
 }
 
 /// Replacing guest intrinsics must never expose the private store service.
@@ -504,6 +751,70 @@ fn shared_memory() {
         invalid = invalid
     ));
     assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+}
+
+/// Charge the visible prefix under minimum refills, regardless of pending
+/// writes or shared growth.
+#[test]
+fn memory_transfer_work() {
+    const PAGE: usize = 65_536;
+    for shared in [false, true] {
+        let policy = conformance_policy();
+        let wasm = Wasm::default();
+        let mut credit = policy.clone();
+        credit.set(Resource::Fuel, Limit::Finite(0));
+        let host = Javascript::new(&wasm, credit, Limits::default());
+        let realm = fund(
+            &wasm,
+            jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+        )
+        .unwrap();
+        let mode = if shared { "shared" } else { "" };
+        let bytes = wat(&format!(
+            include_str!("cases/memory_transfer_work.wat.in"),
+            mode = mode
+        ));
+        let setup = program(&format!(
+            include_str!("cases/memory_transfer_work.js.in"),
+            bytes = bytes
+        ));
+        fund(&wasm, realm.execute(&setup)).unwrap();
+        let measure = |source: &str| {
+            let before = spent(&host);
+            assert_eq!(
+                fund(&wasm, realm.execute(&program(source))).unwrap(),
+                Value::Boolean(true)
+            );
+            spent(&host) - before
+        };
+        let hidden = measure(include_str!("cases/memory_transfer_work.js"));
+        let expose = program(include_str!("cases/memory_transfer_work_2.js"));
+        fund(&wasm, realm.execute(&expose)).unwrap();
+        let exposed = hidden + 2 * PAGE;
+        // An untouched mirror must not request a native payload write loan.
+        wasm.local.faults().hide_last = Some(PAGE);
+        assert_eq!(
+            measure(include_str!("cases/memory_transfer_work.js")),
+            exposed
+        );
+        assert_eq!(wasm.local.faults().hide_last.take(), Some(PAGE));
+        assert_eq!(
+            measure(include_str!("cases/memory_transfer_work_3.js")),
+            exposed
+        );
+        if shared {
+            measure(include_str!("cases/memory_transfer_work_4.js"));
+            assert_eq!(
+                measure(include_str!("cases/memory_transfer_work_5.js")),
+                exposed
+            );
+            measure(include_str!("cases/memory_transfer_work_6.js"));
+            assert_eq!(
+                measure(include_str!("cases/memory_transfer_work_7.js")),
+                exposed + 2 * PAGE
+            );
+        }
+    }
 }
 
 /// Each exposed memory accumulates its own writes. Bulk operations, unaligned
@@ -700,7 +1011,7 @@ fn module_admission() {
     let bytes = wat(include_str!("cases/module_admission.wat"));
     let wasm = Wasm::default();
     let module = parse(&wasm, &bytes, limits).unwrap();
-    let cached = export_cache(&module);
+    let cached = export_cache(&module.metadata().unwrap());
     let exact = EmbeddingLimits {
         module_bytes: bytes.len(),
         locals: 1,
@@ -744,7 +1055,9 @@ fn syntax_limits() {
     let wasm = Wasm::default();
     let bytes = wat(include_str!("cases/syntax_limits.wat"));
     let module = parse(&wasm, &bytes, Limits::default()).unwrap();
-    assert!(module.admitted(&Wasm::with_limits(EmbeddingLimits::default())));
+    module
+        .checked_image(&Wasm::with_limits(EmbeddingLimits::default()))
+        .unwrap();
     let deny: &[fn(&mut EmbeddingLimits)] = &[
         |l| l.types = 0,
         |l| l.recursion_groups = 0,
@@ -768,7 +1081,11 @@ fn syntax_limits() {
     for set in deny {
         let mut limits = EmbeddingLimits::default();
         set(&mut limits);
-        assert!(!module.admitted(&Wasm::with_limits(limits)), "{limits:?}");
+        assert_eq!(
+            module.checked_image(&Wasm::with_limits(limits)).err(),
+            Some(willclimb::module::AdmissionError::Limit),
+            "{limits:?}"
+        );
     }
 }
 
@@ -861,6 +1178,17 @@ fn import_global_externref() {
     let bytes = wat(include_str!("cases/import_global_externref.wat"));
     let result = construct_in_realms(&format!(
         include_str!("cases/import_global_externref.js.in"),
+        bytes = bytes
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Active segments can expose an externref even if the start function traps.
+#[test]
+fn externrefs_survive_start_trap() {
+    let bytes = wat(include_str!("cases/externrefs_survive_start_trap.wat"));
+    let result = construct_in_realms(&format!(
+        include_str!("cases/externrefs_survive_start_trap.js.in"),
         bytes = bytes
     ));
     assert_eq!(result, Value::Boolean(true));
@@ -983,6 +1311,130 @@ fn callback_function_realm() {
     assert_eq!(result, Value::Number(0.0));
 }
 
+/// Equal slot numbers in distinct Wasm address spaces must not alias.
+/// Reject a wrong-kind import without disturbing a later valid instance.
+#[test]
+fn reexport_imports() {
+    let producer = wat(include_str!("cases/reexport_imports.wat"));
+    let consumer = wat(include_str!("cases/reexport_imports_2.wat"));
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let test = program(&format!(
+        include_str!("cases/reexport_imports.js.in"),
+        producer = producer,
+        consumer = consumer
+    ));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+}
+
+/// A bridge scratch writer cannot reorder the decoded operands of a guest call.
+#[test]
+fn argument_order() {
+    let bytes = wat(include_str!("cases/argument_order.wat"));
+    let setup = program(&format!(
+        include_str!("cases/argument_order.js.in"),
+        bytes = bytes
+    ));
+    let call = program(include_str!("cases/argument_order.js"));
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = fund(
+        &wasm,
+        jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+    )
+    .unwrap();
+    fund(&wasm, realm.execute(&setup)).unwrap();
+    // Only the first call appends to bridge scratch. Once it is funded,
+    // neither the bridge nor the operand stack appends live arguments.
+    for remaining in [None, Some(Damage::ReversePair)] {
+        wasm.local.faults().next = Some(Damage::ReversePair);
+        let result = fund(&wasm, realm.execute(&call)).unwrap();
+        assert_eq!(wasm.local.faults().next.take(), remaining);
+        assert_eq!(result, Value::Number(11.0));
+    }
+}
+
+/// An incomplete operand buffer cannot invoke Wasm. Its funded capacity
+/// remains checkpointable even when the host drops an initialized row.
+#[test]
+fn incomplete_arguments() {
+    let bytes = wat(include_str!("cases/incomplete_arguments.wat"));
+    let setup = program(&format!(
+        include_str!("cases/argument_order.js.in"),
+        bytes = bytes
+    ));
+    let call = program(include_str!("cases/incomplete_arguments.js"));
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let limits = Limits::default();
+    let host = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = fund(
+        &wasm,
+        jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+    )
+    .unwrap();
+    fund(&wasm, realm.execute(&setup)).unwrap();
+    wasm.local.faults().skip_after = Some(1);
+    assert!(matches!(
+        fund(&wasm, realm.execute(&call)),
+        Err(jillclimb::ExecutionError::Fault(jillclimb::Fault::Host(
+            jillclimb_wasm_js_host::Error::Wasm(willclimb::Error::InvalidState)
+        )))
+    ));
+    let mut stream = Stream::default();
+    let saved = host
+        .bridge
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .bound()
+        .unwrap()
+        .snapshot(&mut stream)
+        .unwrap();
+    assert_eq!(saved.capacity, 2);
+    let fresh = Wasm::default();
+    fund(
+        &fresh,
+        jillclimb_extension_wasm::Bridge::restore(
+            &mut jillclimb_extension_wasm::RestoreCatalog::new(&fresh),
+            policy,
+            limits,
+            &saved,
+            &mut jillclimb_wasm_host::Reader(&stream.0),
+        ),
+    )
+    .unwrap();
+}
+
+/// A private exception can propagate out of Wasm without granting its payload.
+#[test]
+fn bridge_private_payload() {
+    let bytes = wat(include_str!("cases/bridge_private_payload.wat"));
+    let result = construct_in_realms(&format!(
+        include_str!("cases/bridge_private_payload.js.in"),
+        bytes = bytes
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// A caller cannot nominate an exposed mirror as a custom section destination.
+#[test]
+fn metadata_cannot_overwrite_an_exposed_mirror() {
+    let mut bytes = wat(include_str!(
+        "cases/rejected_metadata_keeps_the_mirror_clean.wat"
+    ));
+    bytes.extend_from_slice(&[0, 3, 1, b'x', 42]);
+    let result = construct_in_realms(&format!(
+        include_str!("cases/metadata_cannot_overwrite_an_exposed_mirror.js.in"),
+        bytes = bytes
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
 /// Reflection compares exact UTF-16 names and copies each matching payload
 /// into fresh storage without consulting guest prototypes.
 #[test]
@@ -991,6 +1443,24 @@ fn custom_section_identity() {
         construct_in_realms(include_str!("cases/custom_section_identity.js")),
         Value::Boolean(true)
     );
+}
+
+/// Refusing an initializer must not retain the standalone table definition.
+#[test]
+fn rejected_table_initializer_preserves_catalog() {
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
+    let policy = conformance_policy();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let before = wasm.retained_modules();
+    let rejected = program(include_str!("cases/rejected_table_initializer.js"));
+    assert_eq!(run(realm.execute(&rejected)).unwrap(), Value::Boolean(true));
+    assert_eq!(wasm.retained_modules(), before);
+    let retry = program(include_str!("cases/retry_table_initializer.js"));
+    assert_eq!(run(realm.execute(&retry)).unwrap(), Value::Boolean(true));
+    // A matching cached definition still requires a valid initializer.
+    assert_eq!(run(realm.execute(&rejected)).unwrap(), Value::Boolean(true));
+    assert_eq!(wasm.retained_modules(), before + 1);
 }
 
 /// Failed sequence conversion stops without exposing the iterator to a return hook.

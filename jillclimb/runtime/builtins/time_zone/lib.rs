@@ -4,13 +4,70 @@
 
 use core::fmt;
 
-const TABLES: Tables = include!("tables.in");
+// Closed discriminants keep handles compact. Literal indices into fixed-size
+// arrays make lookup exhaustive even in core-only builds without unwinding.
+macro_rules! table_keys {
+    ($ty:ident, $idx:ident, $scope:vis fn select; $($zone:ident = $pos:literal,)+) => {
+        #[repr(u16)]
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum $idx {
+            $($zone = $pos,)+
+        }
+
+        impl $ty {
+            /// Select the matching row from a complete table.
+            $scope const fn select<T>(self, rows: &[T; Self::COUNT]) -> &T {
+                // The discriminant range lets optimized builds replace the
+                // large switch with direct addressing.
+                let position = match self.0 {
+                    $($idx::$zone => $pos,)+
+                };
+                if let Some((_, [row, ..])) = rows.split_at_checked(position) {
+                    return row;
+                }
+                match self.0 {
+                    $($idx::$zone => &rows[$pos],)+
+                }
+            }
+        }
+    };
+}
+
+macro_rules! zones {
+    ($($zone:ident = $token:literal,)+) => {
+        table_keys!(Zone, Index, fn select; $($zone = $token,)+);
+        impl Zone {
+            pub const fn token(self) -> u16 {
+                match self.0 {
+                    $(Index::$zone => $token,)+
+                }
+            }
+        }
+    };
+}
+
+macro_rules! primaries {
+    ($($zone:ident = $pos:literal,)+) => {
+        table_keys!(Primary, Resolved, pub fn select; $($zone = $pos,)+);
+        impl Primary {
+            pub const fn zone(self) -> Zone {
+                match self.0 {
+                    $(Resolved::$zone => Zone(Index::$zone),)+
+                }
+            }
+        }
+    };
+}
+
+include!("tables.in");
 
 /// An IANA Zone or Link with the original identifier's case restored.
-#[derive(Clone, Copy)]
-pub struct Zone(&'static Identity);
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Zone(Index);
 
 impl Zone {
+    /// Number of available named identifiers, including links.
+    pub const COUNT: usize = COUNT;
     /// Revision of both tzdb and the token mapping. Increment when either
     /// changes. Snapshots must save this revision with the token.
     pub const VERSION: u32 = 2;
@@ -35,24 +92,17 @@ impl Zone {
                     .cmp(input.iter().copied().map(fold))
             })
             .ok()?;
-        TABLES.identifiers.get(index).map(Self)
+        TABLES.identifiers.get(index).map(|row| row.zone)
     }
 
     pub const fn name(self) -> &'static str {
-        self.0.name
+        self.select(TABLES.identifiers).name
     }
 
     /// Resolve a Link without crossing country boundaries. All UTC and
     /// GMT aliases resolve to UTC. The result is itself primary.
-    pub const fn primary(self) -> Self {
-        match self.0.primary {
-            Some(zone) => zone,
-            None => self,
-        }
-    }
-
-    pub const fn token(self) -> u16 {
-        self.0.token
+    pub const fn primary(self) -> Primary {
+        self.select(TABLES.identifiers).primary
     }
 
     /// Accept only tokens belonging to this data and identifier revision.
@@ -60,17 +110,12 @@ impl Zone {
         if version != Self::VERSION {
             return None;
         }
-        TABLES.identifiers.get(usize::from(token)).map(Self)
+        TABLES
+            .identifiers
+            .get(usize::from(token))
+            .map(|row| row.zone)
     }
 }
-
-impl PartialEq for Zone {
-    fn eq(&self, other: &Self) -> bool {
-        self.token() == other.token()
-    }
-}
-
-impl Eq for Zone {}
 
 impl fmt::Debug for Zone {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -82,15 +127,34 @@ impl fmt::Debug for Zone {
     }
 }
 
+/// A resolved identity for historical offsets and localized names. A Link
+/// retains its requested spelling as a Zone but cannot select these rows.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Primary(Resolved);
+
+impl Primary {
+    pub const COUNT: usize = PRIMARY_COUNT;
+
+    pub const fn name(self) -> &'static str {
+        self.zone().name()
+    }
+}
+
+impl fmt::Debug for Primary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Primary").field(&self.zone()).finish()
+    }
+}
+
 struct Identity {
     name: &'static str,
-    token: u16,
-    primary: Option<Zone>,
+    zone: Zone,
+    primary: Primary,
 }
 
 struct Tables {
-    identifiers: &'static [Identity],
-    primary: &'static [&'static str],
+    identifiers: &'static [Identity; COUNT],
+    primary: &'static [&'static str; PRIMARY_COUNT],
     territories: &'static [([u8; 2], &'static [&'static str])],
     utc: Zone,
     width: usize,

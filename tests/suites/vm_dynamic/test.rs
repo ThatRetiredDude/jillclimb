@@ -483,21 +483,39 @@ fn uncatchable_eval_quotas() {
 /// room for callers and preserve rounding and short-circuit evaluation.
 #[test]
 fn dynamic_literals_on_small_stack() {
+    const CASES: &[(&str, f64)] = &[
+        // Match after input conversion and exec lookup on the same small stack.
+        (include_str!("cases/regexp_numeric_input.js"), 42.0),
+        (
+            include_str!("cases/dynamic_literals_on_small_stack.js"),
+            42.0,
+        ),
+        (
+            include_str!("cases/dynamic_function_literal.js"),
+            1.0_f64.next_up(),
+        ),
+        (
+            include_str!("cases/dynamic_literals_on_small_stack_2.js"),
+            1.0_f64.next_up(),
+        ),
+        (
+            include_str!("cases/dynamic_function_sum.js"),
+            1.0_f64.next_up(),
+        ),
+        // Buffer allocation runs inside a pending built-in step.
+        (include_str!("cases/dynamic_buffer.js"), 42.0),
+        // Installing the first index and growing length also fits.
+        (
+            include_str!("cases/dynamic_array_index.js"),
+            1.0_f64.next_up(),
+        ),
+    ];
     std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(|| {
-            for policy in [Policy::default(), Policy::permissive()] {
-                for (source, expected) in [
-                    (
-                        include_str!("cases/dynamic_literals_on_small_stack.js"),
-                        42.0,
-                    ),
-                    (
-                        include_str!("cases/dynamic_literals_on_small_stack_2.js"),
-                        1.0_f64.next_up(),
-                    ),
-                ] {
-                    let realm = Realm::new(&Local, &policy);
+            for policy in &[Policy::default(), Policy::permissive()] {
+                for &(source, expected) in CASES {
+                    let realm = Realm::new(&Local, policy);
                     let program = code(source);
                     let result = run(std::pin::pin!(realm.execute(&program))).unwrap();
                     assert_eq!(result, Value::Number(expected));

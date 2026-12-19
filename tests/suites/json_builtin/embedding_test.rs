@@ -15,6 +15,15 @@ fn evaluate(source: &str) -> Value {
     run(Realm::new(&Local, &policy).execute(&program)).unwrap()
 }
 
+/// Only finite numbers have JSON spellings, even after a guest callback.
+#[test]
+fn numeric_scalars() {
+    assert_eq!(
+        evaluate(include_str!("embedding_cases/numeric_scalars.js")),
+        Value::Boolean(true)
+    );
+}
+
 /// JSON syntax messages count consumed bytes including supplementary
 /// characters and isolated surrogates. Cycles report a distinct `TypeError`.
 #[test]
@@ -229,6 +238,26 @@ fn reviver_typed_proxy() {
 fn duplicate_after_rounding() {
     assert_eq!(
         evaluate(include_str!("embedding_cases/duplicate_after_rounding.js")),
+        Value::Boolean(true)
+    );
+}
+
+/// Replacer names use string conversion even when the corresponding
+/// numeric values must serialize as null. An empty list omits all names.
+#[test]
+fn numeric_names_and_values() {
+    assert_eq!(
+        evaluate(include_str!("embedding_cases/numeric_names_and_values.js")),
+        Value::Boolean(true)
+    );
+}
+
+/// A numeric replacer can name a virtual property. Its one string key
+/// must reach both the proxy trap and the nested toJSON method.
+#[test]
+fn numeric_replacer_key() {
+    assert_eq!(
+        evaluate(include_str!("embedding_cases/numeric_replacer_key.js")),
         Value::Boolean(true)
     );
 }

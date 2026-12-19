@@ -22,9 +22,6 @@ impl Stack {
                 if let Some(id) = &mut list.latest {
                     *id = gc.object(*id)?;
                 }
-                if let Some(id) = &mut list.head {
-                    id.gc(gc)?;
-                }
             }
         }
         Ok(())
@@ -79,7 +76,6 @@ pub struct List {
     mode: Mode,
     disposed: bool,
     latest: Option<ObjectId>,
-    head: Option<ResourceId>,
 }
 
 impl List {
@@ -88,7 +84,6 @@ impl List {
             mode,
             disposed: false,
             latest: None,
-            head: None,
         }
     }
 
@@ -104,18 +99,9 @@ impl List {
         }
     }
 
-    pub const fn head(self) -> Option<ResourceId> {
-        self.head
-    }
-
     /// Restore also visits historical moves of an already disposed list.
     pub const fn transferred(mut self, to: ObjectId) -> Self {
         self.latest = Some(to);
-        self
-    }
-
-    pub const fn pushed(mut self, slot: u32) -> Self {
-        self.head = Some(ResourceId(slot));
         self
     }
 
@@ -131,28 +117,12 @@ pub enum Mode {
     Async,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResourceId(u32);
-
-impl ResourceId {
-    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
-        self.0 = gc.index(jillclimb_gc::Space::Heap, self.0)?;
-        Ok(())
-    }
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-}
-
-/// An unobservable adopt closure or sync fallback wrapper is represented
-/// by the method and arguments it captures. Empty entries require an await
-/// even though there is no callable.
+/// A captured call, shared by both disposable stack brands.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Action {
+pub enum Method {
     Use {
         method: ObjectId,
         receiver: ObjectId,
-        fallback: bool,
     },
     Adopt {
         realm: RealmId,
@@ -160,10 +130,53 @@ pub enum Action {
         value: Value,
     },
     Defer(ObjectId),
+}
+
+/// Only asynchronous lists may wrap a synchronous method or record an
+/// empty entry that requires an await without a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Call(Method),
+    Fallback {
+        method: ObjectId,
+        receiver: ObjectId,
+    },
     Empty,
 }
 
 impl Action {
+    /// Keep the original capture until every reference has a destination.
+    pub fn traced(&self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result<Self> {
+        Ok(match *self {
+            Self::Call(Method::Use { method, receiver }) => Self::Call(Method::Use {
+                method: gc.object(method)?,
+                receiver: gc.object(receiver)?,
+            }),
+            Self::Call(Method::Adopt {
+                realm,
+                method,
+                value,
+            }) => {
+                let realm = if realm == RealmId::PRIMARY {
+                    realm
+                } else {
+                    RealmId::new(gc.index(jillclimb_gc::Space::Heap, realm.index())?)
+                };
+                Self::Call(Method::Adopt {
+                    realm,
+                    method: gc.object(method)?,
+                    value: gc.value(value)?,
+                })
+            }
+            Self::Call(Method::Defer(method)) => Self::Call(Method::Defer(gc.object(method)?)),
+            Self::Fallback { method, receiver } => Self::Fallback {
+                method: gc.object(method)?,
+                receiver: gc.object(receiver)?,
+            },
+            Self::Empty => Self::Empty,
+        })
+    }
+
     pub fn write<H, W>(
         self,
         out: &mut Encoder<'_, H, W>,
@@ -173,27 +186,23 @@ impl Action {
         W: Writer,
     {
         match self {
-            Self::Use {
-                method,
-                receiver,
-                fallback,
-            } => {
+            Self::Call(Method::Use { method, receiver }) | Self::Fallback { method, receiver } => {
                 out.named_u8("action", 0)?;
                 out.named_u32("method_id", method.index())?;
                 out.named_u32("receiver_id", receiver.index())?;
-                out.named_flag("fallback", fallback)
+                out.named_flag("fallback", matches!(self, Self::Fallback { .. }))
             }
-            Self::Adopt {
+            Self::Call(Method::Adopt {
                 realm,
                 method,
                 value,
-            } => {
+            }) => {
                 out.named_u8("action", 1)?;
                 out.named_u32("registration_realm", realm.index())?;
                 out.named_u32("method_id", method.index())?;
                 out.named_value("value", value)
             }
-            Self::Defer(method) => {
+            Self::Call(Method::Defer(method)) => {
                 out.named_u8("action", 2)?;
                 out.named_u32("method_id", method.index())
             }
@@ -209,13 +218,16 @@ impl Action {
         R: Reader,
     {
         match input.named_u8("action")? {
-            0 => Ok(Self::Use {
-                method: ObjectId::new(input.named_u32("method_id")?),
-                receiver: ObjectId::new(input.named_u32("receiver_id")?),
-                fallback: input.named_flag("fallback")?,
-            }),
-            1 => Ok(Self::Adopt {
-                // The heap must prove no other realm existed at registration.
+            0 => {
+                let method = ObjectId::new(input.named_u32("method_id")?);
+                let receiver = ObjectId::new(input.named_u32("receiver_id")?);
+                if input.named_flag("fallback")? {
+                    Ok(Self::Fallback { method, receiver })
+                } else {
+                    Ok(Self::Call(Method::Use { method, receiver }))
+                }
+            }
+            1 => Ok(Self::Call(Method::Adopt {
                 realm: if input.legacy_realms() {
                     RealmId::PRIMARY
                 } else {
@@ -223,8 +235,10 @@ impl Action {
                 },
                 method: ObjectId::new(input.named_u32("method_id")?),
                 value: input.named_value("value")?,
-            }),
-            2 => Ok(Self::Defer(ObjectId::new(input.named_u32("method_id")?))),
+            })),
+            2 => Ok(Self::Call(Method::Defer(ObjectId::new(
+                input.named_u32("method_id")?,
+            )))),
             3 => Ok(Self::Empty),
             _ => Err(SnapshotError::Invalid),
         }

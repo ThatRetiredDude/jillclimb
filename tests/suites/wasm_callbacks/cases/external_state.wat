@@ -1,3 +1,3 @@
 (module
-  (global externref
+  (global (export "created") externref
     (ref.null extern)))

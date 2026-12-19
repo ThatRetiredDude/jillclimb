@@ -6,19 +6,19 @@ use jillclimb_access::Get;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_collection::Collections;
 use jillclimb_collection_builtin::{Resume, begin, resume};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, CollectionMethod as Method, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Test {
-    heap: Heap<Local>,
+    heap: OwnedHeap<Local>,
     tables: Collections<Local>,
-    budget: Budget,
+    budget: OwnedBudget,
 }
 
 impl Test {
@@ -48,19 +48,13 @@ impl Test {
         .unwrap()
     }
 
-    fn resume(
-        &mut self,
-        r: Resume,
-        call: Call<'_>,
-        result: Result<Value, Value>,
-    ) -> CallStep<Resume> {
+    fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
         ready(resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             &mut self.tables,
             r,
-            call,
             result,
         ))
         .unwrap()
@@ -250,41 +244,57 @@ fn basic_map_and_entries() {
 /// are terminal faults. Neither publishes a partial error or changes the map.
 #[test]
 fn rejected_receiver_and_diagnostic_faults() {
-    let mut t = Test::new();
-    let map = t.construct(Method::Map, Intrinsic::Map);
-    t.invoke(Method::MapSet, map, &[map, Value::Null]);
-    t.rejects(
-        Method::MapClear,
-        Call {
-            new_target: Some(object(map)),
-            ..call(map, &[])
-        },
-        "collection method is not a constructor",
-    );
-    let brand = t.heap.kind(object(map)).unwrap();
-    let alias = t
+    let setup = |policy: &Policy| {
+        let mut t = Test::with_policy(policy);
+        let map = t.construct(Method::Map, Intrinsic::Map);
+        t.invoke(Method::MapSet, map, &[map, Value::Null]);
+        t.rejects(
+            Method::MapClear,
+            Call {
+                new_target: Some(object(map)),
+                ..call(map, &[])
+            },
+            "collection method is not a constructor",
+        );
+        (t, map)
+    };
+    let (mut t, map) = setup(&Policy::default());
+    let start = t.budget.used(Resource::Fuel);
+    // A different store can issue the same table index for a different owner.
+    let mut other = Test::new();
+    ready(other.heap.reserve(&Local, &mut other.budget, 1, 0)).unwrap();
+    other
         .heap
-        .create_object(&Local, &mut t.budget, brand, None)
+        .create_object(&Local, &mut other.budget, ObjectKind::Ordinary, None)
         .unwrap();
+    let foreign = other.construct(Method::Map, Intrinsic::Map);
+    assert_ne!(object(map), object(foreign));
+    assert_eq!(
+        t.heap.kind(object(map)).unwrap(),
+        other.heap.kind(object(foreign)).unwrap()
+    );
     let before = t.heap.slot_count().unwrap();
     assert!(matches!(
         ready(begin(
             &Local,
             &mut t.budget,
             &mut t.heap,
-            &mut t.tables,
-            Method::SetClear,
-            call(Value::Object(alias), &[])
+            &mut other.tables,
+            Method::MapClear,
+            call(map, &[])
         )),
         Err(Fault::InvalidState)
     ));
+    assert_eq!(t.heap.slot_count().unwrap(), before);
     let mut policy = Policy::permissive();
     for fuel in [0, 1, 2, 10] {
-        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        policy.set(Resource::Fuel, Limit::Finite(start + fuel));
+        let (mut t, map) = setup(&policy);
+        assert_eq!(t.budget.used(Resource::Fuel), start);
         assert!(matches!(
             ready(begin(
                 &Local,
-                &mut Budget::new(&policy),
+                &mut t.budget,
                 &mut t.heap,
                 &mut t.tables,
                 Method::MapGetOrInsertComputed,
@@ -293,6 +303,14 @@ fn rejected_receiver_and_diagnostic_faults() {
             Err(Fault::Exhausted(Resource::Fuel))
         ));
         assert_eq!(t.heap.slot_count().unwrap(), before);
+        let ObjectKind::Collection(id) = t.heap.kind(object(map)).unwrap() else {
+            panic!()
+        };
+        let mut observer = Budget::new(&Policy::permissive());
+        assert_eq!(
+            t.tables.get(&Local, &mut observer, id, map).unwrap(),
+            Some(Value::Null)
+        );
     }
     assert_eq!(t.invoke(Method::MapGet, map, &[map]), Value::Null);
 }
@@ -362,7 +380,7 @@ fn callback_mutation() {
     t.invoke(Method::MapSet, map, &[args[0], Value::Undefined]);
     t.invoke(Method::MapSet, map, &[Value::Null, map]);
     assert_eq!(
-        returned(t.resume(r, c, Ok(Value::Boolean(true)))),
+        returned(t.resume(r, Ok(Value::Boolean(true)))),
         Value::Boolean(true)
     );
     assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(2.0));
@@ -382,13 +400,13 @@ fn callback_mutation() {
     t.invoke(Method::MapClear, map, &[]);
     t.invoke(Method::MapSet, map, &[Value::Undefined, map]);
     let r = requested(
-        t.resume(r, c, Ok(Value::Null)),
+        t.resume(r, Ok(Value::Null)),
         callback,
         Value::Null,
         &[map, Value::Undefined, map],
     );
     assert_eq!(
-        outcome(t.resume(r, c, Err(Value::Number(42.0)))),
+        outcome(t.resume(r, Err(Value::Number(42.0)))),
         BuiltinStep::Throw(Value::Number(42.0))
     );
 }
@@ -418,31 +436,31 @@ fn constructor_close() {
     };
     let r = requested(t.begin(Method::Map, c), callback, args[0], &[]);
     let r = requested(
-        t.resume(r, c, Ok(Value::Object(iterator))),
+        t.resume(r, Ok(Value::Object(iterator))),
         callback,
         Value::Object(iterator),
         &[],
     );
     let r = requested(
-        t.resume(r, c, Ok(Value::Object(result))),
+        t.resume(r, Ok(Value::Object(result))),
         callback,
         Value::Object(entry),
         &[],
     );
     let r = requested(
-        t.resume(r, c, Ok(Value::Null)),
+        t.resume(r, Ok(Value::Null)),
         callback,
         Value::Object(entry),
         &[],
     );
     let r = requested(
-        t.resume(r, c, Err(Value::Null)),
+        t.resume(r, Err(Value::Null)),
         callback,
         Value::Object(iterator),
         &[],
     );
     assert_eq!(
-        outcome(t.resume(r, c, Err(Value::Undefined))),
+        outcome(t.resume(r, Err(Value::Undefined))),
         BuiltinStep::Throw(Value::Null)
     );
 }
@@ -451,16 +469,21 @@ fn constructor_close() {
 /// iterator's position or publish any part of its result.
 #[test]
 fn failed_next() {
-    let mut t = Test::new();
-    let set = t.construct(Method::Set, Intrinsic::Set);
-    t.invoke(Method::SetAdd, set, &[set]);
-    let cursor = t.invoke(Method::SetEntries, set, &[]);
-    let kind = t.heap.kind(object(cursor)).unwrap();
-    let next = t
-        .heap
-        .batch()
-        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, None)
-        .unwrap();
+    let setup = |policy: &Policy| {
+        let mut t = Test::with_policy(policy);
+        let set = t.construct(Method::Set, Intrinsic::Set);
+        t.invoke(Method::SetAdd, set, &[set]);
+        let cursor = t.invoke(Method::SetEntries, set, &[]);
+        let kind = t.heap.kind(object(cursor)).unwrap();
+        let next = t
+            .heap
+            .batch()
+            .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        (t, set, cursor, kind, next)
+    };
+    let (mut t, set, cursor, kind, next) = setup(&Policy::permissive());
+    let start = t.budget.used(Resource::Fuel);
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(10));
     let mut limited = Budget::new(&policy);
@@ -473,7 +496,7 @@ fn failed_next() {
             Method::SetNext,
             call(cursor, &[])
         )),
-        Err(Fault::Exhausted(Resource::Fuel))
+        Err(Fault::InvalidState)
     ));
     assert_eq!(t.heap.kind(object(cursor)).unwrap(), kind);
     assert!(matches!(t.heap.kind(next), Err(Fault::InvalidState)));
@@ -481,6 +504,23 @@ fn failed_next() {
     let pair = t.property(result, "value");
     assert_eq!(t.property(pair, "0"), set);
     assert_eq!(t.property(pair, "1"), set);
+    // Exhaust the actual payer at the same cutoff after setup.
+    policy.set(Resource::Fuel, Limit::Finite(start + 10));
+    let (mut bounded, _, cursor, kind, next) = setup(&policy);
+    assert_eq!(bounded.budget.used(Resource::Fuel), start);
+    assert!(matches!(
+        ready(begin(
+            &Local,
+            &mut bounded.budget,
+            &mut bounded.heap,
+            &mut bounded.tables,
+            Method::SetNext,
+            call(cursor, &[])
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert_eq!(bounded.heap.kind(object(cursor)).unwrap(), kind);
+    assert!(matches!(bounded.heap.kind(next), Err(Fault::InvalidState)));
 }
 
 fn set(t: &mut Test, values: &[u32]) -> Value {
@@ -516,7 +556,7 @@ fn collection_calls(t: &mut Test, method: Method, original: Call<'_>) -> Value {
             panic!()
         };
         let result = t.invoke(inner, receiver, args.as_ref());
-        step = t.resume(resume, original, Ok(result));
+        step = t.resume(resume, Ok(result));
     }
     returned(step)
 }
@@ -596,34 +636,29 @@ fn set_record_order() {
     let r = requested(t.begin(Method::SetIsSubsetOf, c), callback, args[0], &[]);
     let hint = Value::String(t.heap.intern_str(&Local, &mut t.budget, "number").unwrap());
     let r = requested(
-        t.resume(r, c, Ok(Value::Object(size))),
+        t.resume(r, Ok(Value::Object(size))),
         callback,
         Value::Object(size),
         &[hint],
     );
-    assert_eq!(outcome(t.resume(r, c, Ok(Value::Undefined))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, Ok(Value::Undefined))), TYPE_ERROR);
     assert_eq!(
-        outcome(t.resume(r, c, Ok(Value::Number(-1.0)))),
+        outcome(t.resume(r, Ok(Value::Number(-1.0)))),
         BuiltinStep::Error(ErrorKind::Range)
     );
+    let r = requested(t.resume(r, Ok(Value::Number(-0.9))), callback, args[0], &[]);
+    assert_eq!(outcome(t.resume(r, Ok(Value::Null))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, Ok(args[0]))), TYPE_ERROR);
     let r = requested(
-        t.resume(r, c, Ok(Value::Number(-0.9))),
+        t.resume(r, Ok(Value::Object(callback))),
         callback,
         args[0],
         &[],
     );
-    assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
-    assert_eq!(outcome(t.resume(r, c, Ok(args[0]))), TYPE_ERROR);
-    let r = requested(
-        t.resume(r, c, Ok(Value::Object(callback))),
-        callback,
-        args[0],
-        &[],
-    );
-    assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
-    assert_eq!(outcome(t.resume(r, c, Ok(args[0]))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, Ok(Value::Null))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, Ok(args[0]))), TYPE_ERROR);
     assert_eq!(
-        returned(t.resume(r, c, Ok(Value::Object(callback)))),
+        returned(t.resume(r, Ok(Value::Object(callback)))),
         Value::Boolean(false)
     );
 }
@@ -652,7 +687,6 @@ fn set_keys_admission() {
             &mut t.heap,
             &mut t.tables,
             r,
-            c,
             Ok(Value::Object(f)),
         ));
         assert_eq!(t.heap.slot_count().unwrap(), slots);
@@ -712,23 +746,18 @@ fn intersection_result_getters() {
     let args = [Value::Object(other)];
     let c = call(source, &args);
     let keys = requested(t.begin(Method::SetIntersection, c), f, args[0], &[]);
-    let mut step = t.resume(keys, c, Ok(args[0]));
+    let mut step = t.resume(keys, Ok(args[0]));
     for (method, key) in [(Method::SetDelete, 1.0), (Method::SetAdd, 2.0)] {
         let next = requested(step, f, args[0], &[]);
-        let done = requested(t.resume(next, c, Ok(item)), f, item, &[]);
-        let value = requested(
-            t.resume(done, c, Ok(Value::Boolean(false))),
-            read,
-            item,
-            &[],
-        );
+        let done = requested(t.resume(next, Ok(item)), f, item, &[]);
+        let value = requested(t.resume(done, Ok(Value::Boolean(false))), read, item, &[]);
         let entry = Value::Number(key);
         t.invoke(method, source, &[entry]);
-        step = t.resume(value, c, Ok(entry));
+        step = t.resume(value, Ok(entry));
     }
     let next = requested(step, f, args[0], &[]);
-    let done = requested(t.resume(next, c, Ok(item)), f, item, &[]);
-    let output = returned(t.resume(done, c, Ok(Value::Boolean(true))));
+    let done = requested(t.resume(next, Ok(item)), f, item, &[]);
+    let output = returned(t.resume(done, Ok(Value::Boolean(true))));
     assert_ne!(output, source);
     assert_eq!(members(&mut t, output), [Value::Number(2.0)]);
 }
@@ -758,20 +787,20 @@ fn copy_timing() {
         let r = requested(t.begin(method, c), f, args[0], &[]);
         t.invoke(Method::SetAdd, source, &[Value::Number(2.0)]);
         let r = requested(
-            t.resume(r, c, Ok(Value::Object(cursor))),
+            t.resume(r, Ok(Value::Object(cursor))),
             f,
             Value::Object(cursor),
             &[],
         );
         t.invoke(Method::SetAdd, source, &[Value::Number(3.0)]);
         let r = requested(
-            t.resume(r, c, Ok(Value::Object(f))),
+            t.resume(r, Ok(Value::Object(f))),
             f,
             Value::Object(cursor),
             &[],
         );
         t.invoke(Method::SetAdd, source, &[Value::Number(4.0)]);
-        let result = returned(t.resume(r, c, Ok(Value::Object(done))));
+        let result = returned(t.resume(r, Ok(Value::Object(done))));
         let expected = if method == Method::SetDifference {
             1.0
         } else {
@@ -801,14 +830,14 @@ fn predicate_close() {
     let args = [Value::Object(other)];
     let c = call(source, &args);
     let r = requested(t.begin(Method::SetIsDisjointFrom, c), f, args[0], &[]);
-    let r = requested(t.resume(r, c, Ok(args[0])), f, args[0], &[]);
-    let r = requested(t.resume(r, c, Ok(Value::Object(item))), f, args[0], &[]);
-    assert_eq!(returned(t.resume(r, c, Ok(args[0]))), Value::Boolean(false));
+    let r = requested(t.resume(r, Ok(args[0])), f, args[0], &[]);
+    let r = requested(t.resume(r, Ok(Value::Object(item))), f, args[0], &[]);
+    assert_eq!(returned(t.resume(r, Ok(args[0]))), Value::Boolean(false));
     assert_eq!(
-        outcome(t.resume(r, c, Err(Value::Null))),
+        outcome(t.resume(r, Err(Value::Null))),
         BuiltinStep::Throw(Value::Null)
     );
-    assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, Ok(Value::Null))), TYPE_ERROR);
 }
 
 /// Difference calls has over its copy. Intersection visits the live set
@@ -827,13 +856,13 @@ fn has_mutation() {
         let c = call(source, &args);
         let r = requested(t.begin(method, c), f, args[0], &[Value::Number(1.0)]);
         t.invoke(Method::SetAdd, source, &[Value::Number(2.0)]);
-        let step = t.resume(r, c, Ok(Value::Boolean(false)));
+        let step = t.resume(r, Ok(Value::Boolean(false)));
         let (target, expected) = if method == Method::SetDifference {
             (returned(step), Value::Number(1.0))
         } else {
             let r = requested(step, f, args[0], &[Value::Number(2.0)]);
             (
-                returned(t.resume(r, c, Ok(Value::Boolean(true)))),
+                returned(t.resume(r, Ok(Value::Boolean(true)))),
                 Value::Number(2.0),
             )
         };
@@ -860,22 +889,22 @@ fn map_groups() {
     let args = [items, Value::Object(callback)];
     let c = call(Value::Null, &args);
     let r = requested(t.begin(Method::MapGroupBy, c), start, items, &[]);
-    let mut r = requested(t.resume(r, c, Ok(items)), next, items, &[]);
+    let mut r = requested(t.resume(r, Ok(items)), next, items, &[]);
     let result = t.object();
     let keys = [Value::Number(-0.0), key, Value::Number(0.0), key];
     for (i, k) in (0..).zip(keys) {
         let value = Value::Number(f64::from(i));
         t.data(result, "value", value);
         r = requested(
-            t.resume(r, c, Ok(Value::Object(result))),
+            t.resume(r, Ok(Value::Object(result))),
             callback,
             Value::Undefined,
             &[value, value],
         );
-        r = requested(t.resume(r, c, Ok(k)), next, items, &[]);
+        r = requested(t.resume(r, Ok(k)), next, items, &[]);
     }
     t.data(result, "done", Value::Boolean(true));
-    let map = returned(t.resume(r, c, Ok(Value::Object(result))));
+    let map = returned(t.resume(r, Ok(Value::Object(result))));
     assert_eq!(t.heap.prototype(object(map)).unwrap(), Some(proto));
     assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(2.0));
     for (k, first, last) in [(Value::Number(0.0), 0.0, 2.0), (key, 1.0, 3.0)] {
@@ -905,20 +934,17 @@ fn map_group_failures() {
     );
     let c = call(Value::Undefined, &args);
     let r = requested(t.begin(Method::MapGroupBy, c), f, items, &[]);
-    let r = requested(t.resume(r, c, Ok(items)), f, items, &[]);
-    assert_eq!(
-        outcome(t.resume(r, c, Err(items))),
-        BuiltinStep::Throw(items)
-    );
+    let r = requested(t.resume(r, Ok(items)), f, items, &[]);
+    assert_eq!(outcome(t.resume(r, Err(items))), BuiltinStep::Throw(items));
     let r = requested(
-        t.resume(r, c, Ok(items)),
+        t.resume(r, Ok(items)),
         f,
         Value::Undefined,
         &[Value::Undefined, Value::Number(0.0)],
     );
-    let r = requested(t.resume(r, c, Err(items)), f, items, &[]);
+    let r = requested(t.resume(r, Err(items)), f, items, &[]);
     assert_eq!(
-        outcome(t.resume(r, c, Err(Value::Null))),
+        outcome(t.resume(r, Err(Value::Null))),
         BuiltinStep::Throw(items)
     );
 }
@@ -939,9 +965,9 @@ fn first_group_admission() {
         let args = [items, Value::Object(f)];
         let c = call(Value::Undefined, &args);
         let r = requested(t.begin(Method::MapGroupBy, c), f, items, &[]);
-        let r = requested(t.resume(r, c, Ok(items)), f, items, &[]);
+        let r = requested(t.resume(r, Ok(items)), f, items, &[]);
         let r = requested(
-            t.resume(r, c, Ok(items)),
+            t.resume(r, Ok(items)),
             f,
             Value::Undefined,
             &[items, Value::Number(0.0)],
@@ -954,7 +980,6 @@ fn first_group_admission() {
             &mut t.heap,
             &mut t.tables,
             r,
-            c,
             Ok(items),
         ));
 
@@ -976,6 +1001,73 @@ fn first_group_admission() {
         };
         (start, t.budget.used(Resource::Fuel), issued)
     });
+}
+
+/// A valid target or cleanup at the same index is not the captured argument.
+#[test]
+fn weak_prototype_reply_keeps_argument() {
+    use jillclimb_weak_builtin::Method as Weak;
+    let mut budget = Budget::new(&Policy::default());
+    let mut open = |intrinsic| {
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let handler = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let target = heap.intrinsic(intrinsic).unwrap();
+        let proxy = heap
+            .create_proxy(
+                &Local,
+                &mut budget,
+                ProxyKind::Constructor,
+                ProxySlots { target, handler },
+            )
+            .unwrap();
+        (heap, proxy)
+    };
+    let (mut left, target) = open(Intrinsic::Object);
+    let (mut right, peer) = open(Intrinsic::Number);
+    assert_eq!(target, peer);
+    let args = [Value::Object(target)];
+    for method in [Weak::Reference, Weak::Registry] {
+        let request = Call {
+            new_target: Some(target),
+            ..call(Value::Undefined, &args)
+        };
+        let step = ready(method.begin(&Local, &mut budget, &mut left, request)).unwrap();
+        let CallStep::Call { resume, .. } = step else {
+            panic!("{step:?}")
+        };
+        let count = right.slot_count().unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        let memory = budget.used(Resource::MemoryBytes);
+        let mut other = Budget::new(&Policy::default());
+        assert!(matches!(
+            ready(method.begin(&Local, &mut other, &mut left, request)),
+            Err(Fault::InvalidState)
+        ));
+        for reply in [Ok(Value::Object(target)), Err(Value::Null)] {
+            assert!(matches!(
+                ready(resume.resume(&Local, &mut other, &mut left, reply)),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(other.used(Resource::Fuel), 0);
+            let invalid = ready(resume.resume(&Local, &mut budget, &mut right, reply));
+            assert_eq!(right.slot_count().unwrap(), count, "{invalid:?}");
+            assert!(matches!(invalid, Err(Fault::InvalidState)));
+            assert_eq!(fuel, budget.used(Resource::Fuel));
+            assert_eq!(memory, budget.used(Resource::MemoryBytes));
+        }
+        assert!(matches!(
+            ready(resume.resume(&Local, &mut budget, &mut left, Err(Value::Null))),
+            Ok(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
+        ));
+        let step = ready(resume.resume(&Local, &mut budget, &mut left, Ok(Value::Object(target))))
+            .unwrap();
+        let CallStep::Complete(BuiltinStep::Return(Value::Object(id))) = step else {
+            panic!("{step:?}")
+        };
+        assert_eq!(left.prototype(id).unwrap(), Some(target));
+    }
 }
 
 /// Revoking a constructor while its prototype is read prevents a fallback
@@ -1002,24 +1094,13 @@ fn revoked_new_target() {
         (Method::WeakRef, Value::Object(handler)),
         (Method::FinalizationRegistry, Value::Object(target)),
     ] {
-        let proxy = t
+        let (proxy, revoke) = t
             .heap
-            .create_object(
+            .create_revocable_proxy(
                 &Local,
                 &mut t.budget,
-                ObjectKind::Proxy {
-                    kind: ProxyKind::Constructor,
-                    slots: Some(ProxySlots { target, handler }),
-                },
-                None,
-            )
-            .unwrap();
-        let revoke = t
-            .heap
-            .create_object(
-                &Local,
-                &mut t.budget,
-                ObjectKind::ProxyRevoker(Some(proxy)),
+                ProxyKind::Constructor,
+                ProxySlots { target, handler },
                 None,
             )
             .unwrap();
@@ -1039,8 +1120,8 @@ fn revoked_new_target() {
             ],
         );
         t.heap.revoke_proxy(&Local, &mut t.budget, revoke).unwrap();
-        assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
-        let result = returned(t.resume(r, c, Ok(Value::Object(handler))));
+        assert_eq!(outcome(t.resume(r, Ok(Value::Null))), TYPE_ERROR);
+        let result = returned(t.resume(r, Ok(Value::Object(handler))));
         assert_eq!(t.heap.prototype(object(result)).unwrap(), Some(handler));
     }
 }
@@ -1088,10 +1169,666 @@ fn intercepted_set_record() {
             &[Value::Object(proxy), Value::String(key), args[0]],
         );
         assert_eq!(
-            outcome(t.resume(r, c, Err(source))),
+            outcome(t.resume(r, Err(source))),
             BuiltinStep::Throw(source)
         );
-        step = t.resume(r, c, Ok(result));
+        step = t.resume(r, Ok(result));
     }
     assert_eq!(returned(step), Value::Boolean(false));
+}
+
+/// An observation cannot publish a second owner or erase the reverse heap link.
+#[test]
+fn collection_owners_are_permanent() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let owner = object(map);
+    let kind @ ObjectKind::Collection(id) = t.heap.kind(owner).unwrap() else {
+        panic!("missing collection")
+    };
+    ready(t.heap.reserve(&Local, &mut t.budget, 1, 0)).unwrap();
+    assert!(matches!(
+        t.heap.create_object(&Local, &mut t.budget, kind, None),
+        Err(Fault::InvalidState)
+    ));
+    let other = t
+        .heap
+        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(matches!(
+        t.heap.replace_kind(&Local, &mut t.budget, other, kind),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        t.heap
+            .replace_kind(&Local, &mut t.budget, owner, ObjectKind::Ordinary),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(t.tables.owner(id).unwrap(), owner);
+    assert_eq!(t.heap.kind(owner).unwrap(), kind);
+    assert_eq!(t.heap.kind(other).unwrap(), ObjectKind::Ordinary);
+}
+
+/// An outer rollback must not leave a table pointing at a recycled heap slot.
+#[test]
+fn nested_collection_publication_is_rejected_and_retryable() {
+    let mut t = Test::new();
+    let new_target = t.heap.intrinsic(Intrinsic::Map).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: Some(new_target),
+        args: &[],
+    };
+    {
+        let mut outer = t.heap.batch();
+        assert!(matches!(
+            ready(begin(
+                &Local,
+                &mut t.budget,
+                &mut outer,
+                &mut t.tables,
+                Method::Map,
+                call
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let owner = object(map);
+    let ObjectKind::Collection(id) = t.heap.kind(owner).unwrap() else {
+        panic!("missing collection")
+    };
+    assert_eq!(t.tables.owner(id).unwrap(), owner);
+}
+
+/// Identical slot numbers in independent realms cannot authorize a foreign clear.
+#[test]
+fn colliding_collection_stores_are_independent() {
+    let mut a = Test::new();
+    let mut b = Test::new();
+    let map = a.construct(Method::Map, Intrinsic::Map);
+    assert_eq!(b.construct(Method::Map, Intrinsic::Map), map);
+    b.invoke(Method::MapSet, map, &[Value::Null, Value::Boolean(true)]);
+    let clear = ready(begin(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        &mut b.tables,
+        Method::MapClear,
+        call(map, &[]),
+    ));
+    assert_eq!(
+        b.invoke(Method::MapGet, map, &[Value::Null]),
+        Value::Boolean(true)
+    );
+    assert!(matches!(clear, Err(Fault::InvalidState)));
+    assert!(matches!(
+        a.heap.batch().collections(&mut b.tables),
+        Err(Fault::InvalidState)
+    ));
+    let mut empty = Collections::<Local>::new();
+    assert!(matches!(
+        a.heap.batch().collections(&mut empty),
+        Err(Fault::InvalidState)
+    ));
+    a.construct(Method::Set, Intrinsic::Set);
+}
+
+/// Neither a bare table callback nor template duplication can create an unpaired owner.
+#[test]
+fn collection_authority_cannot_escape_its_pair() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let before = t.budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        ready(t.heap.duplicate(&Local, &mut t.budget)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(t.budget.used(Resource::MemoryBytes), before);
+    ready(t.tables.reserve(&Local, &mut t.budget, 1)).unwrap();
+    assert!(matches!(
+        t.tables.create(
+            jillclimb_collection::Owners::Standalone,
+            &Local,
+            &mut t.budget,
+            jillclimb_collection::Kind::Map,
+            |_, _| panic!("must reject before requesting an owner")
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(0.0));
+    t.construct(Method::Map, Intrinsic::Map);
+}
+
+/// A computed insertion cannot resume on an equally numbered foreign heap and Map.
+#[test]
+fn suspended_collection_keeps_its_realm() {
+    let mut a = Test::new();
+    let mut b = Test::new();
+    let map = a.construct(Method::Map, Intrinsic::Map);
+    assert_eq!(b.construct(Method::Map, Intrinsic::Map), map);
+    let callback = a.heap.intrinsic(Intrinsic::Number).unwrap();
+    let args = [Value::Null, Value::Object(callback)];
+    let c = call(map, &args);
+    let r = requested(
+        a.begin(Method::MapGetOrInsertComputed, c),
+        callback,
+        Value::Undefined,
+        &[Value::Null],
+    );
+    let result = Ok(Value::Boolean(true));
+    let foreign = ready(resume(
+        &Local,
+        &mut b.budget,
+        &mut b.heap,
+        &mut b.tables,
+        r,
+        result,
+    ));
+    assert_eq!(
+        b.invoke(Method::MapHas, map, &[Value::Null]),
+        Value::Boolean(false)
+    );
+    assert!(matches!(foreign, Err(Fault::InvalidState)));
+    assert_eq!(returned(a.resume(r, result)), Value::Boolean(true));
+}
+
+/// Replaying an observation must not yield the same entry twice or install a
+/// cursor before its owner, which the snapshot reader would reject.
+#[test]
+fn collection_cursor_cannot_be_replayed_or_relocated() {
+    let mut t = Test::new();
+    ready(t.heap.reserve(&Local, &mut t.budget, 1, 0)).unwrap();
+    let older = t
+        .heap
+        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    t.invoke(Method::MapSet, map, &[Value::Null, Value::Null]);
+    let cursor = t.invoke(Method::MapEntries, map, &[]);
+    let start = t.heap.kind(object(cursor)).unwrap();
+    t.invoke(Method::MapNext, cursor, &[]);
+    let rewind = t
+        .heap
+        .replace_kind(&Local, &mut t.budget, object(cursor), start);
+    let end = t.invoke(Method::MapNext, cursor, &[]);
+    assert_eq!(t.property(end, "done"), Value::Boolean(true));
+    assert!(matches!(rewind, Err(Fault::InvalidState)));
+    assert!(matches!(
+        t.heap.replace_kind(&Local, &mut t.budget, older, start),
+        Err(Fault::InvalidState)
+    ));
+    ready(t.heap.reserve(&Local, &mut t.budget, 1, 0)).unwrap();
+    assert!(matches!(
+        t.heap.create_object(&Local, &mut t.budget, start, None),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// An independently prepared step cannot overwrite a later position.
+#[test]
+fn stale_collection_step_is_retryable() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    t.invoke(Method::MapSet, map, &[Value::Null, Value::Null]);
+    let cursor = t.invoke(Method::MapEntries, map, &[]);
+    let mut prepare = || {
+        t.heap
+            .collection_step(
+                &Local,
+                &mut t.budget,
+                &t.tables,
+                object(cursor),
+                jillclimb_collection::Kind::Map,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let step = prepare();
+    let other = prepare();
+    t.heap
+        .batch()
+        .commit_collection_step(&Local, &mut t.budget, other)
+        .unwrap();
+    assert!(matches!(
+        t.heap
+            .batch()
+            .commit_collection_step(&Local, &mut t.budget, step),
+        Err(Fault::InvalidState)
+    ));
+    let end = t.invoke(Method::MapNext, cursor, &[]);
+    assert_eq!(t.property(end, "done"), Value::Boolean(true));
+}
+
+/// Live cursor issuance rejects the same weak and Set key modes as restore.
+#[test]
+fn issuer_requires_a_restorable_mode() {
+    let mut t = Test::new();
+    for (method, target) in [
+        (Method::WeakMap, Intrinsic::WeakMap),
+        (Method::Set, Intrinsic::Set),
+    ] {
+        let owner = object(t.construct(method, target));
+        let ObjectKind::Collection(id) = t.heap.kind(owner).unwrap() else {
+            panic!("missing collection")
+        };
+        let prototype = t.heap.intrinsic(Intrinsic::MapIteratorPrototype).unwrap();
+        ready(t.heap.reserve(&Local, &mut t.budget, 1, 0)).unwrap();
+        let before = t.heap.slot_count().unwrap();
+        assert!(matches!(
+            t.heap.batch().collections(&mut t.tables).unwrap().iterator(
+                &Local,
+                &mut t.budget,
+                id,
+                jillclimb_collection::Mode::Keys,
+                prototype
+            ),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(t.heap.slot_count().unwrap(), before);
+    }
+}
+
+/// A captured `WeakMap` insertion cannot change brands or use an ineligible
+/// symbol from a receiving heap that happens to have the same slot numbers.
+#[test]
+fn resumed_insertion_requires_a_live_map_and_eligible_key() {
+    let mut source = Test::new();
+    let map = source.construct(Method::WeakMap, Intrinsic::WeakMap);
+    let callback = source.heap.intrinsic(Intrinsic::Number).unwrap();
+    let name = source
+        .heap
+        .intern_str(&Local, &mut source.budget, "weak")
+        .unwrap();
+    let symbol = source
+        .heap
+        .create_symbol(&Local, &mut source.budget, Some(name))
+        .unwrap();
+    let args = [Value::Symbol(symbol), Value::Object(callback)];
+    let c = call(map, &args);
+    let r = requested(
+        source.begin(Method::WeakMapGetOrInsertComputed, c),
+        callback,
+        Value::Undefined,
+        &args[..1],
+    );
+    for (method, ctor) in [
+        (Method::WeakMap, Intrinsic::WeakMap),
+        (Method::Map, Intrinsic::Map),
+    ] {
+        let mut other = Test::new();
+        assert_eq!(other.construct(method, ctor), map);
+        let name = other
+            .heap
+            .intern_str(&Local, &mut other.budget, "weak")
+            .unwrap();
+        assert_eq!(
+            other
+                .heap
+                .registered_symbol(&Local, &mut other.budget, name),
+            Ok(symbol)
+        );
+        let ObjectKind::Collection(id) = other.heap.kind(object(map)).unwrap() else {
+            panic!()
+        };
+        let bytes = other.budget.used(Resource::MemoryBytes);
+        assert!(matches!(
+            ready(resume(
+                &Local,
+                &mut other.budget,
+                &mut other.heap,
+                &mut other.tables,
+                r,
+                Ok(Value::Null)
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(other.budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(
+            other.tables.get(&Local, &mut other.budget, id, args[0]),
+            Ok(None)
+        );
+    }
+    assert_eq!(returned(source.resume(r, Ok(Value::Null))), Value::Null);
+    assert_eq!(
+        source.invoke(Method::WeakMapGet, map, &args[..1]),
+        Value::Null
+    );
+}
+
+/// Another meter cannot publish a cursor on behalf of its stopped payer.
+#[test]
+fn stopped_collection_cursor_cannot_be_advanced_by_a_peer() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    t.invoke(Method::MapSet, map, &[Value::Null, Value::Null]);
+    let cursor = object(t.invoke(Method::MapEntries, map, &[]));
+    let before = t.heap.kind(cursor).unwrap();
+    let step = t
+        .heap
+        .collection_step(
+            &Local,
+            &mut t.budget,
+            &t.tables,
+            cursor,
+            jillclimb_collection::Kind::Map,
+        )
+        .unwrap()
+        .unwrap();
+    t.budget.invalidate();
+    let mut peer = Budget::new(&Policy::permissive());
+    let result = t
+        .heap
+        .batch()
+        .commit_collection_step(&Local, &mut peer, step);
+    assert!(
+        t.heap.kind(cursor).unwrap() == before,
+        "stopped cursor advanced: {result:?}"
+    );
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(peer.used(Resource::Fuel), 0);
+}
+
+/// Neither entering nor continuing forEach may issue calls on a peer's fuel.
+#[test]
+fn for_each_keeps_its_payer() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let callback = t.heap.intrinsic(Intrinsic::Number).unwrap();
+    t.invoke(Method::MapSet, map, &[Value::Null, map]);
+    t.invoke(Method::MapSet, map, &[map, Value::Null]);
+    let args = [Value::Object(callback), Value::Null];
+    let c = call(map, &args);
+    let r = requested(
+        t.begin(Method::MapForEach, c),
+        callback,
+        Value::Null,
+        &[map, Value::Null, map],
+    );
+    let mut peer = Budget::new(&Policy::permissive());
+    let first = ready(begin(
+        &Local,
+        &mut peer,
+        &mut t.heap,
+        &mut t.tables,
+        Method::MapForEach,
+        c,
+    ));
+    let next = ready(resume(
+        &Local,
+        &mut peer,
+        &mut t.heap,
+        &mut t.tables,
+        r,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(first, Err(Fault::InvalidState)));
+    assert!(matches!(next, Err(Fault::InvalidState)));
+    assert_eq!(peer.used(Resource::Fuel), 0);
+    requested(
+        t.resume(r, Ok(Value::Undefined)),
+        callback,
+        Value::Null,
+        &[Value::Null, map, map],
+    );
+}
+
+/// A bare table cannot put a registered symbol into a realm's weak map.
+#[test]
+fn weak_writes_require_the_owning_heap() {
+    let mut t = Test::new();
+    let map = t.construct(Method::WeakMap, Intrinsic::WeakMap);
+    let ObjectKind::Collection(id) = t.heap.kind(object(map)).unwrap() else {
+        panic!("missing weak map")
+    };
+    let name = t.heap.intern_str(&Local, &mut t.budget, "weak").unwrap();
+    let key = Value::Symbol(
+        t.heap
+            .registered_symbol(&Local, &mut t.budget, name)
+            .unwrap(),
+    );
+    let fuel = t.budget.used(Resource::Fuel);
+    let bytes = t.budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        t.heap
+            .collection_insertion(&mut t.tables, id, key, Value::Null),
+        Err(Fault::InvalidState)
+    ));
+    let result = ready(t.tables.set(&Local, &mut t.budget, id, key, Value::Null));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(t.budget.used(Resource::Fuel), fuel);
+    assert_eq!(t.budget.used(Resource::MemoryBytes), bytes);
+    assert_eq!(t.tables.size(id).unwrap(), 0);
+    t.invoke(Method::WeakMapSet, map, &[map, key]);
+    assert_eq!(t.invoke(Method::WeakMapGet, map, &[map]), key);
+}
+
+/// A rolled-back object or a matching index in another heap cannot enter a live Map.
+#[test]
+fn map_writes_require_a_published_owner() {
+    let mut a = Test::new();
+    let mut b = Test::new();
+    let map = a.construct(Method::Map, Intrinsic::Map);
+    assert_eq!(b.construct(Method::Map, Intrinsic::Map), map);
+    let ObjectKind::Collection(id) = a.heap.kind(object(map)).unwrap() else {
+        panic!("missing map")
+    };
+    let key = Value::Null;
+    assert!(matches!(
+        b.heap.collection_insertion(&mut a.tables, id, key, map),
+        Err(Fault::InvalidState)
+    ));
+    ready(a.heap.reserve(&Local, &mut a.budget, 1, 0)).unwrap();
+    {
+        let mut batch = a.heap.batch();
+        let temporary = batch
+            .create_object(&Local, &mut a.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        assert!(matches!(
+            batch.collection_insertion(&mut a.tables, id, key, Value::Object(temporary)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            a.tables
+                .set_reserved(&Local, &mut a.budget, id, key, Value::Object(temporary)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(a.tables.size(id).unwrap(), 0);
+    a.invoke(Method::MapSet, map, &[key, map]);
+    assert_eq!(a.invoke(Method::MapGet, map, &[key]), map);
+}
+
+/// A suspended difference cannot delete from a colliding Set in another realm.
+#[test]
+fn difference_keeps_its_copy() {
+    let mut a = Test::new();
+    let mut b = Test::new();
+    let source = set(&mut a, &[1]);
+    assert_eq!(set(&mut b, &[1]), source);
+    let untouched = set(&mut b, &[1]);
+    let ObjectKind::Collection(id) = a.heap.kind(object(source)).unwrap() else {
+        panic!("missing set")
+    };
+    let step = ready(jillclimb_set_operation::Method::Difference.begin(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        &mut a.tables,
+        id,
+        source,
+    ))
+    .unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!("missing size getter")
+    };
+    let step = ready(resume.resume(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        &mut a.tables,
+        Ok(Value::Number(1.0)),
+    ))
+    .unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!("missing has call")
+    };
+    let reply = Ok(Value::Boolean(true));
+    let fuel = b.budget.used(Resource::Fuel);
+    let foreign = ready(resume.resume(&Local, &mut b.budget, &mut b.heap, &mut b.tables, reply));
+    let spent = b.budget.used(Resource::Fuel);
+    assert_eq!(members(&mut b, untouched), [Value::Number(1.0)]);
+    assert!(matches!(foreign, Err(Fault::InvalidState)));
+    assert_eq!(fuel, spent);
+    let step =
+        ready(resume.resume(&Local, &mut a.budget, &mut a.heap, &mut a.tables, reply)).unwrap();
+    let CallStep::Complete(BuiltinStep::Return(copy)) = step else {
+        panic!("missing difference")
+    };
+    assert_eq!(copy, untouched);
+    assert!(members(&mut a, copy).is_empty());
+    assert_eq!(members(&mut a, source), [Value::Number(1.0)]);
+}
+
+/// Standalone Set algebra cannot admit a Map as its source.
+#[test]
+fn difference_needs_a_set() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let ObjectKind::Collection(id) = t.heap.kind(object(map)).unwrap() else {
+        panic!("missing map")
+    };
+    let fuel = t.budget.used(Resource::Fuel);
+    assert!(matches!(
+        ready(jillclimb_set_operation::Method::Difference.begin(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            &mut t.tables,
+            id,
+            map,
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(t.budget.used(Resource::Fuel), fuel);
+}
+
+/// A delayed adder lookup cannot open an unrelated iterable at the same slot.
+#[test]
+fn adder_keeps_its_realm() {
+    let mut a = Test::new();
+    let mut b = Test::new();
+    let mut lookup = None;
+    for t in [&mut a, &mut b] {
+        let items = t.object();
+        let callback = t.heap.intrinsic(Intrinsic::Number).unwrap();
+        let iter = PropertyKey::Symbol(t.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        t.define(items, iter, Descriptor::data(Value::Object(callback)));
+        let proto = t.heap.intrinsic(Intrinsic::SetPrototype).unwrap();
+        t.getter(proto, "add", callback);
+        let target = t.heap.intrinsic(Intrinsic::Set).unwrap();
+        let step = ready(jillclimb_collection_constructor::begin(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            &mut t.tables,
+            jillclimb_collection::Kind::Set,
+            target,
+            Value::Object(items),
+        ))
+        .unwrap();
+        let CallStep::Call { resume, .. } = step else {
+            panic!("missing adder")
+        };
+        lookup.get_or_insert((resume, callback, items));
+    }
+    let (resume, callback, items) = lookup.unwrap();
+    let reply = Ok(Value::Object(callback));
+    let before = b.budget.used(Resource::Fuel);
+    let foreign = ready(resume.resume(&Local, &mut b.budget, &mut b.heap, &mut b.tables, reply));
+    assert!(matches!(foreign, Err(Fault::InvalidState)), "{foreign:?}");
+    assert_eq!(before, b.budget.used(Resource::Fuel));
+    let valid =
+        ready(resume.resume(&Local, &mut a.budget, &mut a.heap, &mut a.tables, reply)).unwrap();
+    assert!(
+        matches!(valid, CallStep::Call { callee, receiver, .. } if callee == callback && receiver == Value::Object(items))
+    );
+}
+
+/// Iterator completion cannot resolve the result Map through unrelated tables.
+#[test]
+fn grouping_keeps_its_tables() {
+    let mut t = Test::new();
+    let mut peer = Test::new();
+    let items = t.object();
+    let f = t.heap.intrinsic(Intrinsic::Number).unwrap();
+    let iter = PropertyKey::Symbol(t.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    t.define(items, iter, Descriptor::data(Value::Object(f)));
+    t.data(items, "next", Value::Object(f));
+    let args = [Value::Object(items), Value::Object(f)];
+    let mut step = ready(jillclimb_map_group::begin(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        call(Value::Undefined, &args),
+    ))
+    .unwrap();
+    for reply in [args[0], args[0], Value::Null] {
+        let CallStep::Call { resume, .. } = step else {
+            panic!("missing group callback")
+        };
+        step = ready(resume.resume(&Local, &mut t.budget, &mut t.heap, &mut t.tables, Ok(reply)))
+            .unwrap();
+    }
+    let CallStep::Call { resume, .. } = step else {
+        panic!("missing next call")
+    };
+    t.data(items, "done", Value::Boolean(true));
+    assert_eq!(peer.construct(Method::Map, Intrinsic::Map), args[0]);
+    let fuel = t.budget.used(Resource::Fuel);
+    let foreign = ready(resume.resume(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        &mut peer.tables,
+        Ok(args[0]),
+    ));
+    assert!(matches!(foreign, Err(Fault::InvalidState)), "{foreign:?}");
+    assert_eq!(t.budget.used(Resource::Fuel), fuel);
+    let valid = ready(resume.resume(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        &mut t.tables,
+        Ok(args[0]),
+    ))
+    .unwrap();
+    let CallStep::Complete(BuiltinStep::Return(map)) = valid else {
+        panic!("missing group map")
+    };
+    assert_ne!(map, args[0]);
+    assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(1.0));
+}
+
+/// Abandoning a prepared end leaves the cursor open to a later insertion.
+#[test]
+fn abandoned_end_sees_insertion() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    let cursor = t.invoke(Method::MapEntries, map, &[]);
+    let step = t
+        .heap
+        .collection_step(
+            &Local,
+            &mut t.budget,
+            &t.tables,
+            object(cursor),
+            jillclimb_collection::Kind::Map,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(step.item().is_none());
+    t.invoke(Method::MapSet, map, &[Value::Null, Value::Null]);
+    let result = t.invoke(Method::MapNext, cursor, &[]);
+    assert_eq!(t.property(result, "done"), Value::Boolean(false));
 }

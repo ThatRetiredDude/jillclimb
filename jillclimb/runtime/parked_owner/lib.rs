@@ -1,12 +1,13 @@
 //! Associate each suspended frame with its heap owner and logical operation.
 #![no_std]
 
-use jillclimb_activation_site::{Site, site};
-use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, HeapHost, ObjectKind};
-use jillclimb_jobs::{JobHost, Jobs, Requests, Resumption};
+use jillclimb_activation_site::{Site, SyncReceiver, site};
+use jillclimb_cursor::FrameReturn;
+use jillclimb_heap::{AsyncGenerator, AwaitHandler, GeneratorState, Heap, HeapHost, ObjectKind};
+use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
 use jillclimb_policy::Fault;
 use jillclimb_programs::{ProgramHost, Programs};
-use jillclimb_value::ObjectId;
+use jillclimb_value::{ObjectId, RealmId};
 use jillclimb_vm_call::Activation;
 
 /// A waiting generator has two identities. Its await handler owns the
@@ -40,8 +41,7 @@ impl Coverage {
             self.holders = self.holders.checked_sub(1)?;
             self.operations = self.operations.checked_sub(1)?;
         } else if let ObjectKind::Await {
-            rejected: false,
-            output,
+            handler: AwaitHandler::Fulfill { output, .. },
             ..
         } = kind
         {
@@ -88,35 +88,30 @@ impl Role {
     where
         H: HeapHost + ProgramHost + JobHost,
     {
-        let kind = heap.object_at(holder.index())?.ok_or(Fault::InvalidState)?;
-        let awaiting = matches!(
-            kind, ObjectKind::Await { rejected: false, linked: true, output, .. }
-            if output == context.callbacks()
-        );
-        let Activation::Guest(cursor) = context else {
-            if !awaiting || registers != 0 {
-                return Err(Fault::InvalidState);
+        let callbacks = context.callbacks(heap)?;
+        let cursor = match context {
+            Activation::Guest(cursor) => cursor,
+            Activation::Native(native) => {
+                native_owner(heap, holder, native.realm(), callbacks, registers)?;
+                if context.disposing() {
+                    return Err(Fault::Unsupported);
+                }
+                if callbacks.is_some() {
+                    return Ok(Self::Array);
+                }
+                let id = generator(context).ok_or(Fault::InvalidState)?;
+                let ObjectKind::AsyncGenerator(AsyncGenerator::Draining(queue)) = heap.kind(id)?
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if !returning(jobs, id, holder, queue)? {
+                    return Err(Fault::InvalidState);
+                }
+                return Ok(Self::Draining(id));
             }
-            if let Activation::Native(native) = context
-                && native.realm() != heap.await_realm(holder)?
-            {
-                return Err(Fault::InvalidState);
-            }
-            if context.disposing() {
-                return Err(Fault::Unsupported);
-            }
-            if context.callbacks().is_some() {
-                return Ok(Self::Array);
-            }
-            let id = generator(context).ok_or(Fault::InvalidState)?;
-            let ObjectKind::AsyncGenerator(AsyncGenerator::Draining(queue)) = heap.kind(id)? else {
-                return Err(Fault::InvalidState);
-            };
-            if !returning(jobs, id, holder, queue)? {
-                return Err(Fault::InvalidState);
-            }
-            return Ok(Self::Draining(id));
         };
+        let kind = heap.object_at(holder.index())?.ok_or(Fault::InvalidState)?;
+        let awaiting = awaits(kind, callbacks);
 
         let here = site(heap, programs, *cursor, registers)?;
         // A module runs only in the primary realm and has no callee.
@@ -124,20 +119,17 @@ impl Role {
         let result = origin(heap, context)?;
         let realm = match (cursor.function, cursor.callee) {
             (Some(_), Some(callee)) if callee.index() < result.index() => heap.realm_of(callee)?,
-            (None, None) if cursor.async_body.is_some() => jillclimb_value::RealmId::PRIMARY,
+            (None, None) if matches!(cursor.returns, FrameReturn::Async(_)) => {
+                jillclimb_value::RealmId::PRIMARY
+            }
             _ => return Err(Fault::InvalidState),
         };
-        if cursor.resumer.is_some()
-            || cursor.destination.is_some()
-            || realm != heap.realm_of(result)?
-            || (awaiting && heap.await_realm(holder)? != realm)
-        {
+        if realm != heap.realm_of(result)? || (awaiting && heap.await_realm(holder)? != realm) {
             return Err(Fault::InvalidState);
         }
-        if let Some(body) = cursor.async_body {
+        if let FrameReturn::Async(body) = cursor.returns {
             if awaiting
-                && body.promise.is_none()
-                && cursor.generator.is_none()
+                && body.caller.is_none()
                 && matches!(
                     here,
                     Site::Await {
@@ -154,7 +146,20 @@ impl Role {
             }
             return Err(Fault::InvalidState);
         }
-        let id = cursor.generator.ok_or(Fault::InvalidState)?;
+        if let FrameReturn::SuspendedGenerator(id) = cursor.returns {
+            if !awaiting
+                && holder == id
+                && let ObjectKind::Generator(state) = kind
+                && let Some(SyncReceiver::Suspended(at)) = SyncReceiver::from_state(state)
+                && here.sync_resume(at).is_some()
+            {
+                return Ok(Self::Generator);
+            }
+            return Err(Fault::InvalidState);
+        }
+        let FrameReturn::AsyncGenerator(id) = cursor.returns else {
+            return Err(Fault::InvalidState);
+        };
         if awaiting {
             let ObjectKind::AsyncGenerator(AsyncGenerator::Executing(queue)) = heap.kind(id)?
             else {
@@ -167,11 +172,6 @@ impl Role {
         if holder != id {
             return Err(Fault::InvalidState);
         }
-        if let ObjectKind::Generator(state) = kind
-            && here.sync_resume(state).is_some()
-        {
-            return Ok(Self::Generator);
-        }
         if matches!(
             (kind, here),
             (
@@ -179,10 +179,7 @@ impl Role {
                 Site::Start { asynchronous: true }
             ) | (
                 ObjectKind::AsyncGenerator(AsyncGenerator::SuspendedYield),
-                Site::Yield {
-                    asynchronous: true,
-                    ..
-                }
+                Site::AsyncYield { .. }
             )
         ) {
             return Ok(Self::AsyncGenerator);
@@ -193,7 +190,7 @@ impl Role {
 
 pub const fn generator(context: &Activation) -> Option<ObjectId> {
     match context {
-        Activation::Guest(cursor) => cursor.generator,
+        Activation::Guest(cursor) => cursor.returns.generator(),
         Activation::Native(native) => native.draining(),
     }
 }
@@ -207,22 +204,48 @@ where
     if let Some(owner) = generator(context) {
         return Ok(owner);
     }
-    let callbacks = context.callbacks().ok_or(Fault::InvalidState)?;
+    let callbacks = context.callbacks(heap)?.ok_or(Fault::InvalidState)?;
     Ok(heap.original_pair(callbacks)?.promise())
+}
+
+/// Check native frame ownership before reserving an argument window,
+/// even when the continuation itself still needs that window for admission.
+pub fn native_owner<H>(
+    heap: &Heap<H>,
+    holder: ObjectId,
+    realm: RealmId,
+    callbacks: Option<Callbacks>,
+    registers: usize,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let kind = heap.object_at(holder.index())?.ok_or(Fault::InvalidState)?;
+    if !awaits(kind, callbacks) || registers != 0 || realm != heap.await_realm(holder)? {
+        return Err(Fault::InvalidState);
+    }
+    Ok(())
+}
+
+fn awaits(kind: ObjectKind, callbacks: Option<Callbacks>) -> bool {
+    matches!(
+        kind, ObjectKind::Await { handler: AwaitHandler::Fulfill {output, ..}, linked: true, .. }
+        if output == callbacks
+    )
 }
 
 fn returning<H>(
     jobs: &Jobs<H>,
     id: ObjectId,
     holder: ObjectId,
-    queue: Requests,
+    queue: jillclimb_heap::PendingRequests,
 ) -> Result<bool, Fault<H::Error>>
 where
     H: JobHost,
 {
     // The front request initiated this await. Its callback pair and the
     // generator therefore both predate the handler that owns the frame.
-    let request = jobs.first_request(id, queue)?.ok_or(Fault::InvalidState)?;
+    let request = queue.first(jobs, id)?.ok_or(Fault::InvalidState)?;
     if id.index() >= holder.index() || request.callbacks.reject.index() >= holder.index() {
         return Err(Fault::InvalidState);
     }

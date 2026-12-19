@@ -5,16 +5,16 @@
 use jillclimb_bootstrap::initialize;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_error_builtin::{Resume, begin, resume};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ErrorMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -90,18 +90,12 @@ impl Realm {
         .unwrap()
     }
 
-    fn resume(
-        &mut self,
-        next: Resume,
-        call: Call<'_>,
-        result: Result<Value, Value>,
-    ) -> CallStep<Resume> {
+    fn resume(&mut self, next: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
         ready(resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             next,
-            call,
             result,
         ))
         .unwrap()
@@ -218,14 +212,10 @@ fn constructor_effects() {
         args: &[Value::Object(input), Value::Object(options)],
     };
     let next = request(r.begin(ErrorMethod::TypeError, call), get, target);
-    let next = request(
-        r.resume(next, call, Ok(Value::Object(prototype))),
-        get,
-        input,
-    );
+    let next = request(r.resume(next, Ok(Value::Object(prototype))), get, input);
     r.getter(prototype, "cause", get);
-    let next = request(r.resume(next, call, Ok(Value::Undefined)), get, options);
-    let Value::Object(id) = returned(r.resume(next, call, Ok(Value::Undefined))) else {
+    let next = request(r.resume(next, Ok(Value::Undefined)), get, options);
+    let Value::Object(id) = returned(r.resume(next, Ok(Value::Undefined))) else {
         panic!("no error")
     };
     assert_eq!(r.heap.prototype(id).unwrap(), Some(prototype));
@@ -277,19 +267,19 @@ fn ordered_getters() {
         args: &[],
     };
     let next = request(r.begin(ErrorMethod::ToString, call), get, object);
-    let next = request(r.resume(next, call, Ok(Value::Object(value))), get, value);
+    let next = request(r.resume(next, Ok(Value::Object(value))), get, value);
     r.getter(object, "message", get);
     let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Iterator).unwrap());
     assert!(matches!(
-        r.resume(next, call, Ok(symbol)),
+        r.resume(next, Ok(symbol)),
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
-    let next = request(r.resume(next, call, Ok(Value::Boolean(true))), get, object);
+    let next = request(r.resume(next, Ok(Value::Boolean(true))), get, object);
     let reason = Value::Object(object);
     assert!(
-        matches!(r.resume(next,call,Err(reason)),CallStep::Complete(BuiltinStep::Throw(v)) if v == reason)
+        matches!(r.resume(next,Err(reason)),CallStep::Complete(BuiltinStep::Throw(v)) if v == reason)
     );
-    let result = returned(r.resume(next, call, Ok(Value::Number(3.0))));
+    let result = returned(r.resume(next, Ok(Value::Number(3.0))));
     assert_eq!(r.text(result), &b"true: 3".map(u16::from));
 }
 
@@ -323,8 +313,51 @@ fn integer_message() {
             .intern_str(&Local, &mut r.budget, "9007199254740993")
             .unwrap(),
     );
-    let Value::Object(id) = returned(r.resume(resume, call, Ok(text))) else {
+    let Value::Object(id) = returned(r.resume(resume, Ok(text))) else {
         panic!("no error")
     };
     assert_eq!(r.own(id, "message"), Some(text));
+}
+
+/// The prototype reply retains its target and message across rejected foreign retries.
+#[test]
+fn resumed_prototype_retains_target() {
+    let mut r = Realm::new();
+    let target = r.object(
+        ObjectKind::Builtin(Builtin::Error(ErrorMethod::Constructor)),
+        None,
+    );
+    let prototype = r.object(ObjectKind::Ordinary, None);
+    let get = r.heap.intrinsic(Intrinsic::FunctionPrototype).unwrap();
+    r.getter(target, "prototype", get);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: Some(target),
+        args: &[Value::Number(3.0)],
+    };
+    let next = request(r.begin(ErrorMethod::TypeError, call), get, target);
+    let mut peer = Realm::new();
+    let fuel = peer.budget.used(jillclimb_policy::Resource::Fuel);
+    let reply = Ok(Value::Object(prototype));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut peer.budget,
+            &mut peer.heap,
+            next,
+            reply
+        )),
+        Err(jillclimb_policy::Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(resume(&Local, &mut peer.budget, &mut r.heap, next, reply)),
+        Err(jillclimb_policy::Fault::InvalidState)
+    ));
+    assert_eq!(peer.budget.used(jillclimb_policy::Resource::Fuel), fuel);
+    let Value::Object(id) = returned(r.resume(next, Ok(Value::Object(prototype)))) else {
+        panic!("no error");
+    };
+    let message = r.own(id, "message").unwrap();
+    assert_eq!(r.text(message), &[u16::from(b'3')]);
+    assert_eq!(r.heap.prototype(id).unwrap(), Some(prototype));
 }

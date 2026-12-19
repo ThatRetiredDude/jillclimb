@@ -7,8 +7,10 @@
 
 use core::error::Error;
 use core::fmt;
+use core::num::NonZeroU8;
 
 use jillclimb_decimal::{Capacity, Notation};
+use jillclimb_number::Finite;
 
 /// A fixed result needs at most a sign, 21 integer digits, a point and
 /// 100 fractional digits. Scientific and precision results are shorter.
@@ -16,13 +18,13 @@ pub type Decimal = jillclimb_decimal::Decimal<123>;
 
 #[derive(Clone, Copy)]
 enum Mode {
-    Fixed(i32),
-    Exponential(i32),
-    Precision(i32),
+    Fixed(Fraction),
+    Exponential(Fraction),
+    Precision(Precision),
 }
 
 impl Mode {
-    fn format(self, number: f64) -> Result<Decimal, FormatError> {
+    fn format(self, number: Finite) -> Result<Decimal, FormatError> {
         // At most 121 retained digits plus one deciding digit. There is
         // no need for a sticky bit because a tie increases the magnitude.
         let mut digits = [0; 122];
@@ -34,22 +36,57 @@ impl Mode {
         let digits = digits.get(..width).ok_or(Capacity)?;
         let notation = match self {
             Self::Fixed(_) => Notation::Fixed,
-            Self::Precision(count) if (-6..count).contains(&exponent) => Notation::Fixed,
+            Self::Precision(count) if (-6..i32::from(count.0.get())).contains(&exponent) => {
+                Notation::Fixed
+            }
             Self::Exponential(_) | Self::Precision(_) => Notation::Scientific,
         };
-        Ok(Decimal::write(number < 0.0, digits, exponent, notation)?)
+        Ok(Decimal::write(
+            number.value() < 0.0,
+            digits,
+            exponent,
+            notation,
+        )?)
     }
 
     fn width(self, exponent: i32) -> Result<i32, Capacity> {
         match self {
             Self::Fixed(fraction) => exponent
-                .checked_add(fraction)
+                .checked_add(i32::from(fraction.0))
                 .ok_or(Capacity)?
                 .checked_add(1)
                 .ok_or(Capacity),
-            Self::Exponential(fraction) => fraction.checked_add(1).ok_or(Capacity),
-            Self::Precision(count) => Ok(count),
+            Self::Exponential(fraction) => Ok(i32::from(fraction.0).saturating_add(1)),
+            Self::Precision(count) => Ok(i32::from(count.0.get())),
         }
+    }
+}
+
+/// `toFixed` and `toExponential` permit zero fraction digits.
+#[derive(Clone, Copy)]
+struct Fraction(u8);
+
+impl Fraction {
+    const MAX: u8 = 100;
+
+    fn new(argument: f64) -> Result<Self, FormatError> {
+        let count = u8::try_from(jillclimb_binary::to_integer_saturating(argument))
+            .map_err(|_| FormatError::Range)?;
+        if count > Self::MAX {
+            return Err(FormatError::Range);
+        }
+        Ok(Self(count))
+    }
+}
+
+/// `toPrecision` needs at least one significant digit.
+#[derive(Clone, Copy)]
+struct Precision(NonZeroU8);
+
+impl Precision {
+    fn new(argument: f64) -> Result<Self, FormatError> {
+        let Fraction(count) = Fraction::new(argument)?;
+        NonZeroU8::new(count).map(Self).ok_or(FormatError::Range)
     }
 }
 
@@ -93,19 +130,21 @@ impl Error for FormatError {
 
 /// `Number.prototype.toFixed` checks the range even for a non-finite receiver.
 pub fn fixed(number: f64, fraction: Option<f64>) -> Result<Decimal, FormatError> {
-    let count = digit_count(fraction.unwrap_or_default(), 0)?;
-    if !number.is_finite() || number.abs() >= 1e21 {
-        return Ok(Decimal::new(jillclimb_number::decimal(number)?.as_bytes())?);
+    let count = Fraction::new(fraction.unwrap_or_default())?;
+    if let Some(finite) = Finite::new(number)
+        && number.abs() < 1e21
+    {
+        return Mode::Fixed(count).format(finite);
     }
-    Mode::Fixed(count).format(number)
+    Ok(Decimal::new(jillclimb_number::decimal(number)?.as_bytes())?)
 }
 
 /// `Number.prototype.toExponential` uses the shortest significand if omitted.
 pub fn exponential(number: f64, fraction: Option<f64>) -> Result<Decimal, FormatError> {
     if let Some(fraction) = fraction
-        && number.is_finite()
+        && let Some(number) = Finite::new(number)
     {
-        return Mode::Exponential(digit_count(fraction, 0)?).format(number);
+        return Mode::Exponential(Fraction::new(fraction)?).format(number);
     }
     Ok(Decimal::new(
         jillclimb_number::exponential(number)?.as_bytes(),
@@ -115,20 +154,11 @@ pub fn exponential(number: f64, fraction: Option<f64>) -> Result<Decimal, Format
 /// `Number.prototype.toPrecision` switches notation after rounding.
 pub fn precision(number: f64, precision: Option<f64>) -> Result<Decimal, FormatError> {
     if let Some(precision) = precision
-        && number.is_finite()
+        && let Some(number) = Finite::new(number)
     {
-        return Mode::Precision(digit_count(precision, 1)?).format(number);
+        return Mode::Precision(Precision::new(precision)?).format(number);
     }
     Ok(Decimal::new(jillclimb_number::decimal(number)?.as_bytes())?)
-}
-
-fn digit_count(argument: f64, minimum: i32) -> Result<i32, FormatError> {
-    let count = i32::try_from(jillclimb_binary::to_integer_saturating(argument))
-        .map_err(|_| FormatError::Range)?;
-    if !(minimum..=100).contains(&count) {
-        return Err(FormatError::Range);
-    }
-    Ok(count)
 }
 
 fn round(digits: &mut [u8], exponent: i32, width: i32) -> Result<i32, Capacity> {

@@ -9,6 +9,11 @@ use jillclimb_heap::{Heap, HeapHost, PropertyRead};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
+/// A suspended `HasProperty` returns presence. Its reply still needs to
+/// be checked before deciding whether to issue a fresh Get.
+#[derive(Clone, Copy, Debug)]
+pub struct Presence;
+
 /// A primitive wrapper has no observable identity until a getter or a
 /// proxy receives it. Subsequent reads retain that identity and observe
 /// changes to its properties and prototype.
@@ -72,7 +77,7 @@ impl Receiver {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         name: &[u16],
-    ) -> Result<CallStep<()>, Fault<H::Error>>
+    ) -> Result<CallStep<Presence>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -100,10 +105,11 @@ impl Receiver {
                 Selection::Proxy(owner) | Selection::Indexed(owner, _) => owner,
             }
         };
-        pin!(jillclimb_proxy_trap::has_named(
+        let step = pin!(jillclimb_proxy_trap::has_named(
             host, budget, heap, target, name
         ))
-        .await
+        .await?;
+        Ok(step.map_resume(|()| Presence))
     }
 
     async fn select<H>(

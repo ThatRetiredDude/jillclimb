@@ -2,15 +2,49 @@
 
 #![no_std]
 
+/// The discontiguous contraction scan only moves its cursors. It and
+/// the identical tie breaker share immutable NFD text, never raw input.
+#[expect(
+    clippy::inline_modules,
+    reason = "enforce privacy in a single-source crate"
+)]
+mod preparation {
+    use super::{Fault, Form, Work, fault, pin};
+
+    #[derive(Clone, Copy)]
+    pub struct Nfd<'a>(&'a [u16]);
+
+    impl<'a> Nfd<'a> {
+        pub(super) async fn write<E>(
+            source: &[u16],
+            scratch: &'a mut [u16],
+            step: &mut impl Work<Error = Fault<E>>,
+        ) -> Result<(Self, &'a mut [u16]), Fault<E>> {
+            let used = pin!(Form::Nfd.run(source, Some(scratch), step))
+                .await
+                .map_err(fault)?;
+            let (units, spare) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
+            Ok((Self(units), spare))
+        }
+
+        pub(super) const fn units(self) -> &'a [u16] {
+            self.0
+        }
+    }
+}
+
 use core::cmp::Ordering;
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
-use jillclimb_language_tag::{Work, synchronous};
+use jillclimb_language_tag::{Immediate, Work, synchronous};
 use jillclimb_normalize::{CLASS_COUNT, Form, combining_class};
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Fault, Host, Resource, Stop, live};
 use jillclimb_utf16::CodePoint;
 use jillclimb_wide_primary::{HAN, Wide};
+
+use preparation::Nfd;
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
@@ -67,12 +101,15 @@ impl Ducet {
     where
         H: Host,
     {
-        let mut guard = budget.reserve(host, Resource::MemoryBytes, size_of_val(scratch))?;
+        let mut guard = budget.reserve(host, live::MemoryBytes, size_of_val(scratch))?;
         // A synchronous scan cannot produce a host error. Widen once,
         // after all per-unit and final cancellation checks have returned.
-        synchronous(Profile::Ducet(self).compare(left, right, scratch, &mut || {
-            guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
-        }))
+        synchronous(Profile::Ducet(self).compare(
+            left,
+            right,
+            scratch,
+            &mut Immediate(|| guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)),
+        ))
         .unwrap_or(Err(Fault::InvalidState))
         .and_then(|order| {
             guard.poll(host).map_err(Stop::fault)?;
@@ -81,6 +118,8 @@ impl Ducet {
         .map_err(Fault::widen)
     }
 }
+
+type ScanFault = Fault<Infallible>;
 
 enum Profile {
     Cldr(Settings),
@@ -95,13 +134,20 @@ impl Profile {
         scratch: &mut [u16],
         step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<Ordering, Fault<E>> {
-        let used = pin!(Form::Nfd.run(left, Some(scratch), step))
-            .await
-            .map_err(fault)?;
-        let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
-        let used = pin!(Form::Nfd.run(right, Some(b), step))
-            .await
-            .map_err(fault)?;
+        let (a, rest) = pin!(Nfd::write(left, scratch, step)).await?;
+        let (b, spare) = pin!(Nfd::write(right, rest, step)).await?;
+        // Store the weight cursors in a separate phase so their scratch space
+        // can overlap the normalizer in every interpreter future.
+        pin!(self.normalized(a, b, spare, step)).await
+    }
+
+    async fn normalized<E>(
+        self,
+        a: Nfd<'_>,
+        b: Nfd<'_>,
+        spare: &[u16],
+        step: &mut impl Work<Error = Fault<E>>,
+    ) -> Result<Ordering, Fault<E>> {
         let (settings, variable_mask, fallback) = match self {
             Self::Cldr(settings) => (
                 settings,
@@ -109,11 +155,10 @@ impl Profile {
                 Ordering::Equal,
             ),
             Self::Ducet(mode) => {
-                if used != b.len() {
+                if !spare.is_empty() {
                     return Err(Fault::Capacity);
                 }
-                // S3.10 uses the original NFD sequence. Save the tie
-                // breaker before bringing discontiguous contractions together.
+                // S3.10 uses the original NFD sequence.
                 let fallback = pin!(identical(a, b, step)).await?;
                 let mask = match mode {
                     Ducet::NonIgnorable => 0,
@@ -122,7 +167,6 @@ impl Profile {
                 (Settings::default(), mask, fallback)
             }
         };
-        let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
         let tables = match self {
             Self::Cldr(settings) => Tables::new(settings.order),
             Self::Ducet(_) => Tables::ROOT,
@@ -140,11 +184,11 @@ impl Profile {
             Sensitivity::Variant => &[Level::Primary, Level::Secondary, Level::Tertiary],
         };
         for &level in levels {
-            let mut a = Weights::new(a, variable_mask);
-            let mut b = Weights::new(b, variable_mask);
+            let mut a = Weights::new(a, tables, variable_mask);
+            let mut b = Weights::new(b, tables, variable_mask);
             loop {
-                let x = pin!(a.next(settings, tables, level, step)).await?;
-                let y = pin!(b.next(settings, tables, level, step)).await?;
+                let x = pin!(a.next(settings, level, step)).await?;
+                let y = pin!(b.next(settings, level, step)).await?;
                 match x.cmp(&y) {
                     Ordering::Equal if x.is_none() => break,
                     Ordering::Equal => {}
@@ -324,14 +368,14 @@ impl<'a> Input<'a> {
         step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<(), Fault<E>> {
         while let Some(first) = CodePoint::at(self.tail, 0) {
-            let class = combining_class(first.value());
+            let class = combining_class(first);
             if class == 0 {
                 break;
             }
             let mut end = 0usize;
             while let Some(point) = CodePoint::at(self.tail, end) {
                 step.step().await?;
-                if combining_class(point.value()) != class {
+                if combining_class(point) != class {
                     break;
                 }
                 end = end.checked_add(point.width()).ok_or(Fault::Overflow)?;
@@ -387,6 +431,7 @@ impl<'a> Input<'a> {
 }
 
 struct Weights<'a> {
+    tables: Tables,
     input: Input<'a>,
     pending: Pending<'a>,
     previous: Option<u16>,
@@ -395,9 +440,10 @@ struct Weights<'a> {
 }
 
 impl<'a> Weights<'a> {
-    const fn new(units: &'a [u16], variable_mask: u8) -> Self {
+    const fn new(units: Nfd<'a>, tables: Tables, variable_mask: u8) -> Self {
         Self {
-            input: Input::new(units),
+            tables,
+            input: Input::new(units.units()),
             pending: Pending::Elements(&[], 0),
             previous: None,
             variable_mask,
@@ -408,10 +454,10 @@ impl<'a> Weights<'a> {
     async fn next<E>(
         &mut self,
         settings: Settings,
-        tables: Tables,
         level: Level,
         step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
+        let tables = self.tables;
         let reorder = if level == Level::Primary {
             tables.scripts
         } else {
@@ -701,12 +747,13 @@ impl Node {
 }
 
 /// Number of temporary UTF-16 units required by `compare`.
-pub fn capacity<E>(
+pub fn capacity(
     left: &[u16],
     right: &[u16],
-    mut step: impl FnMut() -> Result<(), Fault<E>>,
-) -> Result<usize, Fault<E>> {
-    synchronous(capacity_with(left, right, &mut step)).unwrap_or(Err(Fault::InvalidState))
+    step: impl FnMut() -> Result<(), ScanFault>,
+) -> Result<usize, ScanFault> {
+    synchronous(capacity_with(left, right, &mut Immediate(step)))
+        .unwrap_or(Err(Fault::InvalidState))
 }
 
 /// Measure normalized input with a suspending work meter.
@@ -724,15 +771,21 @@ pub async fn capacity_with<E>(
 
 /// Normalize both inputs, then compare one level of the sort keys at a time.
 /// Scratch is private to this operation and can be discarded on any failure.
-pub fn compare<E>(
+pub fn compare(
     settings: Settings,
     left: &[u16],
     right: &[u16],
     scratch: &mut [u16],
-    mut step: impl FnMut() -> Result<(), Fault<E>>,
-) -> Result<Ordering, Fault<E>> {
-    synchronous(compare_with(settings, left, right, scratch, &mut step))
-        .unwrap_or(Err(Fault::InvalidState))
+    step: impl FnMut() -> Result<(), ScanFault>,
+) -> Result<Ordering, ScanFault> {
+    synchronous(compare_with(
+        settings,
+        left,
+        right,
+        scratch,
+        &mut Immediate(step),
+    ))
+    .unwrap_or(Err(Fault::InvalidState))
 }
 
 /// Normalize and consume weights with a suspending work meter.
@@ -749,10 +802,12 @@ pub async fn compare_with<E>(
 /// UTS #10 S3.10 and §10.1.5. Compare code points, giving the sort
 /// key separator U+FFFE a unique weight below even U+0000.
 async fn identical<E>(
-    left: &[u16],
-    right: &[u16],
+    left: Nfd<'_>,
+    right: Nfd<'_>,
     step: &mut impl Work<Error = Fault<E>>,
 ) -> Result<Ordering, Fault<E>> {
+    let left = left.units();
+    let right = right.units();
     let weight = |point: CodePoint| (point.value() != 0xfffe, point.value());
     let mut at = 0;
     loop {

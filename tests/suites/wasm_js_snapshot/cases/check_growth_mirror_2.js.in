@@ -1,0 +1,1 @@
+e.change({delta}); if (old.byteLength !== 0) throw 1; e.read()

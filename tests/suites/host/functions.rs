@@ -6,11 +6,15 @@ use std::time::Duration;
 
 use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, JsonModule, JsonModuleError, Limit,
-    Policy, Realm, Resource, TextModule, Value, compile,
+    Policy, Realm, Resource, TextModule, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Deadline, JsonScratch, Local, conformance_policy, run};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
+    eval_value(realm, source).raw()
+}
+
+fn eval_value(realm: &Realm<'_, Local>, source: &str) -> ValueHandle {
     let program = run(compile(
         &Local,
         source,
@@ -18,7 +22,8 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
         &Policy::default(),
     ))
     .unwrap_or_else(|error| panic!("cannot compile {source}: {error}"));
-    run(realm.execute(&program)).unwrap_or_else(|error| panic!("cannot execute {source}: {error}"))
+    run(realm.execute_value(&program))
+        .unwrap_or_else(|error| panic!("cannot execute {source}: {error}"))
 }
 
 /// Captures and code outlive both the host's program and its source. Later
@@ -26,12 +31,15 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
 #[test]
 fn retained_closures() {
     let realm = Realm::new(&Local, &Policy::default());
-    let Value::Object(inc) = eval(&realm, include_str!("functions_cases/retained_closures.js"))
+    let Some(inc) =
+        eval_value(&realm, include_str!("functions_cases/retained_closures.js")).object()
     else {
         panic!("expected function")
     };
     assert_eq!(
-        run(realm.call(inc, Value::Undefined, &[Value::Number(3.0)])).unwrap(),
+        run(realm.call(inc, ValueHandle::Undefined, &[ValueHandle::Number(3.0)]))
+            .unwrap()
+            .raw(),
         Value::Number(5.0)
     );
     assert_eq!(

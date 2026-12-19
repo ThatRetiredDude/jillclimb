@@ -1,0 +1,14 @@
+let calls = 0, iterated = 0, converted = 0;
+const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const e = new WebAssembly.Instance(mod, {{app: {{
+  call() {{
+    ++calls;
+    e.good();
+    return {{
+      [Symbol.iterator]() {{
+        ++iterated;
+        return [null, {{valueOf() {{ ++converted; return 0; }}}}][Symbol.iterator]();
+      }}
+    }};
+  }}
+}}}}).exports;

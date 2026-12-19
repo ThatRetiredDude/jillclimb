@@ -10,7 +10,7 @@ use jillclimb_intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic, IteratorField
 use jillclimb_iterator_record::Closing;
 use jillclimb_jobs::{JobHost, Jobs, Reactions};
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_promise_objects::{Capability, Functions};
+use jillclimb_promise_objects::{Capability, Functions, ReactionKind};
 use jillclimb_value::{ObjectId, Value};
 
 type Step = CallStep<Resume>;
@@ -119,7 +119,7 @@ impl Resume {
         result: Result<Value, Value>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + JobHost,
+        H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
     {
         budget.charge_fuel(host, 1).await?;
         let mut cx = Context { host, budget, heap };
@@ -226,11 +226,11 @@ impl Reaction {
         cap: Capability,
     ) -> Result<(), Fault<H::Error>>
     where
-        H: HeapHost + JobHost,
+        H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
     {
         let fulfilled = match self {
-            Self::Done => ObjectKind::IteratorUnwrap(true),
-            Self::Yield(_) => ObjectKind::IteratorUnwrap(false),
+            Self::Done => ReactionKind::UnwrapIterator { done: true },
+            Self::Yield(_) => ReactionKind::UnwrapIterator { done: false },
         };
         let slots = if matches!(self, Self::Yield(Some(_))) {
             9
@@ -243,7 +243,7 @@ impl Reaction {
         let mut functions = Functions::new(host, budget, &mut batch)?;
         let fulfilled = Some(functions.reaction(fulfilled)?);
         let rejected = if let Self::Yield(Some(object)) = self {
-            Some(functions.reaction(ObjectKind::IteratorReject(object))?)
+            Some(functions.reaction(ReactionKind::RejectIterator(object))?)
         } else {
             None
         };
@@ -432,13 +432,12 @@ where
     } else {
         None
     };
-    let prototype = heap.intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype)?;
     pin!(heap.reserve(host, budget, 1, 0)).await?;
-    heap.create_object(
+    heap.create_iterator_capture(
         host,
         budget,
-        ObjectKind::AsyncFromSync { iterator, next },
-        Some(prototype),
+        iterator,
+        jillclimb_heap::IteratorCapture::AsyncFromSync(next),
     )
 }
 

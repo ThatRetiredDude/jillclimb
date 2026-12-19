@@ -3,6 +3,7 @@
 
 #![no_std]
 
+use jillclimb_civil_time::{MinuteOffset, NS_PER_MINUTE, OffsetMatch, Time, UtcOffset};
 use jillclimb_gregorian::Date;
 
 const ISO: &[u16] = &[105, 115, 111, 56, 54, 48, 49]; // iso8601
@@ -25,7 +26,7 @@ pub enum Goal {
 pub struct Parsed<'a> {
     pub date: Date,
     /// Nanoseconds since midnight. None denotes the start of the day.
-    pub time: Option<i64>,
+    pub time: Option<Time>,
     pub offset: Offset,
     pub zone: Option<&'a [u16]>,
     pub calendar: Option<&'a [u16]>,
@@ -36,7 +37,7 @@ pub struct Parsed<'a> {
 pub enum Offset {
     Absent,
     Z,
-    Numeric { nanoseconds: i64, has_seconds: bool },
+    Numeric(OffsetMatch),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -81,16 +82,13 @@ impl<'a> Head<'a> {
                 implicit_zone = Some(UTC);
             } else if !input.at_suffix() {
                 let before = input;
-                let (nanoseconds, has_seconds) = input.offset()?;
-                offset = Offset::Numeric {
-                    nanoseconds,
-                    has_seconds,
-                };
-                if !has_seconds {
+                let numeric = input.offset()?;
+                offset = Offset::Numeric(numeric);
+                if matches!(numeric, OffsetMatch::Minutes(_)) {
                     implicit_zone = Some(input.consumed(before)?);
                 }
             }
-            Some(time)
+            Some(Time::from_nanoseconds(time)?)
         } else {
             None
         };
@@ -295,7 +293,7 @@ impl<'a> Input<'a> {
         Some((nanos, has_seconds))
     }
 
-    fn offset(&mut self) -> Option<(i64, bool)> {
+    fn offset(&mut self) -> Option<OffsetMatch> {
         let negative = self.eat(b'-');
         if !negative && !self.eat(b'+') {
             return None;
@@ -306,7 +304,12 @@ impl<'a> Input<'a> {
         } else {
             nanos
         };
-        Some((nanos, has_seconds))
+        if has_seconds {
+            Some(OffsetMatch::Exact(UtcOffset::from_nanoseconds(nanos)?))
+        } else {
+            let minutes = i16::try_from(nanos.div_euclid(NS_PER_MINUTE)).ok()?;
+            Some(OffsetMatch::Minutes(MinuteOffset::new(minutes)?))
+        }
     }
 
     fn zone<E>(
@@ -315,7 +318,7 @@ impl<'a> Input<'a> {
     ) -> Result<Option<&'a [u16]>, E> {
         if matches!(self.peek(), Some(b'+' | b'-')) {
             let before = *self;
-            if let Some((_, false)) = self.offset() {
+            if let Some(OffsetMatch::Minutes(_)) = self.offset() {
                 return Ok(self.consumed(before));
             }
             return Ok(None);
@@ -386,10 +389,10 @@ pub fn parse<E>(
 
 /// Parse an offset from a property bag, including sub-minute precision.
 /// Its grammar bounds the number of code units inspected.
-pub fn offset(input: &[u16]) -> Option<i64> {
+pub fn offset(input: &[u16]) -> Option<UtcOffset> {
     let mut input = Input(input);
-    let (nanos, _) = input.offset()?;
-    input.0.is_empty().then_some(nanos)
+    let numeric = input.offset()?;
+    input.0.is_empty().then_some(numeric.offset())
 }
 
 /// Extract a calendar from an ISO string or a bare annotation value.

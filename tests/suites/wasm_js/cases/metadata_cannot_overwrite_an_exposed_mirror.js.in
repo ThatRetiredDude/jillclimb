@@ -1,0 +1,7 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const x = new WebAssembly.Instance(module).exports;
+const view = new Uint8Array(x.m.buffer);
+x.write();
+const sections = WebAssembly.Module.customSections(module, "x", view.buffer);
+sections.length === 1 && new Uint8Array(sections[0])[0] === 42
+  && sections[0] !== view.buffer && view[0] === 17;

@@ -19,5 +19,9 @@ host_test(
 compile_fail_test(
     name = "close_clients",
     src = "clients.rs",
-    deps = ["//jillclimb/runtime/builtins/iterator_close"],
+    deps = [
+        "//jillclimb/runtime/builtins/iterator_close",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+    ],
 )

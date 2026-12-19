@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "sort_window",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/stable_sort:__pkg__",
+        "//tests/suites/stable_sort:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

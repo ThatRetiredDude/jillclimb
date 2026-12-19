@@ -512,3 +512,11 @@ fn awaited_call_target() {
     while run(realm.run_next_job()).unwrap() {}
     assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(1.0));
 }
+
+/// A finalizer can replace a return with a labeled continue. Each transfer
+/// closes only the iterators it leaves, innermost first.
+#[test]
+fn overridden_nested_return() {
+    let source = include_str!("iteration_cases/overridden_nested_return.js");
+    assert_eq!(execute(source), Value::Boolean(true));
+}

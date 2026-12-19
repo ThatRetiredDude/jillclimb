@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use jillclimb_access::Get;
-use jillclimb_array_like::{array_from_list, create_index, length_of, list_capacity};
+use jillclimb_array_like::{ArrayIndex, array_from_list, create_index, length_of, list_capacity};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_canonical_tag::{Error, canonicalize_with};
 use jillclimb_coerce::Text;
@@ -236,8 +236,9 @@ impl List<'_> {
             if present {
                 continue;
             }
-            create_index(host, budget, &mut batch, object, count, value)?;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            let index = ArrayIndex::new(count).ok_or(Fault::Overflow)?;
+            create_index(host, budget, &mut batch, object, index, value)?;
+            count = index.required_length();
         }
         budget.check(host)?;
         batch.commit();
@@ -322,8 +323,7 @@ where
     let len = pin!(write_tag(host, budget, heap.string(id)?, None)).await?;
     pin!(heap.reserve(host, budget, 1, len)).await?;
     let mut scratch = heap.batch();
-    let tag = List::Single(id)
-        .canonical(host, budget, &mut scratch, 0, None)
+    let tag = pin!(List::Single(id).canonical(host, budget, &mut scratch, 0, None))
         .await?
         .ok_or(Fault::InvalidState)?;
     let result = inspect(budget, scratch.string(tag)?)?;

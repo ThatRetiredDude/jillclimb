@@ -41,9 +41,18 @@ fn interrupted_collection() {
             assert_eq!(heap.slot_count().unwrap(), slots);
         }
         let mut tags = [Value::Null];
-        for reply in [Ok(Value::Null), Err(Value::Undefined)] {
+        let mut copy = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+        let mut other = Budget::new(&policy);
+        for (payer, owner) in [(&mut budget, &mut copy), (&mut other, &mut heap)] {
+            let before = payer.used(Resource::Fuel);
             let result =
-                ready(resume.resume(&Local, &mut budget, &mut heap, call, &mut tags, reply));
+                ready(resume.resume(&Local, payer, owner, &mut tags, Ok(Value::Undefined)));
+            assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+            assert_eq!(payer.used(Resource::Fuel), before);
+            assert_eq!(tags, [Value::Null]);
+        }
+        for reply in [Ok(Value::Null), Err(Value::Undefined)] {
+            let result = ready(resume.resume(&Local, &mut budget, &mut heap, &mut tags, reply));
             assert!(matches!(result, Err(Fault::InvalidState)));
             assert_eq!(tags, [Value::Null]);
         }
@@ -54,7 +63,6 @@ fn interrupted_collection() {
                     &Local,
                     &mut budget,
                     &mut heap,
-                    call,
                     &mut wrong,
                     Ok(Value::Undefined)
                 )),
@@ -65,11 +73,20 @@ fn interrupted_collection() {
         loop {
             policy.set(Resource::Fuel, Limit::Finite(spent));
             let mut trial = Budget::new(&policy);
+            let mut heap = ready(heap.duplicate(&Local, trial.host_setup().budget())).unwrap();
+            let WorkStep::Prepare { slots: 1, resume } = ready(Service::Canonical.begin(
+                &Local,
+                trial.host_setup().budget(),
+                &mut heap,
+                call,
+            ))
+            .unwrap() else {
+                panic!()
+            };
             let result = ready(resume.resume(
                 &Local,
                 &mut trial,
                 &mut heap,
-                call,
                 &mut tags,
                 Ok(Value::Undefined),
             ));

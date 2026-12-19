@@ -138,7 +138,6 @@ pub async fn resume<H>(
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
     state: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -159,7 +158,7 @@ where
         Resume::Format(next) => invoke!(
             output,
             Format,
-            jillclimb_number_format_call::resume(host, budget, heap, integers, next, call, result)
+            jillclimb_number_format_call::resume(host, budget, heap, integers, next, result)
         ),
     }
     output

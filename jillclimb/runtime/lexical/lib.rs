@@ -16,7 +16,7 @@ use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{GlobalBatch, Heap, HeapHost};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
-use jillclimb_value::{ExportId, ObjectId, PrivateId, PropertyKey, StringId, Value};
+use jillclimb_value::{ObjectId, PrivateId, PropertyKey, StringId, Value};
 
 pub struct Bindings<'a, H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> {
     pub host: &'a H,
@@ -116,7 +116,7 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         DeclarationBatch {
             host: self.host,
             budget: self.budget,
-            properties: self.heap.batch().globals()?,
+            properties: self.heap.global_batch()?,
             declarations,
             global,
             origin,
@@ -130,11 +130,12 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
             .env
             .own(self.host, self.budget, self.scope, name)?
             .ok_or(Fault::InvalidState)?;
-        if let Some(export) = self.export(id)? {
-            if self.heap.export(export)?.is_some() {
+        if let Some(export) = self.env.export(id)? {
+            let edit = self.heap.edit_export(export, id.index())?;
+            if edit.initialized() {
                 return Err(Fault::InvalidState);
             }
-            return self.heap.set_export(self.host, self.budget, export, value);
+            return edit.set(self.host, self.budget, value);
         }
         self.env.initialize(self.host, self.budget, id, value)
     }
@@ -432,16 +433,6 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         )
     }
 
-    fn export(&self, binding: BindingId) -> Result<Option<ExportId>, Fault<H::Error>> {
-        let cell = self.env.export(binding)?;
-        if let Some(id) = cell
-            && self.heap.export_owner(id)? != binding.index()
-        {
-            return Err(Fault::InvalidState);
-        }
-        Ok(cell)
-    }
-
     fn read_binding(&self, binding: BindingId) -> Result<Option<Value>, Fault<H::Error>> {
         if let Some(id) = self.env.parameter(binding)? {
             return Ok(Some(self.heap.parameter(id)?));
@@ -451,8 +442,8 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         } else {
             binding
         };
-        if let Some(id) = self.export(direct)? {
-            self.heap.export(id)
+        if let Some(id) = self.env.export(direct)? {
+            self.heap.owned_export(id, direct.index())
         } else {
             self.env.get(direct)
         }
@@ -470,14 +461,15 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         }
         // Imports are immutable even while their target is uninitialized.
         // Only the direct binding can authorize a write to the live cell.
-        if let Some(id) = self.export(binding)? {
-            if self.heap.export(id)?.is_none() {
+        if let Some(id) = self.env.export(binding)? {
+            let edit = self.heap.edit_export(id, binding.index())?;
+            if !edit.initialized() {
                 return Ok(Assignment::Uninitialized);
             }
             if self.env.binding_kind(binding)? != BindingKind::Mutable {
                 return Ok(Assignment::Immutable);
             }
-            self.heap.set_export(self.host, self.budget, id, value)?;
+            edit.set(self.host, self.budget, value)?;
             return Ok(Assignment::Done);
         }
         self.env.set(self.host, self.budget, binding, value, strict)
@@ -742,7 +734,9 @@ impl<H: HeapHost, S: ScopeBuffer> DeclarationBatch<'_, H, S> {
             return Ok(Err(ErrorKind::Type));
         }
         self.declarations
-            .commit_with(|| self.properties.commit(self.host, self.budget))?;
+            .commit_with(self.host, self.budget, |budget| {
+                self.properties.commit(self.host, budget)
+            })?;
         Ok(Ok(end))
     }
 
@@ -774,15 +768,13 @@ impl<H: HeapHost, S: ScopeBuffer> DeclarationBatch<'_, H, S> {
         kind: Declaration,
         vars: bool,
     ) -> Result<bool, Fault<H::Error>> {
-        if self.origin == Origin::GlobalScript {
-            let object = self.properties.intrinsic(Intrinsic::Global)?;
-            if self
+        if self.origin == Origin::GlobalScript
+            && self
                 .properties
-                .own(self.host, self.budget, object, PropertyKey::String(name))?
+                .published(self.host, self.budget, name)?
                 .is_some_and(|p| !p.configurable)
-            {
-                return Ok(false);
-            }
+        {
+            return Ok(false);
         }
         let mode = match kind {
             Declaration::Var | Declaration::GlobalFunction | Declaration::LegacyVar
@@ -882,7 +874,7 @@ pub enum Access {
 fn intern_declaration<H, B>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    globals: &mut GlobalBatch<'_, H>,
     program: &Program<B>,
     name: ConstantId,
 ) -> Result<StringId, Fault<H::Error>>
@@ -896,8 +888,7 @@ where
     let Some(literal) = program.literal(text) else {
         return Err(Fault::InvalidState);
     };
-    heap.intern_literal(host, budget, literal)
-        .map_err(Fault::widen)
+    globals.intern_name(host, budget, literal)
 }
 
 pub async fn intern_text<H, B>(

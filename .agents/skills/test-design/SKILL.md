@@ -56,6 +56,17 @@ formatter cannot parse the input. For parameters, including literal carriage
 returns, use `.js.in` or `.wat.in` and supply the values from Rust.
 `mise run format` skips both kinds.
 
+For a compiler rejection, write two complete Rust clients in `<driver>_cases/`.
+Pass them to `check` with `include_str!`. `compile_fail_test` declares the
+directory's Rust sources as compile data. Start the control (`.pass.rs`) with
+`//@ check-pass` and the rejected client (`.fail.rs`) with `//@ check-fail`. On
+the next line of the rejected client, mark the changed columns with
+`//@ diagnostic-span: 5..20` (one-based, exclusive end). Keep the rest of the
+program identical. Directly below the changed line, write `//~^ ERROR E0382`
+with the expected code or exact macro message. For two distinct sites on that
+line, add `//~| ERROR E0382`. `mise run format` skips these files to preserve
+the marked columns.
+
 Prefer a separate case for new behavior. Reuse existing hosts and helpers. Ask
 before adding mocks, test-only helpers or custom fixtures. Leave test timeouts
 to the runner.

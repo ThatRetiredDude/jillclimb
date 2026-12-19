@@ -4,12 +4,12 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_regexp_protocol::{Resume, begin, resume};
+use jillclimb_regexp_protocol::{Method, Resume, begin, resume};
 use jillclimb_regexp_species::check_inert;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -17,8 +17,8 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const _: () = assert!(size_of::<Resume>() <= 144);
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     hook: ObjectId,
 }
 
@@ -161,7 +161,7 @@ impl Realm {
     }
 }
 
-fn bounded(policy: &Policy, fuel: usize) -> Budget {
+fn bounded(policy: &Policy, fuel: usize) -> OwnedBudget {
     let mut limit = policy.clone();
     limit.set(Resource::Fuel, Limit::Finite(fuel));
     Budget::new(&limit)
@@ -173,7 +173,14 @@ fn dispatch(
     method: RegExpMethod,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
-    let future = begin(&Local, budget, heap, method, call, check_inert);
+    let future = begin(
+        &Local,
+        budget,
+        heap,
+        Method::select(method).unwrap(),
+        call,
+        check_inert,
+    );
     assert!(size_of_val(&future) <= 8192);
     ready(future)
 }
@@ -385,7 +392,11 @@ fn staged_guest_index() {
     for advance in [false, true] {
         let mut needed = 0;
         for offset in [None, Some(1), Some(0)] {
-            let mut f = Realm::new();
+            let mut policy = Policy::permissive();
+            if let Some(offset) = offset {
+                policy.set(Resource::Fuel, Limit::Finite(needed - offset));
+            }
+            let mut f = Realm::with_policy(&policy);
             let input = Value::Number(654_723.0);
             let (source, matcher, construct) = f.custom("g", input);
             let original = Value::Number(-0.0);
@@ -405,22 +416,26 @@ fn staged_guest_index() {
                 (construct, Value::Object(matcher), 4.0)
             };
             let count = f.heap.slot_count().unwrap();
-            let mut policy = Policy::permissive();
-            if let Some(offset) = offset {
-                policy.set(Resource::Fuel, Limit::Finite(needed - offset));
-            }
-            let mut budget = Budget::new(&policy);
-            let step = deliver(&mut budget, &mut f.heap, after, Ok(value));
+            let step = deliver(&mut f.budget, &mut f.heap, after, Ok(value));
             if offset.is_none() {
-                needed = budget.used(Resource::Fuel);
+                needed = f.budget.used(Resource::Fuel);
             }
+            // An exhausted payer stays stopped. Inspect the surviving slot read-only.
+            let index = jillclimb_regexp_instance::read(
+                &Local,
+                &mut Budget::new(&Policy::permissive()),
+                &f.heap,
+                matcher,
+                &"lastIndex".encode_utf16().collect::<Vec<_>>(),
+            )
+            .unwrap();
             if offset == Some(1) {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
                 assert_eq!(f.heap.slot_count().unwrap(), count);
-                assert!(f.get(matcher, "lastIndex").same_value(original));
+                assert!(index.same_value(original));
             } else {
                 object(step.unwrap());
-                assert_eq!(f.get(matcher, "lastIndex"), Value::Number(expected));
+                assert_eq!(index, Value::Number(expected));
             }
         }
     }
@@ -468,12 +483,17 @@ fn native_dispatch_stack() {
 /// A genuine search must convert the subject before reading lastIndex.
 #[test]
 fn dispatch_and_conversion_order() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut f = Realm::with_policy(&policy);
+    fn setup(policy: &Policy) -> (Realm, ObjectId, ObjectId) {
+        let mut f = Realm::with_policy(policy);
         let receiver = f.object();
         let subject = f.object();
         f.set(subject, "toString", Value::Object(f.hook));
         f.access(receiver, "lastIndex");
+        (f, receiver, subject)
+    }
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut f, receiver, subject) = setup(&policy);
+        let setup_fuel = f.budget.used(Resource::Fuel);
         let args = [Value::Object(subject)];
         let call = Call {
             receiver: Value::Object(receiver),
@@ -498,10 +518,7 @@ fn dispatch_and_conversion_order() {
             .unwrap();
             assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
         }
-        assert!(matches!(
-            dispatch(&mut f.budget, &mut f.heap, RegExpMethod::Test, call),
-            Err(Fault::InvalidState)
-        ));
+        assert!(Method::select(RegExpMethod::Test).is_none());
         assert_eq!(f.heap.slot_count().unwrap(), slots);
 
         let before = f.budget.used(Resource::Fuel);
@@ -509,27 +526,42 @@ fn dispatch_and_conversion_order() {
         let convert = f.checked(step, subject, &[]);
         let needed = f.budget.used(Resource::Fuel) - before;
         assert!(needed > 1);
-        for amount in 0..needed {
-            let mut budget = bounded(&policy, amount);
-            assert!(matches!(
-                dispatch(&mut budget, &mut f.heap, RegExpMethod::Search, call),
-                Err(Fault::Exhausted(Resource::Fuel))
-            ));
-
-            assert_eq!(f.heap.slot_count().unwrap(), slots);
-        }
         let thrown = Value::Object(receiver);
         let step = deliver(&mut f.budget, &mut f.heap, convert, Err(thrown)).unwrap();
         assert_eq!(complete(step), BuiltinStep::Throw(thrown));
 
-        let mut budget = bounded(&policy, needed);
-        let step = dispatch(&mut budget, &mut f.heap, RegExpMethod::Search, call).unwrap();
-        let pending = f.checked(step, subject, &[]);
-        assert!(matches!(
-            deliver(&mut budget, &mut f.heap, pending, Err(thrown)),
-            Err(Fault::Exhausted(Resource::Fuel))
-        ));
-        assert_eq!(f.heap.slot_count().unwrap(), slots);
+        // A conversion must charge its own heap's payer, even on a throw.
+        for amount in 0..=needed {
+            let mut limit = policy.clone();
+            limit.set(Resource::Fuel, Limit::Finite(setup_fuel + amount));
+            let (mut limited, target, input) = setup(&limit);
+            let result = dispatch(
+                &mut limited.budget,
+                &mut limited.heap,
+                RegExpMethod::Search,
+                Call {
+                    receiver: Value::Object(target),
+                    new_target: None,
+                    args: &[Value::Object(input)],
+                },
+            );
+            let stopped = if amount == needed {
+                let pending = limited.checked(result.unwrap(), input, &[]);
+                deliver(
+                    &mut limited.budget,
+                    &mut limited.heap,
+                    pending,
+                    Err(Value::Object(target)),
+                )
+            } else {
+                result
+            };
+            assert!(
+                matches!(stopped, Err(Fault::Exhausted(Resource::Fuel))),
+                "{amount}: {stopped:?}"
+            );
+            assert_eq!(limited.heap.slot_count().unwrap(), slots);
+        }
 
         let step = f.start(receiver, RegExpMethod::Search, args[0]);
         let convert = f.checked(step, subject, &[]);
@@ -545,13 +577,18 @@ fn dispatch_and_conversion_order() {
 /// fuel loss cannot read the source index or overwrite the matcher's index.
 #[test]
 fn species_reply_precedes_index_copy() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut f = Realm::with_policy(&policy);
+    let prior = Value::Number(-0.0);
+    let setup = |policy: &Policy| {
+        let mut f = Realm::with_policy(policy);
         let input = f.string("🐛s");
         let (source, matcher, after) = f.custom("gu", input);
         f.access(source, "lastIndex");
-        let prior = Value::Number(-0.0);
         f.set(matcher, "lastIndex", prior);
+        (f, input, source, matcher, after)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut f, input, source, matcher, after) = setup(&policy);
+        let initial = f.budget.used(Resource::Fuel);
         let slots = f.heap.slot_count().unwrap();
         for reply in [Value::Null, Value::Undefined, Value::Number(4.0)] {
             assert!(matches!(
@@ -570,25 +607,43 @@ fn species_reply_precedes_index_copy() {
         let getter = f.checked(step, source, &[]);
         let needed = f.budget.used(Resource::Fuel) - before;
         assert!(needed > 1);
-        for allowed in 0..needed {
-            let mut budget = bounded(&policy, allowed);
-            assert!(matches!(
-                deliver(&mut budget, &mut f.heap, after, Ok(value)),
-                Err(Fault::Exhausted(Resource::Fuel))
-            ));
-
-            assert_eq!(f.heap.slot_count().unwrap(), slots);
-            assert!(f.get(matcher, "lastIndex").same_value(prior));
+        // Every allowance must fund the heap issuing its own suspended getter.
+        for allowed in 0..=needed {
+            let mut limit = policy.clone();
+            limit.set(Resource::Fuel, Limit::Finite(initial + allowed));
+            let (mut trial, _, src, dst, ctor) = setup(&limit);
+            let step = deliver(
+                &mut trial.budget,
+                &mut trial.heap,
+                ctor,
+                Ok(Value::Object(dst)),
+            );
+            let stopped = if allowed == needed {
+                let pending = trial.checked(step.unwrap(), src, &[]);
+                deliver(
+                    &mut trial.budget,
+                    &mut trial.heap,
+                    pending,
+                    Ok(Value::Number(8.0)),
+                )
+            } else {
+                step
+            };
+            assert!(
+                matches!(stopped, Err(Fault::Exhausted(Resource::Fuel))),
+                "{allowed}: {stopped:?}"
+            );
+            assert_eq!(trial.heap.slot_count().unwrap(), slots);
+            let index = jillclimb_regexp_instance::read(
+                &Local,
+                &mut Budget::new(&Policy::permissive()),
+                &trial.heap,
+                dst,
+                &b"lastIndex".map(u16::from),
+            )
+            .unwrap();
+            assert!(index.same_value(prior));
         }
-        let mut budget = bounded(&policy, needed);
-        let step = deliver(&mut budget, &mut f.heap, after, Ok(value)).unwrap();
-        let pending = f.checked(step, source, &[]);
-        assert!(matches!(
-            deliver(&mut budget, &mut f.heap, pending, Ok(Value::Number(8.0))),
-            Err(Fault::Exhausted(Resource::Fuel))
-        ));
-        assert_eq!(f.heap.slot_count().unwrap(), slots);
-        assert!(f.get(matcher, "lastIndex").same_value(prior));
         let it = object(f.pass(getter, Value::Number(0.9)));
         assert!(f.get(matcher, "lastIndex").same_value(Value::Number(0.0)));
         let hit = f.object();
@@ -604,7 +659,7 @@ fn species_reply_precedes_index_copy() {
 }
 
 /// A changed iterator record between guest calls cannot authorize a yield
-/// or empty-match advancement. Restoring the record makes each retry usable.
+/// or empty-match advancement. Rejected edits leave the original retry usable.
 #[test]
 fn suspended_iterator_rechecks_its_record() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -616,6 +671,15 @@ fn suspended_iterator_rechecks_its_record() {
         let hit = f.object();
         f.access(hit, "0");
         f.access(matcher, "lastIndex");
+        let mut peer = Realm::with_policy(&policy);
+        assert_eq!(peer.string("🦊"), input);
+        assert_eq!(peer.string(""), empty);
+        peer.custom("gu", input);
+        peer.string("lastIndex");
+        assert_eq!(peer.object(), iterator);
+        peer.set(matcher, "lastIndex", Value::Number(0.0));
+        assert_eq!(peer.object(), hit);
+        let slots = peer.heap.slot_count().unwrap();
         let mut step = f.next(iterator);
         for (receiver, args, reply) in [
             (matcher, &[input][..], Value::Object(hit)),
@@ -623,29 +687,20 @@ fn suspended_iterator_rechecks_its_record() {
             (matcher, &[], Value::Number(-0.0)),
         ] {
             let pending = f.checked(step, receiver, args);
-            let original = f.heap.kind(iterator).unwrap();
-            let slots = f.heap.slot_count().unwrap();
-            // Model a changed provider record using the public heap transition.
-            let change = |f: &mut Realm, kind| {
-                f.heap
-                    .transition(&Local, &mut f.budget, iterator, |budget| {
-                        budget.charge(&Local, Resource::Fuel, 1)?;
-                        Ok(kind)
-                    })
-                    .unwrap()
-            };
-            change(&mut f, ObjectKind::Ordinary);
             assert!(matches!(
-                deliver(&mut f.budget, &mut f.heap, pending, Ok(reply)),
+                f.heap
+                    .replace_kind(&Local, &mut f.budget, iterator, ObjectKind::Ordinary),
                 Err(Fault::InvalidState)
             ));
-            assert_eq!(f.heap.slot_count().unwrap(), slots);
             assert!(matches!(
-                f.heap.kind(iterator).unwrap(),
+                deliver(&mut peer.budget, &mut peer.heap, pending, Ok(reply)),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(peer.heap.slot_count().unwrap(), slots);
+            assert!(matches!(
+                peer.heap.kind(iterator).unwrap(),
                 ObjectKind::Ordinary
             ));
-
-            change(&mut f, original);
             step = f.pass(pending, reply);
         }
         let write = f.checked(step, matcher, &[Value::Number(2.0)]);
@@ -655,6 +710,37 @@ fn suspended_iterator_rechecks_its_record() {
         let step = f.next(iterator);
         let exec = f.checked(step, matcher, &[input]);
         let end = object(f.pass(exec, Value::Null));
+        assert_eq!(f.get(end, "done"), Value::Boolean(true));
+    }
+}
+
+/// An exec return cannot complete a live peer iterator with identical captures.
+#[test]
+fn peer_exec() {
+    let pair = || {
+        let mut f = Realm::new();
+        let input = f.string("x");
+        let (_, matcher, after) = f.custom("g", input);
+        let iterator = object(f.pass(after, Value::Object(matcher)));
+        let step = f.next(iterator);
+        let pending = f.checked(step, matcher, &[input]);
+        (f, iterator, pending)
+    };
+    let (mut a, id, resume) = pair();
+    let (mut b, other, own) = pair();
+    assert_eq!(id, other);
+    for reply in [Ok(Value::Null), Err(Value::Null)] {
+        let spent = b.budget.used(Resource::Fuel);
+        let result = deliver(&mut b.budget, &mut b.heap, resume, reply);
+        assert!(matches!(
+            b.heap.kind(id).unwrap(),
+            ObjectKind::RegExpStringIterator { done: false, .. }
+        ));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(b.budget.used(Resource::Fuel), spent);
+    }
+    for (f, pending) in [(&mut a, resume), (&mut b, own)] {
+        let end = object(f.pass(pending, Value::Null));
         assert_eq!(f.get(end, "done"), Value::Boolean(true));
     }
 }

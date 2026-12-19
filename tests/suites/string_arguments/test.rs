@@ -2,20 +2,21 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{
     BigIntMethod, Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol,
 };
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Partial};
+use jillclimb_string_arguments::Method;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     convert: ObjectId,
 }
 
@@ -28,11 +29,10 @@ impl Realm {
         let mut heap = Heap::new();
         let mut budget = Budget::new(policy);
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-        ready(heap.reserve(&Local, &mut budget, roots + 64, 256)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, roots + 64, 512)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
         for &name in WellKnownSymbol::ALL {
-            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-            heap.install_symbol(name, symbol).unwrap();
+            heap.create_well_known(&Local, &mut budget, name).unwrap();
         }
         let proto = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -86,10 +86,7 @@ impl Realm {
             Descriptor::data(value).into()
         } else {
             Partial {
-                change: Change::Accessor {
-                    get: Some(Some(self.convert)),
-                    set: None,
-                },
+                change: Change::Getter(Some(self.convert)),
                 ..Partial::default()
             }
         };
@@ -126,7 +123,7 @@ impl Realm {
             &Local,
             &mut self.budget,
             &mut self.heap,
-            method,
+            Method::select(method).unwrap(),
             call,
         ))
         .unwrap();
@@ -176,7 +173,7 @@ impl Realm {
                 &Local,
                 &mut self.budget,
                 &mut self.heap,
-                call,
+                call.args,
                 &mut registers,
                 resume,
                 result,
@@ -206,7 +203,7 @@ fn intercepted_raw_template() {
         .install_intrinsic(Intrinsic::ReflectGet, get)
         .unwrap();
     let kind = ObjectKind::Proxy {
-        kind: ProxyKind::Object,
+        kind: ProxyKind::Constructor,
         slots: Some(ProxySlots {
             target: r.convert,
             handler: get,
@@ -231,7 +228,7 @@ fn intercepted_raw_template() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        StringMethod::Raw,
+        Method::Raw,
         call,
     ))
     .unwrap();
@@ -249,7 +246,7 @@ fn intercepted_raw_template() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                call,
+                call.args,
                 &mut window,
                 resume,
                 Ok(Value::Undefined),
@@ -275,7 +272,7 @@ fn intercepted_raw_template() {
             &Local,
             &mut r.budget,
             &mut r.heap,
-            call,
+            call.args,
             &mut window,
             resume,
             Ok(result),
@@ -448,7 +445,9 @@ fn raw_trailing_literals() {
 /// cannot grant additional fuel or translate exhaustion into a guest throw.
 #[test]
 fn prepared_registers() {
-    let mut r = Realm::new();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(100_000));
+    let mut r = Realm::with_policy(&policy);
     let args = [r.object()];
     let call = Call {
         receiver: Value::Undefined,
@@ -459,7 +458,7 @@ fn prepared_registers() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        StringMethod::FromCodePoint,
+        Method::select(StringMethod::FromCodePoint).unwrap(),
         call,
     ))
     .unwrap();
@@ -473,7 +472,7 @@ fn prepared_registers() {
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                call,
+                call.args,
                 &mut window,
                 resume,
                 Ok(Value::Undefined)
@@ -486,7 +485,7 @@ fn prepared_registers() {
         &Local,
         &mut r.budget,
         &mut r.heap,
-        call,
+        call.args,
         &mut window,
         resume,
         Ok(Value::Undefined),
@@ -502,7 +501,21 @@ fn prepared_registers() {
             &Local,
             &mut Budget::new(&policy),
             &mut r.heap,
-            call,
+            call.args,
+            &mut window,
+            resume,
+            Err(Value::Null)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    let remaining = 100_000 - r.budget.used(Resource::Fuel);
+    r.budget.charge(&Local, Resource::Fuel, remaining).unwrap();
+    assert!(matches!(
+        ready(jillclimb_string_arguments::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            call.args,
             &mut window,
             resume,
             Err(Value::Null)
@@ -525,13 +538,14 @@ fn invalid_dispatch_and_replies() {
         };
         let target = r.convert;
         let slots = r.heap.slot_count().unwrap();
+        let mut peer = ready(r.heap.duplicate(&Local, r.budget.host_setup().budget())).unwrap();
         let bytes = r.budget.used(Resource::MemoryBytes);
         let mut begin = |method, call| {
             ready(jillclimb_string_arguments::begin(
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
-                method,
+                Method::select(method).unwrap(),
                 call,
             ))
         };
@@ -554,26 +568,46 @@ fn invalid_dispatch_and_replies() {
                 WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
             ));
         }
-        assert!(matches!(
-            begin(StringMethod::Slice, call),
-            Err(Fault::InvalidState)
-        ));
+        assert!(Method::select(StringMethod::Slice).is_none());
         let method = StringMethod::FromCodePoint;
         let WorkStep::Prepare { slots: 1, resume } = begin(method, call).unwrap() else {
             panic!()
         };
         let mut window = [Value::Boolean(false)];
+        let mut other = Budget::new(&policy);
+        for (payer, heap) in [(&mut r.budget, &mut peer), (&mut other, &mut r.heap)] {
+            let fuel = payer.used(Resource::Fuel);
+            let attempt = ready(jillclimb_string_arguments::resume(
+                &Local,
+                payer,
+                heap,
+                call.args,
+                &mut window,
+                resume,
+                Ok(Value::Undefined),
+            ));
+            assert!(matches!(attempt, Err(Fault::InvalidState)), "{attempt:?}");
+            assert_eq!(window, [Value::Boolean(false)]);
+            assert_eq!(payer.used(Resource::Fuel), fuel);
+        }
         for (view, reply) in [
             (call, Ok(Value::Null)),
             (call, Err(arg)),
             (Call { args: &[], ..call }, Ok(Value::Undefined)),
+            (
+                Call {
+                    args: &[arg, arg],
+                    ..call
+                },
+                Ok(Value::Undefined),
+            ),
         ] {
             assert!(matches!(
                 ready(jillclimb_string_arguments::resume(
                     &Local,
                     &mut r.budget,
                     &mut r.heap,
-                    view,
+                    view.args,
                     &mut window,
                     resume,
                     reply,
@@ -792,4 +826,61 @@ fn concat_primitive_rollback() {
         TYPE
     );
     assert_eq!(r.heap.slot_count().unwrap(), slots);
+}
+
+/// A prepared conversion cannot redirect an operand to an equal foreign slot.
+#[test]
+fn preparation_binds_heap_and_frame_length() {
+    let mut a = Realm::new();
+    let mut b = Realm::new();
+    let arg = a.object();
+    assert_eq!(b.object(), arg);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[arg],
+    };
+    let WorkStep::Prepare { slots: 1, resume } = ready(jillclimb_string_arguments::begin(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        Method::select(StringMethod::FromCodePoint).unwrap(),
+        call,
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    let mut window = [Value::Boolean(false)];
+    let mut step = |realm: &mut Realm, call: Call<'_>| {
+        ready(jillclimb_string_arguments::resume(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            call.args,
+            &mut window,
+            resume,
+            Ok(Value::Undefined),
+        ))
+    };
+    let before = b.budget.used(Resource::Fuel);
+    let wrong = step(&mut b, call);
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    assert_eq!(b.budget.used(Resource::Fuel), before);
+    let before = a.budget.used(Resource::Fuel);
+    assert!(matches!(
+        step(
+            &mut a,
+            Call {
+                args: &[arg, Value::Null],
+                ..call
+            }
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(a.budget.used(Resource::Fuel), before);
+    assert!(matches!(
+        step(&mut a, call),
+        Ok(WorkStep::Run(CallStep::Call { .. }))
+    ));
+    assert_eq!(window, [Value::Boolean(false)]);
 }

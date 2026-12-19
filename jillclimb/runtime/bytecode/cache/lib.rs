@@ -11,9 +11,9 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_bytecode::{
-    BYTECODE_VERSION, Builder, BytecodeError, CodeHost, CompileOptions, Constant, ConstantId,
-    Function, FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections,
-    Target, Text,
+    AssemblyLayout, BYTECODE_VERSION, Builder, BytecodeError, CodeHost, Constant, ConstantId,
+    Function, FunctionId, Instruction, Layout, ModuleEntry, ModuleEntryId, Sections, Target, Text,
+    TopLevel, TopLevelOptions,
 };
 use jillclimb_policy::{Budget, Fault, Policy, Resource, Stop};
 use jillclimb_sections::Upgrade;
@@ -31,7 +31,7 @@ pub trait CacheReader: Send {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheHeader {
     pub version: u32,
-    pub options: CompileOptions,
+    pub options: TopLevelOptions,
     pub layout: Layout,
     pub sections: Sections,
     pub source_bytes: usize,
@@ -117,7 +117,7 @@ impl fmt::Display for CacheRecordError {
 impl Error for CacheRecordError {}
 
 struct Export<'a> {
-    program: Option<Program<&'a [u8]>>,
+    program: Option<TopLevel<&'a [u8]>>,
     header: Option<CacheHeader>,
     source: bool,
     units: Range<u32>,
@@ -178,6 +178,12 @@ impl CacheReader for Export<'_> {
     }
 }
 
+struct ImportPlan<'b> {
+    header: CacheHeader,
+    upgrade: Upgrade,
+    layout: AssemblyLayout<'b>,
+}
+
 struct Import<'a, H, R> {
     host: &'a H,
     reader: &'a mut R,
@@ -202,16 +208,13 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             .ok_or(CacheError::Record(CacheRecordError::Truncated))
     }
 
-    fn header(
+    fn header<'b>(
         &mut self,
-        budget: &mut Budget,
+        budget: &'b mut Budget,
         source: &str,
-        options: CompileOptions,
-    ) -> Result<(CacheHeader, Upgrade), CacheError<H::CodeError, R::Error>> {
+        options: TopLevelOptions,
+    ) -> Result<ImportPlan<'b>, CacheError<H::CodeError, R::Error>> {
         budget.poll(self.host).map_err(Stop::fault)?;
-        if !matches!(options.goal, Goal::Script | Goal::Module) {
-            return Err(CacheError::Options);
-        }
         budget
             .spend(self.host, Resource::VerifyWork, 1)
             .map_err(Stop::fault)?;
@@ -234,28 +237,27 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             .ok_or(Fault::Overflow)?;
         let work = header
             .layout
-            .minimum_work(header.sections, options.goal)
+            .minimum_work(header.sections, options.goal.into())
             .ok_or(CacheError::Record(CacheRecordError::Layout))?;
         // Pay once per step and instruction before reading the body. This
         // work belongs to import, not to subsequent execution or snapshots.
-        if upgrade.steps() != 0 {
-            let extra = usize::try_from(header.layout.instructions)
-                .map_err(|_| Fault::Overflow)?
-                .checked_mul(upgrade.steps())
-                .ok_or(Fault::Overflow)?;
-            budget
-                .spend(self.host, Resource::VerifyWork, extra)
-                .map_err(Stop::fault)?;
-        }
+        let mut layout = AssemblyLayout::cache(self.host, budget, header.layout, upgrade)
+            .map_err(Fault::widen)?;
         // Builder charges these requirements and meters additional work
         // dependent on individual operands during verification.
-        budget
+        layout
+            .budget()
             .projected(self.host, Resource::VerifyWork, work)
             .map_err(Stop::fault)?;
-        budget
+        layout
+            .budget()
             .projected(self.host, Resource::MemoryBytes, bytes)
             .map_err(Stop::fault)?;
-        Ok((header, upgrade))
+        Ok(ImportPlan {
+            header,
+            upgrade,
+            layout,
+        })
     }
 
     fn compare_source(
@@ -290,7 +292,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         budget: &mut Budget,
         header: &CacheHeader,
         upgrade: Upgrade,
-        builder: &mut Builder<H>,
+        builder: &mut Builder<H, &mut [u8]>,
     ) -> Result<(), CacheError<H::CodeError, R::Error>> {
         for _ in 0..header.sections.text_units {
             let CacheRecord::Unit(unit) = self.record(budget)? else {
@@ -337,7 +339,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
 
 /// Borrow typed records for a codec without allocating or exposing the private
 /// storage layout. Discard partial output if an export fails.
-pub fn export_cache<B>(program: &Program<B>) -> impl CacheReader<Error = Fault<Infallible>> + '_
+pub fn export_cache<B>(program: &TopLevel<B>) -> impl CacheReader<Error = Fault<Infallible>> + '_
 where
     B: AsRef<[u8]>,
 {
@@ -367,10 +369,10 @@ where
 pub async fn import_cache<H, R>(
     host: &H,
     source: &str,
-    options: CompileOptions,
+    options: TopLevelOptions,
     policy: &Policy,
     reader: &mut R,
-) -> Result<Program<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
+) -> Result<TopLevel<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
 where
     H: CodeHost,
     R: CacheReader,
@@ -395,32 +397,29 @@ pub async fn import_with_budget<H, R>(
     host: &H,
     budget: &mut Budget,
     source: &str,
-    options: CompileOptions,
+    options: TopLevelOptions,
     reader: &mut R,
-) -> Result<Program<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
+) -> Result<TopLevel<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
 where
     H: CodeHost,
     R: CacheReader,
 {
     let mut stream = Import { host, reader };
-    let (header, upgrade) = stream.header(budget, source, options)?;
-    stream.compare_source(budget, source.as_bytes())?;
-    let (builder, mut memory) = pin!(Builder::with_sections(
+    let ImportPlan {
+        header,
+        upgrade,
+        mut layout,
+    } = stream.header(budget, source, options)?;
+    stream.compare_source(layout.budget(), source.as_bytes())?;
+    pin!(Builder::assemble(
         host,
-        budget,
+        layout,
         source,
-        options,
-        header.layout,
+        options.into(),
         header.sections,
+        async |budget, builder| stream.body(budget, &header, upgrade, builder),
     ))
-    .await?;
-    let mut builder = builder;
-    stream.body(&mut memory, &header, upgrade, &mut builder)?;
-    if upgrade.legacy_classes() {
-        builder.migrate_classes(host, &mut memory)?;
-    }
-    let program = pin!(builder.finish(host, &mut memory)).await?;
-    memory.poll(host).map_err(Stop::fault)?;
-    memory.keep();
-    Ok(program)
+    .await?
+    .finish_top_level()
+    .map_err(Into::into)
 }

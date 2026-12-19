@@ -165,35 +165,6 @@ where
     ))
 }
 
-/// Advance a built-in iterator specified by `CreateIteratorFromClosure`.
-/// `GeneratorYield` creates the result in the iterator's captured realm.
-/// `GeneratorStart` and `GeneratorResume` create completion results in the
-/// calling method's realm. Publish the new state and result together.
-pub fn advance<H, T>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    iterator: ObjectId,
-    state: ObjectKind,
-    item: Option<T>,
-    payload: impl FnOnce(&H, &mut Budget, &mut Heap<H>, T) -> Result<Value, Fault<H::Error>>,
-) -> Result<ObjectId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut batch = heap.batch();
-    let mut context = Resumption::new(batch.realm());
-    let (value, done) = if let Some(item) = item {
-        context.enter(&mut batch, iterator)?;
-        (payload(host, budget, &mut batch, item)?, false)
-    } else {
-        (Value::Undefined, true)
-    };
-    let result = context.create(host, budget, &mut batch, value, done)?;
-    batch.commit_kind(host, budget, iterator, state)?;
-    Ok(result)
-}
-
 /// `CreateIteratorResultObject`, with rollback on failure. A caller can
 /// include both the result and its payload in an outer heap transaction.
 pub fn create<H>(

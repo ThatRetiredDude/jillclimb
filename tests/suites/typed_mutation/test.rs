@@ -99,3 +99,10 @@ fn nested_sets() {
 fn set_proxy_source() {
     check(include_str!("cases/set_proxy_source.js"));
 }
+
+/// The offset can mutate the original source but cannot replace it
+/// through the caller's argument slot.
+#[test]
+fn set_original_source() {
+    check(include_str!("cases/set_original_source.js"));
+}

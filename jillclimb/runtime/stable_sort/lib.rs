@@ -2,40 +2,37 @@
 //! Comparisons return to the VM. The caller retains the same metered
 //! window of values until sorting finishes or a comparison throws.
 #![no_std]
+#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
-use core::error::Error;
-use core::fmt;
 
-use jillclimb_policy::{Budget, Cancellation, Fault, Stop};
+use jillclimb_policy::{Budget, Cancellation};
+use jillclimb_sort_window::{SavedWindow, Window};
 use jillclimb_value::Value;
+
+pub use jillclimb_sort_window::{SortError, slots};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
-    Compare {
-        left: Value,
-        right: Value,
-        resume: Resume,
-    },
-    Done {
-        first: usize,
-        count: usize,
-    },
+    Compare(Resume),
+    Done { first: usize, count: usize },
 }
 
-/// The two runs starting at `base` contain at most `width` items each.
-/// `left` and `right` count items already consumed from each run.
+/// Both operands belong to the saved comparison, even across guest calls.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    count: usize,
+    window: SavedWindow,
     width: usize,
-    base: usize,
-    left: usize,
+    position: usize,
     right: usize,
-    upper: bool,
+    pair: [Value; 2],
 }
 
 impl Resume {
+    pub const fn pair(&self) -> [Value; 2] {
+        self.pair
+    }
+
     /// Accept a completed comparison. Equality takes the earlier item.
     pub async fn accept(
         self,
@@ -44,31 +41,47 @@ impl Resume {
         values: &mut [Value],
         order: Ordering,
     ) -> Result<Step, SortError> {
-        self.merge(cancel, budget, values, Some(order)).await
+        let window = self.window.open(cancel, budget, values)?;
+        // A paused comparison always has a left item. Runs are aligned to
+        // their power-of-two width, so its position also encodes their base.
+        let mask = self.width.checked_sub(1).ok_or(SortError::InvalidCursor)?;
+        Cursor {
+            window: self.window,
+            width: self.width,
+            base: self.position & !mask,
+            left: self.position & mask,
+            right: self.right,
+        }
+        .merge(window, Some((self.pair, order)))
+        .await
     }
+}
 
+/// The two runs starting at `base` contain at most `width` items each.
+/// `left` and `right` count items already consumed from each run.
+struct Cursor {
+    window: SavedWindow,
+    width: usize,
+    base: usize,
+    left: usize,
+    right: usize,
+}
+
+impl Cursor {
     async fn merge(
         mut self,
-        cancel: &impl Cancellation,
-        budget: &mut Budget,
-        values: &mut [Value],
-        mut order: Option<Ordering>,
+        mut window: Window<'_, impl Cancellation>,
+        mut order: Option<([Value; 2], Ordering)>,
     ) -> Result<Step, SortError> {
-        budget.poll(cancel).map_err(SortError::Stopped)?;
-        let size = slots(self.count).ok_or(SortError::Overflow)?;
-        let window = values.get_mut(..size).ok_or(SortError::Capacity)?;
-        let (low, high) = window
-            .split_at_mut_checked(self.count)
-            .ok_or(SortError::Capacity)?;
-        while self.width < self.count {
+        let count = self.window.count();
+        // Each doubling exchanges the two runs. Recover the side from
+        // the pass number without enlarging every saved native frame.
+        let mut upper = !self.width.trailing_zeros().is_multiple_of(2);
+        while self.width < count {
             // The winning side can exhaust a run. Admit every move,
             // including the rest of the other run with no comparator.
-            budget.fuel(cancel, 1).await.map_err(SortError::Stopped)?;
-            let (source, dest) = if self.upper {
-                (&*high, &mut *low)
-            } else {
-                (&*low, &mut *high)
-            };
+            let advance = window.charge(upper).await?;
+            let source = advance.source();
             let tail = source.get(self.base..).ok_or(SortError::InvalidCursor)?;
             let (left, right) = tail
                 .split_at_checked(tail.len().min(self.width))
@@ -81,88 +94,55 @@ impl Resume {
                 .checked_add(self.left)
                 .and_then(|n| n.checked_add(self.right))
                 .ok_or(SortError::Overflow)?;
-            let (value, used) = match (left.get(self.left), right.get(self.right)) {
-                (Some(&left), Some(&right)) => match order.take() {
-                    None => {
-                        return Ok(Step::Compare {
-                            left,
-                            right,
-                            resume: self,
-                        });
+            let (offset, used) = match (left.get(self.left), right.get(self.right)) {
+                (Some(&left), Some(&right)) => {
+                    let Some(([first, second], result)) = order.take() else {
+                        return Ok(Step::Compare(Resume {
+                            window: self.window,
+                            width: self.width,
+                            position: self
+                                .base
+                                .checked_add(self.left)
+                                .ok_or(SortError::Overflow)?,
+                            right: self.right,
+                            pair: [left, right],
+                        }));
+                    };
+                    // Host frame storage can move or reorder during the call.
+                    if !first.same_value(left) || !second.same_value(right) {
+                        return Err(SortError::InvalidCursor);
                     }
-                    Some(Ordering::Greater) => (right, &mut self.right),
-                    Some(Ordering::Less | Ordering::Equal) => (left, &mut self.left),
-                },
-                (Some(&value), None) => (value, &mut self.left),
-                (None, Some(&value)) => (value, &mut self.right),
+                    match result {
+                        Ordering::Greater => (self.width, &mut self.right),
+                        Ordering::Less | Ordering::Equal => (0, &mut self.left),
+                    }
+                }
+                (Some(_), None) => (0, &mut self.left),
+                (None, Some(_)) => (self.width, &mut self.right),
                 (None, None) => {
                     self.left = 0;
                     self.right = 0;
                     self.base = next;
-                    if next == self.count {
+                    if next == count {
                         self.base = 0;
-                        self.upper = !self.upper;
+                        upper = !upper;
                         self.width = self.width.checked_mul(2).ok_or(SortError::Overflow)?;
                     }
                     continue;
                 }
             };
-            *dest.get_mut(next).ok_or(SortError::InvalidCursor)? = value;
+            let from = self
+                .base
+                .checked_add(offset)
+                .and_then(|start| start.checked_add(*used))
+                .ok_or(SortError::Overflow)?;
+            advance.copy(next, from)?;
             *used = used.checked_add(1).ok_or(SortError::Overflow)?;
         }
         Ok(Step::Done {
-            first: if self.upper { self.count } else { 0 },
-            count: self.count,
+            first: if upper { count } else { 0 },
+            count,
         })
-    }
-}
-
-/// A merge may wait for fuel but cannot produce a guest exception.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SortError {
-    Capacity,
-    Overflow,
-    InvalidCursor,
-    Stopped(Stop),
-}
-
-impl<E> From<SortError> for Fault<E> {
-    fn from(error: SortError) -> Self {
-        match error {
-            SortError::Capacity => Self::Capacity,
-            SortError::Overflow => Self::Overflow,
-            SortError::InvalidCursor => Self::InvalidState,
-            SortError::Stopped(stop) => stop.fault(),
-        }
-    }
-}
-
-impl fmt::Display for SortError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Capacity => f.write_str("sort workspace too short"),
-            Self::Overflow => f.write_str("sort workspace size overflow"),
-            Self::InvalidCursor => f.write_str("invalid merge cursor"),
-            Self::Stopped(stop) => stop.fmt(f),
-        }
-    }
-}
-
-impl Error for SortError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Stopped(stop) => Some(stop),
-            Self::Capacity | Self::Overflow | Self::InvalidCursor => None,
-        }
-    }
-}
-
-/// Input and output alternate between two adjacent regions of equal size.
-pub const fn slots(count: usize) -> Option<usize> {
-    if count < 2 {
-        Some(count)
-    } else {
-        count.checked_mul(2)
     }
 }
 
@@ -174,14 +154,17 @@ pub async fn start(
     values: &mut [Value],
     count: usize,
 ) -> Result<Step, SortError> {
-    Resume {
-        count,
+    let mut window = Window::new(cancel, budget, values, count)?;
+    if count < 2 {
+        return Ok(Step::Done { first: 0, count });
+    }
+    Cursor {
+        window: window.save()?,
         width: 1,
         base: 0,
         left: 0,
         right: 0,
-        upper: false,
     }
-    .merge(cancel, budget, values, None)
+    .merge(window, None)
     .await
 }

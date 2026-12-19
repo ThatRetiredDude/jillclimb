@@ -3,13 +3,17 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "lower_core",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/lower:__pkg__",
+    ],
     deps = [
         "//jillclimb/compiler/lexer",
         "//jillclimb/compiler/literal",
         "//jillclimb/compiler/syntax",
         "//jillclimb/runtime/builtins/bigint",
         "//jillclimb/runtime/builtins/bigint_convert",
+        "//jillclimb/runtime/builtins/regexp/regexp_text",
         "//jillclimb/runtime/bytecode/errors",
         "//jillclimb/runtime/bytecode/patches",
         "//jillclimb/runtime/bytecode/records",

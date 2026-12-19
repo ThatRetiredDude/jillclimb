@@ -8,41 +8,44 @@ use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_disposal::{Action, List, Mode, ResourceId, Stack};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_disposal::{Action, List, Method, Mode, Stack};
+use jillclimb_heap::{
+    Capture, Heap, HeapHost, ObjectKind, PendingGetter, Registration, ResourceCursor, ResourceRoot,
+    Resources,
+};
 use jillclimb_intrinsic::{DisposableMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 const DONE: CallStep<Resume> = Complete(Return(Value::Undefined));
 
+/// Even after the last resource cursor, a reply may expose or suppress
+/// a previous error whose references belong to the disposing heap.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Prototype {
         mode: Mode,
-        target: ObjectId,
+        lookup: jillclimb_constructor_prototype::Lookup,
     },
     Method {
-        root: ObjectId,
         resource: ObjectId,
         lookup: Lookup,
     },
     Dispose {
-        root: ObjectId,
-        next: Option<ResourceId>,
+        next: Option<ResourceCursor<Method>>,
         error: Option<Value>,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum Lookup {
-    Sync,
-    Async,
-    Fallback,
+    Sync(ResourceRoot<Method>),
+    Async(ResourceRoot<Action>),
+    Fallback(ResourceRoot<Action>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let (mode, operation) = match method {
         DisposableMethod::Constructor | DisposableMethod::AsyncConstructor => {
@@ -87,9 +91,10 @@ where
             .await?;
             return match step {
                 Step::Ready(proto) => pin!(create(host, budget, heap, mode, proto)).await,
-                Step::Invoke(step) => {
-                    Ok(step.map_resume(|()| Resume(Phase::Prototype { mode, target })))
-                }
+                Step::Invoke(step) => step.try_map_resume(|lookup| {
+                    heap.suspend_getter(Phase::Prototype { mode, lookup })
+                        .map(Resume)
+                }),
             };
         }
         DisposableMethod::Adopt => (Mode::Sync, Operation::Adopt),
@@ -109,13 +114,13 @@ where
     let Value::Object(receiver) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
-    let Some((root, list)) = heap.disposable_stack(receiver)? else {
+    let Some(stack) = heap.disposable_stack(receiver)? else {
         return Ok(TYPE_ERROR);
     };
-    if list.mode() != mode || call.new_target.is_some() {
+    if stack.mode() != mode || call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
-    let disposed = list.owner(root) != Some(receiver);
+    let disposed = stack.owner() != Some(receiver);
     if disposed && !matches!(operation, Operation::Dispose | Operation::Disposed) {
         return Ok(Complete(Error(ErrorKind::Reference)));
     }
@@ -126,25 +131,15 @@ where
             if disposed {
                 return Ok(DONE);
             }
-            heap.transition(host, budget, root, |_| {
-                Ok(ObjectKind::DisposableStack(Stack::Original(
-                    list.disposed(),
-                )))
-            })?;
-            next(host, budget, heap, root, list.head(), None)
+            let cursor = heap.dispose_stack(host, budget, receiver)?;
+            next(host, budget, heap, cursor, None)
         }
         Operation::Move => {
             let prototype = heap.intrinsic(prototype(mode))?;
             pin!(heap.reserve(host, budget, 1, 0)).await?;
-            let mut batch = heap.batch();
-            let new = batch.create_object(
-                host,
-                budget,
-                ObjectKind::DisposableStack(Stack::Moved(root)),
-                Some(prototype),
-            )?;
-            let kind = ObjectKind::DisposableStack(Stack::Original(list.transferred(new)));
-            batch.commit_kind(host, budget, root, kind)?;
+            let new = heap
+                .batch()
+                .commit_stack_move(host, budget, receiver, Some(prototype))?;
             Ok(Complete(Return(Value::Object(new))))
         }
         Operation::Adopt | Operation::Defer => {
@@ -157,33 +152,28 @@ where
                 return Ok(TYPE_ERROR);
             }
             let action = if adopt {
-                Action::Adopt {
-                    realm: heap.realm(),
-                    method,
-                    value,
-                }
+                Capture::Adopt { method, value }
             } else {
-                Action::Defer(method)
+                Capture::Defer(method)
             };
-            pin!(heap.add_resource(host, budget, root, action)).await?;
+            pin!(heap.add_resource(host, budget, stack.resources().register(action))).await?;
             Ok(if adopt { Complete(Return(value)) } else { DONE })
         }
         Operation::Use => {
             if matches!(value, Value::Null | Value::Undefined) {
-                if mode == Mode::Async {
-                    pin!(heap.add_resource(host, budget, root, Action::Empty)).await?;
+                if let Resources::Async(root) = stack.resources() {
+                    pin!(heap.add_resource(host, budget, Registration::Empty(root))).await?;
                 }
                 return Ok(Complete(Return(value)));
             }
             let Value::Object(resource) = value else {
                 return Ok(TYPE_ERROR);
             };
-            let lookup = if mode == Mode::Sync {
-                Lookup::Sync
-            } else {
-                Lookup::Async
+            let lookup = match stack.resources() {
+                Resources::Sync(root) => Lookup::Sync(root),
+                Resources::Async(root) => Lookup::Async(root),
             };
-            lookup_method(heap, root, resource, lookup)
+            lookup_method(heap, resource, lookup)
         }
     }
 }
@@ -198,33 +188,25 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    let phase = resume.0.enter(heap)?;
     budget.check(host)?;
-    match (resume.0, result) {
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
+    budget.check(host)?;
+    match (phase, result) {
         (Phase::Method { .. } | Phase::Prototype { .. }, Err(value)) => Ok(Complete(Throw(value))),
-        (Phase::Prototype { mode, target }, Ok(value)) => {
-            let Some(proto) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                target,
-                value,
-                prototype(mode),
-            )?
-            else {
+        (Phase::Prototype { mode, lookup }, Ok(value)) => {
+            let Some(proto) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(TYPE_ERROR);
             };
             pin!(create(host, budget, heap, mode, proto)).await
         }
-        (
-            Phase::Method {
-                root,
-                resource,
-                lookup,
-            },
-            Ok(value),
-        ) => {
-            if lookup == Lookup::Async && matches!(value, Value::Undefined | Value::Null) {
-                return lookup_method(heap, root, resource, Lookup::Fallback);
+        (Phase::Method { resource, lookup }, Ok(value)) => {
+            if let Lookup::Async(root) = lookup
+                && matches!(value, Value::Undefined | Value::Null)
+            {
+                return lookup_method(heap, resource, Lookup::Fallback(root));
             }
             let Value::Object(method) = value else {
                 return Ok(TYPE_ERROR);
@@ -232,17 +214,24 @@ where
             if !heap.kind(method)?.is_callable() {
                 return Ok(TYPE_ERROR);
             }
-            let action = Action::Use {
+            let direct = Capture::Use {
                 method,
                 receiver: resource,
-                fallback: lookup == Lookup::Fallback,
             };
-            pin!(heap.add_resource(host, budget, root, action)).await?;
+            let registration = match lookup {
+                Lookup::Sync(root) => Registration::Sync(root, direct),
+                Lookup::Async(root) => Registration::Async(root, direct),
+                Lookup::Fallback(root) => Registration::Fallback {
+                    root,
+                    method,
+                    receiver: resource,
+                },
+            };
+            pin!(heap.add_resource(host, budget, registration)).await?;
             Ok(Complete(Return(Value::Object(resource))))
         }
         (
             Phase::Dispose {
-                root,
                 next: cursor,
                 mut error,
             },
@@ -251,7 +240,7 @@ where
             if let Err(thrown) = result {
                 error = Some(pin!(combine(host, budget, heap, error, thrown)).await?);
             }
-            next(host, budget, heap, root, cursor, error)
+            next(host, budget, heap, cursor, error)
         }
     }
 }
@@ -279,47 +268,29 @@ where
     }
 }
 
-pub fn invoke<H, R>(
-    heap: &mut Heap<H>,
-    action: Action,
-    resume: R,
-) -> Result<Option<CallStep<R>>, Fault<H::Error>>
+/// Describe the call without authority to change the active realm.
+pub const fn invoke<R>(action: Method, resume: R) -> CallStep<R>
 where
-    H: HeapHost,
     R: Copy,
 {
     let (callee, receiver, args) = match action {
-        Action::Use {
-            method, receiver, ..
-        } => (method, Value::Object(receiver), Arguments::None),
-        Action::Adopt {
-            realm,
-            method,
-            value,
-        } => {
-            // Both adopt methods create a built-in closure. Its realm owns
-            // proxy argument arrays, not the method disposing the stack.
-            // The VM re-enters the disposing frame when the callback returns.
-            heap.enter_realm(realm)?;
-            (method, Value::Undefined, Arguments::One(value))
-        }
-        Action::Defer(method) => (method, Value::Undefined, Arguments::None),
-        Action::Empty => return Ok(None),
+        Method::Use { method, receiver } => (method, Value::Object(receiver), Arguments::None),
+        Method::Adopt { method, value, .. } => (method, Value::Undefined, Arguments::One(value)),
+        Method::Defer(method) => (method, Value::Undefined, Arguments::None),
     };
-    Ok(Some(CallStep::Call {
+    CallStep::Call {
         callee,
         receiver,
         args,
         resume,
-    }))
+    }
 }
 
 fn next<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    root: ObjectId,
-    cursor: Option<ResourceId>,
+    cursor: Option<ResourceCursor<Method>>,
     error: Option<Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -332,9 +303,9 @@ where
             DONE
         });
     };
-    budget.charge(host, Resource::Fuel, 1)?;
-    let (action, next) = heap.resource(root, id)?;
-    invoke(heap, action, Resume(Phase::Dispose { root, next, error }))?.ok_or(Fault::InvalidState)
+    let (action, next) = id.enter(host, budget, heap)?;
+    let pending = heap.suspend_getter(Phase::Dispose { next, error })?;
+    Ok(invoke(action, Resume(pending)))
 }
 
 const fn prototype(mode: Mode) -> Intrinsic {
@@ -361,28 +332,27 @@ where
 }
 
 fn lookup_method<H>(
-    heap: &Heap<H>,
-    root: ObjectId,
+    heap: &mut Heap<H>,
     resource: ObjectId,
     lookup: Lookup,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let symbol = if lookup == Lookup::Async {
+    let symbol = if matches!(lookup, Lookup::Async(_)) {
         WellKnownSymbol::AsyncDispose
     } else {
         WellKnownSymbol::Dispose
     };
-    let key = Value::Symbol(heap.well_known(symbol)?);
-    Ok(CallStep::Call {
-        callee: heap.intrinsic(Intrinsic::ReflectGet)?,
-        receiver: Value::Undefined,
-        args: Arguments::Two([Value::Object(resource), key]),
-        resume: Resume(Phase::Method {
-            root,
-            resource,
-            lookup,
-        }),
-    })
+    let key = jillclimb_value::PropertyKey::Symbol(heap.well_known(symbol)?);
+    let pending = heap.suspend_getter(Phase::Method { resource, lookup })?;
+    jillclimb_proxy_trap::reflect(
+        heap,
+        resource,
+        jillclimb_proxy_trap::Reflect::Get {
+            key: key.into(),
+            receiver: None,
+        },
+        Resume(pending),
+    )
 }

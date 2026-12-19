@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
-    HostResult, Policy, Realm, Value, compile,
+    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding,
+    HostDispatch, HostResult, Policy, Realm, Value, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -32,13 +32,12 @@ impl Host for Deferred {
 
 impl ExtensionHost for Deferred {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         assert_eq!(service, DEFER);
         poll_fn(|cx| {
-            if self.polls.fetch_add(1, Relaxed) == 0 {
+            if host.polls.fetch_add(1, Relaxed) == 0 {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             } else {
@@ -51,7 +50,7 @@ impl ExtensionHost for Deferred {
         };
         assert!(matches!(call.receiver(), Value::Object(id) if id != *target && id != *array));
         assert_eq!(*receiver, Value::Number(17.0));
-        Ok(Some(HostResult::Return(Value::Object(*array))))
+        Ok(call.return_argument(2))
     }
 }
 
@@ -83,7 +82,7 @@ fn suspended_trap() {
             assert!(evaluation.as_mut().poll(&mut cx).is_pending());
             assert_eq!(host.polls.load(Relaxed), 1);
             assert!(matches!(
-                realm.bind_function(&id, None),
+                realm.bind_function(id, None),
                 Err(ExecutionError::Busy)
             ));
             host.cancelled.store(cancel, Relaxed);
@@ -98,13 +97,13 @@ fn suspended_trap() {
                 assert_eq!(host.polls.load(Relaxed), 1);
                 host.cancelled.store(false, Relaxed);
                 assert!(matches!(
-                    realm.bind_function(&id, None),
+                    realm.bind_function(id, None),
                     Err(ExecutionError::Fault(Fault::InvalidState))
                 ));
             } else {
                 assert_eq!(result.unwrap(), Value::Boolean(true));
                 assert_eq!(host.polls.load(Relaxed), 2);
-                realm.bind_function(&id, None).unwrap();
+                realm.bind_function(id, None).unwrap();
             }
         }
     }

@@ -154,3 +154,19 @@ fn key_trap_lookup_and_revocation() {
 fn argument_trap_order() {
     check(include_str!("cases/argument_trap_order.js"));
 }
+
+/// A revoking getter followed by a tail call in the construct trap
+/// must preserve the alternate new target and reject a primitive result.
+#[test]
+fn revoked_construct_tail() {
+    check(include_str!("cases/revoked_construct_tail.js"));
+}
+
+/// A construct getter can revoke the proxy and return an intercepted
+/// callable. Its primitive result must still be checked on the outer frame.
+#[test]
+fn revoked_construct_trap_still_requires_object() {
+    check(include_str!(
+        "cases/revoked_construct_trap_still_requires_object.js"
+    ));
+}

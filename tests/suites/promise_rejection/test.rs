@@ -4,12 +4,12 @@
 
 use std::collections::TryReserveError;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
-    Realm, Resource, Runtime, UnhandledRejections, Value, compile,
+    Realm, Resource, Runtime, UnhandledRejections, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -42,6 +42,8 @@ struct Probe {
 
 #[derive(Default)]
 struct Controls {
+    exchange_job: AtomicBool,
+    held_job: Mutex<jillclimb::JobSlot>,
     reads: AtomicUsize,
     short_at: AtomicUsize,
     cancel_at: AtomicUsize,
@@ -86,8 +88,18 @@ impl<T> AsRef<[T]> for Slots<T> {
     }
 }
 
-impl<T> AsMut<[T]> for Slots<T> {
-    fn as_mut(&mut self) -> &mut [T] {
+impl AsMut<[jillclimb::HeapSlot]> for Slots<jillclimb::HeapSlot> {
+    fn as_mut(&mut self) -> &mut [jillclimb::HeapSlot] {
+        &mut self.data
+    }
+}
+
+impl AsMut<[jillclimb::JobSlot]> for Slots<jillclimb::JobSlot> {
+    fn as_mut(&mut self) -> &mut [jillclimb::JobSlot] {
+        if self.controls.exchange_job.swap(false, Ordering::Relaxed) {
+            let slot = self.data.first_mut().unwrap();
+            core::mem::swap(slot, &mut self.controls.held_job.lock().unwrap());
+        }
         &mut self.data
     }
 }
@@ -162,7 +174,7 @@ fn identity_and_exclusion() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let code = program(include_str!("cases/identity_and_exclusion.js"));
-    let Value::String(id) = execute(&realm, &code).unwrap() else {
+    let ValueHandle::String(id) = run(pin!(realm.execute_value(&code))).unwrap() else {
         panic!("expected string");
     };
     let inner = realm
@@ -176,9 +188,10 @@ fn identity_and_exclusion() {
         .with_string(id, |_| realm.unhandled_rejections())
         .unwrap();
     assert!(matches!(inner, Err(ExecutionError::Busy)));
-    let Value::Object(promise) =
-        execute(&realm, &program(include_str!("cases/read_p.js"))).unwrap()
-    else {
+    let Some(promise) = run(pin!(
+        realm.execute_object(&program(include_str!("cases/read_p.js")))
+    ))
+    .unwrap() else {
         panic!("expected promise");
     };
     assert_eq!(
@@ -202,7 +215,7 @@ fn scans_preserve_guest_credit() {
             .used(Resource::Fuel);
         policy.set(Resource::Fuel, Limit::Finite(spent));
         let replay = Realm::new(&Local, &policy);
-        let Value::Object(id) = execute(&replay, &code).unwrap() else {
+        let Some(id) = run(pin!(replay.execute_object(&code))).unwrap() else {
             panic!("expected promise");
         };
         assert!(replay.has_unhandled_rejection().unwrap());
@@ -238,7 +251,7 @@ fn restored_and_uninterrupted_observations_match() {
         )))
         .unwrap();
         for realm in [&original, &restored] {
-            let Value::Object(id) = execute(realm, &promise).unwrap() else {
+            let Some(id) = run(pin!(realm.execute_object(&promise))).unwrap() else {
                 panic!("expected promise");
             };
             assert!(realm.has_unhandled_rejection().unwrap());
@@ -301,7 +314,7 @@ fn sole_rejection_uses_promise_identity() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let object = |source: &str| {
-        let Value::Object(id) = execute(&realm, &program(source)).unwrap() else {
+        let Some(id) = run(pin!(realm.execute_object(&program(source)))).unwrap() else {
             panic!("expected promise");
         };
         id
@@ -441,7 +454,7 @@ fn passive_inspection_preserves_async_effects() {
         let original = Realm::new(&Local, &policy);
         assert!(matches!(
             execute(&original, &start),
-            Err(ExecutionError::Exception(Value::Object(_)))
+            Err(ExecutionError::Exception(value)) if value.object().is_some()
         ));
         let mut out = Output::new(encoding);
         let checkpoint = original.snapshot(&mut out).unwrap();
@@ -566,6 +579,44 @@ fn passive_queue_checks_are_free_and_cancellable() {
         assert!(matches!(
             advance(&realm),
             Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+    }
+}
+
+/// A foreign dormant row cannot select an unregistered callback even
+/// when both realms use the same local promise, function and slot IDs.
+#[test]
+fn reject_foreign_reaction_before_settlement() {
+    let host = Probe::default();
+    let policy = Policy::default();
+    let a = Realm::new(&host, &policy);
+    let b = Realm::new(&host, &policy);
+    let setup = program(include_str!(
+        "cases/reject_foreign_reaction_before_settlement.js"
+    ));
+    for (realm, registration) in [
+        (
+            &a,
+            include_str!("cases/reject_foreign_reaction_before_settlement_2.js"),
+        ),
+        (
+            &b,
+            include_str!("cases/reject_foreign_reaction_before_settlement_3.js"),
+        ),
+    ] {
+        execute(realm, &setup).unwrap();
+        execute(realm, &program(registration)).unwrap();
+    }
+    let finish = program(include_str!(
+        "cases/reject_foreign_reaction_before_settlement_4.js"
+    ));
+    // The first exchange displaces a live row. The second supplies
+    // it to the other realm while resolving the matching promise.
+    for realm in [&a, &b] {
+        host.controls.exchange_job.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            execute(realm, &finish),
+            Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
 }

@@ -3,18 +3,18 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_number_options::{Resolved, Service, Step};
 use jillclimb_number_style::{Grouping, Options, Precision, Range};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
 }
 
 impl Realm {
@@ -244,6 +244,41 @@ fn active_ranges() {
     );
 }
 
+/// At every integer boundary a captured Number has the same precision
+/// and range error as converting its round-tripping decimal spelling.
+#[test]
+fn captured_bounds() {
+    for key in [
+        "minimumFractionDigits",
+        "maximumFractionDigits",
+        "minimumSignificantDigits",
+        "maximumSignificantDigits",
+    ] {
+        let edges = (0..=100)
+            .map(f64::from)
+            .flat_map(|n| [n.next_down(), n, n.next_up()]);
+        for n in edges.chain([-0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]) {
+            let mut realm = Realm::new();
+            let input = realm.object(&[]);
+            realm.set(input, key, Value::Number(n));
+            let actual = realm.parse(Value::Undefined, Value::Object(input));
+            let expected = realm.options(&[(key, &n.to_string())]);
+            assert_eq!(actual.map(|r| r.options), expected, "{key} {n}");
+        }
+    }
+
+    let mut realm = Realm::new();
+    let inactive = realm.object(&[("maximumSignificantDigits", "5")]);
+    realm.set(inactive, "minimumFractionDigits", Value::Number(f64::NAN));
+    let result = realm
+        .parse(Value::Undefined, Value::Object(inactive))
+        .unwrap();
+    assert_eq!(
+        result.options.digits.precision(),
+        Precision::Significant(Range { min: 1, max: 5 })
+    );
+}
+
 /// Without a guest stack, deferred digit conversion stops without an
 /// option result. Retrying with a continuation preserves the receiver.
 #[test]
@@ -272,7 +307,7 @@ fn standalone_conversion_requires_guest_stack() {
         &mut js.heap,
         Value::Undefined,
         Value::Object(options),
-        Service::NumberFormat,
+        Service::<_, core::convert::Infallible>::NumberFormat("number"),
     ))
     .unwrap();
     let Step::Invoke(CallStep::Call {
@@ -294,7 +329,7 @@ fn standalone_conversion_requires_guest_stack() {
         Ok(Value::Number(0.0)),
     ))
     .unwrap();
-    let Step::Ready(result) = step else {
+    let Step::Ready("number", result) = step else {
         panic!("{step:?}")
     };
     assert_eq!(
@@ -386,7 +421,9 @@ fn numbering_overrides() {
 /// data-only resolution, including guest errors and terminal failures.
 #[test]
 fn scratch_is_released() {
+    const FUEL: usize = 5_000_000;
     for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(FUEL));
         let mut budget = Budget::new(&policy);
         let heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         let mut realm = Realm { budget, heap };
@@ -411,11 +448,12 @@ fn scratch_is_released() {
             assert_eq!(realm.parse(locales, primitive), Err(ErrorKind::Range));
             assert_eq!(realm.heap.slot_count().unwrap(), used);
         }
-        policy.set(Resource::Fuel, Limit::Finite(2));
-        let mut low = Budget::new(&policy);
+        // Leave two units on the account that funded the wrapper prototype.
+        let drain = FUEL - realm.budget.used(Resource::Fuel) - 2;
+        realm.budget.charge(&Local, Resource::Fuel, drain).unwrap();
         let fault = ready(jillclimb_number_options::resolve(
             &Local,
-            &mut low,
+            &mut realm.budget,
             &mut realm.heap,
             Value::Undefined,
             primitive,
@@ -503,10 +541,10 @@ fn plural_precision() {
         &mut realm.heap,
         Value::Undefined,
         Value::Object(id),
-        jillclimb_number_options::Service::PluralRules,
+        jillclimb_number_options::Service::<core::convert::Infallible, _>::PluralRules("plural"),
     ))
     .unwrap();
-    let jillclimb_number_options::Step::Plural(rules) = step else {
+    let jillclimb_number_options::Step::Plural("plural", rules) = step else {
         panic!("{step:?}")
     };
     assert_eq!(rules.kind, jillclimb_number_style::PluralKind::Ordinal);
@@ -514,4 +552,66 @@ fn plural_precision() {
     assert_eq!(rules.mode, format.mode);
     assert_eq!(rules.notation, format.notation);
     assert_eq!(rules.trailing, format.trailing);
+}
+
+/// A locale-list getter keeps the formatter's destination and next
+/// option reads on the requesting heap, including when the guest throws.
+#[test]
+fn list_owner() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let mut js = Realm { budget, heap };
+    let target = js.object(&[]);
+    let getter = js.heap.intrinsic(Intrinsic::Number).unwrap();
+    let Value::String(name) = js.text("length") else {
+        panic!("missing name")
+    };
+    ready(js.heap.reserve(&Local, &mut js.budget, 1, 0)).unwrap();
+    assert!(
+        js.heap
+            .define(
+                &Local,
+                &mut js.budget,
+                target,
+                PropertyKey::String(name),
+                jillclimb_property::Partial {
+                    change: jillclimb_property::Change::Getter(Some(getter)),
+                    ..jillclimb_property::Partial::default()
+                }
+            )
+            .unwrap()
+    );
+    let step = ready(jillclimb_number_options::begin(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        Value::Object(target),
+        Value::Undefined,
+        Service::<_, core::convert::Infallible>::NumberFormat(target),
+    ))
+    .unwrap();
+    let Step::Invoke(CallStep::Call { resume, .. }) = step else {
+        panic!("{step:?}")
+    };
+    let mut peer = Realm::new();
+    for heap in [&mut js.heap, &mut peer.heap] {
+        let response = ready(jillclimb_number_options::resume(
+            &Local,
+            &mut peer.budget,
+            heap,
+            resume,
+            Err(Value::Null),
+        ));
+        assert!(matches!(response, Err(Fault::InvalidState)));
+    }
+    assert_eq!(peer.budget.used(Resource::Fuel), 0);
+    let done = ready(jillclimb_number_options::resume(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        resume,
+        Ok(Value::Number(0.0)),
+    ))
+    .unwrap();
+    assert!(matches!(done, Step::Ready(id, _) if id == target));
 }

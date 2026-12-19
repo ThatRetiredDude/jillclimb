@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
-use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, OwnQuery, Source};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
 use jillclimb_property_definition::Resume;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -15,8 +15,8 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const TRUE: BuiltinStep = Return(Value::Boolean(true));
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     array: ObjectId,
     length: PropertyKey,
     argument: ObjectId,
@@ -160,12 +160,13 @@ fn atomic_index_definition() {
         .unwrap();
         assert_eq!(finish(step), TRUE);
         let cost = budget.used(Resource::Fuel) - start;
-        let (mut heap, mut inspection, array, attrs) = setup();
+        let (heap, mut inspection, array, attrs) = setup();
         let before = heap.slot_count().unwrap();
         for limit in 0..=cost {
             let mut bounded = policy.clone();
             bounded.set(Resource::Fuel, Limit::Finite(limit));
             let mut budget = Budget::new(&bounded);
+            let mut heap = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
             let result = ready(jillclimb_property_definition::define(
                 &Local,
                 &mut budget,
@@ -268,11 +269,7 @@ fn reentrant_effects() {
     assert_eq!(realm.length(), 7);
 }
 
-/// A descriptor getter can supply an object-valued length. The array
-/// remains untouched if a getter or either conversion throws.
-#[test]
-fn descriptor_then_length() {
-    let mut realm = Realm::new();
+fn value_getter(realm: &mut Realm) -> ObjectId {
     let attrs = realm
         .heap
         .create_object(&Local, &mut realm.budget, ObjectKind::Ordinary, None)
@@ -297,6 +294,15 @@ fn descriptor_then_length() {
             .define(&Local, &mut realm.budget, attrs, key, descriptor.into())
             .unwrap()
     );
+    attrs
+}
+
+/// A descriptor getter can supply an object-valued length. The array
+/// remains untouched if a getter or either conversion throws.
+#[test]
+fn descriptor_then_length() {
+    let mut realm = Realm::new();
+    let attrs = value_getter(&mut realm);
     let PropertyKey::String(name) = realm.length else {
         panic!("expected an array length key")
     };
@@ -401,17 +407,18 @@ fn exotic_receiver() {
         .unwrap();
     let symbol = r.heap.well_known(WellKnownSymbol::Iterator).unwrap();
     let step = jillclimb_property_definition::assign(
-        &r.heap,
+        &mut r.heap,
         proxy,
         PropertyKey::Symbol(symbol),
         Value::Null,
     )
     .unwrap();
-    let CallStep::Call {
+    let CallStep::Forward {
         callee,
+        receiver: Value::Undefined,
+        new_target: None,
+        args: Source::Own(OwnQuery::Attributes, object, key),
         resume,
-        args,
-        ..
     } = step
     else {
         panic!("missing own lookup")
@@ -420,7 +427,31 @@ fn exotic_receiver() {
         r.heap.kind(callee).unwrap(),
         ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::GetOwnPropertyDescriptor))
     );
-    assert_eq!(args.as_ref(), [Value::Object(proxy), Value::Symbol(symbol)]);
+    assert_eq!(object, proxy);
+    assert_eq!(key, PropertyKey::Symbol(symbol));
+    // An ordinary peer at this position must never receive the write.
+    let mut peer = Realm::new();
+    let other = peer
+        .heap
+        .create_object(&Local, &mut peer.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert_eq!(other, proxy);
+    let spent = peer.budget.used(Resource::Fuel);
+    let wrong = ready(jillclimb_property_definition::resume(
+        &Local,
+        &mut peer.budget,
+        &mut peer.heap,
+        resume,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    assert_eq!(peer.budget.used(Resource::Fuel), spent);
+    assert!(
+        peer.heap
+            .own(&Local, &mut peer.budget, other, PropertyKey::Symbol(symbol))
+            .unwrap()
+            .is_none()
+    );
     let step = r.resume(resume, Ok(Value::Undefined));
     let CallStep::Call {
         callee,
@@ -482,10 +513,7 @@ fn irreversible_change() {
         )
         .unwrap();
     let update = Partial {
-        change: Change::Data {
-            value: None,
-            writable: Some(false),
-        },
+        change: Change::Writable(false),
         ..Partial::default()
     };
     let own_data = |r: &mut Realm, object, key: &[u16], enumerable| {
@@ -589,4 +617,67 @@ fn irreversible_change() {
         }
         assert_eq!(r.heap.slot_count().unwrap(), slots + added);
     }
+}
+
+// Matching array and hook slots cannot redirect the second ArraySetLength conversion.
+#[test]
+fn length_conversion_stays_on_its_heap() {
+    let mut source = Realm::new();
+    let mut other = Realm::new();
+    let first = source.start();
+    let step = source.resume(first, Ok(Value::Number(2.0)));
+    let second = source.call(step, source.function);
+    assert_eq!(source.array, other.array);
+    let fuel = other.budget.used(Resource::Fuel);
+    for next in [second, first] {
+        for result in [Ok(Value::Number(2.0)), Err(Value::Null)] {
+            let rejected = ready(jillclimb_property_definition::resume(
+                &Local,
+                &mut other.budget,
+                &mut other.heap,
+                next,
+                result,
+            ));
+            assert_eq!(other.length(), 7);
+            assert!(matches!(rejected, Err(Fault::InvalidState)));
+            assert_eq!(other.budget.used(Resource::Fuel), fuel);
+        }
+    }
+    assert_eq!(finish(source.resume(second, Ok(Value::Number(2.0)))), TRUE);
+    assert_eq!(source.length(), 2);
+}
+
+// The descriptor getter itself cannot redirect a length write either.
+#[test]
+fn descriptor_getter_stays_on_its_heap() {
+    let mut source = Realm::new();
+    let mut other = Realm::new();
+    let attrs = value_getter(&mut source);
+    assert_eq!(attrs, value_getter(&mut other));
+    let CallStep::Call { resume, .. } = ready(jillclimb_property_definition::define(
+        &Local,
+        &mut source.budget,
+        &mut source.heap,
+        source.array,
+        source.length.value(),
+        Value::Object(attrs),
+    ))
+    .unwrap() else {
+        panic!("missing descriptor getter")
+    };
+    let fuel = other.budget.used(Resource::Fuel);
+    for result in [Ok(Value::Number(3.0)), Err(Value::Null)] {
+        let rejected = ready(jillclimb_property_definition::resume(
+            &Local,
+            &mut other.budget,
+            &mut other.heap,
+            resume,
+            result,
+        ));
+        assert_eq!(other.length(), 7);
+        assert!(matches!(rejected, Err(Fault::InvalidState)));
+        assert_eq!(other.budget.used(Resource::Fuel), fuel);
+    }
+    assert_eq!(finish(source.resume(resume, Ok(Value::Number(3.0)))), TRUE);
+    assert_eq!(source.length(), 3);
 }

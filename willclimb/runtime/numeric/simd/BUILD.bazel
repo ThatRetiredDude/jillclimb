@@ -8,6 +8,7 @@ interpreter_library(
         "//lib/runtime/float",
         "//willclimb/module/opcode",
         "//willclimb/runtime/numeric/real",
+        "//willclimb/runtime/numeric/simd/lane",
         "//willclimb/runtime/value",
     ],
 )

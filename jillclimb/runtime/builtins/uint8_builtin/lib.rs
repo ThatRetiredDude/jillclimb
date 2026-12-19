@@ -4,24 +4,57 @@
 use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
-use jillclimb_binary::ElementType;
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffer_span::Span;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, TypedArrayMethod};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
-use jillclimb_typed_create::{Creation, Source};
-use jillclimb_uint8_codec::{Alphabet, Decode, Decoded, Encode, LastChunk};
+use jillclimb_typed_create::Creation;
+use jillclimb_uint8_codec::{Alphabet, Decode, Encode, LastChunk};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
-use jillclimb_view_access::Views;
+use jillclimb_view_access::{Uint8Receiver, Views, WritableUint8};
+
+/// Codec direction determines the required receiver capability.
+#[derive(Clone, Copy)]
+pub enum Method {
+    From(Format),
+    SetFrom(Format),
+    To(Format),
+}
+
+impl Method {
+    pub const fn parse(method: TypedArrayMethod) -> Option<Self> {
+        use TypedArrayMethod::{FromBase64, FromHex, SetFromBase64, SetFromHex, ToBase64, ToHex};
+        let format = if matches!(method, FromHex | SetFromHex | ToHex) {
+            Format::Hex
+        } else {
+            Format::Base64
+        };
+        if matches!(method, FromHex | FromBase64) {
+            Some(Self::From(format))
+        } else if matches!(method, SetFromHex | SetFromBase64) {
+            Some(Self::SetFrom(format))
+        } else if matches!(method, ToHex | ToBase64) {
+            Some(Self::To(format))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Format {
+    Base64,
+    Hex,
+}
 
 enum Operation {
-    Decode(Option<ObjectId>, StringId, Decode),
-    Encode(ObjectId, Encode),
+    Decode(Option<WritableUint8>, StringId, Decode),
+    Encode(Uint8Receiver, Encode),
 }
 
 impl Operation {
@@ -32,52 +65,55 @@ impl Operation {
         let host = state.host;
         match self {
             Self::Decode(None, string, codec) => {
-                let input = state.heap.string(string)?;
-                let result = codec.measure(host, state.budget, input, input.len())?;
-                if result.invalid() {
-                    return Err(Failure::Guest(ErrorKind::Syntax));
-                }
-                let plan = Creation::Allocate {
-                    prototype: state.heap.intrinsic(Intrinsic::Uint8ArrayPrototype)?,
-                    element: ElementType::Uint8,
-                    length: result.written(),
-                    source: Source::Decoded(string, result),
-                };
+                let plan = Creation::decode(state, string, codec)?;
                 Ok(Value::Object(pin!(plan.finish(state)).await?))
             }
             Self::Decode(Some(target), string, codec) => {
-                let view = state.indexed(target)?;
+                let view = state.indexed(target.id())?;
                 let bounds = view.view.bounds(view.backing.shape)?;
-                let input = state.heap.string(string)?;
-                let result = codec.measure(host, state.budget, input, bounds.len())?;
-                if !result.invalid() {
+                // Reservation may relocate the heap. Keep both passes and
+                // publication inside this exclusive borrow of the issuing
+                // state, using one immutable string ID throughout.
+                let plan =
+                    codec.measure(host, state.budget, state.heap.string(string)?, bounds.len())?;
+                let (read, written, invalid) = (plan.read(), plan.written(), plan.invalid());
+                if !invalid {
                     // One object, two names and two properties.
                     pin!(state.heap.reserve(host, state.budget, 5, 11)).await?;
                 }
                 let mut batch = state.heap.batch();
-                let outcome = if result.invalid() {
-                    Err(Failure::Guest(ErrorKind::Syntax))
+                let summary = if invalid {
+                    None
                 } else {
-                    let object = summary(host, state.budget, &mut batch, result)?;
-                    Ok(Value::Object(object))
+                    Some(summary(host, state.budget, &mut batch, read, written)?)
                 };
                 // A guest SyntaxError still publishes the decoded prefix.
-                // Stage it before writing to a shared destination.
-                if result.written() > 0 {
-                    let target = Span::bytes(view.backing.id, bounds.start, result.written())?;
+                let source = batch
+                    .string(string)?
+                    .get(..read)
+                    .ok_or(Fault::InvalidState)?;
+                if written > 0 {
+                    let target = Span::bytes(view.backing.id, bounds.start, written)?;
                     pin!(
-                        target.replace(host, state.budget, state.buffers, |out, budget| result
-                            .write(host, budget, batch.string(string)?, out))
+                        target.replace(host, state.budget, state.buffers, |out, budget| {
+                            if out.len() != written {
+                                return Err(Fault::Capacity);
+                            }
+                            codec.decode_exact(host, budget, source, out)
+                        })
                     )
                     .await?;
                 } else {
                     state.budget.check(host)?;
                 }
                 batch.commit();
-                outcome
+                match summary {
+                    Some(object) => Ok(Value::Object(object)),
+                    None => Err(Failure::Guest(ErrorKind::Syntax)),
+                }
             }
             Self::Encode(target, codec) => {
-                let view = state.indexed(target)?;
+                let view = state.indexed(target.id())?;
                 let bounds = view.view.bounds(view.backing.shape)?;
                 let length = codec.size(bounds.len()).ok_or(Fault::Overflow)?;
                 pin!(state.heap.reserve(host, state.budget, 1, length)).await?;
@@ -106,13 +142,16 @@ impl Operation {
 
 /// Continuations retain IDs, never borrowed options, input or buffer bounds.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
+pub struct Resume(PendingGetter<Lookup>);
+
+#[derive(Clone, Copy, Debug)]
+struct Lookup {
     input: Input,
     options: ObjectId,
     alphabet: Option<Alphabet>,
 }
 
-impl Resume {
+impl Lookup {
     fn received<H>(mut self, heap: &Heap<H>, value: Value) -> Result<Action, Failure<H::Error>>
     where
         H: HeapHost,
@@ -127,39 +166,34 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Input {
-    Decode(Option<ObjectId>, StringId),
-    Encode(ObjectId),
+    Decode(Option<WritableUint8>, StringId),
+    Encode(Uint8Receiver),
 }
 
 impl Input {
     fn new<H>(
         state: &Views<'_, H>,
-        method: TypedArrayMethod,
+        method: Method,
         call: Call<'_>,
-    ) -> Result<Self, Failure<H::Error>>
+    ) -> Result<(Self, Format), Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        use TypedArrayMethod::{SetFromBase64, SetFromHex, ToBase64, ToHex};
         if call.new_target.is_some() {
             return Err(Failure::Guest(ErrorKind::Type));
         }
-        if matches!(method, ToBase64 | ToHex) {
-            return Ok(Self::Encode(receiver(state.heap, call.receiver)?));
-        }
-        let target = if matches!(method, SetFromHex | SetFromBase64) {
-            let id = receiver(state.heap, call.receiver)?;
-            if state.indexed(id)?.backing.shape.is_immutable() {
-                return Err(Failure::Guest(ErrorKind::Type));
+        let (target, format) = match method {
+            Method::To(format) => {
+                let source = Uint8Receiver::new(state.heap, call.receiver)?;
+                return Ok((Self::Encode(source), format));
             }
-            Some(id)
-        } else {
-            None
+            Method::SetFrom(format) => (Some(WritableUint8::new(state, call.receiver)?), format),
+            Method::From(format) => (None, format),
         };
         let Value::String(input) = call.arg(0) else {
             return Err(Failure::Guest(ErrorKind::Type));
         };
-        Ok(Self::Decode(target, input))
+        Ok((Self::Decode(target, input), format))
     }
 
     fn base64<H>(
@@ -191,22 +225,21 @@ impl Input {
 }
 
 enum Action {
-    Read(Resume),
+    Read(Lookup),
     Run(Operation),
 }
 
 impl Action {
     fn prepare<H>(
         state: &Views<'_, H>,
-        method: TypedArrayMethod,
+        method: Method,
         call: Call<'_>,
     ) -> Result<Self, Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        use TypedArrayMethod::{FromHex, SetFromHex, ToHex};
-        let input = Input::new(state, method, call)?;
-        if matches!(method, FromHex | SetFromHex | ToHex) {
+        let (input, format) = Input::new(state, method, call)?;
+        if matches!(format, Format::Hex) {
             let operation = match input {
                 Input::Decode(target, string) => Operation::Decode(target, string, Decode::Hex),
                 Input::Encode(target) => Operation::Encode(target, Encode::Hex),
@@ -227,7 +260,7 @@ impl Action {
         let Value::Object(options) = options else {
             return Err(Failure::Guest(ErrorKind::Type));
         };
-        Ok(Self::Read(Resume {
+        Ok(Self::Read(Lookup {
             input,
             options,
             alphabet: None,
@@ -260,10 +293,16 @@ impl Action {
                 name
             ))
             .await?;
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|()| next));
-            };
-            action = next.received(state.heap, value);
+            match step {
+                CallStep::Complete(BuiltinStep::Return(value)) => {
+                    action = next.received(state.heap, value);
+                }
+                CallStep::Complete(done) => return Ok(CallStep::Complete(done)),
+                CallStep::Call { .. } | CallStep::Forward { .. } => {
+                    let pending = state.heap.suspend_getter(next)?;
+                    return Ok(step.map_resume(|()| Resume(pending)));
+                }
+            }
         };
         Ok(CallStep::Complete(match outcome {
             Ok(value) => BuiltinStep::Return(value),
@@ -272,28 +311,17 @@ impl Action {
     }
 }
 
-pub const fn handles(method: TypedArrayMethod) -> bool {
-    use TypedArrayMethod::{FromBase64, FromHex, SetFromBase64, SetFromHex, ToBase64, ToHex};
-    matches!(
-        method,
-        FromBase64 | FromHex | SetFromBase64 | SetFromHex | ToBase64 | ToHex
-    )
-}
-
 /// Validate the brand and string before reading options. A getter can
 /// change the second option or resize the buffer before bounds validation.
 pub async fn begin<H>(
     state: &mut Views<'_, H>,
-    method: TypedArrayMethod,
+    method: Method,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
     state.budget.charge_fuel(state.host, 1).await?;
-    if !handles(method) {
-        return Err(Fault::InvalidState);
-    }
     let action = Action::prepare(state, method, call);
     pin!(Action::step(state, action)).await
 }
@@ -307,6 +335,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    let next = resume.0.enter(state.heap)?;
     state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -316,21 +345,8 @@ where
         }
     };
     state.heap.check_value(value)?;
-    let action = resume.received(state.heap, value);
+    let action = next.received(state.heap, value);
     pin!(Action::step(state, action)).await
-}
-
-fn receiver<H>(heap: &Heap<H>, value: Value) -> Result<ObjectId, Failure<H::Error>>
-where
-    H: HeapHost,
-{
-    if let Value::Object(object) = value
-        && let ObjectKind::TypedArray { view, .. } = heap.kind(object)?
-        && view.element() == ElementType::Uint8
-    {
-        return Ok(object);
-    }
-    Err(Failure::Guest(ErrorKind::Type))
 }
 
 fn alphabet<H>(heap: &Heap<H>, value: Value) -> Result<Alphabet, Failure<H::Error>>
@@ -378,14 +394,15 @@ fn summary<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    result: Decoded,
+    read: usize,
+    written: usize,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let prototype = heap.intrinsic(Intrinsic::ObjectPrototype)?;
     let object = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    for (name, count) in [("read", result.read()), ("written", result.written())] {
+    for (name, count) in [("read", read), ("written", written)] {
         let key = PropertyKey::String(heap.intern_str(host, budget, name)?);
         let value = Value::Number(Length::new(count).ok_or(Fault::Overflow)?.number());
         if !heap.define(host, budget, object, key, Descriptor::data(value).into())? {

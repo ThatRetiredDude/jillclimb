@@ -2,17 +2,19 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intl_option::{Kind, Options, Resume, Step, convert, resume};
+use jillclimb_intl_option::{
+    Conversion, Kind, Options, Resume, Step, convert, resume, resume_conversion,
+};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Fixture {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     function: ObjectId,
 }
 
@@ -50,13 +52,28 @@ impl Fixture {
         ready(options.read(&Local, &mut self.budget, &mut self.heap, &name, kind)).unwrap()
     }
 
-    fn convert(&mut self, value: Value, kind: Kind) -> Step {
+    fn convert(&mut self, value: Value, kind: Kind) -> CallStep<Conversion> {
         ready(convert(
             &Local,
             &mut self.budget,
             &mut self.heap,
             value,
             kind,
+        ))
+        .unwrap()
+    }
+
+    fn resume_conversion(
+        &mut self,
+        next: Conversion,
+        value: Result<Value, Value>,
+    ) -> CallStep<Conversion> {
+        ready(resume_conversion(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            next,
+            value,
         ))
         .unwrap()
     }
@@ -98,6 +115,7 @@ fn option_receivers() {
         let mut target = Options::coerce(arg).unwrap();
         let before = f.heap.slot_count().unwrap();
         assert_eq!(value(f.read(&mut target, "notPresent", Kind::String)), None);
+        assert_eq!(value(f.read(&mut target, "alsoMissing", Kind::Raw)), None);
         assert_eq!(f.heap.slot_count().unwrap(), before);
     }
     let mut target = Options::coerce(string).unwrap();
@@ -133,10 +151,7 @@ fn getter_identity() {
             proto,
             key,
             Partial {
-                change: Change::Accessor {
-                    get: Some(Some(f.function)),
-                    set: None,
-                },
+                change: Change::Getter(Some(f.function)),
                 ..Partial::default()
             },
         );
@@ -184,12 +199,12 @@ fn delayed_conversion() {
     let raw = value(f.read(&mut options, "limit", Kind::Raw)).unwrap();
     assert_eq!(raw, Value::Object(input));
     for (kind, hint) in [(Kind::Number, "number"), (Kind::String, "string")] {
-        let Step::Invoke(CallStep::Call {
+        let CallStep::Call {
             callee,
             receiver,
             args,
             resume: next,
-        }) = f.convert(raw, kind)
+        } = f.convert(raw, kind)
         else {
             panic!("missing conversion")
         };
@@ -206,24 +221,32 @@ fn delayed_conversion() {
                 .copied()
                 .eq(hint.encode_utf16())
         );
+        assert!(matches!(
+            f.resume_conversion(next, Ok(Value::Undefined)),
+            CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+        ));
+        let Step::Invoke(CallStep::Call { resume, .. }) = f.read(&mut options, "limit", kind)
+        else {
+            panic!("missing option conversion")
+        };
         assert_eq!(
-            value(f.resume(next, Ok(Value::Undefined))),
+            value(f.resume(resume, Ok(Value::Undefined))),
             Some(Value::Undefined)
         );
         let symbol = Value::Symbol(f.heap.well_known(WellKnownSymbol::Iterator).unwrap());
         assert!(matches!(
-            f.resume(next, Ok(symbol)),
-            Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+            f.resume_conversion(next, Ok(symbol)),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
         ));
     }
     let integer = Value::BigInt(BigIntId::new(1));
     assert!(matches!(
         f.convert(integer, Kind::Number),
-        Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
-    let Step::Invoke(CallStep::Call {
+    let CallStep::Call {
         callee, receiver, ..
-    }) = f.convert(integer, Kind::String)
+    } = f.convert(integer, Kind::String)
     else {
         panic!("missing integer formatting")
     };
@@ -238,11 +261,143 @@ fn resume_uses_same_budget() {
     policy.set(Resource::Fuel, Limit::Finite(5_000_000));
     let mut f = Fixture::new(&policy);
     let value = Value::Object(f.function);
-    let Step::Invoke(CallStep::Call { resume: next, .. }) = f.convert(value, Kind::String) else {
+    let CallStep::Call { resume: next, .. } = f.convert(value, Kind::String) else {
         panic!("missing method")
     };
     let remaining = 5_000_000 - f.budget.used(Resource::Fuel);
     f.budget.charge(&Local, Resource::Fuel, remaining).unwrap();
-    let result = ready(resume(&Local, &mut f.budget, &mut f.heap, next, Err(value)));
+    let result = ready(resume_conversion(
+        &Local,
+        &mut f.budget,
+        &mut f.heap,
+        next,
+        Err(value),
+    ));
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+}
+
+/// Successive option reads and getter replies must stay with the heap
+/// that exposed the primitive wrapper, even when object numbers coincide.
+#[test]
+fn option_owner() {
+    fn getter(f: &mut Fixture, flag: bool) -> (Options, Resume, ObjectId) {
+        let proto = f.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+        let key = f.name("style");
+        f.define(
+            proto,
+            key,
+            Partial {
+                change: Change::Getter(Some(f.function)),
+                ..Partial::default()
+            },
+        );
+        let mut options = Options::coerce(Value::Number(7.0)).unwrap();
+        let Step::Invoke(CallStep::Call {
+            receiver: Value::Object(wrapper),
+            resume,
+            ..
+        }) = f.read(&mut options, "style", Kind::Raw)
+        else {
+            panic!("missing getter")
+        };
+        let key = f.name("numeric");
+        f.define(wrapper, key, Partial::value(Value::Boolean(flag)));
+        (options, resume, wrapper)
+    }
+
+    let mut a = Fixture::new(&Policy::default());
+    let mut b = Fixture::new(&Policy::default());
+    let (mut options, next, wrapper) = getter(&mut a, true);
+    assert_eq!(wrapper, getter(&mut b, false).2);
+    let before = b.budget.used(Resource::Fuel);
+    let name = b"numeric".map(u16::from);
+    let peer = ready(options.read(&Local, &mut b.budget, &mut b.heap, &name, Kind::Raw));
+    assert!(matches!(peer, Err(Fault::InvalidState)), "{peer:?}");
+    for heap in [&mut a.heap, &mut b.heap] {
+        for result in [Ok(Value::Undefined), Err(Value::Object(wrapper))] {
+            assert!(matches!(
+                ready(resume(&Local, &mut b.budget, heap, next, result)),
+                Err(Fault::InvalidState)
+            ));
+        }
+    }
+    assert_eq!(b.budget.used(Resource::Fuel), before);
+    assert_eq!(value(a.resume(next, Ok(Value::Undefined))), None);
+    assert_eq!(
+        value(a.read(&mut options, "numeric", Kind::Raw)),
+        Some(Value::Boolean(true))
+    );
+}
+
+/// Foreign budgets never fund conversion or consume a pending reply,
+/// including a guest throw and a conversion resumed as an option.
+#[test]
+fn conversion_owner() {
+    let mut a = Fixture::new(&Policy::default());
+    let mut b = Fixture::new(&Policy::default());
+    let before = b.budget.used(Resource::Fuel);
+    let input = Value::Object(a.function);
+    for kind in [Kind::Number, Kind::String] {
+        assert!(matches!(
+            ready(convert(&Local, &mut b.budget, &mut a.heap, input, kind)),
+            Err(Fault::InvalidState)
+        ));
+        let step = a.convert(input, kind);
+        let CallStep::Call { resume: next, .. } = step else {
+            panic!("missing conversion")
+        };
+        let Step::Invoke(CallStep::Call { resume: option, .. }) = step.into() else {
+            panic!("missing option")
+        };
+        for heap in [&mut a.heap, &mut b.heap] {
+            assert!(matches!(
+                ready(resume_conversion(
+                    &Local,
+                    &mut b.budget,
+                    heap,
+                    next,
+                    Err(input)
+                )),
+                Err(Fault::InvalidState)
+            ));
+            assert!(matches!(
+                ready(resume(
+                    &Local,
+                    &mut b.budget,
+                    heap,
+                    option,
+                    Ok(Value::Undefined)
+                )),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert_eq!(
+            value(a.resume(option, Ok(Value::Undefined))),
+            Some(Value::Undefined)
+        );
+    }
+    assert_eq!(b.budget.used(Resource::Fuel), before);
+}
+
+/// A primitive string retains its heap even when no wrapper is exposed.
+#[test]
+fn virtual_string_property_stays_on_the_original_heap() {
+    let mut a = Fixture::new(&Policy::default());
+    let mut b = Fixture::new(&Policy::default());
+    let id = a.heap.intern_str(&Local, &mut a.budget, "abcde").unwrap();
+    assert_eq!(
+        b.heap.intern_str(&Local, &mut b.budget, "abcdef").unwrap(),
+        id
+    );
+    let mut target = Options::coerce(Value::String(id)).unwrap();
+    let before = a.heap.slot_count().unwrap();
+    let length = Some(Value::Number(5.0));
+    assert_eq!(value(a.read(&mut target, "length", Kind::Number)), length);
+    let key: Vec<_> = "length".encode_utf16().collect();
+    let fuel = b.budget.used(Resource::Fuel);
+    let step = ready(target.read(&Local, &mut b.budget, &mut b.heap, &key, Kind::Number));
+    assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    assert_eq!(value(a.read(&mut target, "length", Kind::Number)), length);
+    assert_eq!(a.heap.slot_count().unwrap(), before);
 }

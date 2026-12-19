@@ -7,20 +7,22 @@ use jillclimb_call::CallStep;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_substitute::Capture;
-use jillclimb_substitution::{Piece, Template};
+use jillclimb_substitution::{Piece, Reference, Template};
 use jillclimb_value::{PropertyKey, StringId, Value};
 
 /// Only a stored template can contain a named reference. The group
 /// value is defined and non-null when the caller creates this scan.
 #[derive(Clone, Copy, Debug)]
 pub struct Names {
+    source: StringId,
     scan: Template,
     end: usize,
 }
 
 impl Names {
-    pub const fn new(captures: usize, end: usize) -> Self {
+    pub fn new(source: StringId, captures: usize, end: usize) -> Self {
         Self {
+            source,
             scan: Template::new(captures, true),
             end,
         }
@@ -29,22 +31,23 @@ impl Names {
     /// Prepare work registers before reading a property. Repeated preparation
     /// never replays a getter or an object conversion.
     pub async fn next<H>(
-        &mut self,
+        self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        source: StringId,
         groups: &mut Value,
         capacity: usize,
     ) -> Result<Next, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let mut scan = self.scan;
+        let Self {
+            source, mut scan, ..
+        } = self;
         let template = heap.string(source)?;
         let name = loop {
             match scan.next_funded(host, budget, template).await? {
-                Some(Piece::Named(range)) => break range,
+                Some(Piece::Capture(Reference::Named(range))) => break range,
                 Some(_) => {}
                 None => return Ok(Next::End(self.end)),
             }
@@ -54,7 +57,7 @@ impl Names {
             .checked_add(Capture::width(1)?)
             .ok_or(Fault::Overflow)?;
         if capacity < need {
-            return Ok(Next::Prepare(need));
+            return Ok(Next::Prepare(need, self));
         }
         let wrap = !matches!(*groups, Value::Object(_));
         if wrap {
@@ -103,23 +106,32 @@ impl Names {
             batch.commit();
             *groups = Value::Object(id);
         }
-        self.scan = scan;
-        Ok(Next::Read(step))
+        Ok(Next::Read(
+            step,
+            Pending(Self {
+                source,
+                scan,
+                end: need,
+            }),
+        ))
     }
+}
 
-    pub fn save<E>(&mut self, registers: &mut [Value], capture: Capture) -> Result<(), Fault<E>> {
-        let output = registers.get_mut(self.end..).ok_or(Fault::Capacity)?;
-        capture.write(output, 0)?;
-        self.end = self
-            .end
-            .checked_add(Capture::width(1)?)
-            .ok_or(Fault::Overflow)?;
-        Ok(())
+/// A property lookup has advanced the template. Its continuation cannot
+/// advance again until the corresponding pair occupies its reserved slot.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending(Names);
+
+impl Pending {
+    pub fn save<E>(self, registers: &mut [Value], capture: Capture) -> Result<Names, Fault<E>> {
+        let names = self.0;
+        capture.write_last(registers.get_mut(..names.end).ok_or(Fault::Capacity)?)?;
+        Ok(names)
     }
 }
 
 pub enum Next {
     End(usize),
-    Prepare(usize),
-    Read(CallStep<()>),
+    Prepare(usize, Names),
+    Read(CallStep<()>, Pending),
 }

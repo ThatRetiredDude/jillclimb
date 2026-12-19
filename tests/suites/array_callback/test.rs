@@ -3,16 +3,16 @@
 
 use jillclimb_array_callback::{Resume, Step};
 use jillclimb_call::{BuiltinStep, Call, ErrorKind, Source};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     object: ObjectId,
     parent: ObjectId,
     callback: ObjectId,
@@ -20,7 +20,10 @@ struct Realm {
 
 impl Realm {
     fn new(length: f64) -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_budget(length, Budget::new(&Policy::default()))
+    }
+
+    fn with_budget(length: f64, mut budget: OwnedBudget) -> Self {
         let mut heap = Heap::new();
         ready(heap.reserve(&Local, &mut budget, 32, 64)).unwrap();
         let parent = heap
@@ -335,7 +338,9 @@ fn getter_before_callback_check() {
 /// positions even when no callbacks would be invoked.
 #[test]
 fn sparse_large_ranges_are_metered() {
-    let mut r = Realm::new(f64::INFINITY);
+    let mut limits = Policy::permissive();
+    limits.set(Resource::Fuel, Limit::Finite(1000));
+    let mut r = Realm::with_budget(f64::INFINITY, Budget::new(&limits));
     let object = Value::Object(r.object);
     let callback = Value::Object(r.callback);
     let step = r.start(ArrayMethod::FindLastIndex, &[callback]);
@@ -345,13 +350,10 @@ fn sparse_large_ranges_are_metered() {
         finished(r.resume(next, Ok(object))),
         BuiltinStep::Return(index)
     );
-    let mut limits = Policy::permissive();
-    limits.set(Resource::Fuel, Limit::Finite(1000));
-    let mut budget = Budget::new(&limits);
     assert!(matches!(
         ready(jillclimb_array_callback::call(
             &Local,
-            &mut budget,
+            &mut r.budget,
             &mut r.heap,
             ArrayMethod::Every,
             Call {
@@ -456,5 +458,49 @@ fn species_and_output_rejection() {
             finished(r.resume(next, Ok(Value::Boolean(true)))),
             BuiltinStep::Error(ErrorKind::Type)
         );
+    }
+}
+
+/// Matching source and result indices do not authorize another heap's
+/// map write or the insertion of a captured element into its filter result.
+#[test]
+fn callback_results_require_the_issuing_heap() {
+    for method in [ArrayMethod::Map, ArrayMethod::Filter] {
+        let start = |value| {
+            let mut r = Realm::array(1);
+            r.define(r.object, "0", Descriptor::data(value));
+            let step = r.start(method, &[Value::Object(r.callback)]);
+            let next = r.requested(
+                step,
+                Value::Undefined,
+                &[value, Value::Number(0.0), Value::Object(r.object)],
+            );
+            (r, next)
+        };
+        let first = Value::Number(1.0);
+        let second = Value::Number(2.0);
+        let (mut owner, next) = start(first);
+        let (mut peer, pending) = start(second);
+        assert_eq!(owner.object, peer.object);
+        let fuel = peer.budget.used(Resource::Fuel);
+        let memory = peer.budget.used(Resource::MemoryBytes);
+        for reply in [Ok(first), Err(first)] {
+            assert!(matches!(
+                ready(jillclimb_array_callback::resume(
+                    &Local,
+                    &mut peer.budget,
+                    &mut peer.heap,
+                    next,
+                    reply
+                )),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+        assert_eq!(peer.budget.used(Resource::MemoryBytes), memory);
+        let result = owner.resume(next, Ok(first));
+        owner.collected(result, &[Some(first)]);
+        let result = peer.resume(pending, Ok(second));
+        peer.collected(result, &[Some(second)]);
     }
 }

@@ -28,8 +28,8 @@ fn inventory() {
             assert_eq!(Zone::parse(&units(&spelling)), Some(zone));
         }
         let primary = zone.primary();
-        assert_eq!(primary.primary(), primary);
-        assert_eq!(Zone::parse(&units(primary.name())), Some(primary));
+        assert_eq!(primary.zone().primary(), primary);
+        assert_eq!(Zone::parse(&units(primary.name())), Some(primary.zone()));
         primaries.insert(primary.name());
     }
     assert_eq!(names.iter().map(|n| n.len()).max(), Some(Zone::WIDTH));
@@ -97,7 +97,7 @@ fn country_inventories() {
             for name in selected {
                 assert!(names.insert(name));
                 let zone = Zone::parse(&units(name)).unwrap();
-                assert_eq!(zone, zone.primary());
+                assert_eq!(zone, zone.primary().zone());
             }
         }
     }

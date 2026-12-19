@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Realm, SnapshotError,
-    Value, compile,
+    Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -153,7 +153,7 @@ fn signed_binary_power() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let Value::BigInt(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::BigInt(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!("missing power");
         };
         realm
@@ -185,7 +185,7 @@ fn dense_power() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let Value::BigInt(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::BigInt(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!("missing power");
         };
         realm

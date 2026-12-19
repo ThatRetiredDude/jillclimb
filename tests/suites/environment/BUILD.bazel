@@ -6,6 +6,7 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/realm_permission",
         "//jillclimb/runtime/snapshot",
@@ -31,6 +32,8 @@ compile_fail_test(
     src = "clients.rs",
     deps = [
         "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

@@ -15,10 +15,11 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    Capability, Checkpoint, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleError, ModuleKey,
-    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle, Policy, Program,
-    Realm, Resource, Runtime, SnapshotError, Value, compile, export_cache, import_cache,
+    Capability, CapturedCheckpoint, CompileOptions, ErrorKind, ExecutionError, ExtensionHost,
+    ExtensionId, Fault, Goal, Host, HostBinding, HostDispatch, HostResult, Limit, ModuleError,
+    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle, Policy,
+    Program, Realm, Resource, Runtime, SnapshotError, Value, ValueHandle, compile, export_cache,
+    import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -76,22 +77,21 @@ jillclimb_host::implement_storage!(Relay);
 
 impl ExtensionHost for Relay {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         let receiver = call.receiver();
         let tag = if receiver == Value::Undefined {
             'U'
         } else {
-            assert_eq!(Some(receiver), *self.namespace.lock().unwrap());
+            assert_eq!(Some(receiver), *host.namespace.lock().unwrap());
             'N'
         };
         let [Value::Number(n)] = call.arguments() else {
             panic!("unexpected call")
         };
         let key = service.index();
-        write!(self.effects.lock().unwrap(), "{tag}{key}={n}").unwrap();
+        write!(host.effects.lock().unwrap(), "{tag}{key}={n}").unwrap();
         let mut pending = true;
         poll_fn(|cx| {
             if pending {
@@ -103,8 +103,8 @@ impl ExtensionHost for Relay {
         })
         .await;
         Ok(Some(match key {
-            1 | 2 => HostResult::Return(Value::Number(n + f64::from(key))),
-            3 => HostResult::Throw(Value::Number(*n)),
+            1 | 2 => HostResult::Return(jillclimb::Immediate::Number(n + f64::from(key))),
+            3 => HostResult::Throw(jillclimb::Immediate::Number(*n)),
             _ => panic!("unexpected service"),
         }))
     }
@@ -112,7 +112,7 @@ impl ExtensionHost for Relay {
 
 struct Image {
     data: Output,
-    checkpoint: Checkpoint,
+    checkpoint: CapturedCheckpoint,
 }
 
 impl Image {
@@ -127,7 +127,7 @@ impl Image {
 
     fn restore<'h, H>(&self, host: &'h H, policy: &Policy) -> Realm<'h, H>
     where
-        H: Runtime,
+        H: Runtime + jillclimb::ImportHost,
     {
         run(Realm::restore(
             host,
@@ -315,7 +315,7 @@ fn native(engine: &str, directory: &Path) -> String {
 fn run_until_idle(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>) -> (usize, String) {
     for jobs in 0..8 {
         if !run(realm.run_next_job()).unwrap() {
-            let Value::String(id) = run(realm.execute(finish)).unwrap() else {
+            let ValueHandle::String(id) = run(realm.execute_value(finish)).unwrap() else {
                 panic!("expected guest effects");
             };
             let log = realm.with_string(id, String::from_utf16).unwrap().unwrap();
@@ -438,7 +438,7 @@ fn seed() -> u32 {
     }
 }
 
-fn relay_job(realm: &Realm<'_, Relay>, relay: &ObjectHandle<'_>) {
+fn relay_job(realm: &Realm<'_, Relay>, relay: ObjectHandle) {
     let mut job = pin!(realm.run_next_job());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(job.as_mut().poll(&mut cx).is_pending());
@@ -485,28 +485,33 @@ fn replay_relay(
         },
     ))
     .unwrap();
+    let relay = realm.retain_object(relay).unwrap();
     run(realm.execute_module(ModuleKey(0), programs, &Loader(2))).unwrap();
-    let namespace = run(realm.execute_object(&scope)).unwrap().unwrap();
-    *host.namespace.lock().unwrap() = Some(Value::Object(namespace.get().unwrap()));
+    let namespace = run(realm.execute_owned_object(&scope)).unwrap().unwrap();
+    *host.namespace.lock().unwrap() =
+        Some(Value::Object(realm.object_handle(&namespace).unwrap().id()));
     for _ in 0..prefix {
-        relay_job(&realm, &relay);
+        relay_job(&realm, realm.object_handle(&relay).unwrap());
     }
     let images =
         [Encoding::Fixed, Encoding::Varint].map(|encoding| Image::capture(&realm, encoding));
     let before = host.effects.lock().unwrap().clone();
-    let complete = |host: &Relay, realm: &Realm<'_, Relay>, relay: &ObjectHandle<'_>| {
-        realm.bind_function(relay, Some(service)).unwrap();
+    let complete = |host: &Relay, realm: &Realm<'_, Relay>, relay: &jillclimb::OwnedObject<'_>| {
+        realm
+            .bind_function(realm.object_handle(relay).unwrap(), Some(service))
+            .unwrap();
         for _ in prefix..2 {
-            relay_job(realm, relay);
+            relay_job(realm, realm.object_handle(relay).unwrap());
         }
         assert!(!run(realm.run_next_job()).unwrap());
-        let Value::String(id) = run(realm.execute(&finish)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(&finish)).unwrap() else {
             panic!("missing result")
         };
         let trace = realm.with_string(id, String::from_utf16).unwrap().unwrap();
         format!("{trace}|{}", *host.effects.lock().unwrap())
     };
-    *host.namespace.lock().unwrap() = Some(Value::Object(namespace.get().unwrap()));
+    *host.namespace.lock().unwrap() =
+        Some(Value::Object(realm.object_handle(&namespace).unwrap().id()));
     let expected = complete(&host, &realm, &relay);
     let end = Image::capture(&realm, Encoding::Fixed);
     for image in images {
@@ -515,9 +520,12 @@ fn replay_relay(
         for revoke in [false, true] {
             let denied = image.restore(&target, policy);
             if revoke {
-                let relay = denied.trusted_restored_object(relay.id()).unwrap();
-                denied.bind_function(&relay, Some(service)).unwrap();
-                denied.bind_function(&relay, None).unwrap();
+                let relay = denied
+                    .restored_object(image.checkpoint.object(relay.key()).unwrap())
+                    .unwrap();
+                let relay = denied.object_handle(&relay).unwrap();
+                denied.bind_function(relay, Some(service)).unwrap();
+                denied.bind_function(relay, None).unwrap();
             }
             assert!(matches!(
                 run(denied.run_next_job()),
@@ -529,9 +537,14 @@ fn replay_relay(
         }
         let restored = image.restore(&target, policy);
         *target.effects.lock().unwrap() = before.clone();
-        let rebound = restored.trusted_restored_object(relay.id()).unwrap();
-        let local = restored.claim(namespace.id()).unwrap();
-        *target.namespace.lock().unwrap() = Some(local.get().unwrap());
+        let rebound = restored
+            .restored_object(image.checkpoint.object(relay.key()).unwrap())
+            .unwrap();
+        let local = restored
+            .restored_object(image.checkpoint.object(namespace.key()).unwrap())
+            .unwrap();
+        *target.namespace.lock().unwrap() =
+            Some(Value::Object(restored.object_handle(&local).unwrap().id()));
         assert_eq!(complete(&target, &restored, &rebound), expected);
         end.check_final(&restored, &expected);
     }

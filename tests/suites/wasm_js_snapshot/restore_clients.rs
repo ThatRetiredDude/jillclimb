@@ -4,26 +4,12 @@
 
 use jillclimb_compile_fail::check;
 
-const CLIENT: &str = "
-use jillclimb_extension_wasm::{Bridge, Checkpoint, Modules, RestoreCatalog, RestoreModules};
-use willclimb::{Limits, Policy, SnapshotError, SnapshotReader};
-pub async fn load<H: Modules + RestoreModules>(
-    host: &H, saved: &Checkpoint, reader: &mut impl SnapshotReader,
-) -> Result<(), SnapshotError> {
-    let mut catalog = RestoreCatalog::new(host);
-    let bridge = Bridge::restore(&mut catalog, Policy::default(), Limits::default(), saved, reader).await?;
-    drop(bridge); drop(catalog);
-    Ok(())
-}";
-
 /// A live bridge keeps its catalog alive and exclusively borrowed.
 #[test]
 fn code_outlives_loaded_bridge() {
     check(
-        CLIENT,
-        "drop(bridge); drop(catalog);",
-        "drop(catalog); drop(bridge);",
-        "E0505",
+        include_str!("restore_clients_cases/code_outlives_loaded_bridge.pass.rs"),
+        include_str!("restore_clients_cases/code_outlives_loaded_bridge.fail.rs"),
     );
 }
 
@@ -31,13 +17,8 @@ fn code_outlives_loaded_bridge() {
 #[test]
 fn restore_requires_module_admission() {
     check(
-        "use jillclimb_extension_wasm::Modules;
-         pub fn retain<H: Modules>(host: &H, image: willclimb::Module<H>) {
-             let _ = host.retain(image);
-         }",
-        "host.retain(image)",
-        "host.reserve_modules(1)",
-        "E0599",
+        include_str!("restore_clients_cases/restore_requires_module_admission.pass.rs"),
+        include_str!("restore_clients_cases/restore_requires_module_admission.fail.rs"),
     );
 }
 
@@ -45,13 +26,8 @@ fn restore_requires_module_admission() {
 #[test]
 fn admission_cannot_publish_a_module() {
     check(
-        "use jillclimb_extension_wasm::RestoreModules;
-         pub fn decode<H: RestoreModules>(host: &H, _image: willclimb::Module<H>) {
-             let _ = host.reserve_modules(1);
-         }",
-        "host.reserve_modules(1)",
-        "host.retain(_image)",
-        "E0599",
+        include_str!("restore_clients_cases/admission_cannot_publish_a_module.pass.rs"),
+        include_str!("restore_clients_cases/admission_cannot_publish_a_module.fail.rs"),
     );
 }
 
@@ -59,10 +35,8 @@ fn admission_cannot_publish_a_module() {
 #[test]
 fn restore_requires_a_fresh_grant() {
     check(
-        CLIENT,
-        "drop(bridge); drop(catalog);",
-        "let _: Bridge<'_, H> = bridge;",
-        "E0308",
+        include_str!("restore_clients_cases/code_outlives_loaded_bridge.pass.rs"),
+        include_str!("restore_clients_cases/restore_requires_a_fresh_grant.fail.rs"),
     );
 }
 
@@ -70,10 +44,16 @@ fn restore_requires_a_fresh_grant() {
 #[test]
 fn header_cannot_grant_service() {
     check(
-        "use jillclimb_extension_wasm::Checkpoint;
-         pub fn read(saved: &Checkpoint) { let _ = &saved.binding; }",
-        "let _ = &saved.binding;",
-        "let _ = saved.trusted_rebind((), ());",
-        "E0599",
+        include_str!("restore_clients_cases/header_cannot_grant_service.pass.rs"),
+        include_str!("restore_clients_cases/header_cannot_grant_service.fail.rs"),
+    );
+}
+
+/// Another restore cannot replace a catalog while a bridge borrows its code.
+#[test]
+fn replace_restored_code() {
+    check(
+        include_str!("restore_clients_cases/replace_restored_code.pass.rs"),
+        include_str!("restore_clients_cases/replace_restored_code.fail.rs"),
     );
 }

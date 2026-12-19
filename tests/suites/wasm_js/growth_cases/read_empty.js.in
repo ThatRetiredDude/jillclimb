@@ -1,0 +1,5 @@
+const m = new WebAssembly.Module(new Uint8Array({bytes:?}), {{builtins: ["js-string"]}});
+const {{read}} = new WebAssembly.Instance(m, {{}}).exports;
+let stopped = false;
+try {{ read(0, 0); }} catch (e) {{ stopped = true; }}
+stopped && read(0, 0) === "";

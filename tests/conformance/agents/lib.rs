@@ -16,11 +16,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jillclimb::{
-    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HandleId, HostCall,
-    HostResult, IsolatedShared, SharedArgument, SharedError, SharedId, SharedMemory, Value,
+    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HostCall, HostResult,
+    Immediate, IsolatedShared, RootKey, SharedArgument, SharedError, SharedId, SharedMemory, Value,
     WaitQueue, WaitSignal, WaitSlot,
 };
 use jillclimb_host::Deadline;
+
+static BLOCK_IDS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
 
 // Limits on this test host's external work. Guest compilation, execution
 // and attachment are also subject to each interpreter's resource policy.
@@ -237,15 +239,14 @@ impl<'a, 'b> Agent<'a, 'b> {
         Ok(Task::Ready(timers.remove(index).callback))
     }
 
-    pub async fn extension<H>(
+    pub async fn extension<'call, H>(
         &self,
-        service: ExtensionId,
-        call: HostCall<'_, H>,
-    ) -> Option<HostResult>
+        call: HostCall<'call, H>,
+    ) -> Option<HostResult<'call, H>>
     where
         H: ExtensionHost<Error = TryReserveError>,
     {
-        match pin!(self.dispatch(service, call)).await {
+        match pin!(self.dispatch(call)).await {
             Ok(result) => Some(result),
             Err(error) => {
                 self.cluster.fail(error);
@@ -254,27 +255,27 @@ impl<'a, 'b> Agent<'a, 'b> {
         }
     }
 
-    async fn dispatch<H>(
+    async fn dispatch<'call, H>(
         &self,
-        service: ExtensionId,
-        mut call: HostCall<'_, H>,
-    ) -> Result<HostResult, AgentError>
+        mut call: HostCall<'call, H>,
+    ) -> Result<HostResult<'call, H>, AgentError>
     where
         H: ExtensionHost<Error = TryReserveError>,
     {
+        let (_, service) = call.grant();
         let first = call
             .arguments()
             .first()
             .copied()
             .unwrap_or(Value::Undefined);
         let value = match (self.role, service) {
-            (_, NOW) => Value::Number(f64::from(self.clock().millis())),
+            (_, NOW) => Immediate::Number(f64::from(self.clock().millis())),
             (_, SLEEP) => {
                 let sleep = duration(first)?;
                 let start = Instant::now();
                 self.until(|| Ok((start.elapsed() >= sleep).then_some(())))
                     .await?;
-                Value::Undefined
+                Immediate::Undefined
             }
             (Role::Parent(_), TIMER) => {
                 let Value::Object(_) = first else {
@@ -296,22 +297,18 @@ impl<'a, 'b> Agent<'a, 'b> {
                     return Err(AgentError::Limit);
                 }
                 timers.try_reserve(1)?;
-                let callback = call
-                    .retain(first)
-                    .map_err(AgentError::Fault)?
-                    .persist()
-                    .map_err(|err| AgentError::Fault(err.widen()))?;
+                let callback = call.persist(jillclimb::HostInput::Argument(0))?;
                 timers.push(Timer { at, callback });
-                Value::Undefined
+                Immediate::Undefined
             }
             (_, UNIT) => lock(&self.text)?
                 .next()
-                .map_or(Value::Null, |u| Value::Number(f64::from(u))),
+                .map_or(Immediate::Null, |u| Immediate::Number(f64::from(u))),
             (Role::Parent(spawn), START) => {
-                let Value::String(id) = first else {
+                let Value::String(_) = first else {
                     return Err(AgentError::Protocol);
                 };
-                let source = source(call.string(id)?)?;
+                let source = source(call.string(jillclimb::HostInput::Argument(0))?)?;
                 let index = self.cluster.state()?.start()?;
                 spawn(index, source)?;
                 self.until(|| {
@@ -321,19 +318,21 @@ impl<'a, 'b> Agent<'a, 'b> {
                     )
                 })
                 .await?;
-                Value::Undefined
+                Immediate::Undefined
             }
             (Role::Parent(_), BIND) => match call.shared_buffer(0)? {
                 Some(SharedArgument::Isolated(buffer)) => {
                     let key = self.cluster.publish(&buffer)?;
                     return Ok(HostResult::BindShared(buffer.bind(key)));
                 }
-                Some(SharedArgument::Bound(_)) => Value::Undefined,
+                Some(SharedArgument::Bound(_)) => Immediate::Undefined,
                 None => return Err(AgentError::Protocol),
             },
             (Role::Parent(_), SEND) => {
                 let tag = match call.arguments().get(1) {
-                    Some(&Value::String(id)) => Tag::Integer(message(call.string(id)?)?),
+                    Some(&Value::String(_)) => {
+                        Tag::Integer(message(call.string(jillclimb::HostInput::Argument(1))?)?)
+                    }
                     Some(&Value::Number(id)) => Tag::Number(id),
                     _ => return Err(AgentError::Protocol),
                 };
@@ -342,15 +341,15 @@ impl<'a, 'b> Agent<'a, 'b> {
                 };
                 self.cluster.state()?.offer(Packet { key, tag })?;
                 self.until(|| Ok(self.cluster.state()?.delivered())).await?;
-                Value::Undefined
+                Immediate::Undefined
             }
             (Role::Parent(_), NEXT) => {
                 let text = self.cluster.state()?.reports.pop_front();
                 if let Some(units) = text {
                     *lock(&self.text)? = units.into_iter();
-                    Value::Boolean(true)
+                    Immediate::Boolean(true)
                 } else {
-                    Value::Boolean(false)
+                    Immediate::Boolean(false)
                 }
             }
             (Role::Worker(index), RECEIVE) => {
@@ -363,34 +362,34 @@ impl<'a, 'b> Agent<'a, 'b> {
                 let block = self.block(index)?;
                 number(block.memory.byte_length())?
             }
-            (Role::Worker(index), method) => return self.worker(index, method, &mut call),
+            (Role::Worker(index), _) => return self.worker(index, call),
             _ => return Err(AgentError::Protocol),
         };
         Ok(HostResult::Return(value))
     }
 
     // Keep non-suspending worker operations outside the async frame.
-    fn worker<H>(
+    fn worker<'call, H>(
         &self,
         index: usize,
-        service: ExtensionId,
-        call: &mut HostCall<'_, H>,
-    ) -> Result<HostResult, AgentError>
+        call: HostCall<'call, H>,
+    ) -> Result<HostResult<'call, H>, AgentError>
     where
         H: ExtensionHost<Error = TryReserveError>,
     {
+        let (_, service) = call.grant();
         let value = match service {
             MAXIMUM => match self.block(index)?.maximum {
                 Some(maximum) => number(maximum)?,
-                None => Value::Null,
+                None => Immediate::Null,
             },
             TAG => {
                 let state = self.cluster.state()?;
                 match &state.packet(index)?.tag {
-                    Tag::Number(id) => Value::Number(*id),
+                    Tag::Number(id) => Immediate::Number(*id),
                     Tag::Integer(units) => {
                         *lock(&self.text)? = message(units)?.into_iter();
-                        Value::Null
+                        Immediate::Null
                     }
                 }
             }
@@ -406,25 +405,25 @@ impl<'a, 'b> Agent<'a, 'b> {
                     return Err(AgentError::Protocol);
                 };
                 self.cluster.state()?.acknowledge(index, key)?;
-                Value::Undefined
+                Immediate::Undefined
             }
             REPORT => {
-                let Some(&Value::String(id)) = call.arguments().first() else {
+                let Some(&Value::String(_)) = call.arguments().first() else {
                     return Err(AgentError::Protocol);
                 };
-                let units = message(call.string(id)?)?;
+                let units = message(call.string(jillclimb::HostInput::Argument(0))?)?;
                 self.cluster.state()?.report(index, units)?;
-                Value::Undefined
+                Immediate::Undefined
             }
             LEAVING => {
                 self.cluster.state()?.leave(index)?;
-                Value::Undefined
+                Immediate::Undefined
             }
             COMPLETED => {
                 let mut state = self.cluster.state()?;
                 let outstanding = &mut state.workers[index].outstanding;
                 *outstanding = outstanding.checked_sub(1).ok_or(AgentError::Protocol)?;
-                Value::Undefined
+                Immediate::Undefined
             }
             REJECTED => return Err(AgentError::Rejected),
             _ => return Err(AgentError::Protocol),
@@ -457,14 +456,14 @@ impl<'a, 'b> Agent<'a, 'b> {
 }
 
 pub enum Task {
-    Ready(HandleId),
+    Ready(RootKey),
     Pending,
     Idle,
 }
 
 struct Timer {
     at: Duration,
-    callback: HandleId,
+    callback: RootKey,
 }
 
 #[derive(Clone, Copy)]
@@ -496,9 +495,12 @@ impl Cluster<'_> {
         self.blocks.get(usize::try_from(key.index()).ok()?)?.get()
     }
 
-    fn publish(&self, buffer: &IsolatedShared<'_>) -> Result<SharedId, AgentError> {
+    fn publish<H>(&self, buffer: &IsolatedShared<'_, H>) -> Result<SharedId, AgentError>
+    where
+        H: ExtensionHost<Error = TryReserveError>,
+    {
         let maximum = buffer.maximum();
-        let bytes = buffer.bytes();
+        let bytes = buffer.bytes()?;
         let count = maximum.unwrap_or(bytes.len()).div_ceil(8);
         let mut words = lock(&self.words)?;
         let slots = mem::take(&mut *words);
@@ -507,7 +509,7 @@ impl Cluster<'_> {
         let Some(index) = self.blocks.iter().position(|cell| cell.get().is_none()) else {
             return Err(AgentError::Limit);
         };
-        let memory = SharedMemory::from_bytes(used, bytes, maximum)
+        let memory = SharedMemory::from_bytes(&BLOCK_IDS, used, bytes, maximum)
             .and_then(|memory| memory.with_waiters(self.queue))
             .map_err(AgentError::Shared)?;
         self.blocks[index]
@@ -838,8 +840,8 @@ fn duration(delay: Value) -> Result<Duration, AgentError> {
     Duration::try_from_secs_f64(delay / 1000.0).map_err(|_| AgentError::Limit)
 }
 
-fn number(n: usize) -> Result<Value, AgentError> {
-    Ok(Value::Number(f64::from(
+fn number(n: usize) -> Result<Immediate, AgentError> {
+    Ok(Immediate::Number(f64::from(
         u32::try_from(n).map_err(|_| AgentError::Limit)?,
     )))
 }

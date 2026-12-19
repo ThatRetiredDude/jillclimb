@@ -1,0 +1,6 @@
+(module
+        (import "" "table" (table 0 funcref))
+        (import "" "unused" (global i32))
+        (import "" "offset" (global i32))
+        (func) (elem (offset i32.const 0 {0}) func 0)
+        (elem (offset global.get 1 {0}) func 0))

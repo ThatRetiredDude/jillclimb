@@ -5,17 +5,17 @@
 use core::cmp::Ordering;
 
 use willclimb_types::{
-    Bounds, Composite, Control, Data, Element, Error, Export, Field, Func, Global, HeapType,
-    Import, Init, Local, Packed, Span, Table, Type, ValType, get, index,
+    Composite, Control, Data, Element, Error, Export, Field, Func, Global, HeapType, Import, Init,
+    Local, Memory, Packed, Span, Table, Type, ValType, get, index,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct View<'a> {
     pub bytes: &'a [u8],
     pub funcs: &'a [Func],
     pub globals: &'a [Global],
     pub tables: &'a [Table],
-    pub memories: &'a [Bounds],
+    pub memories: &'a [Memory],
     pub tags: &'a [u32],
     pub imports: &'a [Import],
     pub exports: &'a [Export],
@@ -52,16 +52,20 @@ impl<'a> View<'a> {
         };
         Ok((self.values(params)?, self.values(results)?))
     }
-    pub fn control(self, pc: usize) -> Result<Control, Error> {
+    pub fn control(self, pc: usize) -> Result<willclimb_types::BranchTargets, Error> {
         let i = self
             .controls
             .binary_search_by_key(&pc, |(at, _)| *at)
             .map_err(|_| Error::Invalid)?;
-        Ok(self.controls.get(i).ok_or(Error::Capacity)?.1)
+        self.controls.get(i).ok_or(Error::Capacity)?.1.targets()
     }
     pub fn top(self, h: HeapType) -> Result<HeapType, Error> {
+        Self::hierarchy(self.types, h)
+    }
+
+    pub fn hierarchy(types: &[Type], h: HeapType) -> Result<HeapType, Error> {
         Ok(match h {
-            HeapType::Type(i) => match get(self.types, i)?.kind {
+            HeapType::Type(i) => match get(types, i)?.kind {
                 Composite::Array(_) | Composite::Struct(_) => HeapType::Any,
                 Composite::Func { .. } => HeapType::Func,
             },
@@ -78,7 +82,7 @@ impl<'a> View<'a> {
     }
 
     pub fn matches(self, left: ValType, right: ValType) -> Result<bool, Error> {
-        self.subtype(left, self, right, |i, j| self.equivalent(i, j))
+        self.subtype(left, self, right, |i, j| Ok(self.equivalent(i, j)))
     }
     pub fn equivalent(self, i: u32, j: u32) -> bool {
         matches!((get(self.types,i),get(self.types,j)),(Ok(a),Ok(b)) if a.canonical==b.canonical)
@@ -86,13 +90,16 @@ impl<'a> View<'a> {
 
     /// The supplied predicate compares the store identities of two defined
     /// types. Supertype edges always point to earlier indices.
-    pub fn subtype(
+    pub fn subtype<E>(
         self,
         left: ValType,
         other: View<'_>,
         right: ValType,
-        mut same_type: impl FnMut(u32, u32) -> bool,
-    ) -> Result<bool, Error> {
+        mut same_type: impl FnMut(u32, u32) -> Result<bool, E>,
+    ) -> Result<bool, E>
+    where
+        E: From<Error>,
+    {
         let (ValType::Ref(a), ValType::Ref(b)) = (left, right) else {
             return Ok(left == right);
         };
@@ -105,14 +112,14 @@ impl<'a> View<'a> {
             if let HeapType::Type(j) = right {
                 loop {
                     let t = get(self.types, i)?;
-                    if same_type(i, j) {
+                    if same_type(i, j)? {
                         return Ok(true);
                     }
-                    let Some(parent) = t.supertype else {
+                    let Some(parent) = t.inheritance.parent() else {
                         return Ok(false);
                     };
                     if parent >= i {
-                        return Err(Error::Invalid);
+                        return Err(Error::Invalid.into());
                     }
                     i = parent;
                 }
@@ -141,9 +148,9 @@ impl<'a> View<'a> {
     }
 
     pub fn group_cost(self, group: Span) -> Result<usize, Error> {
-        let t = self.types.get(group.start).ok_or(Error::Invalid)?;
-        if group == t.group {
-            Ok(t.cost)
+        let last = group.slice(self.types)?.last().ok_or(Error::Invalid)?;
+        if group == last.group {
+            willclimb_types::size(last.group_bytes.get())
         } else {
             Err(Error::Invalid)
         }
@@ -198,11 +205,11 @@ impl<'a> View<'a> {
             .iter()
             .zip(other_group.slice(other.types)?)
         {
-            let flags = a.final_.cmp(&b.final_);
+            let flags = a.inheritance.is_final().cmp(&b.inheritance.is_final());
             if flags != Ordering::Equal {
                 return Ok(flags);
             }
-            let supers = match (a.supertype, b.supertype) {
+            let supers = match (a.inheritance.parent(), b.inheritance.parent()) {
                 (Some(x), Some(y)) => compare(x, y)?,
                 (x, y) => x.cmp(&y),
             };

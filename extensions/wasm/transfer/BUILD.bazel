@@ -1,0 +1,15 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "transfer",
+    src = "lib.rs",
+    visibility = [
+        "//extensions/wasm:__subpackages__",
+        "//tests/suites/wasm_js:__pkg__",
+    ],
+    deps = [
+        "//jillclimb",
+        "//willclimb",
+        "//willclimb/runtime/engine",
+    ],
+)

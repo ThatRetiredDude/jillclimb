@@ -4,12 +4,12 @@
 
 use core::pin::pin;
 
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_collection::{CollectionAccess, Collections, Kind};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_iterable_entries::{Cursor, Entry, Mode, Progress};
+use jillclimb_iterable_entries::{Cursor, Entry, Progress, Source};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
@@ -25,45 +25,32 @@ impl Resume {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         tables: &mut Collections<H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
+        heap.check_payer(budget)?;
+        heap.check_collections(tables)?;
+        match self.0 {
+            After::Prototype(_, _, lookup) => lookup.check_heap(heap)?,
+            After::Adder(owner, ..) => owner.enter(heap)?,
+            // The iterable cursor checks its own heap before advancing.
+            After::Consume(_) => {}
+        }
         budget.charge_fuel(host, 1).await?;
         match self.0 {
-            After::Prototype(kind) => match result {
+            After::Prototype(kind, items, lookup) => match result {
                 Ok(value) => {
-                    let target = call.new_target.ok_or(Fault::InvalidState)?;
-                    let Some(proto) = jillclimb_constructor_prototype::finish(
-                        host,
-                        budget,
-                        heap,
-                        target,
-                        value,
-                        prototype(kind),
-                    )?
-                    else {
+                    let Some(proto) = lookup.finish(host, budget, heap, value)? else {
                         return Ok(CallStep::Complete(TYPE_ERROR));
                     };
-                    pin!(initialize(
-                        host,
-                        budget,
-                        heap,
-                        tables,
-                        kind,
-                        proto,
-                        call.arg(0)
-                    ))
-                    .await
+                    pin!(initialize(host, budget, heap, tables, kind, proto, items)).await
                 }
                 Err(error) => Ok(CallStep::Complete(BuiltinStep::Throw(error))),
             },
-            After::Adder(target, kind) => match result {
-                Ok(method) => {
-                    pin!(open(host, budget, heap, target, kind, method, call.arg(0))).await
-                }
+            After::Adder(_, target, kind, items) => match result {
+                Ok(method) => pin!(open(host, budget, heap, target, kind, method, items)).await,
                 Err(error) => Ok(CallStep::Complete(BuiltinStep::Throw(error))),
             },
             After::Consume(consumer) => consumer.resume(host, budget, heap, result),
@@ -73,8 +60,8 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum After {
-    Prototype(Kind),
-    Adder(ObjectId, Kind),
+    Prototype(Kind, Value, jillclimb_constructor_prototype::Lookup),
+    Adder(jillclimb_heap::PendingGetter<()>, ObjectId, Kind, Value),
     Consume(Consumer),
 }
 
@@ -168,12 +155,9 @@ where
         pin!(heap.reserve(host, meter, 1, 0)).await
     }))
     .await?;
-    let mut batch = heap.batch();
-    let object = tables.create(host, budget, kind, |id, meter| {
-        batch.create_object(host, meter, ObjectKind::Collection(id), Some(proto))
-    })?;
-    batch.commit();
-    Ok(object)
+    heap.batch()
+        .collections(tables)?
+        .create(host, budget, kind, proto)
 }
 
 pub async fn begin<H>(
@@ -188,6 +172,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
+    heap.check_collections(tables)?;
     let step = pin!(jillclimb_constructor_prototype::begin(
         host,
         budget,
@@ -197,7 +182,9 @@ where
     ))
     .await?;
     match step {
-        Step::Invoke(step) => Ok(step.map_resume(|()| Resume(After::Prototype(kind)))),
+        Step::Invoke(step) => {
+            Ok(step.map_resume(|lookup| Resume(After::Prototype(kind, items, lookup))))
+        }
         Step::Ready(proto) => {
             pin!(initialize(host, budget, heap, tables, kind, proto, items)).await
         }
@@ -232,7 +219,8 @@ where
     ))
     .await?;
     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-        return Ok(step.map_resume(|()| Resume(After::Adder(target, kind))));
+        let owner = heap.suspend_getter(())?;
+        return Ok(step.map_resume(|()| Resume(After::Adder(owner, target, kind, items))));
     };
     pin!(open(host, budget, heap, target, kind, method, items)).await
 }
@@ -256,12 +244,12 @@ where
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
     let adder = Adder { target, method };
-    let mode = if kind.is_set() {
-        Mode::Values
+    let source = if kind.is_set() {
+        Source::values(heap, items)?
     } else {
-        Mode::Entries
+        Source::entries(heap, items)?
     };
-    pin!(mode.open(host, budget, heap, items))
+    pin!(source.open(host, budget, heap))
         .await
         .map(|step| adder.follow(step))
 }

@@ -30,6 +30,7 @@ type Parked = Suspensions<Storage, u32>;
 
 #[derive(Default)]
 struct Storage {
+    split_registers: AtomicBool,
     requests: AtomicUsize,
     failure: Mutex<Option<(usize, Failure)>>,
     state: Arc<State>,
@@ -59,6 +60,7 @@ impl Storage {
         self.state.live.fetch_add(bytes, SeqCst);
         let buffer = Buffer {
             data,
+            shadow: None,
             state: Arc::clone(&self.state),
         };
         if matches!(fail, Some(Failure::Cancel | Failure::Drop)) {
@@ -71,9 +73,27 @@ impl Storage {
 impl Host for Storage {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
+        if self.state.panic_at_poll.load(SeqCst) != 0 {
+            assert_ne!(
+                self.state.panic_at_poll.fetch_sub(1, SeqCst),
+                1,
+                "host poll"
+            );
+        }
         self.state.cancelled.load(SeqCst)
     }
 }
+impl jillclimb_heap::HeapHost for Storage {
+    type HeapSlots = Buffer<jillclimb_heap::HeapSlot>;
+    type StringUnits = Buffer<u16>;
+    async fn heap_slots(&self, n: usize) -> io::Result<Self::HeapSlots> {
+        self.get(n).await
+    }
+    async fn string_units(&self, n: usize) -> io::Result<Self::StringUnits> {
+        self.get(n).await
+    }
+}
+
 impl FrameHost<u32> for Storage {
     type Frames = Buffer<Frame<u32>>;
     type Error = io::Error;
@@ -101,7 +121,11 @@ impl RegisterHost for Storage {
     type Error = io::Error;
 
     async fn registers(&self, n: usize) -> io::Result<Self::Registers> {
-        self.get(n).await
+        let mut buffer = self.get(n).await?;
+        if self.split_registers.load(SeqCst) {
+            buffer.shadow = Some((false, vec![Value::Null; n]));
+        }
+        Ok(buffer)
     }
 }
 impl SuspensionAccess<u32> for Storage {
@@ -114,10 +138,31 @@ impl SuspensionAccess<u32> for Storage {
 
 impl SuspensionHost<u32, Buffer<Value>> for Storage {
     type Error = io::Error;
-    type Suspensions = Buffer<Slot<u32, Buffer<Value>>>;
+    type Suspensions = Rows;
 
     async fn suspensions(&self, n: usize) -> io::Result<Self::Suspensions> {
-        self.get(n).await
+        Ok(Rows(self.get(n).await?))
+    }
+}
+
+type Row = Slot<u32, Buffer<Value>>;
+struct Rows(Buffer<Row>);
+
+impl AsRef<[Row]> for Rows {
+    fn as_ref(&self) -> &[Row] {
+        self.0.as_ref()
+    }
+}
+
+impl AsMut<[Row]> for Rows {
+    fn as_mut(&mut self) -> &mut [Row] {
+        if self.0.state.rotate.swap(false, SeqCst) {
+            self.0.data.swap(0, 1);
+        }
+        if let Some(peer) = self.0.state.exchange.lock().unwrap().as_mut() {
+            std::mem::swap(&mut self.0.data[0], peer);
+        }
+        self.0.as_mut()
     }
 }
 
@@ -132,11 +177,15 @@ enum Failure {
 
 #[derive(Default)]
 struct State {
+    exchange: Mutex<Option<Row>>,
+    rotate: AtomicBool,
     live: AtomicUsize,
     views: AtomicUsize,
     short_write: AtomicUsize,
     cancel_at: AtomicUsize,
     cancel_on_drop: AtomicBool,
+    panic_on_drop: AtomicBool,
+    panic_at_poll: AtomicUsize,
     cancelled: AtomicBool,
 }
 impl State {
@@ -150,6 +199,7 @@ impl State {
 
 struct Buffer<T> {
     data: Vec<T>,
+    shadow: Option<(bool, Vec<T>)>,
     state: Arc<State>,
 }
 
@@ -166,6 +216,12 @@ impl<T> AsMut<[T]> for Buffer<T> {
             let n = self.data.len().saturating_sub(1);
             return &mut self.data[..n];
         }
+        if let Some((admitted, shadow)) = &mut self.shadow {
+            if *admitted {
+                return shadow;
+            }
+            *admitted = true;
+        }
         &mut self.data
     }
 }
@@ -177,6 +233,10 @@ impl<T> Drop for Buffer<T> {
         self.state
             .live
             .fetch_sub(std::mem::size_of_val(self.data.as_slice()), SeqCst);
+        assert!(
+            !self.state.panic_on_drop.swap(false, SeqCst),
+            "retiring parked frames"
+        );
     }
 }
 
@@ -206,6 +266,8 @@ enum FrameCheck {
 }
 
 impl ContextReader<Storage, u32> for FrameCheck {
+    type PreviousContext = u32;
+
     async fn context<R>(
         &self,
         host: &Storage,
@@ -306,7 +368,7 @@ fn transfer() {
         stack.top().unwrap().registers[0] = Value::Object(SECOND);
         run(stack.push(&host, 4, 2, Arguments::Registers { first: 0, count: 1 })).unwrap();
         let view = stack.top().unwrap();
-        view.registers[0] = view.arguments[0];
+        view.registers[0] = view.arguments.values()[0];
         view.registers[1] = Value::Number(-0.0);
         assert_eq!(run(store.suspend(&host, &mut stack, FIRST)).unwrap(), 4);
         assert_eq!(stack.budget().used(Resource::Frames), 2);
@@ -319,8 +381,8 @@ fn transfer() {
     assert!(store.is_empty());
     assert_eq!(stack.budget().used(Resource::Frames), 2);
     let view = stack.top().unwrap();
-    assert_eq!(view.arguments, [Value::Object(SECOND)]);
-    assert_eq!(view.registers[0], view.arguments[0]);
+    assert_eq!(view.arguments.values(), [Value::Object(SECOND)]);
+    assert_eq!(view.registers[0], view.arguments.values()[0]);
     assert!(view.registers[1].same_value(Value::Number(-0.0)));
     assert_eq!(stack.pop().unwrap(), 4);
     assert_eq!(stack.pop().unwrap(), 5);
@@ -549,7 +611,7 @@ async fn decode(
             if expected.arguments != saved.arguments || expected.registers != saved.registers {
                 return Err(SnapshotError::Invalid);
             }
-            Ok(())
+            Ok(saved.context)
         },
     )
     .await
@@ -589,7 +651,37 @@ fn snapshot_table() {
     }
 }
 
-/// v28 adds two links per retained slot. Reprice spare slots too, without
+/// Equal frame counts and memory charges cannot authorize writing another
+/// task's parked activation. Refusal leaves the intended stream usable.
+#[test]
+fn snapshot_rejects_foreign_parked_frames() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut first = Budget::new(&policy);
+    let mut second = Budget::new(&policy);
+    let mut a = Parked::new();
+    let mut b = Parked::new();
+    run(a.restore(&host, &mut first, image(FIRST))).unwrap();
+    run(b.restore(&host, &mut second, image(SECOND))).unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::with_suspensions(&host, &mut tape, &first, 1, a.len()).unwrap();
+    let result = b.write_snapshot(&mut out, |out, saved| out.u32(saved.context));
+    assert!(matches!(
+        result,
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+    a.write_snapshot(&mut out, |out, saved| out.u32(saved.context))
+        .unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut restored) =
+        Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let table = run(decode(&host, &mut restored, &mut input)).unwrap();
+    input.reconcile(&restored).unwrap();
+    input.finish().unwrap();
+    assert_eq!(table.entry(0).unwrap().owner, FIRST);
+}
+
+/// v28 adds two links, v35 a row identity. Reprice spare slots too, without
 /// raising the writer's policy or the restoring host's memory ceiling.
 #[test]
 fn migrate_frame_table() {
@@ -602,8 +694,14 @@ fn migrate_frame_table() {
     source.discard(&host, &mut live, FIRST).unwrap();
     assert!(source.capacity() > source.len());
     let current = live.used(Resource::MemoryBytes);
-    let old = current - source.capacity() * size_of::<[u32; 2]>();
-    for version in [26, 27] {
+    let indexed = current - source.capacity() * size_of::<u64>();
+    let unindexed = indexed - source.capacity() * size_of::<[u32; 2]>();
+    for (version, old) in [
+        (26, unindexed),
+        (27, unindexed),
+        (28, indexed),
+        (34, indexed),
+    ] {
         for (saved_limit, ceiling) in [(old, current), (current, current - 1), (current, current)] {
             let mut policy = Policy::permissive();
             policy.set(Resource::MemoryBytes, Limit::Finite(saved_limit));
@@ -614,11 +712,13 @@ fn migrate_frame_table() {
             // The wire representation did not change, only the live charge.
             let mut tape = Tape::default();
             let mut out =
-                Encoder::with_suspensions(&host, &mut tape, &saved, version, source.len()).unwrap();
+                Encoder::with_suspensions(&host, &mut tape, &live, version, source.len()).unwrap();
             source
                 .write_snapshot(&mut out, |out, frame| out.u32(frame.context))
                 .unwrap();
-            let checkpoint = out.finish().unwrap();
+            let recorded = out.finish().unwrap();
+            let checkpoint =
+                Checkpoint::from_trusted_parts(&host, &saved, recorded.bytes()).unwrap();
             policy.set(Resource::MemoryBytes, Limit::Finite(ceiling));
             let (mut input, mut budget) =
                 Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
@@ -849,7 +949,7 @@ fn variable_snapshot_windows() {
         &mut imported,
         &mut input,
         &FrameCheck::Plain,
-        |_, _, _| Ok(()),
+        |_, _, saved| Ok(saved.context),
     ))
     .unwrap();
     input.finish().unwrap();
@@ -896,7 +996,7 @@ fn suspended_site_verification_is_transactional() {
                     |_, prefix, saved| {
                         assert_eq!(saved.owner, FIRST);
                         assert!(prefix.is_empty());
-                        Ok(())
+                        Ok(saved.context)
                     },
                 )
                 .await;
@@ -951,7 +1051,7 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                                 return Err(SnapshotError::Invalid);
                             }
                         }
-                        Ok(())
+                        Ok(saved.context)
                     },
                 ));
                 if limit < peak {
@@ -1062,7 +1162,7 @@ fn second_frame_preserves_first_error() {
                 &FrameCheck::Owner,
                 |_, _, saved| {
                     assert_eq!(saved.owner, FIRST);
-                    Ok(())
+                    Ok(saved.context)
                 },
             ));
             if duplicate {
@@ -1144,4 +1244,703 @@ fn spare_slot_publication_is_atomic() {
             assert_eq!(host.state.live.load(SeqCst), 0);
         }
     }
+}
+
+/// An account with storage credit and only a pending frame cannot consume
+/// a parked image. The owning account can still recover the whole charge.
+#[test]
+fn retirement_requires_both_committed_charges() {
+    let host = Storage::default();
+    let mut store = Parked::new();
+    let mut owner = Budget::new(&Policy::permissive());
+    run(store.restore(&host, &mut owner, image(FIRST))).unwrap();
+    let bytes = owner.used(Resource::MemoryBytes);
+    let mut other = Budget::new(&Policy::permissive());
+    other
+        .reserve_live(&host, jillclimb_policy::live::MemoryBytes, bytes)
+        .unwrap()
+        .keep();
+    let mut pending = other
+        .reserve_live(&host, jillclimb_policy::live::Frames, 1)
+        .unwrap();
+    let mut stack = Stack::new(&mut pending);
+    assert!(matches!(
+        run(store.resume(&host, &mut stack, FIRST)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(stack.is_empty());
+    drop(stack);
+    assert!(matches!(
+        store.discard(&host, &mut pending, FIRST),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(store.len(), 1);
+    assert_eq!(pending.used(Resource::MemoryBytes), bytes);
+    drop(pending);
+    assert_eq!(other.used(Resource::Frames), 0);
+    store.discard(&host, &mut owner, FIRST).unwrap();
+    assert!(store.is_empty());
+    assert_eq!(owner.used(Resource::Frames), 0);
+    assert_eq!(owner.used(Resource::MemoryBytes), 0);
+}
+
+/// A later split view must never admit decoded values that differ from
+/// the eventual image. Release both reservations and allow a clean retry.
+#[test]
+fn split_window_cannot_publish_unreadable_parked_values() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut source = Parked::new();
+    host.split_registers.store(true, SeqCst);
+    assert!(matches!(
+        run(source.restore(&host, &mut budget, image(FIRST))),
+        Err(Fault::Capacity)
+    ));
+    assert_eq!(source.len(), 0);
+    assert_eq!(budget.used(Resource::Frames), 0);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(host.state.live.load(SeqCst), 0);
+    host.split_registers.store(false, SeqCst);
+    run(source.restore(&host, &mut budget, image(FIRST))).unwrap();
+    let (tape, checkpoint) = packet(&host, &budget, &source);
+    for split in [true, false] {
+        let host = Storage::default();
+        host.split_registers.store(split, SeqCst);
+        let mut tape = tape.clone();
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let restored = run(decode(&host, &mut budget, &mut input));
+        if split {
+            assert!(matches!(
+                restored,
+                Err(SnapshotError::Fault(Fault::Capacity))
+            ));
+            assert_eq!(budget.used(Resource::Frames), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.state.live.load(SeqCst), 0);
+        } else {
+            let table = restored.unwrap();
+            input.finish().unwrap();
+            let saved = table.entry(0).unwrap();
+            assert_eq!(saved.arguments, image(FIRST).arguments);
+            assert_eq!(saved.registers, image(FIRST).registers);
+        }
+    }
+}
+
+/// A pending charge cannot replace a missing live frame, even on the right
+/// account. Reject the move without freeing the image or its storage.
+#[test]
+fn owning_account_still_requires_committed_frame_credit() {
+    let host = Storage::default();
+    let mut store = Parked::new();
+    let mut owner = Budget::new(&Policy::permissive());
+    run(store.restore(&host, &mut owner, image(FIRST))).unwrap();
+    let bytes = owner.used(Resource::MemoryBytes);
+    owner
+        .release::<Infallible>(jillclimb_policy::live::Frames, 1)
+        .unwrap();
+    let mut pending = owner
+        .reserve_live(&host, jillclimb_policy::live::Frames, 1)
+        .unwrap();
+    let mut stack = Stack::new(&mut pending);
+    assert!(matches!(
+        run(store.resume(&host, &mut stack, FIRST)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(stack.is_empty());
+    drop(stack);
+    assert!(matches!(
+        store.discard(&host, &mut pending, FIRST),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(store.len(), 1);
+    assert_eq!(pending.used(Resource::MemoryBytes), bytes);
+    drop(pending);
+    assert_eq!(owner.used(Resource::Frames), 0);
+    assert_eq!(owner.used(Resource::MemoryBytes), bytes);
+    assert_eq!(store.entry(0).unwrap().owner, FIRST);
+}
+
+/// Equal committed balances do not let one frame table spend another's charge.
+#[test]
+fn parked_images_require_their_original_account() {
+    let host = Storage::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let [mut owner, mut other] = [(), ()].map(|()| Budget::new(&policy));
+        let mut parked = Parked::new();
+        let mut second = Parked::new();
+        run(parked.restore(&host, &mut owner, image(FIRST))).unwrap();
+        run(second.restore(&host, &mut other, image(FIRST))).unwrap();
+        let balance = |budget: &Budget| {
+            (
+                budget.used(Resource::Frames),
+                budget.used(Resource::MemoryBytes),
+                budget.used(Resource::Fuel),
+            )
+        };
+        let before = balance(&other);
+        assert_eq!(before, balance(&owner));
+        {
+            let mut stack = Stack::new(&mut other);
+            assert!(matches!(
+                run(parked.resume(&host, &mut stack, FIRST)),
+                Err(Fault::InvalidState)
+            ));
+            assert!(stack.is_empty());
+        }
+        assert!(matches!(
+            parked.discard(&host, &mut other, FIRST),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            run(parked.restore(&host, &mut other, image(SECOND))),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(balance(&other), before);
+        assert_eq!(balance(&owner), before);
+        parked.discard(&host, &mut owner, FIRST).unwrap();
+        second.discard(&host, &mut other, FIRST).unwrap();
+        run(parked.restore(&host, &mut other, image(FIRST))).unwrap();
+        parked.discard(&host, &mut other, FIRST).unwrap();
+        for budget in [&owner, &other] {
+            assert_eq!(budget.used(Resource::Frames), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
+/// Cancellation on frame destruction keeps the generator closed and both charges refunded.
+#[test]
+fn discard_with_cancel_on_drop() {
+    use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, ObjectKind};
+    for policy in [Policy::default(), Policy::permissive()] {
+        for asynchronous in [true, false] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let mut table = Parked::new();
+            let mut heap = Heap::new();
+            run(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+            let start = if asynchronous {
+                ObjectKind::AsyncGenerator(AsyncGenerator::SuspendedStart)
+            } else {
+                ObjectKind::Generator(GeneratorState::SuspendedStart)
+            };
+            let id = heap.create_object(&host, &mut budget, start, None).unwrap();
+            run(table.restore(&host, &mut budget, image(id))).unwrap();
+            host.state.cancel_on_drop.store(true, SeqCst);
+            let result = if asynchronous {
+                table.close(
+                    heap.edit_async_generator(
+                        &host,
+                        &mut budget,
+                        id,
+                        AsyncGenerator::SuspendedStart,
+                    )
+                    .unwrap()
+                    .prepare_close()
+                    .unwrap(),
+                )
+            } else {
+                table.close(
+                    heap.prepare_generator_close(&host, &mut budget, id)
+                        .unwrap(),
+                )
+            };
+            assert!(matches!(result, Err(Fault::Cancelled)));
+            assert_eq!(budget.used(Resource::Frames), 0);
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                host.state.live.load(SeqCst)
+            );
+            assert_eq!(table.len(), 0);
+            assert!(host.state.cancelled.swap(false, SeqCst));
+            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+            let closed = if asynchronous {
+                ObjectKind::AsyncGenerator(AsyncGenerator::Completed)
+            } else {
+                ObjectKind::Generator(GeneratorState::Completed)
+            };
+            assert_eq!(heap.kind(id).unwrap(), closed);
+        }
+    }
+}
+
+/// Unwinding a growth poll or the retiring table's destructor leaves each
+/// funded register image with exactly one frame, active or parked.
+#[test]
+fn parked_frame_growth_preserves_owners_on_unwind() {
+    for restore in [true, false] {
+        for at in 0.. {
+            let host = Storage::default();
+            let mut budget = Budget::new(&Policy::default());
+            let mut table = Parked::new();
+            run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
+            let mut stack = Stack::new(&mut budget);
+            if !restore {
+                run(stack.push(&host, 31, 1, NONE)).unwrap();
+            }
+            host.state.panic_on_drop.store(at == 0, SeqCst);
+            host.state.panic_at_poll.store(at, SeqCst);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if restore {
+                    run(table.restore(&host, stack.budget(), image(SECOND)))
+                } else {
+                    run(table.suspend(&host, &mut stack, SECOND)).map(|_| ())
+                }
+            }));
+            let remaining = host.state.panic_at_poll.swap(0, SeqCst);
+            assert!(!host.state.panic_on_drop.load(SeqCst));
+            assert_eq!(table.entry(0).unwrap().owner, FIRST);
+            if at == 0 {
+                assert_eq!(table.len(), 2);
+            }
+            if table.len() == 2 {
+                assert_eq!(table.entry(1).unwrap().owner, SECOND);
+            }
+            if !restore {
+                assert_eq!(stack.budget().used(Resource::Frames), 2);
+            }
+            drop(stack);
+            assert_eq!(budget.used(Resource::Frames), table.len());
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                host.state.live.load(SeqCst)
+            );
+            if remaining != 0 {
+                result.unwrap().unwrap();
+                break;
+            }
+            result.unwrap_err();
+        }
+    }
+}
+
+/// Retirement cannot leave a suspended generator after its frame is refunded.
+#[test]
+fn retiring_a_generator_survives_storage_unwind() {
+    use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, ObjectKind};
+    for asynchronous in [false, true] {
+        for extra in [false, true] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&Policy::default());
+            let mut table = Parked::new();
+            let mut heap = Heap::new();
+            run(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+            let (start, completed) = if asynchronous {
+                (
+                    ObjectKind::AsyncGenerator(AsyncGenerator::SuspendedStart),
+                    ObjectKind::AsyncGenerator(AsyncGenerator::Completed),
+                )
+            } else {
+                (
+                    ObjectKind::Generator(GeneratorState::SuspendedStart),
+                    ObjectKind::Generator(GeneratorState::Completed),
+                )
+            };
+            let id = heap.create_object(&host, &mut budget, start, None).unwrap();
+            let other = heap.create_object(&host, &mut budget, start, None).unwrap();
+            run(table.restore(&host, &mut budget, image(id))).unwrap();
+            if extra {
+                run(table.restore(&host, &mut budget, image(other))).unwrap();
+            }
+            host.state.panic_on_drop.store(true, SeqCst);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if asynchronous {
+                    table.close(
+                        heap.edit_async_generator(
+                            &host,
+                            &mut budget,
+                            id,
+                            AsyncGenerator::SuspendedStart,
+                        )
+                        .unwrap()
+                        .prepare_close()
+                        .unwrap(),
+                    )
+                } else {
+                    table.close(
+                        heap.prepare_generator_close(&host, &mut budget, id)
+                            .unwrap(),
+                    )
+                }
+            }));
+            result.unwrap_err();
+            assert_eq!(heap.kind(id).unwrap(), completed);
+            assert_eq!(heap.kind(other).unwrap(), start);
+            assert_eq!(table.len(), usize::from(extra));
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                host.state.live.load(SeqCst)
+            );
+            if extra {
+                table.discard(&host, &mut budget, other).unwrap();
+            }
+            assert_eq!(budget.used(Resource::Frames), 0);
+        }
+    }
+}
+
+/// Only the selected parked frame can complete an initial async generator.
+#[test]
+fn completed_async_generator_cannot_be_reopened() {
+    use jillclimb_heap::{AsyncGenerator, Heap, ObjectKind};
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut table = Parked::new();
+    let mut heap = Heap::new();
+    run(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let start = AsyncGenerator::SuspendedStart;
+    let kind = ObjectKind::AsyncGenerator(start);
+    let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+    run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
+    assert!(matches!(
+        table.close(
+            heap.edit_async_generator(&host, &mut budget, id, start)
+                .unwrap()
+                .prepare_close()
+                .unwrap()
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(id).unwrap(), kind);
+    assert_eq!(budget.used(Resource::Frames), 1);
+    run(table.restore(&host, &mut budget, image(id))).unwrap();
+    table
+        .close(
+            heap.edit_async_generator(&host, &mut budget, id, start)
+                .unwrap()
+                .prepare_close()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        heap.replace_kind(&host, &mut budget, id, kind),
+        Err(Fault::InvalidState)
+    ));
+    let completed = ObjectKind::AsyncGenerator(AsyncGenerator::Completed);
+    assert_eq!(heap.kind(id).unwrap(), completed);
+    assert!(matches!(
+        heap.create_object(&host, &mut budget, completed, None),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(
+        heap.create_object(&host, &mut budget, kind, None).unwrap(),
+        FIRST
+    );
+    table.discard(&host, &mut budget, FIRST).unwrap();
+    assert_eq!(budget.used(Resource::Frames), 0);
+}
+
+/// The resumed stack owns both charges before retired storage can unwind.
+#[test]
+fn resuming_a_parked_frame_survives_storage_unwind() {
+    for callers in 0..=2 {
+        let host = Storage::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut table = Parked::new();
+        run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
+        let mut stack = Stack::new(&mut budget);
+        for _ in 0..callers {
+            run(stack.push(&host, 31, 1, NONE)).unwrap();
+        }
+        host.state.panic_on_drop.store(true, SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(table.resume(&host, &mut stack, FIRST))
+        }));
+        result.unwrap_err();
+        assert_eq!(table.len(), 0);
+        assert_eq!(stack.budget().used(Resource::Frames), callers + 1);
+        assert_eq!(
+            stack.budget().used(Resource::MemoryBytes),
+            host.state.live.load(SeqCst)
+        );
+        assert_eq!(stack.top().unwrap().registers, image(FIRST).registers);
+        drop(stack);
+        assert_eq!(budget.used(Resource::Frames), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+// Local owner IDs collide. A host cannot refund a shorter foreign window
+// by moving its opaque row into an admitted writable table.
+#[test]
+fn foreign_window_refund() {
+    let host = Storage::default();
+    let mut peer = Parked::new();
+    let mut store = Parked::new();
+    let policy = Policy::permissive();
+    let (mut tape, checkpoint) = two_frames(&policy);
+    let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let (mut other_tape, other_checkpoint) = two_frames(&policy);
+    let (mut other_input, mut other) =
+        Decoder::new(&host, &mut other_tape, &other_checkpoint, &policy, 1).unwrap();
+    run(peer.restore(
+        &host,
+        &mut other,
+        Saved {
+            arguments: &[],
+            ..image(FIRST)
+        },
+    ))
+    .unwrap();
+    run(store.restore(&host, &mut budget, image(FIRST))).unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    *host.state.exchange.lock().unwrap() = Some(Row::default());
+    assert!(matches!(
+        peer.discard(&host, &mut other, FIRST),
+        Err(Fault::InvalidState)
+    ));
+    let result = store.discard(&host, &mut budget, FIRST);
+    assert!(
+        matches!(result, Err(Fault::InvalidState)),
+        "{result:?}, retained {}",
+        budget.used(Resource::MemoryBytes)
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    assert_eq!(store.len(), 1);
+    assert!(matches!(store.entry(0), Err(Fault::InvalidState)));
+    store
+        .group_by(&mut input, |_| None, |_| None, |_| None)
+        .unwrap();
+    peer.group_by(&mut other_input, |_| None, |_| None, |_| None)
+        .unwrap();
+    host.state.exchange.lock().unwrap().take();
+    store.discard(&host, &mut budget, FIRST).unwrap();
+    peer.discard(&host, &mut other, FIRST).unwrap();
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(other.used(Resource::MemoryBytes), 0);
+}
+
+// Swapping a live parked row into the next append position must not retire it.
+#[test]
+fn active_slot_as_spare() {
+    let host = Storage::default();
+    let mut store = Parked::new();
+    let policy = Policy::permissive();
+    let (mut tape, checkpoint) = two_frames(&policy);
+    let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    run(store.restore(&host, &mut budget, image(FIRST))).unwrap();
+    run(store.restore(&host, &mut budget, image(SECOND))).unwrap();
+    store.discard(&host, &mut budget, SECOND).unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    host.state.rotate.store(true, SeqCst);
+    let result = run(store.restore(&host, &mut budget, image(SECOND)));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    assert_eq!(bytes, budget.used(Resource::MemoryBytes));
+    assert_eq!(budget.used(Resource::Frames), 1);
+    host.state.rotate.store(true, SeqCst);
+    store
+        .group_by(&mut input, |_| None, |_| None, |_| None)
+        .unwrap();
+    store.discard(&host, &mut budget, FIRST).unwrap();
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// A failed register rewrite cannot make the first owner discard the second frame.
+#[test]
+fn interrupted_relocation_retires_parked_frames() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut parked = Parked::new();
+    for owner in [FIRST, SECOND] {
+        run(parked.restore(&host, &mut budget, image(owner))).unwrap();
+    }
+    let bytes = budget.used(Resource::MemoryBytes);
+    let mut scratch = [GcSlot::default(); 5];
+    let mut gc = Gc::new(&mut scratch, [3, 0, 0, 0, 0, 0, 0, 2], &|| false).unwrap();
+    let trace = parked.gc_trace(&mut gc, |_| None).unwrap();
+    gc.object(FIRST).unwrap();
+    gc.object(SECOND).unwrap();
+    while let Some((space, id)) = gc.pop().unwrap() {
+        if space == Space::Suspension {
+            trace.visit(id, &mut gc, |_, _| Ok(())).unwrap();
+        }
+    }
+    gc.plan().unwrap();
+    assert_eq!(gc.object(SECOND).unwrap(), FIRST);
+    assert_eq!(
+        trace.compact(&mut gc, &mut budget, |context, _, _| {
+            if *context == SECOND.index() {
+                Err(Fault::InvalidState)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        parked.discard(&host, &mut budget, FIRST),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(parked.entry(1), Err(Fault::InvalidState)));
+    assert_eq!(budget.used(Resource::Frames), 2);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+}
+
+/// The last dead image and its table retire before a destructor can unwind
+/// or request a stop. Neither charge may outlive the parked storage.
+#[test]
+fn collected_frames_commit_before_storage_retires() {
+    use jillclimb_gc::{Gc, GcSlot};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for unwind in [false, true] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut parked = Parked::new();
+        run(parked.restore(&host, &mut budget, image(FIRST))).unwrap();
+        let mut scratch = [GcSlot::default(); 3];
+        let stop = || host.cancelled();
+        let mut gc = Gc::new(&mut scratch, [2, 0, 0, 0, 0, 0, 0, 1], &stop).unwrap();
+        let trace = parked.gc_trace(&mut gc, |_| None).unwrap();
+        gc.plan().unwrap();
+        host.state.panic_on_drop.store(unwind, SeqCst);
+        host.state.cancel_on_drop.store(!unwind, SeqCst);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            trace.compact(&mut gc, &mut budget, |_, _, _| unreachable!())
+        }));
+        if unwind {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap(), Err(Fault::Cancelled));
+            assert!(host.state.cancelled.swap(false, SeqCst));
+            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        }
+        assert!(parked.is_empty());
+        assert_eq!(budget.used(Resource::Frames), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(host.state.live.load(SeqCst), 0);
+    }
+}
+
+/// Refusing a foreign payer must leave the saved owner, registers and charges intact.
+#[test]
+fn collection_keeps_parked_image_until_funded_relocation() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = Storage::default();
+    let mut owner = Budget::new(&Policy::default());
+    let mut foreign = Budget::new(&Policy::default());
+    let mut parked = Parked::new();
+    run(parked.restore(&host, &mut owner, image(FIRST))).unwrap();
+    let paid = owner.used(Resource::MemoryBytes);
+    let mut scratch = [GcSlot::default(); 3];
+    let mut gc = Gc::new(&mut scratch, [2, 0, 0, 0, 0, 0, 0, 1], &|| false).unwrap();
+    // A failed register scan may have marked other rows. Its workspace
+    // cannot advance to relocation, but the original image is retryable.
+    {
+        let trace = parked.gc_trace(&mut gc, |_| None).unwrap();
+        gc.index(Space::Suspension, 0).unwrap();
+        while let Some((space, id)) = gc.pop().unwrap() {
+            if space == Space::Suspension {
+                assert_eq!(
+                    trace.visit(id, &mut gc, |_, _| Err(Fault::InvalidState)),
+                    Err(Fault::InvalidState)
+                );
+                assert_eq!(
+                    trace.visit(id, &mut gc, |_, _| unreachable!()),
+                    Err(Fault::InvalidState)
+                );
+            }
+        }
+        assert_eq!(gc.plan(), Err(Fault::InvalidState));
+    }
+    let mut gc = Gc::new(&mut scratch, [2, 0, 0, 0, 0, 0, 0, 1], &|| false).unwrap();
+    let trace = parked.gc_trace(&mut gc, |_| None).unwrap();
+    gc.index(Space::Suspension, 0).unwrap();
+    while let Some((space, id)) = gc.pop().unwrap() {
+        if space == Space::Suspension {
+            trace
+                .visit(id, &mut gc, |saved, _| {
+                    assert_eq!(saved.owner, FIRST);
+                    assert_eq!(saved.registers, image(FIRST).registers);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+    gc.plan().unwrap();
+    assert!(matches!(
+        trace.visit(0, &mut gc, |_, _| unreachable!()),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        trace.compact(&mut gc, &mut foreign, |_, _, _| unreachable!()),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(owner.used(Resource::Frames), 1);
+    assert_eq!(owner.used(Resource::MemoryBytes), paid);
+    assert_eq!(foreign.used(Resource::Frames), 0);
+    assert_eq!(foreign.used(Resource::MemoryBytes), 0);
+    let mut stack = Stack::new(&mut owner);
+    run(parked.resume(&host, &mut stack, FIRST)).unwrap();
+    assert_eq!(stack.top().unwrap().registers, image(FIRST).registers);
+    assert_eq!(stack.pop().unwrap(), FIRST.index());
+}
+
+/// Refusing a second frame table must not link its owner to the first image.
+#[test]
+fn duplicate_table_cannot_root_a_dead_frame() {
+    use jillclimb_gc::{Gc, GcSlot};
+
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut first = Parked::new();
+    let mut second = Parked::new();
+    run(first.restore(&host, &mut budget, image(FIRST))).unwrap();
+    run(second.restore(&host, &mut budget, image(SECOND))).unwrap();
+    let mut scratch = [GcSlot::default(); 4];
+    let mut gc = Gc::new(&mut scratch, [3, 0, 0, 0, 0, 0, 0, 1], &|| false).unwrap();
+    let trace = first.gc_trace(&mut gc, |_| None).unwrap();
+    assert!(matches!(
+        second.gc_trace(&mut gc, |_| None),
+        Err(Fault::InvalidState)
+    ));
+    gc.object(SECOND).unwrap();
+    assert!(gc.pop().unwrap().is_some());
+    assert!(gc.pop().unwrap().is_none());
+    gc.plan().unwrap();
+    trace
+        .compact(&mut gc, &mut budget, |_, _, _| unreachable!())
+        .unwrap();
+    assert!(first.is_empty());
+    assert_eq!(budget.used(Resource::Frames), 1);
+    assert_eq!(second.entry(0).unwrap().owner, SECOND);
+}
+
+/// Equal checkpoints do not authorize indexing another restore's parked records.
+#[test]
+fn grouping_requires_the_receiving_decoder() {
+    let policy = Policy::permissive();
+    let (mut tape, checkpoint) = two_frames(&policy);
+    let mut copy = tape.clone();
+    let host = Storage::default();
+    let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut table = run(decode(&host, &mut budget, &mut input)).unwrap();
+    let (mut foreign, _) = Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+    let views = host.state.views.load(SeqCst);
+    assert!(matches!(
+        table.group_by(&mut foreign, |_| None, |_| None, |_| None),
+        Err(SnapshotError::Invalid)
+    ));
+    assert_eq!(host.state.views.load(SeqCst), views);
+    // A duplicate in the second domain cannot publish a partial permutation.
+    assert!(matches!(
+        table.group_by(&mut input, |c| Some(*c), |_| Some(0), |_| None),
+        Err(SnapshotError::Invalid)
+    ));
+    let views = host.state.views.load(SeqCst);
+    let grouped = table
+        .group_by(&mut input, |c| Some(*c), |c| Some(!*c), |c| Some(!*c))
+        .unwrap();
+    assert_eq!(host.state.views.load(SeqCst) - views, 2);
+    assert_eq!(grouped.count(), 2);
+    assert_eq!(grouped.grouped_entry(0).unwrap().owner, SECOND);
+    assert_eq!(grouped.grouped_entry(1).unwrap().owner, FIRST);
+    input.reconcile(&budget).unwrap();
+    input.finish().unwrap();
 }

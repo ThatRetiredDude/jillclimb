@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    ErrorKind, ExtensionHost, HostArguments, HostCall, HostResult, HostResume, ObjectId,
-    OutputError, Value,
+    ErrorKind, ExtensionHost, HostArguments, HostResume, NativeCall, NativeResult, ObjectId,
+    OutputError, StringId, Value,
 };
 
-use jillclimb_extension_operands::{arg, field, invoke};
+use jillclimb_extension_operands::{arg, field, integer, invoke};
 
 pub const FIRST: u32 = OPTIONS;
 pub const LAST: u32 = KEY;
@@ -15,7 +15,6 @@ pub const LAST: u32 = KEY;
 const OPTIONS: u32 = 32;
 const KEY: u32 = 33;
 
-const START: u32 = 0;
 const BUILTINS: u32 = 1;
 const NAMES: u32 = 2;
 const CONSTANTS: u32 = 3;
@@ -32,20 +31,23 @@ struct Builtins {
 impl Builtins {
     /// Only the private sequence collector supplies names, already converted
     /// to `USVString`. Never consult an iterator on this intermediate list.
-    async fn read<J>(call: &mut HostCall<'_, J>, names: ObjectId) -> Result<Self, OutputError>
+    async fn read<J>(call: &mut NativeCall<'_, J>, names: ObjectId) -> Result<Self, OutputError>
     where
         J: ExtensionHost,
     {
+        let count = integer(&call.own_data(names, "length").await?).map_err(|_| OutputError)?;
+        let count = u32::try_from(count).map_err(|_| OutputError)?;
         let seen = call.private_map(false).await?;
         let mut duplicate = false;
-        let mut i = 0u32;
-        while let key @ Value::String(_) = call.own_data(names, i).await? {
+        for i in 0..count {
+            let key @ Value::String(_) = call.own_data(names, i).await? else {
+                return Err(OutputError);
+            };
             if call.map_get(seen, key)? == Value::Undefined {
                 call.map_set(seen, key, Value::Boolean(true)).await?;
             } else {
                 duplicate = true;
             }
-            i = i.checked_add(1).ok_or(OutputError)?;
         }
         let strings = Value::String(call.intern_str("js-string").await?);
         Ok(Self {
@@ -55,8 +57,69 @@ impl Builtins {
     }
 }
 
+enum Dictionary {
+    Start,
+    Builtins(Value),
+    Names(Option<ObjectId>),
+    Constants(Option<ObjectId>, Value),
+    Namespace(Option<ObjectId>, Option<StringId>),
+}
+
+impl Dictionary {
+    fn resumed(resume: HostResume, value: Value) -> Result<Self, OutputError> {
+        let names = || match resume.state {
+            Value::Undefined => Ok(None),
+            Value::Object(names) => Ok(Some(names)),
+            Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => Err(OutputError),
+        };
+        match (resume.step, value) {
+            (BUILTINS, Value::Undefined) if resume.state == Value::Undefined => {
+                Ok(Self::Names(None))
+            }
+            (BUILTINS, _) if resume.state == Value::Undefined => Ok(Self::Builtins(value)),
+            (NAMES, Value::Object(id)) if resume.state == Value::Undefined => {
+                Ok(Self::Names(Some(id)))
+            }
+            (CONSTANTS, Value::Null | Value::Undefined) => Ok(Self::Namespace(names()?, None)),
+            (CONSTANTS, _) => Ok(Self::Constants(names()?, value)),
+            (NAMESPACE, Value::String(id)) => Ok(Self::Namespace(names()?, Some(id))),
+            _ => Err(OutputError),
+        }
+    }
+}
+
+enum Member {
+    Builtins,
+    ImportedStringConstants(Option<ObjectId>),
+}
+
+enum Normalization {
+    Key,
+    Namespace(Option<ObjectId>),
+}
+
+impl Normalization {
+    fn resume(self) -> HostResume {
+        match self {
+            Self::Key => HostResume {
+                step: NORMALIZED_KEY,
+                state: Value::Undefined,
+            },
+            Self::Namespace(names) => HostResume {
+                step: NAMESPACE,
+                state: names.map_or(Value::Undefined, Value::Object),
+            },
+        }
+    }
+}
+
 pub async fn install<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     intrinsics: ObjectId,
 ) -> Result<ObjectId, OutputError>
 where
@@ -73,20 +136,26 @@ where
     Ok(options)
 }
 
-pub async fn dispatch<J>(call: &mut HostCall<'_, J>) -> Result<HostResult, OutputError>
+pub async fn dispatch<J>(call: &mut NativeCall<'_, J>) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
-    let (step, state, value) = match call.resumed() {
-        None => (START, Value::Undefined, Value::Undefined),
-        Some((_, Err(reason))) => return Ok(HostResult::Throw(reason)),
-        Some((resume, Ok(value))) => (resume.step, resume.state, value),
+    let reply = match call.resumed() {
+        None => None,
+        Some((_, Err(reason))) => return Ok(NativeResult::Throw(reason)),
+        Some((resume, Ok(value))) => Some((resume, value)),
     };
     let context = call.context().ok_or(OutputError)?;
     let input = arg(call, 0);
-    if call.method_id() == Some(KEY) {
-        if step == NORMALIZED_KEY {
-            return Ok(HostResult::Return(value));
+    let method = call.method_id().ok_or(OutputError)?;
+    if method == KEY {
+        if let Some((resume, value)) = reply {
+            return match (resume.step, resume.state, value) {
+                (NORMALIZED_KEY, Value::Undefined, Value::String(_)) => {
+                    Ok(NativeResult::Return(value))
+                }
+                _ => Err(OutputError),
+            };
         }
         // toWellFormed requires a coercible receiver. Web IDL accepts
         // null and undefined here and uses their ordinary string values.
@@ -96,19 +165,26 @@ where
             } else {
                 "undefined"
             };
-            return Ok(HostResult::Return(Value::String(
+            return Ok(NativeResult::Return(Value::String(
                 call.intern_str(literal).await?,
             )));
         }
-        return normalize(call, context, input, NORMALIZED_KEY, Value::Undefined).await;
+        return normalize(call, context, input, Normalization::Key).await;
     }
+    if method != OPTIONS {
+        return Err(OutputError);
+    }
+    let dictionary = match reply {
+        None => Dictionary::Start,
+        Some((resume, value)) => Dictionary::resumed(resume, value)?,
+    };
     let intrinsics = field(call, context, "intrinsics").await?;
-    match step {
-        START if matches!(input, Value::Null | Value::Undefined) => {
-            finish(call, Value::Null, Builtins::default()).await
+    match dictionary {
+        Dictionary::Start if matches!(input, Value::Null | Value::Undefined) => {
+            finish(call, None, Builtins::default()).await
         }
-        START => get(call, intrinsics, input, "builtins", BUILTINS, value).await,
-        BUILTINS if matches!(value, Value::Object(_)) => {
+        Dictionary::Start => get(call, intrinsics, input, Member::Builtins).await,
+        Dictionary::Builtins(value @ Value::Object(_)) => {
             // GroupBy would expose the iterator to a return hook if the
             // key conversion threw. Use the same sequence steps as Tag.
             let key = call.own_data(context, "key").await?;
@@ -122,54 +198,46 @@ where
             )
             .await
         }
-        BUILTINS if !matches!(value, Value::Undefined) => Ok(HostResult::Error(ErrorKind::Type)),
-        BUILTINS | NAMES => {
+        Dictionary::Builtins(_) => Ok(NativeResult::Error(ErrorKind::Type)),
+        Dictionary::Names(names) => {
             get(
                 call,
                 intrinsics,
                 input,
-                "importedStringConstants",
-                CONSTANTS,
-                value,
+                Member::ImportedStringConstants(names),
             )
             .await
         }
-        CONSTANTS if !matches!(value, Value::Null | Value::Undefined) => {
-            normalize(call, intrinsics, value, NAMESPACE, state).await
+        Dictionary::Constants(names, value) => {
+            normalize(call, intrinsics, value, Normalization::Namespace(names)).await
         }
-        CONSTANTS | NAMESPACE => {
-            let namespace = if step == CONSTANTS {
-                Value::Null
-            } else {
-                value
-            };
-            let builtins = match state {
-                Value::Undefined => Builtins::default(),
-                Value::Object(names) => Builtins::read(call, names).await?,
-                Value::Null
-                | Value::Boolean(_)
-                | Value::Number(_)
-                | Value::String(_)
-                | Value::Symbol(_)
-                | Value::BigInt(_) => return Err(OutputError),
+        Dictionary::Namespace(names, namespace) => {
+            let builtins = match names {
+                None => Builtins::default(),
+                Some(names) => Builtins::read(call, names).await?,
             };
             finish(call, namespace, builtins).await
         }
-        _ => Err(OutputError),
     }
 }
 
 async fn get<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     intrinsics: ObjectId,
     input: Value,
-    name: &str,
-    step: u32,
-    state: Value,
-) -> Result<HostResult, OutputError>
+    member: Member,
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
+    let (name, step, state) = match member {
+        Member::Builtins => ("builtins", BUILTINS, Value::Undefined),
+        Member::ImportedStringConstants(names) => (
+            "importedStringConstants",
+            CONSTANTS,
+            names.map_or(Value::Undefined, Value::Object),
+        ),
+    };
     let key = Value::String(call.intern_str(name).await?);
     invoke(
         call,
@@ -183,39 +251,38 @@ where
 }
 
 async fn normalize<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     intrinsics: ObjectId,
     input: Value,
-    step: u32,
-    state: Value,
-) -> Result<HostResult, OutputError>
+    target: Normalization,
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
     let callee = field(call, intrinsics, "toWellFormed").await?;
-    Ok(HostResult::Call {
+    Ok(NativeResult::Call {
         callee,
         receiver: input,
         new_target: None,
         args: HostArguments::None,
-        resume: HostResume { step, state },
+        resume: target.resume(),
     })
 }
 
 async fn finish<J>(
-    call: &mut HostCall<'_, J>,
-    namespace: Value,
+    call: &mut NativeCall<'_, J>,
+    namespace: Option<StringId>,
     builtins: Builtins,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
     let flags = call
         .record(&[
             ("strings", Value::Boolean(builtins.strings)),
-            ("namespace", namespace),
+            ("namespace", namespace.map_or(Value::Null, Value::String)),
             ("duplicate", Value::Boolean(builtins.duplicate)),
         ])
         .await?;
-    Ok(HostResult::Return(Value::Object(flags)))
+    Ok(NativeResult::Return(Value::Object(flags)))
 }

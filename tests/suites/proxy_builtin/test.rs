@@ -142,25 +142,29 @@ fn eligibility_and_revocation() {
 /// unpublished. An out-of-range handler cannot alias the newly created proxy.
 #[test]
 fn atomic_pair() {
-    let mut heap = Heap::new();
-    let mut budget = Budget::new(&Policy::permissive());
     let programs = Programs::new();
-    let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 16;
-    run(heap.reserve(&Local, &mut budget, count, 32)).unwrap();
-    heap.initialize_roots(&Local, &mut budget).unwrap();
-    let object = heap
-        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
-        .unwrap();
-    heap.install_intrinsic(Intrinsic::ObjectPrototype, object)
-        .unwrap();
-    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Prototype));
-    let function = heap
-        .create_object(&Local, &mut budget, kind, Some(object))
-        .unwrap();
-    heap.install_intrinsic(Intrinsic::FunctionPrototype, function)
-        .unwrap();
+    let setup = |budget: &mut Budget| {
+        let mut heap = Heap::new();
+        let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 16;
+        run(heap.reserve(&Local, budget, count, 32)).unwrap();
+        heap.initialize_roots(&Local, budget).unwrap();
+        let object = heap
+            .create_object(&Local, budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::ObjectPrototype, object)
+            .unwrap();
+        let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Prototype));
+        let function = heap
+            .create_object(&Local, budget, kind, Some(object))
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::FunctionPrototype, function)
+            .unwrap();
+        (heap, object, function)
+    };
+    let mut budget = Budget::new(&Policy::permissive());
+    let (mut heap, _, function) = setup(&mut budget);
     let count = heap.slot_count().unwrap();
-    let mut create = |budget: &mut Budget, handler| {
+    let create = |heap: &mut Heap<Local>, budget: &mut Budget, handler| {
         let call = Call {
             receiver: Value::Null,
             new_target: None,
@@ -169,7 +173,7 @@ fn atomic_pair() {
         let result = run(jillclimb_proxy_builtin::create(
             &Local,
             budget,
-            &mut heap,
+            heap,
             &programs,
             ProxyMethod::Revocable,
             call,
@@ -180,19 +184,22 @@ fn atomic_pair() {
         result
     };
     assert!(matches!(
-        create(&mut budget, Value::Object(ObjectId::new(count))),
+        create(&mut heap, &mut budget, Value::Object(ObjectId::new(count))),
         Err(Fault::InvalidState)
     ));
     // No TypeError prototype was installed. Diagnostic creation must fail
     // without publishing a partial object or aliasing the next valid ID.
     assert!(matches!(
-        create(&mut budget, Value::Null),
+        create(&mut heap, &mut budget, Value::Null),
         Err(Fault::InvalidState)
     ));
     for fuel in 0..512 {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
-        match create(&mut Budget::new(&policy), Value::Object(object)) {
+        let mut budget = Budget::new(&policy);
+        let (mut heap, object, target) = setup(budget.host_setup().budget());
+        assert_eq!(target, function);
+        match create(&mut heap, &mut budget, Value::Object(object)) {
             Ok(BuiltinStep::Return(Value::Object(_))) => return,
             Err(Fault::Exhausted(Resource::Fuel)) => {}
             result => panic!("unexpected {result:?}"),

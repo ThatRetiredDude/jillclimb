@@ -1,0 +1,10 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const x = new WebAssembly.Instance(module).exports;
+let secret, open, refused = false;
+try {{ x.private(); }} catch (error) {{ secret = error; }}
+try {{ x.public(); }} catch (error) {{ open = error; }}
+try {{ secret.getArg(x.tag, 0); }} catch (error) {{
+  refused = error instanceof TypeError;
+}}
+secret instanceof WebAssembly.Exception && !secret.is(x.tag)
+  && refused && open.is(x.tag) && open.getArg(x.tag, 0) === 7;

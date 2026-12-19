@@ -5,12 +5,11 @@ use core::pin::pin;
 
 use jillclimb_bigint::BigInt;
 use jillclimb_bigint_convert::ParseError;
-use jillclimb_bigint_ops::Integer;
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_binary::to_integer_saturating;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::to_number;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::BigIntMethod;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource, Stop};
@@ -22,7 +21,10 @@ const RANGE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Erro
 
 /// Guest frames retain only values and conversion state across callbacks.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
+pub struct Resume(PendingGetter<PendingIntegers<Conversion>>);
+
+#[derive(Clone, Copy, Debug)]
+struct Conversion {
     primitive: jillclimb_primitive::Resume,
     input: Input,
 }
@@ -49,10 +51,16 @@ impl Input {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|primitive| Resume {
+                let primitive = match step {
+                    CallStep::Complete(done) => return Ok(CallStep::Complete(done)),
+                    CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+                };
+                let conversion = integers.suspend(Conversion {
                     primitive,
                     input: self,
-                }));
+                })?;
+                let saved = heap.suspend_getter(conversion)?;
+                return Ok(step.map_resume(|_| Resume(saved)));
             };
             let result = match self {
                 Self::Constructor => {
@@ -100,16 +108,12 @@ impl Input {
                         return Ok(TYPE_ERROR);
                     };
                     let radix = to_integer_saturating(number);
-                    if !(2..=36).contains(&radix) {
+                    let Some(radix) = jillclimb_bigint_format::Radix::new(radix) else {
                         return Ok(RANGE_ERROR);
-                    }
-                    let radix = u8::try_from(radix).map_err(|_| Fault::Overflow)?;
+                    };
+                    let integer = read(host, budget, integers, id)?;
                     let id = pin!(jillclimb_bigint_format::format(
-                        host,
-                        budget,
-                        heap,
-                        integers.get(id)?,
-                        radix
+                        host, budget, heap, integer, radix
                     ))
                     .await?;
                     return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
@@ -131,6 +135,10 @@ struct Width {
     signed: bool,
 }
 
+// Lookup must use the admitted table. A function pointer cannot capture another one.
+type Lookup<H, T> =
+    fn(&BigInts<H>, BigIntId) -> Result<Option<T>, Fault<<H as jillclimb_policy::Host>::Error>>;
+
 /// ECMA-262 §21.2. Validate receivers before invoking guest hooks. Only
 /// the constructor accepts a Number produced by a conversion.
 pub async fn begin<H>(
@@ -144,6 +152,8 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
@@ -159,10 +169,11 @@ where
             let Some(id) = receiver(heap, call.receiver)? else {
                 return Ok(TYPE_ERROR);
             };
-            let integer = integers.get(id)?;
             if method == BigIntMethod::ValueOf {
+                let id = integers.existing(host, budget, id)?.commit(|| {})?;
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::BigInt(id))));
             }
+            let integer = read(host, budget, integers, id)?;
             if method == BigIntMethod::ToLocaleString {
                 // The VM routes locale methods through numeric_call.
                 // Direct callers can request the English default here.
@@ -207,6 +218,9 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    let resume = resume.0.enter(heap)?.enter(integers)?;
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     let step = pin!(jillclimb_primitive::resume(
         host,
         budget,
@@ -234,8 +248,9 @@ where
         host,
         budget,
         heap,
+        integers,
         primitive,
-        |id| Ok(Some(integers.bits64(id)?)),
+        |integers, id| Ok(Some(integers.bits64(id)?)),
         |units, budget| {
             let n = jillclimb_bigint_convert::parse_u64(units, &mut || {
                 budget.spend(host, Resource::Fuel, 1)
@@ -262,8 +277,9 @@ where
         host,
         budget,
         heap,
+        integers,
         primitive,
-        |id| Ok(integers.get(id)?.as_i128()),
+        |integers, id| Ok(integers.get(id)?.as_i128()),
         |units, budget| {
             jillclimb_bigint_convert::parse_i128(units, &mut || {
                 budget.spend(host, Resource::Fuel, 1)
@@ -276,14 +292,17 @@ fn fixed<H, T>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
+    integers: &BigInts<H>,
     primitive: Value,
-    integer: impl FnOnce(BigIntId) -> Result<Option<T>, Fault<H::Error>>,
+    integer: Lookup<H, T>,
     text: impl FnOnce(&[u16], &mut Budget) -> Result<Option<T>, ParseError<Stop>>,
 ) -> Result<Result<T, ErrorKind>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
     T: From<bool>,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
         return Err(stop.fault());
     }
@@ -295,7 +314,11 @@ where
             Ok(Err(ErrorKind::Type))
         }
         Value::Boolean(value) => Ok(Ok(T::from(value))),
-        Value::BigInt(id) => integer(id).map(bounded),
+        Value::BigInt(id) => {
+            let n = integer(integers, id);
+            budget.check(host)?;
+            n.map(bounded)
+        }
         Value::String(id) => match heap.string(id) {
             Err(cause) => Err(cause),
             Ok(units) => match text(units, budget) {
@@ -334,14 +357,24 @@ async fn convert<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     let integer = match primitive {
         Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
             return Ok(Err(ErrorKind::Type));
         }
-        Value::Boolean(true) => Integer::Borrowed(BigInt::ONE),
-        Value::Boolean(false) => Integer::Borrowed(BigInt::ZERO),
-        Value::BigInt(id) => Integer::Stored(id),
+        Value::Boolean(true) => BigInt::ONE,
+        Value::Boolean(false) => BigInt::ZERO,
+        Value::BigInt(id) => {
+            if let Some(Width { bits, signed }) = width {
+                return pin!(jillclimb_bigint_ops::truncate(
+                    host, budget, integers, id, bits, signed
+                ))
+                .await;
+            }
+            return integers.existing(host, budget, id)?.commit(|| {}).map(Ok);
+        }
         Value::String(id) => {
             let units = heap.string(id)?;
             if let Some(Width { bits, signed }) = width {
@@ -359,20 +392,13 @@ where
         // Callers must complete ToPrimitive before entering this operation.
         Value::Object(_) => return Err(Fault::Unsupported),
     };
-    let id = match (width, integer) {
-        (Some(Width { bits, signed }), integer) => {
-            return pin!(jillclimb_bigint_ops::truncate(
-                host, budget, integers, integer, bits, signed
-            ))
-            .await;
-        }
-        (None, Integer::Borrowed(value)) => pin!(integers.intern(host, budget, value)).await?,
-        (None, Integer::Stored(id)) => {
-            integers.get(id)?;
-            id
-        }
-    };
-    Ok(Ok(id))
+    if let Some(Width { bits, signed }) = width {
+        return pin!(jillclimb_bigint_ops::truncate_value(
+            host, budget, integers, integer, bits, signed
+        ))
+        .await;
+    }
+    Ok(Ok(pin!(integers.intern(host, budget, integer)).await?))
 }
 
 /// `ThisBigIntValue` inspects only the internal slot, without calling
@@ -391,4 +417,19 @@ where
         return Ok(Some(id));
     }
     Ok(None)
+}
+
+/// A rejected view can cancel its payer just as a successful loan can.
+fn read<'a, H>(
+    host: &H,
+    budget: &mut Budget,
+    integers: &'a BigInts<H>,
+    id: BigIntId,
+) -> Result<BigInt<'a>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let result = integers.get(id);
+    budget.check(host)?;
+    result
 }

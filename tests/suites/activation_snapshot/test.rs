@@ -7,7 +7,8 @@ use std::convert::Infallible;
 
 use jillclimb::{
     Atom, CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource,
-    SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
+    SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -151,21 +152,29 @@ fn module_handlers_keep_result_identity() {
         ] {
             let live = Realm::new(&Local, &policy);
             let setup = include_str!("cases/module_handlers_keep_result_identity_setup.js");
-            let reason = execute(&live, setup);
-            assert!(matches!(reason, Value::Object(_)));
-            let reason = live.retain(reason).unwrap().persist().unwrap();
+            let setup = run(pin!(compile(
+                &Local,
+                setup,
+                CompileOptions::default(),
+                &Policy::default()
+            )))
+            .unwrap();
+            let reason = run(pin!(live.execute_owned_object(&setup)))
+                .unwrap()
+                .unwrap();
             let start = || {
-                let value = run(pin!(live.execute(&module))).unwrap();
-                let Value::Object(id) = value else {
-                    panic!("missing evaluation promise");
-                };
-                assert_eq!(live.promise_result(id).unwrap(), None);
-                live.retain(value).unwrap().persist().unwrap()
+                run(pin!(live.execute_owned_object(&module)))
+                    .unwrap()
+                    .unwrap()
             };
-            let (a, b) = (start(), start());
+            let roots = [start(), start(), reason];
+            let [a, b, _] = roots.each_ref().map(|h| live.object_handle(h).unwrap());
             assert_ne!(a, b);
+            assert_eq!(live.promise_result(a).unwrap(), None);
+            assert_eq!(live.promise_result(b).unwrap(), None);
             let mut stream = Output::new(codecs[0]);
             let mut saved = live.snapshot(&mut stream).unwrap();
+            let mut handles = roots.each_ref().map(|h| saved.object(h.key()).unwrap());
             // Keep the restore and two job futures out of the frame that owns
             // the codecs and checkpoints. Local completes each on the first poll.
             let restore = |saved: &jillclimb::Checkpoint, stream: &Output| {
@@ -176,21 +185,20 @@ fn module_handlers_keep_result_identity() {
             let mut jobs = 0;
             loop {
                 let copy = restore(&saved, &stream);
+                let restored = handles.map(|h| copy.restored_object(h).unwrap());
                 let ready = next(&live);
                 assert_eq!(next(&copy), ready);
                 if !ready {
-                    for realm in [&live, &copy] {
-                        let reason = realm.claim(reason).unwrap().get().unwrap();
-                        let Value::Object(a) = realm.claim(a).unwrap().get().unwrap() else {
-                            panic!("missing first promise");
-                        };
-                        let Value::Object(b) = realm.claim(b).unwrap().get().unwrap() else {
-                            panic!("missing second promise");
-                        };
+                    for (realm, roots) in [(&live, &roots), (&copy, &restored)] {
+                        let [a, b, reason] =
+                            roots.each_ref().map(|h| realm.object_handle(h).unwrap());
                         assert_ne!(a, b);
-                        assert_eq!(realm.promise_result(a).unwrap(), Some(Value::Undefined));
+                        assert_eq!(
+                            realm.promise_result(a).unwrap(),
+                            Some(ValueHandle::Undefined)
+                        );
                         assert!(matches!(realm.promise_result(b),
-                            Err(ExecutionError::Exception(value)) if value == reason));
+                            Err(ExecutionError::Exception(value)) if value == ValueHandle::Object(reason)));
                         let result =
                             include_str!("cases/module_handlers_keep_result_identity_2.js");
                         assert_eq!(execute(realm, result), Value::Boolean(true));
@@ -204,6 +212,7 @@ fn module_handlers_keep_result_identity() {
                 let expected = live.snapshot(&mut reference).unwrap();
                 stream = Output::new(codec);
                 saved = copy.snapshot(&mut stream).unwrap();
+                handles = restored.each_ref().map(|h| saved.object(h.key()).unwrap());
                 assert_eq!(stream.bytes(), reference.bytes());
                 for &resource in Resource::ALL {
                     assert_eq!(
@@ -233,12 +242,8 @@ fn reject_crossed_module_frames() {
             &policy,
         ))
         .unwrap();
-        let start = || {
-            let value = run(realm.execute(&code)).unwrap();
-            realm.retain(value).unwrap().persist().unwrap()
-        };
-        let a = start();
-        let b = start();
+        let start = || run(realm.execute_owned_object(&code)).unwrap().unwrap();
+        let roots = [start(), start()];
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let frames: Vec<_> = stream
@@ -296,18 +301,20 @@ fn reject_crossed_module_frames() {
             Err(SnapshotError::Invalid)
         ));
         let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
-        for instance in [&realm, &copy] {
+        let restored = roots.each_ref().map(|h| {
+            copy.restored_object(checkpoint.object(h.key()).unwrap())
+                .unwrap()
+        });
+        for (instance, roots) in [(&realm, &roots), (&copy, &restored)] {
             for _ in 0..4 {
                 assert!(run(instance.run_next_job()).unwrap());
             }
             assert!(!run(instance.run_next_job()).unwrap());
-            for handle in [a, b] {
-                let Value::Object(id) = instance.claim(handle).unwrap().get().unwrap() else {
-                    panic!("missing evaluation promise");
-                };
+            for root in roots {
+                let id = instance.object_handle(root).unwrap();
                 assert!(matches!(
                     instance.promise_result(id),
-                    Err(ExecutionError::Exception(Value::Number(42.0)))
+                    Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(42.0)
                 ));
             }
         }
@@ -616,6 +623,13 @@ fn malformed_frames() {
         let bv = execute(&realm, include_str!("cases/read_b.js"));
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
+        // Version 31 charged a different amount per parked activation.
+        stream.reject(
+            &policy,
+            &checkpoint,
+            &[(0, Atom::U32(31))],
+            &SnapshotError::Version,
+        );
         let a = stream.frame(av);
         let b = stream.frame(bv);
         let brand = stream
@@ -696,6 +710,7 @@ fn private_owner_and_slots() {
             (left[1], token),
             (token, left[0]),
             (token, *right.last().unwrap()),
+            (*right.last().unwrap(), right[0]),
         ] {
             let mut bad = stream.clone();
             bad.atoms[dest] = stream.atoms[src];
@@ -1349,4 +1364,51 @@ fn parked_completions_share_live_heap_links() {
             include_str!("cases/parked_completions_share_live_heap_links_check_2.js"),
         ],
     );
+}
+
+/// A captured array-like source and its argument must agree even if
+/// both handles are individually valid and predate the result promise.
+#[test]
+fn suspended_factory_matches_its_argument() {
+    use Atom::{U8, U32, U64};
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(source) = execute(
+            &realm,
+            include_str!("cases/suspended_factory_matches_its_argument.js"),
+        ) else {
+            panic!("missing source")
+        };
+        let Value::Object(other) = execute(
+            &realm,
+            include_str!("cases/suspended_factory_matches_its_argument_2.js"),
+        ) else {
+            panic!("missing alternative")
+        };
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let source = U32(source.index());
+        // Copy index and phase, captured source and length, then argument.
+        let point = stream.unique(&[U64(0), U8(0), U8(6), source, U64(2), U8(6), source]);
+        for at in [point + 3, point + 6] {
+            stream.reject(
+                &policy,
+                &checkpoint,
+                &[(at, U32(other.index()))],
+                &SnapshotError::Invalid,
+            );
+        }
+        let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        for _ in 0..3 {
+            assert!(run(copy.run_next_job()).unwrap());
+        }
+        assert!(!run(copy.run_next_job()).unwrap());
+        assert_eq!(
+            execute(
+                &copy,
+                include_str!("cases/suspended_factory_matches_its_argument_3.js")
+            ),
+            Value::Boolean(true)
+        );
+    }
 }

@@ -377,6 +377,79 @@ operators!(BinaryOp {
     BitAnd = 13, BitOr = 14, BitXor = 15, LeftShift = 16, RightShift = 17,
     UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
 });
+
+impl BinaryOp {
+    /// Classify every decoded selector before dispatch to specialized operators.
+    pub const fn kind(self) -> BinaryKind {
+        match self {
+            Self::Add => BinaryKind::Numeric(NumericOp::Add),
+            Self::Subtract => BinaryKind::Numeric(NumericOp::Subtract),
+            Self::Multiply => BinaryKind::Numeric(NumericOp::Multiply),
+            Self::Divide => BinaryKind::Numeric(NumericOp::Divide),
+            Self::Remainder => BinaryKind::Numeric(NumericOp::Remainder),
+            Self::Exponentiate => BinaryKind::Numeric(NumericOp::Exponentiate),
+            Self::BitAnd => BinaryKind::Numeric(NumericOp::BitAnd),
+            Self::BitOr => BinaryKind::Numeric(NumericOp::BitOr),
+            Self::BitXor => BinaryKind::Numeric(NumericOp::BitXor),
+            Self::LeftShift => BinaryKind::Numeric(NumericOp::LeftShift),
+            Self::RightShift => BinaryKind::Numeric(NumericOp::RightShift),
+            Self::UnsignedRightShift => BinaryKind::Numeric(NumericOp::UnsignedRightShift),
+            Self::Equal => BinaryKind::Compare(Comparison::Equal),
+            Self::NotEqual => BinaryKind::Compare(Comparison::NotEqual),
+            Self::Less => BinaryKind::Compare(Comparison::Less),
+            Self::LessEqual => BinaryKind::Compare(Comparison::LessEqual),
+            Self::Greater => BinaryKind::Compare(Comparison::Greater),
+            Self::GreaterEqual => BinaryKind::Compare(Comparison::GreaterEqual),
+            Self::StrictEqual => BinaryKind::StrictEqual,
+            Self::StrictNotEqual => BinaryKind::StrictNotEqual,
+            Self::In => BinaryKind::In,
+            Self::InstanceOf => BinaryKind::InstanceOf,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryKind {
+    Numeric(NumericOp),
+    Compare(Comparison),
+    StrictEqual,
+    StrictNotEqual,
+    In,
+    InstanceOf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NumericOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Exponentiate,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LeftShift,
+    RightShift,
+    UnsignedRightShift,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl Comparison {
+    pub const fn loose(self) -> bool {
+        matches!(self, Self::Equal | Self::NotEqual)
+    }
+}
+
 operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3, Super = 4 });
 operators!(ImportPhase { Evaluation = 0, Source = 1, Deferred = 2 });
 operators!(ObjectCheck { Object = 0, Iterator = 1, Close = 2, Pattern = 3 });

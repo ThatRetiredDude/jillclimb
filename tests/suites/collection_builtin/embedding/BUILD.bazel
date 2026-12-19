@@ -30,6 +30,9 @@ host_test(
     ]),
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/snapshot",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
     ],

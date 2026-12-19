@@ -3,11 +3,16 @@
 #![cfg(test)]
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Local, run};
 
 fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
+    execute_value(realm, source).raw()
+}
+
+fn execute_value(realm: &Realm<'_, Local>, source: &str) -> ValueHandle {
     let program = run(compile(
         &Local,
         source,
@@ -15,7 +20,7 @@ fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
         &Policy::default(),
     ))
     .unwrap();
-    run(realm.execute(&program)).unwrap_or_else(|err| panic!("{source} {err:?}"))
+    run(realm.execute_value(&program)).unwrap_or_else(|err| panic!("{source} {err:?}"))
 }
 
 /// The caller receives a promise at the first await. Resuming a ready
@@ -195,12 +200,14 @@ fn abrupt_promise_resolve() {
 #[test]
 fn dormant_reactions() {
     let realm = Realm::new(&Local, &Policy::default());
-    let Value::Object(f) = execute(&realm, include_str!("cases/dormant_reactions.js")) else {
+    let Some(f) = execute_value(&realm, include_str!("cases/dormant_reactions.js")).object() else {
         panic!("missing async function")
     };
     for n in [3.0, 1.0] {
         assert!(matches!(
-            run(realm.call(f, Value::Undefined, &[Value::Number(n)])).unwrap(),
+            run(realm.call(f, ValueHandle::Undefined, &[ValueHandle::Number(n)]))
+                .unwrap()
+                .raw(),
             Value::Object(_)
         ));
     }

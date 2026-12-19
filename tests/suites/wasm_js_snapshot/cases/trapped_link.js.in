@@ -1,0 +1,22 @@
+// Active elements publish readers before start traps or throws a Wasm payload.
+const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const table = new WebAssembly.Table({{ element: "anyfunc", initial: 1 }});
+const tag = new WebAssembly.Tag({{ parameters: ["externref"] }});
+function publish(marker, trap) {{
+  const token = {{}};
+  const check = value => value === token ? marker : 0;
+  try {{
+    new WebAssembly.Instance(mod, {{ m: {{ table, token, tag, trap, check }} }});
+    throw "missing start error";
+  }} catch (error) {{
+    if (trap) {{
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+    }} else if (!(error instanceof WebAssembly.Exception) ||
+               error.getArg(tag, 0) !== token) {{
+      throw error;
+    }}
+  }}
+  return table.get(0);
+}}
+const first = publish(17, 1);
+const second = publish(29, 0);

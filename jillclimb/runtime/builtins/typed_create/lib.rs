@@ -6,20 +6,21 @@ use core::pin::pin;
 use jillclimb_access::Get;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_binary::{ElementType, Numeric};
-use jillclimb_buffer_builtin::{Backing, Failure, Inputs};
+use jillclimb_buffer_builtin::{Failure, Inputs};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::{Call, ErrorKind};
 use jillclimb_heap::{HeapHost, ObjectKind, index_units};
 use jillclimb_intrinsic::{
     ArrayMethod, Builtin, Intrinsic, Role, TypedArrayMethod, WellKnownSymbol,
 };
-use jillclimb_length::Length;
+use jillclimb_length::{Length, absolute_index};
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_to_object::get_prototype_from_constructor;
-use jillclimb_typed_array::{Buffer, TypedArray};
-use jillclimb_uint8_codec::Decoded;
+use jillclimb_typed_array::Buffer;
+use jillclimb_uint8_codec::{Decode, Decoded};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
-use jillclimb_view_access::{Indexed, ORDER, Views, numeric};
+use jillclimb_view_access::{Indexed, ORDER, Views, encode};
+use jillclimb_view_reference::Pending;
 
 /// Both directions of ECMA-262 Table 71.
 macro_rules! names {
@@ -47,20 +48,41 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub const fn allocate(self, length: usize, source: Source<'_>) -> Creation<'_> {
-        Creation::Allocate {
-            prototype: self.prototype,
-            element: self.element,
-            length,
-            source,
-        }
+    pub fn zeros<H>(
+        self,
+        state: &mut Views<'_, H>,
+        length: usize,
+    ) -> Result<Creation<'static>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        Creation::new(state, Plan::Zeros(self, length))
     }
 
-    pub fn copy<E>(self, indexed: Indexed) -> Result<Creation<'static>, Failure<E>> {
+    pub fn list<'a, H>(
+        self,
+        state: &mut Views<'_, H>,
+        values: &'a [Value],
+    ) -> Result<Creation<'a>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        Creation::new(state, Plan::Elements(self, Source::List(values)))
+    }
+
+    pub fn copy<H>(
+        self,
+        state: &mut Views<'_, H>,
+        object: ObjectId,
+    ) -> Result<Creation<'static>, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let indexed = state.indexed(object)?;
         let shape = indexed.backing.shape;
         indexed.view.bounds(shape)?;
         let source = Source::View(indexed, Selection::Raw);
-        Ok(self.allocate(indexed.view.length(shape), source))
+        Ok(Creation::new(state, Plan::Elements(self, source))?)
     }
 
     /// Alignment precedes length conversion, even for a detached buffer.
@@ -71,33 +93,84 @@ impl Layout {
         Ok(offset)
     }
 
-    pub fn alias<E>(
+    pub fn alias<H>(
         self,
-        backing: Backing,
+        state: &mut Views<'_, H>,
+        buffer: ObjectId,
         offset: usize,
         length: Option<usize>,
-    ) -> Result<Creation<'static>, Failure<E>> {
-        let view = TypedArray::new(self.element, backing.shape, offset, length)?;
-        Ok(Creation::Alias {
-            prototype: self.prototype,
-            buffer: backing.object,
-            view,
-        })
+    ) -> Result<Creation<'static>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        Creation::new(
+            state,
+            Plan::Alias {
+                layout: self,
+                buffer,
+                offset,
+                length,
+            },
+        )
     }
 }
 
-pub enum Creation<'a> {
+/// An alias binds its backing and layout. Element lists and unchanged
+/// views determine their own allocation length. Every retained ID remains
+/// scoped to the issuing heap and integer table until publication.
+pub struct Creation<'a>(Pending<Plan<'a>>);
+
+enum Plan<'a> {
+    /// Static `Uint8Array` decoding determines both the element and length.
+    Decode(StringId, Decode),
     Alias {
-        prototype: ObjectId,
+        layout: Layout,
         buffer: ObjectId,
-        view: TypedArray,
+        offset: usize,
+        length: Option<usize>,
     },
-    Allocate {
-        prototype: ObjectId,
-        element: ElementType,
-        length: usize,
-        source: Source<'a>,
-    },
+    Zeros(Layout, usize),
+    Elements(Layout, Source<'a>),
+}
+
+impl<'a> Creation<'a> {
+    fn new<H>(state: &mut Views<'_, H>, plan: Plan<'a>) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        state.heap.check_payer(state.budget)?;
+        Ok(Self(Pending::new(state, plan)?))
+    }
+}
+
+impl Creation<'static> {
+    pub fn decode<H>(
+        state: &mut Views<'_, H>,
+        string: StringId,
+        codec: Decode,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        Self::new(state, Plan::Decode(string, codec))
+    }
+
+    pub fn reverse<H>(state: &mut Views<'_, H>, object: ObjectId) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let indexed = state.indexed(object)?;
+        let shape = indexed.backing.shape;
+        indexed.view.bounds(shape)?;
+        Length::new(indexed.view.length(shape)).ok_or(Fault::Overflow)?;
+        let element = indexed.view.element();
+        let prototype = state.heap.intrinsic(default_prototype(element)?)?;
+        let layout = Layout { element, prototype };
+        Ok(Self::new(
+            state,
+            Plan::Elements(layout, Source::View(indexed, Selection::Reverse)),
+        )?)
+    }
 }
 
 impl Creation<'_> {
@@ -108,24 +181,50 @@ impl Creation<'_> {
         H: HeapHost + BufferHost + BigIntHost,
     {
         let host = state.host;
-        let (prototype, element, length, source) = match self {
-            Self::Alias {
-                prototype,
-                buffer,
-                view,
-            } => {
-                pin!(state.heap.reserve(host, state.budget, 1, 0)).await?;
-                let kind = ObjectKind::TypedArray { buffer, view };
-                return Ok(state
-                    .heap
-                    .create_object(host, state.budget, kind, Some(prototype))?);
+        let (prototype, element, length, source) = match self.0.enter(state)? {
+            Plan::Decode(string, codec) => {
+                let input = state.heap.string(string)?;
+                let plan = codec.measure(host, state.budget, input, input.len())?;
+                if plan.invalid() {
+                    return Err(Failure::Guest(ErrorKind::Syntax));
+                }
+                (
+                    state.heap.intrinsic(Intrinsic::Uint8ArrayPrototype)?,
+                    ElementType::Uint8,
+                    plan.written(),
+                    Initializer::Decoded(plan),
+                )
             }
-            Self::Allocate {
-                prototype,
-                element,
+            Plan::Alias {
+                layout,
+                buffer,
+                offset,
                 length,
-                source,
-            } => (prototype, element, length, source),
+            } => {
+                let request = jillclimb_heap::BufferAlias::Elements {
+                    element: layout.element,
+                    byte_offset: offset,
+                    length,
+                };
+                return Ok(pin!(state.heap.create_buffer_alias(
+                    host,
+                    state.budget,
+                    state.buffers,
+                    buffer,
+                    request,
+                    Some(layout.prototype)
+                ))
+                .await??);
+            }
+            Plan::Zeros(layout, length) => {
+                (layout.prototype, layout.element, length, Initializer::Zeros)
+            }
+            Plan::Elements(layout, source) => (
+                layout.prototype,
+                layout.element,
+                source.length(),
+                Initializer::Elements(source),
+            ),
         };
         let bytes = length.checked_mul(element.size()).ok_or(Fault::Overflow)?;
         let shape = Buffer::new(bytes, None)?;
@@ -133,19 +232,26 @@ impl Creation<'_> {
             state.budget.check(host)?;
             return Err(Failure::Guest(ErrorKind::Range));
         }
-        let view = TypedArray::new(element, shape, 0, Some(length))?;
         let base = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
         let pending = pin!(state.buffers.prepare(host, state.budget, shape)).await?;
         // InitializeTypedArrayFromTypedArray allocates before comparing
         // content types, even for a copy containing no elements.
-        if let Source::View(indexed, Selection::Raw) = &source
+        if let Initializer::Elements(Source::View(indexed, Selection::Raw)) = &source
             && indexed.view.element().is_bigint() != element.is_bigint()
         {
             drop(pending);
             state.budget.check(host)?;
             return Err(Failure::Guest(ErrorKind::Type));
         }
-        let mut pending = pin!(pending.initialize_async(async |buffers, bytes, budget| {
+        let pending = pin!(pending.initialize_async(async |buffers, bytes, budget| {
+            let source = match source {
+                Initializer::Zeros => return Ok(()),
+                Initializer::Decoded(plan) => {
+                    plan.write(host, budget, bytes)?;
+                    return Ok(());
+                }
+                Initializer::Elements(source) => source,
+            };
             let mut input = Inputs {
                 host,
                 budget,
@@ -155,15 +261,12 @@ impl Creation<'_> {
             pin!(source.initialize(&mut input, state.integers, element, bytes)).await
         }))
         .await?;
-        pin!(state.heap.reserve(host, pending.budget(), 2, 0)).await?;
-        let mut batch = state.heap.batch();
-        let kind = ObjectKind::ArrayBuffer(pending.id());
-        let buffer = batch.create_object(host, pending.budget(), kind, Some(base))?;
-        let kind = ObjectKind::TypedArray { buffer, view };
-        let object = batch.create_object(host, pending.budget(), kind, Some(prototype))?;
-        pending.commit()?;
-        batch.commit();
-        Ok(object)
+        Ok(pin!(
+            state
+                .heap
+                .publish_buffer(pending.ready(), Some(base), Some((element, prototype)))
+        )
+        .await?)
     }
 }
 
@@ -187,15 +290,30 @@ impl Argument {
     }
 }
 
-pub enum Source<'a> {
+enum Initializer<'a> {
     Zeros,
-    Decoded(StringId, Decoded),
+    Elements(Source<'a>),
+    Decoded(Decoded<'a>),
+}
+
+enum Source<'a> {
     View(Indexed, Selection),
-    Object(ObjectId),
+    Object(ObjectId, usize),
     List(&'a [Value]),
 }
 
 impl Source<'_> {
+    fn length(&self) -> usize {
+        match *self {
+            Self::Object(_, length) => length,
+            Self::List(values) => values.len(),
+            Self::View(_, Selection::With { length, .. }) => length.get(),
+            Self::View(indexed, Selection::Reverse | Selection::Raw | Selection::Values) => {
+                indexed.view.length(indexed.backing.shape)
+            }
+        }
+    }
+
     async fn initialize<H>(
         &self,
         input: &mut Inputs<'_, H>,
@@ -206,35 +324,21 @@ impl Source<'_> {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        if matches!(self, Self::Zeros) {
-            return Ok(());
-        }
-        if let Self::Decoded(string, plan) = *self {
-            if element != ElementType::Uint8 || plan.invalid() {
-                return Err(Fault::InvalidState.into());
-            }
-            plan.write(input.host, input.budget, input.heap.string(string)?, bytes)?;
-            return Ok(());
-        }
         let chunks = bytes.chunks_exact_mut(element.size());
         for (k, out) in (0..chunks.len()).zip(chunks) {
-            // Keep only the private destination and the next index across
-            // the wait. Acquire any shared source lane after payment.
+            // Reacquire the shared source only after its read is funded.
             input.budget.charge_fuel(input.host, 1).await?;
-            let value = match *self {
-                Self::View(_, Selection::With { index, value }) if k == index => value,
+            let mut dest = element.zero();
+            let primitive = match *self {
+                Self::View(_, Selection::With { index, value, .. }) if k == index => {
+                    dest.set(value).map_err(|_| Fault::InvalidState)?;
+                    None
+                }
                 Self::View(indexed, Selection::With { .. })
                     if indexed.view.index(indexed.backing.shape, k).is_none() =>
                 {
                     // Conversion may have shrunk a length-tracking source.
-                    numeric(
-                        input.host,
-                        input.budget,
-                        input.heap,
-                        integers,
-                        element,
-                        Value::Undefined,
-                    )?
+                    Some(Value::Undefined)
                 }
                 Self::View(indexed, selection) => {
                     let shape = indexed.backing.shape;
@@ -261,53 +365,51 @@ impl Source<'_> {
                             .read(input.host, indexed.backing.id, range, out)?;
                         continue;
                     }
-                    let mut bytes = [0; 8];
-                    let raw = bytes
-                        .get_mut(..src_type.size())
-                        .ok_or(Fault::InvalidState)?;
-                    input
-                        .buffers
-                        .read(input.host, indexed.backing.id, range, raw)?;
-                    src_type.get(raw, ORDER).map_err(|_| Fault::InvalidState)?
-                }
-                Self::Object(object) => {
-                    let value = item(input, object, k)?;
-                    numeric(
+                    let mut source = src_type.zero();
+                    input.buffers.read(
                         input.host,
-                        input.budget,
-                        input.heap,
-                        integers,
-                        element,
-                        value,
-                    )?
+                        indexed.backing.id,
+                        range,
+                        source.bytes_mut(),
+                    )?;
+                    dest.set(source.decode(ORDER))
+                        .map_err(|_| Fault::InvalidState)?;
+                    None
                 }
-                Self::List(values) => {
-                    let value = *values.get(k).ok_or(Fault::InvalidState)?;
-                    numeric(
-                        input.host,
-                        input.budget,
-                        input.heap,
-                        integers,
-                        element,
-                        value,
-                    )?
-                }
-                Self::Zeros | Self::Decoded(..) => return Err(Fault::InvalidState.into()),
+                Self::Object(object, _) => Some(item(input, object, k)?),
+                Self::List(values) => Some(*values.get(k).ok_or(Fault::InvalidState)?),
             };
-            element
-                .set(out, ORDER, value)
-                .map_err(|_| Fault::InvalidState)?;
+            if let Some(value) = primitive {
+                encode(
+                    input.host,
+                    input.budget,
+                    input.heap,
+                    integers,
+                    dest.input(),
+                    value,
+                )?;
+            }
+            dest.reorder(ORDER);
+            let encoded = dest.bytes();
+            if encoded.len() != out.len() {
+                return Err(Fault::InvalidState.into());
+            }
+            out.copy_from_slice(encoded);
         }
         Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
-pub enum Selection {
+enum Selection {
     Raw,
     Values,
     Reverse,
-    With { index: usize, value: Numeric },
+    With {
+        length: Length,
+        index: usize,
+        value: Numeric,
+    },
 }
 
 names! {
@@ -332,6 +434,39 @@ pub const fn default_prototype<E>(element: ElementType) -> Result<Intrinsic, Fau
     Ok(prototype)
 }
 
+/// The index is relative to the original length. Validate it against
+/// live bounds after converting the replacement for the actual element type.
+pub fn with<H>(
+    state: &mut Views<'_, H>,
+    object: ObjectId,
+    length: Length,
+    index: i64,
+    value: Value,
+) -> Result<Creation<'static>, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    let indexed = state.indexed(object)?;
+    let element = indexed.view.element();
+    let value = state.numeric(element, value)?;
+    let position = absolute_index(index, length.get());
+    let Some(index) = position.filter(|&i| indexed.view.index(indexed.backing.shape, i).is_some())
+    else {
+        return Err(Failure::Guest(ErrorKind::Range));
+    };
+    let prototype = state.heap.intrinsic(default_prototype(element)?)?;
+    let layout = Layout { element, prototype };
+    let selection = Selection::With {
+        length,
+        index,
+        value,
+    };
+    Ok(Creation::new(
+        state,
+        Plan::Elements(layout, Source::View(indexed, selection)),
+    )?)
+}
+
 /// Direct construction when no guest call or iterator work window is required.
 pub fn construct<'a, H>(
     state: &mut Views<'_, H>,
@@ -348,7 +483,7 @@ where
         get_prototype_from_constructor(state.host, state.budget, state.heap, target, default)?;
     let layout = Layout { element, prototype };
     let object = match argument {
-        Argument::Length(n) => return Ok(layout.allocate(n, Source::Zeros)),
+        Argument::Length(n) => return Ok(layout.zeros(state, n)?),
         Argument::Object(id) => id,
     };
     let kind = state.heap.kind(object)?;
@@ -356,13 +491,13 @@ where
         let mut input = state.inputs();
         let offset = layout.offset(input.index(call.arg(1))?)?;
         let length = input.optional_index(call.arg(2))?;
-        return layout.alias(input.buffer(Value::Object(object))?, offset, length);
+        return Ok(layout.alias(state, object, offset, length)?);
     }
     if matches!(kind, ObjectKind::TypedArray { .. }) {
-        return layout.copy(state.indexed(object)?);
+        return layout.copy(state, object);
     }
-    let (length, source) = elements(state, object, element)?;
-    Ok(layout.allocate(length, source))
+    let source = elements(state, object, element)?;
+    Ok(Creation::new(state, Plan::Elements(layout, source))?)
 }
 
 /// Direct factory calls are limited to inert inputs. The VM routes
@@ -386,8 +521,8 @@ where
         return Err(Fault::Unsupported.into());
     };
     let element = element(concrete).ok_or(Failure::Guest(ErrorKind::Type))?;
-    let (length, source) = if method == TypedArrayMethod::Of {
-        (call.args.len(), Source::List(call.args))
+    let source = if method == TypedArrayMethod::Of {
+        Source::List(call.args)
     } else {
         let mapper = call.arg(1);
         if !matches!(mapper, Value::Undefined) {
@@ -408,14 +543,17 @@ where
     let default = default_prototype(element)?;
     let prototype =
         get_prototype_from_constructor(state.host, state.budget, state.heap, target, default)?;
-    Ok(Layout { element, prototype }.allocate(length, source))
+    Ok(Creation::new(
+        state,
+        Plan::Elements(Layout { element, prototype }, source),
+    )?)
 }
 
 fn elements<'a, H>(
     state: &mut Views<'_, H>,
     object: ObjectId,
     element: ElementType,
-) -> Result<(usize, Source<'a>), Failure<H::Error>>
+) -> Result<Source<'a>, Failure<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
@@ -469,7 +607,7 @@ where
             if length != 0 && indexed.view.element().is_bigint() != element.is_bigint() {
                 return Err(Failure::Guest(ErrorKind::Type));
             }
-            return Ok((length, Source::View(indexed, Selection::Values)));
+            return Ok(Source::View(indexed, Selection::Values));
         }
     }
     let mut input = state.inputs();
@@ -482,7 +620,7 @@ where
             item(&mut input, object, k)?;
         }
     }
-    Ok((length, Source::Object(object)))
+    Ok(Source::Object(object, length))
 }
 
 pub fn item<H>(

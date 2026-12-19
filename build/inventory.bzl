@@ -2,6 +2,7 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_common")
 load("//build:cargo.bzl", "CargoPackages")
+load("//build/toolchains:check_sysroot.bzl", "SYSROOT_PROBES")
 
 _Inventory = provider(fields = ["entries", "sources"])
 
@@ -210,20 +211,33 @@ def check_invocations(ctx, target, prefix, core_root = None, tree = None, plugin
 def _inventory_impl(ctx):
     entries = []
     roots = {}
+    test_data = {f.short_path: True for f in ctx.files.probes}
+    files = {f.short_path: True for f in ctx.files.sources}
     if ctx.attr.host_tree:
         policy = ctx.attr.host_tree[_HostTree]
         if policy.tests_only and ctx.attr.non_tests:
             fail("%s must be testonly in //%s" % (ctx.attr.non_tests, ctx.label.package))
         for target in ctx.attr.host:
             check_invocations(ctx, target, policy.prefix)
+            crate = _crate(target)
+            if policy.tests_only and crate.is_test:
+                # Standalone compiler clients and included test modules must
+                # be actual inputs of a local test. Keep all other Rust
+                # sources subject to the crate-root and action checks.
+                for data in crate.compile_data_targets.to_list():
+                    for f in data[DefaultInfo].files.to_list():
+                        if f.is_source and f.short_path in files:
+                            test_data[f.short_path] = True
     for target in ctx.attr.host + ctx.attr.core:
         crate = _crate(target)
         source = crate.root.short_path
         roots[source] = True
         entries.append((crate.name, target.label))
-    files = {f.short_path: True for f in ctx.files.sources}
-    if files != roots:
-        fail("%s declares Rust roots %s, but has sources %s" % (ctx.label.package, roots.keys(), files.keys()))
+    claimed = roots | test_data
+    if files != claimed:
+        missing = [p for p in claimed if p not in files]
+        unclaimed = [p for p in files if p not in claimed]
+        fail("%s has missing Rust roots %s and unclaimed Rust sources %s" % (ctx.label.package, missing, unclaimed))
     return [
         _Inventory(
             entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children]),
@@ -241,6 +255,7 @@ _inventory = rule(
         "children": attr.label_list(providers = [_Inventory]),
         "core": attr.label_list(),
         "host": attr.label_list(aspects = [rust_clippy_aspect]),
+        "probes": attr.label_list(allow_files = [".rs"]),
         "sources": attr.label(),
         "host_tree": attr.label(providers = [_HostTree]),
         "non_tests": attr.string_list(),
@@ -255,8 +270,11 @@ def _finish_impl(name, visibility, children, testonly):
     host = []
     host_tree = None
     non_tests = []
+    probes = []
     rules = native.existing_rules()
     for r in rules.values():
+        if r["kind"] == "check_sysroot":
+            probes = SYSROOT_PROBES
         rust = "crate_name" in r
         executable = r["kind"].endswith("_binary") or r["kind"] == "genrule" and r.get("executable", False)
         if not rust and not executable:
@@ -280,6 +298,8 @@ def _finish_impl(name, visibility, children, testonly):
         host = host,
         host_tree = host_tree,
         non_tests = non_tests,
+        # Claim only the verifier's fixed private inputs, never a directory glob.
+        probes = probes,
         sources = ":_rust_sources",
         tags = ["manual"],
         testonly = testonly,

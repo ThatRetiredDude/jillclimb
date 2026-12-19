@@ -6,12 +6,14 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_error_object::{Diagnostic, TypeMessage};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
 use jillclimb_iterator_argument::{Callback, Count, Role};
-use jillclimb_iterator_record::{Progress, Protocol, Record};
+use jillclimb_iterator_record::{Acquisition, Opening, Progress, Protocol, Record};
 use jillclimb_iterator_result::Resumption;
-use jillclimb_iterator_state::{Cursor, Operation, State};
+use jillclimb_iterator_state::{
+    Advanced, Inner, LazyYield, Limit, Position, Remaining, Start, State, Yielded,
+};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
@@ -24,6 +26,7 @@ type Step = CallStep<Resume>;
 pub struct Resume {
     next: Next,
     realms: Resumption,
+    origin: PendingGetter<()>,
 }
 
 impl Resume {
@@ -37,6 +40,8 @@ impl Resume {
     where
         H: HeapHost,
     {
+        self.origin.enter(heap)?;
+        heap.check_payer(budget)?;
         budget.charge_fuel(host, 1).await?;
         self.realms.activate(heap)?;
         let mut cx = Context {
@@ -44,6 +49,7 @@ impl Resume {
             budget,
             heap,
             realms: self.realms,
+            origin: self.origin,
         };
         let work = match self.next {
             Next::Limit(iterator, operation, next) => {
@@ -53,17 +59,18 @@ impl Resume {
                 .await?;
                 pin!(cx.limit(iterator, operation, step)).await
             }
-            Next::Record(read, next) => {
+            Next::Open(op, next) => Ok(opened(op, next.resume(host, cx.budget, cx.heap, result)?)),
+            Next::OpenInner(visit, mapper, index, next) => {
                 let item = next.resume(host, cx.budget, cx.heap, result)?;
-                match read {
-                    Read::Open(op, count) => opened(op, count, item),
-                    Read::Item(visit) => cx.item(visit, item),
-                    Read::OpenInner(visit) => cx.inner(visit, item),
-                }
+                cx.inner(visit, mapper, index, item)
             }
-            Next::Callback(visit, value) => {
+            Next::Item(visit, action, next) => {
+                let item = next.resume(host, cx.budget, cx.heap, result)?;
+                cx.item(visit, action, item)
+            }
+            Next::Callback(visit, op, index, value) => {
                 let mut result = result;
-                if let (Operation::FlatMap(_), Ok(mapped)) = (visit.cursor.operation, result)
+                if let (Transform::FlatMap(_), Ok(mapped)) = (op, result)
                     && !matches!(mapped, Value::Object(_))
                 {
                     let message = TypeMessage {
@@ -75,7 +82,7 @@ impl Resume {
                     // Close the outer iterator with the original abrupt completion.
                     result = Err(Value::Object(id));
                 }
-                cx.callback(visit, value, result)
+                cx.callback(visit, op, index, value, result)
             }
             Next::Close(close, next) => Ok(Work::Close(close, next.resume(result))),
         }?;
@@ -85,31 +92,83 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Limit(ObjectId, Operation, jillclimb_primitive::Resume),
-    Record(Read, jillclimb_iterator_record::Resume),
-    Callback(Visit, Value),
+    Limit(ObjectId, Limited, jillclimb_primitive::Resume),
+    Open(Start, Opening),
+    OpenInner(Visit, ObjectId, Advanced, Opening),
+    Item(Visit, Action, jillclimb_iterator_record::Resume),
+    Callback(Visit, Transform, Advanced, Value),
     Close(Close, jillclimb_iterator_close::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Read {
-    Open(Operation, f64),
-    Item(Visit),
-    OpenInner(Visit),
+enum Limited {
+    Take,
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Transform {
+    Map(ObjectId),
+    Filter(ObjectId),
+    FlatMap(ObjectId),
+}
+
+/// The next outer or inner step and its successful continuation.
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Skip(Remaining),
+    One,
+    Inner(Inner, Advanced),
+    Callback(Transform, Option<Advanced>),
+}
+
+impl Action {
+    fn drop(limit: Limit) -> Self {
+        match limit.decrement() {
+            Some(n) => Self::Skip(n),
+            None => Self::One,
+        }
+    }
+
+    /// An exhausted take must close without calling next.
+    fn next(position: Position) -> Option<Self> {
+        Some(match position {
+            Position::Start(start) => match start {
+                Start::Take(n) => {
+                    n.decrement()?;
+                    Self::One
+                }
+                Start::Drop(n) => Self::drop(n),
+                Start::Map(f) => Self::Callback(Transform::Map(f), None),
+                Start::Filter(f) => Self::Callback(Transform::Filter(f), None),
+                Start::FlatMap(f) => Self::Callback(Transform::FlatMap(f), None),
+            },
+            Position::Yielded(yielded) => match yielded {
+                Yielded::Take(n) => {
+                    n.limit().decrement()?;
+                    Self::One
+                }
+                Yielded::Dropped => Self::One,
+                Yielded::Map(f, n) => Self::Callback(Transform::Map(f), Some(n)),
+                Yielded::Filter(f, n) => Self::Callback(Transform::Filter(f), Some(n)),
+                Yielded::Inner(inner, index) => Self::Inner(inner, index),
+            },
+        })
+    }
 }
 
 /// While executing, only this native frame retains the cursor.
 #[derive(Clone, Copy, Debug)]
 struct Visit {
     helper: ObjectId,
-    cursor: Cursor,
+    record: Record,
 }
 
 impl Visit {
     const fn outer(self) -> Close {
         Close {
             helper: Some(self.helper),
-            outer: self.cursor.iterator,
+            outer: self.record.iterator(),
             inner: None,
         }
     }
@@ -145,8 +204,8 @@ impl Close {
 enum Work {
     Close(Close, jillclimb_iterator_close::CloseAll),
     Step(CallStep<Next>),
-    Create(Cursor),
-    Yield(Visit, Value),
+    Create(Record, Start),
+    Yield(ObjectId, LazyYield, Value),
     Done(ObjectId),
 }
 
@@ -158,6 +217,7 @@ where
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
     realms: Resumption,
+    origin: PendingGetter<()>,
 }
 
 impl<H> Context<'_, H>
@@ -167,7 +227,7 @@ where
     async fn limit(
         &mut self,
         iterator: ObjectId,
-        op: Operation,
+        op: Limited,
         step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<Work, Fault<H::Error>> {
         let issue = match step {
@@ -176,7 +236,15 @@ where
                     jillclimb_coerce::to_number(self.host, self.budget, self.heap, value)?
                 {
                     match Count::limit(n) {
-                        Ok(count) => return self.open(iterator, op, count.number()),
+                        Ok(count) => {
+                            return self.open(
+                                iterator,
+                                match op {
+                                    Limited::Take => Start::Take(count),
+                                    Limited::Drop => Start::Drop(count),
+                                },
+                            );
+                        }
                         Err(issue) => issue,
                     }
                 } else if matches!(value, Value::Symbol(_)) {
@@ -204,23 +272,11 @@ where
         ))
     }
 
-    fn open(
-        &mut self,
-        iterator: ObjectId,
-        op: Operation,
-        count: f64,
-    ) -> Result<Work, Fault<H::Error>> {
-        opened(
+    fn open(&mut self, iterator: ObjectId, op: Start) -> Result<Work, Fault<H::Error>> {
+        Ok(opened(
             op,
-            count,
             Record::direct(self.host, self.budget, self.heap, iterator)?,
-        )
-    }
-
-    fn set(&mut self, helper: ObjectId, state: State) -> Result<(), Fault<H::Error>> {
-        self.heap.transition(self.host, self.budget, helper, |_| {
-            Ok(ObjectKind::IteratorHelper(state))
-        })
+        ))
     }
 
     fn helper(&mut self, helper: ObjectId, returning: bool) -> Result<Work, Fault<H::Error>> {
@@ -229,49 +285,49 @@ where
         };
         let cursor = match state {
             State::Completed => return Ok(Work::Done(helper)),
-            State::Executing => return Ok(Work::Step(CallStep::Complete(TYPE_ERROR))),
+            State::Executing(_) | State::Reading(_) => {
+                return Ok(Work::Step(CallStep::Complete(TYPE_ERROR)));
+            }
             // Buffered helpers use metered frame registers while collecting a row.
             State::Buffered(_) => return Err(Fault::InvalidState),
             State::Suspended(cursor) => cursor,
         };
-        let visit = Visit { helper, cursor };
+        let visit = Visit {
+            helper,
+            record: Record::captured(cursor.iterator, cursor.next),
+        };
         // Returning before the first yield completes the helper before
         // invoking any return getter. Other re-entrant calls must fail.
-        if returning && !cursor.yielded {
-            self.set(helper, State::Completed)?;
-        } else {
+        if !returning || cursor.position.yielded() {
             self.realms.enter(self.heap, helper)?;
-            self.set(helper, State::Executing)?;
         }
+        self.heap
+            .begin_lazy_step(self.host, self.budget, helper, cursor, returning)?;
         if returning {
             let mut close = visit.outer();
-            if let Operation::Inner { iterator, .. } = cursor.operation {
+            if let Position::Yielded(Yielded::Inner(Inner { iterator, .. }, _)) = cursor.position {
                 close.inner = Some(iterator);
             }
             return Ok(close.start(UNDEFINED));
         }
-        self.read(visit)
+        match Action::next(cursor.position) {
+            Some(action) => self.read(visit, action),
+            None => Ok(visit.outer().start(UNDEFINED)),
+        }
     }
 
-    fn read(&mut self, visit: Visit) -> Result<Work, Fault<H::Error>> {
-        let cursor = visit.cursor;
-        if cursor.operation == Operation::Take && cursor.count == 0.0 {
-            return Ok(visit.outer().start(UNDEFINED));
-        }
-        let record = if let Operation::Inner { iterator, next, .. } = cursor.operation {
+    fn read(&mut self, visit: Visit, action: Action) -> Result<Work, Fault<H::Error>> {
+        let record = if let Action::Inner(Inner { iterator, next, .. }, _) = action {
             Record::captured(iterator, Some(next))
         } else {
-            Record::captured(cursor.iterator, cursor.next)
+            visit.record
         };
-        let progress = if cursor.operation == Operation::Drop && cursor.count > 0.0 {
+        let step = if matches!(action, Action::Skip(_)) {
             record.step_result(self.host, self.budget, self.heap)?
         } else {
             record.step(self.host, self.budget, self.heap)?
         };
-        let Progress::Step(step) = progress else {
-            return Err(Fault::InvalidState);
-        };
-        self.reading(visit, step)
+        self.reading(visit, action, step)
     }
 
     /// Outer step errors end the helper without closing the source.
@@ -279,55 +335,73 @@ where
     fn reading(
         &mut self,
         visit: Visit,
+        action: Action,
         step: CallStep<jillclimb_iterator_record::Resume>,
     ) -> Result<Work, Fault<H::Error>> {
         if let CallStep::Complete(error) = step {
-            if matches!(visit.cursor.operation, Operation::Inner { .. }) {
+            if matches!(action, Action::Inner(..)) {
                 return Ok(visit.outer().start(error));
             }
-            self.set(visit.helper, State::Completed)?;
+            self.heap
+                .finish_lazy_step(self.host, self.budget, visit.helper)?;
             return Ok(Work::Step(CallStep::Complete(error)));
         }
         Ok(Work::Step(
-            step.map_resume(|r| Next::Record(Read::Item(visit), r)),
+            step.map_resume(|r| Next::Item(visit, action, r)),
         ))
     }
 
-    fn item(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
+    fn item(
+        &mut self,
+        visit: Visit,
+        action: Action,
+        item: Progress,
+    ) -> Result<Work, Fault<H::Error>> {
         let value = match item {
             Progress::Value(value) => value,
-            Progress::Step(step) => return self.reading(visit, step),
-            Progress::Opened(_) => return Err(Fault::InvalidState),
+            Progress::Step(step) => return self.reading(visit, action, step),
             Progress::Done => {
-                if let Operation::Inner { mapper, .. } = visit.cursor.operation {
-                    visit.cursor.operation = Operation::FlatMap(mapper);
-                    return self.read(visit);
+                if let Action::Inner(Inner { mapper, .. }, index) = action {
+                    return self.read(
+                        visit,
+                        Action::Callback(Transform::FlatMap(mapper), Some(index)),
+                    );
                 }
                 return Ok(Work::Done(visit.helper));
             }
         };
-        match visit.cursor.operation {
-            Operation::Drop if visit.cursor.count > 0.0 => {
-                visit.cursor.count -= 1.0;
-                return self.read(visit);
-            }
-            Operation::Take => visit.cursor.count -= 1.0,
-            Operation::Drop | Operation::Inner { .. } => (),
-            Operation::Map(callee) | Operation::Filter(callee) | Operation::FlatMap(callee) => {
+        let yielded = match action {
+            Action::Skip(n) => return self.read(visit, Action::drop(n.limit())),
+            Action::One => LazyYield::One,
+            Action::Inner(Inner { iterator, next, .. }, index) => LazyYield::Inner {
+                iterator,
+                next,
+                index,
+            },
+            Action::Callback(op, current) => {
+                let (Transform::Map(callee)
+                | Transform::Filter(callee)
+                | Transform::FlatMap(callee)) = op;
+                let (count, index) = match current {
+                    None => (0.0, Advanced::FIRST),
+                    Some(i) => (i.number(), i.advance()),
+                };
                 return Ok(Work::Step(CallStep::Call {
                     callee,
                     receiver: Value::Undefined,
-                    args: Arguments::Two([value, Value::Number(visit.cursor.count)]),
-                    resume: Next::Callback(visit, value),
+                    args: Arguments::Two([value, Value::Number(count)]),
+                    resume: Next::Callback(visit, op, index, value),
                 }));
             }
-        }
-        Ok(Work::Yield(visit, value))
+        };
+        Ok(Work::Yield(visit.helper, yielded, value))
     }
 
     fn callback(
         &mut self,
-        mut visit: Visit,
+        visit: Visit,
+        op: Transform,
+        index: Advanced,
         value: Value,
         result: Result<Value, Value>,
     ) -> Result<Work, Fault<H::Error>> {
@@ -335,48 +409,51 @@ where
             Ok(v) => v,
             Err(reason) => return Ok(visit.outer().start(BuiltinStep::Throw(reason))),
         };
-        // Store the index of the next callback, including across inner
-        // yields. Binary64 addition stops advancing at 2^53.
-        visit.cursor.count += 1.0;
-        match visit.cursor.operation {
-            Operation::Map(_) => Ok(Work::Yield(visit, mapped)),
-            Operation::Filter(_) => {
+        match op {
+            Transform::Map(_) => Ok(Work::Yield(visit.helper, LazyYield::One, mapped)),
+            Transform::Filter(_) => {
                 if jillclimb_coerce::to_boolean(self.heap, mapped)? {
-                    Ok(Work::Yield(visit, value))
+                    Ok(Work::Yield(visit.helper, LazyYield::Filter(index), value))
                 } else {
-                    self.read(visit)
+                    self.read(visit, Action::Callback(op, Some(index)))
                 }
             }
-            Operation::FlatMap(_) => {
+            Transform::FlatMap(mapper) => {
                 let item =
                     Protocol::Flattenable.object(self.host, self.budget, self.heap, mapped)?;
-                self.inner(visit, item)
+                self.inner(visit, mapper, index, item)
             }
-            Operation::Take | Operation::Drop | Operation::Inner { .. } => Err(Fault::InvalidState),
         }
     }
 
-    fn inner(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
+    fn inner(
+        &mut self,
+        visit: Visit,
+        mapper: ObjectId,
+        index: Advanced,
+        item: Acquisition,
+    ) -> Result<Work, Fault<H::Error>> {
         match item {
-            Progress::Opened(record) => {
-                let Operation::FlatMap(mapper) = visit.cursor.operation else {
-                    return Err(Fault::InvalidState);
-                };
+            Acquisition::Opened(record) => {
                 let Some(next) = record.next_method() else {
                     return Ok(visit.outer().start(TYPE_ERROR));
                 };
-                visit.cursor.operation = Operation::Inner {
-                    mapper,
-                    iterator: record.iterator(),
-                    next,
-                };
-                self.read(visit)
+                self.read(
+                    visit,
+                    Action::Inner(
+                        Inner {
+                            mapper,
+                            iterator: record.iterator(),
+                            next,
+                        },
+                        index,
+                    ),
+                )
             }
-            Progress::Step(CallStep::Complete(error)) => Ok(visit.outer().start(error)),
-            Progress::Step(step) => Ok(Work::Step(
-                step.map_resume(|r| Next::Record(Read::OpenInner(visit), r)),
+            Acquisition::Step(CallStep::Complete(error)) => Ok(visit.outer().start(error)),
+            Acquisition::Step(step) => Ok(Work::Step(
+                step.map_resume(|r| Next::OpenInner(visit, mapper, index, r)),
             )),
-            Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
         }
     }
 
@@ -384,20 +461,21 @@ where
         let (helper, state, value, done) = match work {
             Work::Close(close, pending) => {
                 let step =
-                    pin!(pending.run(self.host, self.budget, self.heap, |n| Ok(close.at(n))))
+                    pin!(pending.run(self.host, self.budget, self.heap, |_, n| Ok(close.at(n))))
                         .await?;
                 match (close.helper, step) {
                     (Some(helper), CallStep::Complete(BuiltinStep::Return(_))) => {
-                        (helper, State::Completed, Value::Undefined, true)
+                        (helper, None, Value::Undefined, true)
                     }
                     (helper, step) => {
                         if let Some(id) = helper
                             && matches!(step, CallStep::Complete(_))
                         {
-                            self.set(id, State::Completed)?;
+                            self.heap.finish_lazy_step(self.host, self.budget, id)?;
                         }
                         return Ok(step.map_resume(|r| Resume {
                             next: Next::Close(close, r),
+                            origin: self.origin,
                             realms: self.realms,
                         }));
                     }
@@ -407,22 +485,24 @@ where
                 return Ok(step.map_resume(|next| Resume {
                     next,
                     realms: self.realms,
+                    origin: self.origin,
                 }));
             }
-            Work::Create(cursor) => {
+            Work::Create(record, start) => {
                 let prototype = self.heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
                 pin!(self.heap.reserve(self.host, self.budget, 1, 0)).await?;
-                let kind = ObjectKind::IteratorHelper(State::Suspended(cursor));
-                let id = self
-                    .heap
-                    .create_object(self.host, self.budget, kind, Some(prototype))?;
+                let id = self.heap.create_lazy_helper(
+                    self.host,
+                    self.budget,
+                    record.iterator(),
+                    record.next_method(),
+                    start,
+                    Some(prototype),
+                )?;
                 return Ok(Step::Complete(BuiltinStep::Return(Value::Object(id))));
             }
-            Work::Yield(mut visit, value) => {
-                visit.cursor.yielded = true;
-                (visit.helper, State::Suspended(visit.cursor), value, false)
-            }
-            Work::Done(helper) => (helper, State::Completed, Value::Undefined, true),
+            Work::Yield(helper, yielded, value) => (helper, Some(yielded), value, false),
+            Work::Done(helper) => (helper, None, Value::Undefined, true),
         };
         pin!(self.heap.reserve(
             self.host,
@@ -435,12 +515,7 @@ where
         let result = self
             .realms
             .create(self.host, self.budget, &mut batch, value, done)?;
-        batch.commit_kind(
-            self.host,
-            self.budget,
-            helper,
-            ObjectKind::IteratorHelper(state),
-        )?;
+        batch.commit_lazy_step(self.host, self.budget, helper, state)?;
         Ok(Step::Complete(BuiltinStep::Return(Value::Object(result))))
     }
 }
@@ -457,16 +532,20 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let Value::Object(iterator) = call.receiver else {
         return Ok(Step::Complete(TYPE_ERROR));
     };
+    // Claims must succeed before an executing marker becomes visible.
+    let origin = heap.suspend_getter(())?;
     let realms = Resumption::new(heap.realm());
     let mut cx = Context {
         host,
         budget,
         heap,
         realms,
+        origin,
     };
     let work = if matches!(
         method,
@@ -475,9 +554,9 @@ where
         cx.helper(iterator, method == IteratorMethod::HelperReturn)
     } else if matches!(method, IteratorMethod::Take | IteratorMethod::Drop) {
         let op = if method == IteratorMethod::Take {
-            Operation::Take
+            Limited::Take
         } else {
-            Operation::Drop
+            Limited::Drop
         };
         let step = pin!(jillclimb_primitive::begin(
             host,
@@ -504,33 +583,22 @@ where
             )),
             Callback::Callable(callback) => {
                 let op = if method == IteratorMethod::Map {
-                    Operation::Map(callback)
+                    Start::Map(callback)
                 } else if method == IteratorMethod::Filter {
-                    Operation::Filter(callback)
+                    Start::Filter(callback)
                 } else {
-                    Operation::FlatMap(callback)
+                    Start::FlatMap(callback)
                 };
-                cx.open(iterator, op, 0.0)
+                cx.open(iterator, op)
             }
         }
     }?;
     pin!(cx.finish(work)).await
 }
 
-fn opened<E>(operation: Operation, count: f64, item: Progress) -> Result<Work, Fault<E>> {
+fn opened(operation: Start, item: Acquisition) -> Work {
     match item {
-        Progress::Opened(record) => Ok(Work::Create(Cursor {
-            iterator: record.iterator(),
-            next: record.next_method(),
-            operation,
-            count,
-            yielded: false,
-        })),
-        Progress::Step(step) => {
-            Ok(Work::Step(step.map_resume(|r| {
-                Next::Record(Read::Open(operation, count), r)
-            })))
-        }
-        Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
+        Acquisition::Opened(record) => Work::Create(record, operation),
+        Acquisition::Step(step) => Work::Step(step.map_resume(|r| Next::Open(operation, r))),
     }
 }

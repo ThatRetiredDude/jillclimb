@@ -1,0 +1,1 @@
+new savedModule(new Uint8Array())

@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "parked_registers",
     src = "lib.rs",
-    visibility = ["//jillclimb/runtime/activation_snapshot:__pkg__"],
+    visibility = [
+        "//jillclimb/runtime/activation_snapshot:__pkg__",
+        "//tests/suites/activation_snapshot:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/environment",

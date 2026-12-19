@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_array_like::{array_with_prototype, list_capacity};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
 use jillclimb_function_realm::RealmCheck;
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
@@ -16,7 +16,7 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 
 /// No borrow of the original array or its descriptors survives a guest call.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -151,6 +151,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let length = Length::new(length).ok_or(Fault::Overflow)?;
     let Some(is_array) =
@@ -169,7 +170,8 @@ where
     ))
     .await?;
     let CallStep::Complete(BuiltinStep::Return(constructor)) = step else {
-        return Ok(step.map_resume(|()| Resume(Phase::Constructor(length))));
+        return step
+            .try_map_resume(|()| heap.suspend_getter(Phase::Constructor(length)).map(Resume));
     };
     pin!(species(host, budget, heap, length, constructor)).await
 }
@@ -184,12 +186,14 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let phase = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
     };
-    match resume.0 {
+    match phase {
         Phase::Constructor(length) => pin!(species(host, budget, heap, length, value)).await,
         Phase::Species(length) => pin!(construct(host, budget, heap, length, value)).await,
         Phase::Constructed => {
@@ -235,7 +239,8 @@ where
         {
             constructor
         } else {
-            return Ok(step.map_resume(|()| Resume(Phase::Species(length))));
+            return step
+                .try_map_resume(|()| heap.suspend_getter(Phase::Species(length)).map(Resume));
         }
     } else if matches!(constructor, Value::Undefined) {
         Value::Undefined
@@ -269,7 +274,7 @@ where
                 receiver: Value::Undefined,
                 new_target: Some(callee),
                 args: Source::Values(Arguments::One(Value::Number(length.number()))),
-                resume: Resume(Phase::Constructed),
+                resume: Resume(heap.suspend_getter(Phase::Constructed)?),
             });
         }
     } else if !matches!(species, Value::Null | Value::Undefined) {

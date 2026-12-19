@@ -5,16 +5,15 @@
 use std::collections::{TryReserveError, VecDeque};
 use std::convert::Infallible;
 
-use jillclimb_array_from::{AwaitPoint, Factory, Operation, Parked};
+use jillclimb_array_from::{After, AwaitPoint, Captured, Factory, Operation, Parked};
 use jillclimb_array_from_async::Resume;
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, Request};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic};
-use jillclimb_iterator_record::{Await, Record};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_programs::Programs;
 use jillclimb_promise_objects::Capability;
 use jillclimb_property::{Descriptor, Kind};
@@ -46,8 +45,8 @@ impl Reader for Fields {
 }
 
 struct Case {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     cap: Capability,
     callee: ObjectId,
     receiver: ObjectId,
@@ -59,6 +58,20 @@ struct Case {
 
 impl Case {
     fn new(policy: &Policy) -> Self {
+        Self::with_target(
+            policy,
+            ObjectKind::Array {
+                length: 1,
+                writable: true,
+            },
+        )
+    }
+
+    fn with_target(policy: &Policy, target_kind: ObjectKind) -> Self {
+        Self::with_items(policy, ObjectKind::Ordinary, target_kind)
+    }
+
+    fn with_items(policy: &Policy, items_kind: ObjectKind, target_kind: ObjectKind) -> Self {
         let mut budget = Budget::new(policy);
         let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         let receiver = heap.intrinsic(Intrinsic::Array).unwrap();
@@ -70,16 +83,17 @@ impl Case {
         let kind = ObjectKind::Builtin(Builtin::Array(ArrayMethod::FromAsync));
         let callee = heap.create_object(&Local, &mut budget, kind, None).unwrap();
         let items = heap
-            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .create_object(&Local, &mut budget, items_kind, None)
             .unwrap();
         let cap = run(Capability::intrinsic(&Local, &mut budget, &mut heap)).unwrap();
-        let kind = ObjectKind::Array {
-            length: 1,
-            writable: true,
-        };
-        let target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
-        let owner = heap
-            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        let target = heap
+            .create_object(&Local, &mut budget, target_kind, None)
+            .unwrap();
+        heap.suspend_getter(()).unwrap();
+        let output = heap.await_output(cap.callbacks).unwrap();
+        let (owner, _) = jillclimb_promise_objects::Functions::new(&Local, &mut budget, &mut heap)
+            .unwrap()
+            .await_pair(cap.promise, Some(output))
             .unwrap();
         Self {
             heap,
@@ -95,15 +109,25 @@ impl Case {
     }
 
     fn native(&self, point: AwaitPoint) -> Native {
-        self.awaiting(Parked {
-            target: self.target,
-            index: Length::new(0).unwrap(),
-            point,
-        })
+        self.awaiting(
+            Parked::new(
+                self.target,
+                Length::new(0).unwrap(),
+                point,
+                self.heap.parked_callbacks(self.owner).unwrap(),
+            )
+            .unwrap(),
+        )
     }
 
     fn awaiting(&self, parked: Parked) -> Native {
-        let state = Resume::restore(self.cap, parked).unwrap();
+        let args = [Value::Object(self.items), Value::Object(self.mapper)];
+        let mapped = matches!(
+            parked.point(),
+            AwaitPoint::Indexed { mapped: true, .. } | AwaitPoint::Iterator(_, After::Mapped)
+        );
+        let args = if mapped { args.as_slice() } else { &[] };
+        let state = Resume::restore(&self.heap, self.owner, self.cap, parked, args).unwrap();
         Native::awaiting_array(
             jillclimb_value::RealmId::PRIMARY,
             self.callee,
@@ -123,7 +147,7 @@ impl Case {
     fn write(&self, native: &Native) -> (Checkpoint, Fields) {
         let mut fields = Fields::default();
         let mut out = Encoder::new(&Local, &mut fields, &self.budget, VERSION).unwrap();
-        jillclimb_array_await::write(&mut out, native).unwrap();
+        jillclimb_array_await::write(&mut out, &self.heap, native).unwrap();
         (out.finish().unwrap(), fields)
     }
 
@@ -135,21 +159,24 @@ impl Case {
         args: &[Value],
     ) -> Result<Native, Error> {
         let (mut input, _) = Decoder::new(&Local, &mut fields, checkpoint, policy, VERSION)?;
-        let native = jillclimb_array_await::read(&mut input, &self.heap, &Programs::new())?;
-        let callbacks =
-            jillclimb_array_await::check(&self.heap, self.owner, &native, args, |value| {
-                self.heap.check_value(value)
-            })?;
-        assert_eq!(callbacks, self.cap.callbacks);
+        let candidate =
+            jillclimb_array_await::read(&mut input, &self.heap, &Programs::new(), self.owner, 0)?;
+        let native = candidate.admit(args, |value| self.heap.check_value(value))?;
+        assert_eq!(
+            self.heap
+                .await_callbacks(native.parked_array().unwrap().2.callbacks())
+                .unwrap(),
+            self.cap.callbacks
+        );
         input.finish()?;
         Ok(native)
     }
 
     /// Decode the last legal position in this phase, rejecting one past it.
-    fn restore_limit(&self, parked: Parked) -> jillclimb_array_from::Resume {
+    fn restore_limit(&self, parked: Parked) -> jillclimb_array_from::AsyncResume {
         let (cp, fields) = self.write(&self.awaiting(parked));
         let mut past = fields.clone();
-        let index = u64::try_from(parked.index.get()).unwrap();
+        let index = u64::try_from(parked.index().get()).unwrap();
         assert_eq!(past.0[8], Atom::U64(index));
         past.0[8] = Atom::U64(index + 1);
         let args = [Value::Object(self.items), Value::Object(self.mapper)];
@@ -160,7 +187,12 @@ impl Case {
         ));
         let restored = self.read(&cp, fields, policy, &args).unwrap();
         let (_, _, state) = restored.parked_array().unwrap();
-        state.parked().unwrap().resume().unwrap()
+        state
+            .parked(&self.heap)
+            .unwrap()
+            .1
+            .resume(&self.heap, &args)
+            .unwrap()
     }
 
     /// Model a constructor returning the source and a mapper resolving to
@@ -168,11 +200,15 @@ impl Case {
     fn last_element(&mut self, point: AwaitPoint) -> Operation {
         self.receiver = self.mapper;
         self.target = self.items;
-        let next = self.restore_limit(Parked {
-            target: self.target,
-            index: Length::new((1 << 53) - 2).unwrap(),
-            point,
-        });
+        let next = self.restore_limit(
+            Parked::new(
+                self.target,
+                Length::new((1 << 53) - 2).unwrap(),
+                point,
+                self.heap.parked_callbacks(self.owner).unwrap(),
+            )
+            .unwrap(),
+        );
         let items = Value::Object(self.items);
         let step = self.proceed(next, Ok(items));
         assert_eq!(
@@ -185,18 +221,12 @@ impl Case {
 
     fn proceed(
         &mut self,
-        next: jillclimb_array_from::Resume,
+        next: jillclimb_array_from::AsyncResume,
         result: Result<Value, Value>,
     ) -> Operation {
-        let call = Call {
-            receiver: Value::Object(self.receiver),
-            new_target: None,
-            args: &[Value::Object(self.items), Value::Object(self.mapper)],
-        };
-        let mut factory =
-            Factory::new(&Local, &mut self.budget, &mut self.heap, call, |_, _, _| {
-                panic!("restored copy cannot repeat construction")
-            });
+        let mut factory = Factory::new(&Local, &mut self.budget, &mut self.heap, |_, _, _| {
+            panic!("restored copy cannot repeat construction")
+        });
         run(factory.proceed(next, result)).unwrap()
     }
 
@@ -223,24 +253,27 @@ impl Case {
 fn await_points() {
     for policy in [Policy::default(), Policy::permissive()] {
         let case = Case::new(&policy);
-        let record = Record::captured(case.items, Some(case.mapper));
+        let record = Captured {
+            iterator: case.items,
+            next: case.mapper,
+        };
         let args = [Value::Object(case.items), Value::Object(case.mapper)];
-        let close = |why| AwaitPoint::Iterator(record, Await::Close(why));
+        let close = |why| AwaitPoint::Iterator(record, why);
         for point in [
             case.indexed(false),
             case.indexed(true),
-            AwaitPoint::Iterator(record, Await::Next),
-            AwaitPoint::Mapped(record),
-            close(BuiltinStep::Error(ErrorKind::Type)),
-            close(BuiltinStep::Throw(Value::Number(-0.0))),
-            close(BuiltinStep::Throw(Value::Object(case.cap.promise))),
+            AwaitPoint::Iterator(record, After::Next),
+            AwaitPoint::Iterator(record, After::Mapped),
+            close(After::CloseType),
+            close(After::CloseThrow(Value::Number(-0.0))),
+            close(After::CloseThrow(Value::Object(case.cap.promise))),
         ] {
             let (checkpoint, original) = case.write(&case.native(point));
             let mut native = case
                 .read(&checkpoint, original.clone(), &policy, &args)
                 .unwrap();
             assert_eq!(
-                native.park_output::<Infallible>().unwrap(),
+                native.park_output(&case.heap).unwrap(),
                 (None, Value::Undefined)
             );
             assert_eq!(case.write(&native).1.0, original.0);
@@ -258,6 +291,7 @@ fn await_points() {
         assert!(
             jillclimb_array_await::write(
                 &mut out,
+                &case.heap,
                 &Native::awaiting_return(jillclimb_value::RealmId::PRIMARY, case.owner)
             )
             .is_err()
@@ -310,8 +344,11 @@ fn malformed_links() {
                 Err(SnapshotError::Fault(Fault::InvalidState))
             ));
         }
-        let record = Record::captured(case.items, Some(case.mapper));
-        let (cp, fields) = case.write(&case.native(AwaitPoint::Iterator(record, Await::Next)));
+        let record = Captured {
+            iterator: case.items,
+            next: case.mapper,
+        };
+        let (cp, fields) = case.write(&case.native(AwaitPoint::Iterator(record, After::Next)));
         for (slot, atom) in [
             (8, Atom::U64((1 << 53) - 1)),
             (9, Atom::U8(6)),
@@ -327,6 +364,23 @@ fn malformed_links() {
                 "slot {slot}"
             );
         }
+    }
+}
+
+/// An unrelated owner or a register window invalidates the candidate
+/// before the decoder needs any argument storage.
+#[test]
+fn native_owner() {
+    let policy = Policy::default();
+    let case = Case::new(&policy);
+    let (cp, fields) = case.write(&case.native(case.indexed(false)));
+    for (owner, registers) in [(case.target, 0), (case.owner, 1)] {
+        let mut fields = fields.clone();
+        let (mut input, _) = Decoder::new(&Local, &mut fields, &cp, &policy, VERSION).unwrap();
+        assert!(matches!(
+            jillclimb_array_await::read(&mut input, &case.heap, &Programs::new(), owner, registers),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
     }
 }
 
@@ -348,13 +402,11 @@ fn bound_constructor() {
 #[test]
 fn retained_wrapper() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let mut case = Case::new(&policy);
+        let kind = ObjectKind::Number(-0.0);
+        let mut case = Case::with_items(&policy, kind, kind);
         let wrapper = case.target;
         case.receiver = case.mapper;
         case.target = case.items;
-        case.heap
-            .set_kind(wrapper, ObjectKind::Number(-0.0))
-            .unwrap();
         let point = AwaitPoint::Indexed {
             source: Receiver::new(Value::Object(wrapper)).unwrap(),
             length: Length::MAX,
@@ -373,8 +425,13 @@ fn retained_wrapper() {
                 Err(SnapshotError::Fault(Fault::InvalidState))
             ));
         }
-        case.heap
-            .set_kind(case.items, ObjectKind::Number(-0.0))
+        // A stale edit cannot change which primitive the saved frame admits.
+        assert!(matches!(
+            case.heap
+                .replace_kind(&Local, &mut case.budget, wrapper, ObjectKind::Number(0.0)),
+            Err(Fault::InvalidState)
+        ));
+        case.read(&cp, fields.clone(), &policy, &[Value::Number(-0.0)])
             .unwrap();
         let mut early = fields;
         early.0[11] = Atom::U32(case.items.index());
@@ -427,8 +484,11 @@ fn iterator_ceiling() {
                 .unwrap()
         );
 
-        let record = Record::captured(case.items, Some(case.mapper));
-        let step = case.last_element(AwaitPoint::Mapped(record));
+        let record = Captured {
+            iterator: case.items,
+            next: case.mapper,
+        };
+        let step = case.last_element(AwaitPoint::Iterator(record, After::Mapped));
         assert_eq!(case.property(&b"length".map(u16::from)), None);
         let Operation::Run(CallStep::Call {
             callee,
@@ -441,17 +501,115 @@ fn iterator_ceiling() {
         };
         let items = Value::Object(case.items);
         assert_eq!((callee, receiver), (close, items));
-        assert!(resume.parked().is_none());
+        assert!(resume.parked(&case.heap).unwrap().is_none());
         let Operation::Await(value, next) = case.proceed(resume, Ok(items)) else {
             panic!("expected to await return")
         };
         assert_eq!(value, items);
-        let parked = next.parked().unwrap();
-        assert_eq!(parked.index, Length::MAX);
+        let parked = next.parked(&case.heap).unwrap().unwrap();
+        assert_eq!(parked.index(), Length::MAX);
         let next = case.restore_limit(parked);
         assert!(matches!(
             case.proceed(next, Err(Value::Null)),
             Operation::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
         ));
     }
+}
+
+/// Wire admission rebinds a parked factory, but the original continuation
+/// cannot write to the restored target, even when all indices agree.
+#[test]
+fn parked_item_keeps_its_heap() {
+    let policy = Policy::default();
+    let mut first = Case::new(&policy);
+    let mut second = Case::new(&policy);
+    let args = [Value::Object(first.items)];
+    let native = first.native(first.indexed(false));
+    let (cp, fields) = first.write(&native);
+    let local = second.read(&cp, fields, &policy, &args).unwrap();
+    let source = *native.parked_array().unwrap().2;
+    let target = *local.parked_array().unwrap().2;
+    let send = |case: &mut Case, state, value| {
+        run(jillclimb_array_from_async::invoke(
+            &Local,
+            &mut case.budget,
+            &mut case.heap,
+            Request::Resume(state, Ok(value)),
+            |_, _, _| panic!("unexpected construction"),
+        ))
+    };
+    let key = [u16::from(b'0')];
+    let fuel = second.budget.used(jillclimb_policy::Resource::Fuel);
+    let memory = second.budget.used(jillclimb_policy::Resource::MemoryBytes);
+    // Projecting the inner factory must preserve the same reply authority.
+    let parked = source.parked(&first.heap).unwrap().1;
+    let mut wrong = Factory::new(&Local, &mut second.budget, &mut second.heap, |_, _, _| {
+        panic!("unexpected construction")
+    });
+    let denied = run(wrong.proceed(parked.resume(&first.heap, &args).unwrap(), Ok(Value::Null)));
+    assert!(
+        matches!(denied, Err(Fault::InvalidState)),
+        "{denied:?} {:?}",
+        second.property(&key)
+    );
+    assert!(matches!(
+        Resume::restore(&second.heap, second.owner, second.cap, parked, &args),
+        Err(Fault::InvalidState)
+    ));
+    let denied = send(&mut second, source, Value::Null);
+    assert!(
+        matches!(denied, Err(Fault::InvalidState)),
+        "{denied:?} {:?}",
+        second.property(&key)
+    );
+    assert_eq!(second.budget.used(jillclimb_policy::Resource::Fuel), fuel);
+    assert_eq!(
+        second.budget.used(jillclimb_policy::Resource::MemoryBytes),
+        memory
+    );
+    assert_eq!(second.property(&key), None);
+    for (case, state, value) in [
+        (&mut first, source, Value::Number(1.0)),
+        (&mut second, target, Value::Number(2.0)),
+    ] {
+        let done = send(case, state, value).unwrap();
+        let jillclimb_array_from_async::Step::Settle(owner, Ok(Value::Object(_))) = done else {
+            panic!("missing settlement");
+        };
+        let (cap, initial) = owner.settlement(&case.heap).unwrap();
+        assert_eq!(cap.callbacks, case.cap.callbacks);
+        assert_eq!(initial, None);
+        assert_eq!(case.property(&key), Some(value));
+    }
+}
+
+/// Equal heap identity does not make two different promise outputs interchangeable.
+#[test]
+fn parked_item_keeps_its_pair() {
+    let mut case = Case::new(&Policy::default());
+    let other = run(Capability::intrinsic(
+        &Local,
+        &mut case.budget,
+        &mut case.heap,
+    ))
+    .unwrap();
+    let parked = Parked::new(
+        case.target,
+        Length::new(0).unwrap(),
+        case.indexed(false),
+        case.heap.await_output(other.callbacks).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Resume::restore(&case.heap, case.owner, case.cap, parked, &[]),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(case.property(&[u16::from(b'0')]), None);
+}
+
+/// A parked activation must leave room for the saved row identity without
+/// increasing the memory charged for an async frame.
+#[test]
+fn compact_activation() {
+    assert!(size_of::<jillclimb_vm_call::Activation>() <= 224);
 }

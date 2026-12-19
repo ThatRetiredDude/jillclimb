@@ -7,14 +7,12 @@ host_test(
     deps = [
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/bytecode",
-        "//jillclimb/runtime/environment",
-        "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/method",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
+        "//tests/suites/functions/closure_fixture",
         "//tests/suites/heap_test_host",
     ],
 )

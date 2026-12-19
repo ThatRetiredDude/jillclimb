@@ -1,0 +1,17 @@
+const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+const call = new W.Instance(mod).exports.call;
+const tag = new W.Tag({{ parameters: ["externref", "i32"] }});
+const token = {{}}, stop = {{}};
+let rejected = 0;
+const later = {{ valueOf() {{ throw stop; }} }};
+try {{ call({{}}, later); }} catch (e) {{ if (e === stop) rejected++; }}
+try {{ new W.Exception(tag, [{{}}, later]); }} catch (e) {{
+  if (e === stop) rejected++;
+}}
+const nested = {{ valueOf() {{
+  if (call(token, 0) !== token) throw stop;
+  return 1;
+}} }};
+const result = call(token, nested);
+const saved = new W.Global({{ value: "externref" }}, result);
+rejected === 2 && saved.value === token;

@@ -2,17 +2,20 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_steps::{Op, Resume, begin, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
+// The parked getter fits the existing metered protocol step.
+const _: () = assert!(size_of::<Resume>() <= 48);
+
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -152,14 +155,20 @@ fn inherited_access_and_conversion() {
         ))
         .unwrap();
         assert!(matches!(step,CallStep::Complete(BuiltinStep::Throw(actual)) if actual==thrown));
-        let mut quota = Policy::permissive();
-        quota.set(Resource::Fuel, Limit::Finite(0));
+    }
+    // Exhaust the issuing account so each suspended step sees zero fuel.
+    let Limit::Finite(maximum) = r.budget.policy().limit(Resource::Fuel) else {
+        panic!("expected a bounded meter");
+    };
+    let remaining = maximum - r.budget.used(Resource::Fuel);
+    r.budget.charge(&Local, Resource::Fuel, remaining).unwrap();
+    for after in [get, convert, set] {
         let step = ready(resume(
             &Local,
-            &mut Budget::new(&quota),
+            &mut r.budget,
             &mut r.heap,
             after,
-            Err(thrown),
+            Err(Value::Object(obj)),
         ));
         assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
     }
@@ -258,6 +267,7 @@ fn absent_key_is_atomic() {
         for fuel in 0..64 {
             limit.set(Resource::Fuel, Limit::Finite(fuel));
             let mut attempt = Budget::new(&limit);
+            heap = ready(heap.duplicate(&Local, attempt.host_setup().budget())).unwrap();
             match ready(begin(&Local, &mut attempt, &mut heap, write)) {
                 Ok(step) => {
                     assert_eq!(returned(step), Value::Undefined);
@@ -275,6 +285,7 @@ fn absent_key_is_atomic() {
             }
         }
         assert_eq!(heap.slot_count().unwrap(), 3);
+        let mut heap = ready(heap.duplicate(&Local, &mut budget)).unwrap();
         let read = ready(begin(&Local, &mut budget, &mut heap, Op::LastIndex(id))).unwrap();
         assert_eq!(returned(read), Value::Null);
     }
@@ -399,6 +410,51 @@ fn advance_after_empty_match() {
         unicode: true,
     };
     let get = called(r.start(op), fun, id, &[]);
+    // A copied heap has the same payer and IDs, but cannot receive this advance.
+    let mut copy = ready(r.heap.duplicate(&Local, &mut r.budget)).unwrap();
+    let prior = Kind::Data {
+        value: Value::Number(99.0),
+        writable: true,
+    };
+    let desc = Descriptor {
+        kind: prior,
+        enumerable: false,
+        configurable: true,
+    };
+    assert!(
+        copy.define(&Local, &mut r.budget, id, key, desc.into())
+            .unwrap()
+    );
+    let spent = r.budget.used(Resource::Fuel);
+    let reply = ready(resume(
+        &Local,
+        &mut r.budget,
+        &mut copy,
+        get,
+        Ok(Value::Number(0.0)),
+    ));
+    let thrown = ready(resume(
+        &Local,
+        &mut r.budget,
+        &mut copy,
+        get,
+        Err(Value::Null),
+    ));
+    let after = r.budget.used(Resource::Fuel);
+    let live = copy.own(&Local, &mut r.budget, id, key).unwrap().unwrap();
+    assert!(
+        matches!(
+            live.kind,
+            Kind::Data {
+                value: Value::Number(99.0),
+                ..
+            }
+        ),
+        "{live:?}"
+    );
+    assert!(matches!(reply, Err(Fault::InvalidState)));
+    assert!(matches!(thrown, Err(Fault::InvalidState)));
+    assert_eq!(after, spent);
     let key = r.key("0");
     let number = Value::Number(-0.0);
     r.define(
@@ -457,8 +513,69 @@ fn temporary_flags() {
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
     let get = called(r.start(Op::Flags(id)), fun, id, &[]);
+    // A foreign raw flags reply must neither publish a string nor forward a throw.
+    let mut copy = ready(r.heap.duplicate(&Local, &mut r.budget)).unwrap();
+    let before = copy.slot_count().unwrap();
+    let fuel = r.budget.used(Resource::Fuel);
+    for reply in [Ok(number), Err(Value::Null)] {
+        let step = ready(resume(&Local, &mut r.budget, &mut copy, get, reply));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+        assert_eq!(r.budget.used(Resource::Fuel), fuel);
+        assert_eq!(copy.slot_count().unwrap(), before);
+    }
     let Value::String(value) = returned(r.send(get, number)) else {
         panic!()
     };
     assert_eq!(r.heap.string(value).unwrap(), b"73511.25".map(u16::from));
+}
+
+/// A copied heap cannot spend fuel on a numeric reply issued to the original.
+#[test]
+fn numeric_reply_checks_its_heap_before_fuel() {
+    use jillclimb_regexp_steps::number;
+
+    let mut r = Realm::new();
+    let obj = r.object(None);
+    let key = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let fun = r.heap.intrinsic(Intrinsic::Number).unwrap();
+    r.define(
+        obj,
+        key,
+        Kind::Data {
+            value: Value::Object(fun),
+            writable: true,
+        },
+    );
+    let step = ready(number(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        Value::Object(obj),
+        None,
+    ))
+    .unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!("expected conversion")
+    };
+    let mut copy = ready(r.heap.duplicate(&Local, &mut r.budget)).unwrap();
+    let spent = r.budget.used(Resource::Fuel);
+    let reply = Value::Number(42.0);
+    let wrong = ready(number(
+        &Local,
+        &mut r.budget,
+        &mut copy,
+        reply,
+        Some(resume),
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(r.budget.used(Resource::Fuel), spent);
+    let result = ready(number(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        reply,
+        Some(resume),
+    ))
+    .unwrap();
+    assert!(matches!(result, CallStep::Complete(BuiltinStep::Return(value)) if value == reply));
 }

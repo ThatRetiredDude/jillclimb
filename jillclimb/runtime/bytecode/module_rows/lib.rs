@@ -22,12 +22,14 @@ struct ModuleVerifier<'a, H> {
 }
 
 impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
-    fn verify(&mut self) -> Result<(), Fault<Infallible>> {
+    fn verify(&mut self) -> Result<bool, Fault<Infallible>> {
+        let mut requests = false;
         let mut group = Group::Closed;
-        for index in 0..self.image.sections.module_entries {
+        for index in 0..self.image.sections().module_entries {
             self.budget.poll(self.host).map_err(Stop::fault)?;
             let entry = self.entry(index)?;
             group = self.validate(entry, group)?;
+            requests |= matches!(entry, ModuleEntry::Request { .. });
             if let Some((domain, key)) = key_of(entry)? {
                 if domain == Domain::Attribute {
                     self.text(key)?;
@@ -36,7 +38,7 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
                 }
             }
         }
-        Ok(())
+        Ok(requests)
     }
 
     fn validate(&mut self, entry: ModuleEntry, group: Group) -> Result<Group, Fault<Infallible>> {
@@ -170,7 +172,7 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
     ) -> Result<(), Fault<Infallible>> {
         let mut count = 0usize;
         let mut request = 0;
-        for index in 0..self.image.sections.module_entries {
+        for index in 0..self.image.sections().module_entries {
             self.work(1)?;
             let entry = self.entry(index)?;
             if matches!(entry, ModuleEntry::Request { .. }) {
@@ -216,7 +218,7 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
         }
         // A local export can precede its declaration. Its target must
         // equal a well-formed local, even if its constant ID differs.
-        for index in 0..self.image.sections.module_entries {
+        for index in 0..self.image.sections().module_entries {
             self.work(1)?;
             if let ModuleEntry::Export { local, .. } = self.entry(index)? {
                 let matched = self.require_local(rows, local)?;
@@ -529,12 +531,13 @@ where
     .link(slots, legacy)
 }
 
+/// Return whether the verified declarations include a module request.
 pub fn verify<H>(
     host: &H,
     budget: &mut Budget,
     image: &Image,
     bytes: &[u8],
-) -> Result<(), Fault<Infallible>>
+) -> Result<bool, Fault<Infallible>>
 where
     H: Cancellation,
 {

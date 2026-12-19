@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 use jillclimb::{
     CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
     Host, HostBinding, OwnValue, Policy, Pristine, Program, Realm, Resource, SnapshotError, Value,
-    compile, export_cache, import_cache,
+    ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -439,13 +439,10 @@ fn installation_storage() {
             let realm = Realm::new(host, &policy);
             let install = async {
                 let parent = pin!(realm.install(None, "hooks", HostBinding::Object)).await?;
-                let id = pin!(realm.install(Some(&parent), &name, binding)).await?;
-                let property = realm.inspect_object(&parent, &key)?.unwrap();
-                assert_eq!(
-                    property.value(),
-                    OwnValue::Data(Value::Object(id.get().unwrap()))
-                );
-                realm.bind_function(&id, None)
+                let id = pin!(realm.install(Some(parent), &name, binding)).await?;
+                let property = realm.inspect_object(parent, &key)?.unwrap();
+                assert_eq!(property.value(), OwnValue::Data(id.value()));
+                realm.bind_function(id, None)
             };
             let busy = || {
                 assert!(matches!(
@@ -481,10 +478,10 @@ fn direct_json_storage() {
                 };
                 let parse = realm.parse_json(br#"{"x":7,"nested":[null]}"#);
                 host.drive(parse, busy).map(|value| match value {
-                    Ok(Value::Object(id)) => {
+                    Ok(ValueHandle::Object(id)) => {
                         let key = [u16::from(b'x')];
-                        let prop = realm.inspect_ordinary(id, &key).unwrap().unwrap();
-                        assert_eq!(prop.value(), OwnValue::Data(Value::Number(7.0)));
+                        let prop = realm.inspect_object(id, &key).unwrap().unwrap();
+                        assert_eq!(prop.value(), OwnValue::Data(ValueHandle::Number(7.0)));
                         Ok(())
                     }
                     Err(ExecutionError::Fault(error)) => Err(error),
@@ -509,10 +506,10 @@ fn inspection_excludes_reentry() {
         .unwrap();
         let host = Probe::default();
         let realm = Realm::new(&host, &policy);
-        let Value::BigInt(integer) = run(realm.execute(&code)).unwrap() else {
+        let ValueHandle::BigInt(integer) = run(realm.execute_value(&code)).unwrap() else {
             panic!("expected an integer");
         };
-        let Value::String(text) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
+        let ValueHandle::String(text) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
             panic!("expected a string");
         };
         let Err(ExecutionError::Exception(error)) = run(realm.parse_json(b"{")) else {

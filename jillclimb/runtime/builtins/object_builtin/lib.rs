@@ -6,8 +6,9 @@ use core::pin::pin;
 use jillclimb_call::BuiltinStep::Return;
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, Integrity};
+use jillclimb_heap::{Heap, HeapHost, Integrity, PendingGetter};
 use jillclimb_intrinsic::ObjectMethod;
+use jillclimb_key_scope::{KeyOwner, Pending, Retained};
 use jillclimb_object_definitions::Target;
 use jillclimb_object_integrity::Request;
 use jillclimb_own_properties::Properties;
@@ -39,16 +40,22 @@ impl Resume {
     where
         H: HeapHost,
     {
-        match self.0 {
-            Action::Prototype(_)
-            | Action::Integrity(_)
-            | Action::Value(_)
-            | Action::Tag(_)
-            | Action::Property(_)
-            | Action::Iterable(_) => Ok(()),
-            Action::Definitions(next) => next.abandon(budget, heap),
-            Action::Own(next) => next.abandon(budget, heap),
-            Action::Assign(next) => next.copy.abandon(budget, heap),
+        self.retained().abandon(budget, heap)
+    }
+}
+
+impl KeyOwner for Resume {
+    fn retained(&self) -> Retained {
+        match &self.0 {
+            Action::Value(next) => Retained::pending(next.owner()),
+            Action::Tag(next) => Retained::pending(next.owner()),
+            Action::Prototype(next) => Retained::pending(next.owner()),
+            Action::Property(next) => Retained::pending(next.owner()),
+            Action::Iterable(next) => Retained::pending(next.owner()),
+            Action::Integrity(next) => next.retained(),
+            Action::Definitions(next) => next.retained(),
+            Action::Own(next) => next.retained(),
+            Action::Assign(next) => next.copy.retained(),
         }
     }
 }
@@ -57,7 +64,7 @@ impl Resume {
 enum Action {
     Prototype(jillclimb_object_prototype::Resume),
     Integrity(jillclimb_object_integrity::Resume),
-    Value(Returned),
+    Value(PendingGetter<Returned>),
     Tag(jillclimb_object_tag::Resume),
     Property(jillclimb_object_property::Resume),
     Definitions(jillclimb_object_definitions::Resume),
@@ -66,33 +73,48 @@ enum Action {
     Assign(Assignment),
 }
 
-/// An unpolled resume still owns the guest frame's temporary property list.
-struct Pending<'a, H: HeapHost> {
-    budget: &'a mut Budget,
-    heap: &'a mut Heap<H>,
-    state: Option<Resume>,
+#[derive(Clone, Copy, Debug)]
+struct Assignment {
+    sources: Sources,
+    copy: jillclimb_copy_properties::Resume,
 }
 
-impl<H: HeapHost> Drop for Pending<'_, H> {
-    fn drop(&mut self) {
-        if let Some(state) = self.state.take()
-            && state.abandon(self.budget, self.heap).is_err()
-        {
-            self.budget.invalidate();
+/// A later getter can change properties of a not-yet-visited object.
+/// Keep the object, not its keys. Only a variadic tail needs frame slots.
+#[derive(Clone, Copy, Debug)]
+enum Sources {
+    Last(Option<Value>),
+    Frame { next: usize, count: usize },
+}
+
+impl Sources {
+    fn new<E>(args: &[Value], next: usize) -> Result<Self, Fault<E>> {
+        Ok(match args.get(next..).ok_or(Fault::InvalidState)? {
+            [] => Self::Last(None),
+            [last] => Self::Last(Some(*last)),
+            _ => Self::Frame {
+                next,
+                count: args.len(),
+            },
+        })
+    }
+
+    fn take<E>(&mut self, args: &[Value]) -> Result<Option<Value>, Fault<E>> {
+        match self {
+            Self::Last(last) => Ok(last.take()),
+            Self::Frame { next, .. } => {
+                let source = args.get(*next).copied().ok_or(Fault::InvalidState)?;
+                *self = Self::new(args, next.checked_add(1).ok_or(Fault::Overflow)?)?;
+                Ok(Some(source))
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Assignment {
-    next: usize,
-    copy: jillclimb_copy_properties::Resume,
-}
-
-#[derive(Clone, Copy, Debug)]
 enum Returned {
     Return,
-    InvokeToString,
+    InvokeToString(Value),
 }
 
 enum Operation {
@@ -141,6 +163,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     match prepare(method, call) {
         Operation::Integrity(request) => {
@@ -151,7 +174,7 @@ where
             Prototype,
             jillclimb_object_prototype::begin(host, budget, heap, method, call)
         ),
-        Operation::Assign => invoke!(Assign, assign(host, budget, heap, call, None)),
+        Operation::Assign => invoke!(Assign, assign(host, budget, heap, call.args, None)),
         Operation::Property => invoke!(
             Property,
             jillclimb_object_property::begin(host, budget, heap, method, call)
@@ -235,38 +258,43 @@ fn prepare(method: ObjectMethod, call: Call<'_>) -> Operation {
     }
 }
 
+/// Only Object.assign reads the remaining arguments after a guest call.
 pub fn resume<'a, H>(
     host: &H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
     state: Resume,
-    call: Call<'_>,
+    args: &[Value],
     result: Result<Value, Value>,
 ) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
 where
     H: HeapHost,
 {
-    let pending = Pending {
-        budget,
-        heap,
-        state: Some(state),
-    };
-    advance(host, pending, call, result)
+    let pending = Pending::new(state, budget, heap);
+    advance(host, pending, args, result)
 }
 
 async fn advance<H>(
     host: &H,
-    mut pending: Pending<'_, H>,
-    call: Call<'_>,
+    pending: Pending<'_, H, Resume>,
+    args: &[Value],
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     // Each delegate takes ownership of its list before it can suspend.
-    let state = pending.state.take().ok_or(Fault::InvalidState)?;
-    let budget = &mut *pending.budget;
-    let heap = &mut *pending.heap;
+    let (state, budget, heap) = pending.enter(|state, _, _| {
+        if let Action::Assign(Assignment {
+            sources: Sources::Frame { count, .. },
+            ..
+        }) = state.0
+            && args.len() != count
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    })?;
     let use_value = match state.0 {
         Action::Integrity(next) => {
             return invoke!(
@@ -283,19 +311,19 @@ where
         Action::Assign(next) => {
             return invoke!(
                 Assign,
-                assign(host, budget, heap, call, Some((next, result)))
+                assign(host, budget, heap, args, Some((next, result)))
             );
         }
         Action::Property(next) => {
             return invoke!(
                 Property,
-                jillclimb_object_property::resume(host, budget, heap, next, call, result)
+                jillclimb_object_property::resume(host, budget, heap, next, result)
             );
         }
         Action::Iterable(next) => {
             return invoke!(
                 Iterable,
-                jillclimb_object_iterable::resume(host, budget, heap, next, call, result)
+                jillclimb_object_iterable::resume(host, budget, heap, next, result)
             );
         }
         Action::Definitions(next) => {
@@ -310,7 +338,7 @@ where
                 jillclimb_own_properties::resume(host, budget, heap, next, result)
             );
         }
-        Action::Value(kind) => kind,
+        Action::Value(kind) => kind.enter(heap)?,
         Action::Tag(next) => {
             return invoke!(
                 Tag,
@@ -329,7 +357,7 @@ where
     heap.check_value(value)?;
     match use_value {
         Returned::Return => Ok(Complete(Return(value))),
-        Returned::InvokeToString => invoke(heap, value, call.receiver),
+        Returned::InvokeToString(receiver) => invoke(heap, value, receiver),
     }
 }
 
@@ -339,35 +367,38 @@ async fn assign<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
+    args: &[Value],
     resumed: Option<(Assignment, Result<Value, Value>)>,
 ) -> Result<CallStep<Assignment>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let (mut next, mut step) = if let Some((state, returned)) = resumed {
+    let (mut sources, mut step) = if let Some((state, returned)) = resumed {
         let step = pin!(jillclimb_copy_properties::resume(
             host, budget, heap, state.copy, returned
         ))
         .await?;
-        (state.next, step)
+        (state.sources, step)
     } else {
-        let Some(target) = pin!(to_object(host, budget, heap, call.arg(0))).await? else {
+        let first = args.first().copied().unwrap_or(Value::Undefined);
+        let Some(target) = pin!(to_object(host, budget, heap, first)).await? else {
             return Ok(Complete(TYPE_ERROR));
         };
-        (1, Complete(Return(Value::Object(target))))
+        (
+            Sources::new(args, 1)?,
+            Complete(Return(Value::Object(target))),
+        )
     };
     loop {
         let Complete(Return(target)) = step else {
-            return Ok(step.map_resume(|copy| Assignment { next, copy }));
+            return Ok(step.map_resume(|copy| Assignment { sources, copy }));
         };
-        let Some(source) = call.args.get(next) else {
+        let Some(source) = sources.take(args)? else {
             return Ok(Complete(Return(target)));
         };
         budget.charge_fuel(host, 1).await?;
-        next = next.checked_add(1).ok_or(Fault::Overflow)?;
         step = pin!(jillclimb_copy_properties::assign(
-            host, budget, heap, target, *source
+            host, budget, heap, target, source
         ))
         .await?;
     }
@@ -388,15 +419,18 @@ where
         host, budget, heap, receiver, &name
     ))
     .await?;
-    if let Complete(Return(target)) = step {
-        invoke(heap, target, receiver)
-    } else {
-        Ok(step.map_resume(|()| Resume(Action::Value(Returned::InvokeToString))))
+    match step {
+        Complete(Return(target)) => invoke(heap, target, receiver),
+        Complete(other) => Ok(Complete(other)),
+        CallStep::Call { .. } | CallStep::Forward { .. } => {
+            let next = heap.suspend_getter(Returned::InvokeToString(receiver))?;
+            Ok(step.map_resume(|()| Resume(Action::Value(next))))
+        }
     }
 }
 
 fn invoke<H>(
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     target: Value,
     receiver: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -410,7 +444,7 @@ where
             callee,
             receiver,
             args: Arguments::None,
-            resume: Resume(Action::Value(Returned::Return)),
+            resume: Resume(Action::Value(heap.suspend_getter(Returned::Return)?)),
         });
     }
     Ok(Complete(TYPE_ERROR))

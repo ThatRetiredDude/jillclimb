@@ -39,9 +39,7 @@ fn decode(op: Decode, input: &str, capacity: usize, read: usize, expected: &[u8]
         "{op:?}: {input:?} into {capacity}"
     );
     let mut bytes = vec![0xff; decoded.written()];
-    decoded
-        .write(&host, &mut budget, &units, &mut bytes)
-        .unwrap();
+    decoded.write(&host, &mut budget, &mut bytes).unwrap();
     assert_eq!(bytes, expected);
 }
 
@@ -166,11 +164,12 @@ fn alphabet_and_code_units() {
     decode(STRICT, "-_8=", 2, 0, &[], true);
     for unit in [0, 0x0b, 0xa0, 0x141, 0xd800, 0xffff] {
         for codec in [Decode::Hex, LOOSE, url] {
+            let input = [0x41, unit];
             let result = codec
                 .measure(
                     &Local::default(),
                     &mut Budget::new(&Policy::default()),
-                    &[0x41, unit],
+                    &input,
                     1,
                 )
                 .unwrap();
@@ -259,12 +258,8 @@ fn storage_bounds() {
     }
     let plan = LOOSE.measure(&host, &mut budget, &[65, 65], 1).unwrap();
     assert_eq!(
-        plan.write(&host, &mut budget, &[65, 65], &mut []),
+        plan.write(&host, &mut budget, &mut []),
         Err(Fault::Capacity)
-    );
-    assert_eq!(
-        plan.write(&host, &mut budget, &[65], &mut [0]),
-        Err(Fault::InvalidState)
     );
 }
 
@@ -301,17 +296,40 @@ fn seeded_prefix_replay() {
             Decode::Base64(Alphabet::Url, LastChunk::StopBeforePartial),
         ] {
             let unlimited = mode.measure(&host, &mut b, &x, usize::MAX).unwrap();
+            let invalid = unlimited.invalid();
+            let read = unlimited.read();
             let mut expected = vec![0; unlimited.written()];
-            unlimited.write(&host, &mut b, &x, &mut expected).unwrap();
+            unlimited.write(&host, &mut b, &mut expected).unwrap();
             for cap in 0..10 {
                 let got = mode.measure(&host, &mut b, &x, cap).unwrap();
-                assert!(!got.invalid() || unlimited.invalid());
-                assert!(got.read() <= unlimited.read());
+                assert!(!got.invalid() || invalid);
+                assert!(got.read() <= read);
                 assert!(got.written() <= cap);
                 let mut bytes = vec![0xff; got.written()];
-                got.write(&host, &mut b, &x, &mut bytes).unwrap();
+                got.write(&host, &mut b, &mut bytes).unwrap();
                 assert!(expected.starts_with(&bytes));
             }
         }
+    }
+}
+
+/// The single-pass decoder accepts only a complete input and exact destination.
+#[test]
+fn complete_input() {
+    let host = Local::default();
+    let mut budget = Budget::new(&Policy::default());
+    for (codec, spelling, size) in [
+        (Decode::Hex, "12", 0),
+        (Decode::Hex, "12", 2),
+        (Decode::Hex, "12xz", 1),
+        (STOP, "YWJjYQ", 3),
+    ] {
+        let units: Vec<_> = spelling.encode_utf16().collect();
+        let mut out = vec![0; size];
+        assert!(
+            codec
+                .decode_exact(&host, &mut budget, &units, &mut out)
+                .is_err()
+        );
     }
 }

@@ -3,14 +3,14 @@
 
 use jillclimb_date_style::{Mode, Options, Settings};
 use jillclimb_format_object::bound;
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Kind;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-fn formatters(budget: &mut Budget) -> (Heap<Local>, [ObjectId; 3]) {
+fn formatters(budget: &mut Budget) -> (OwnedHeap<Local>, [ObjectId; 3]) {
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, budget)).unwrap();
     ready(heap.reserve(&Local, budget, 4, 2)).unwrap();
     let locale = heap.intern_str(&Local, budget, "en").unwrap();
@@ -78,12 +78,28 @@ fn identity_and_attributes() {
         function
     });
     assert_ne!(functions[0], functions[1]);
-    heap.set_kind(functions[0], ObjectKind::FormatFunction(ids[1]))
-        .unwrap();
-    assert!(matches!(
-        ready(bound(&Local, &mut budget, &mut heap, ids[0])),
-        Err(Fault::InvalidState)
-    ));
+    for (owner, function) in ids.into_iter().zip(functions) {
+        let callable = ObjectKind::FormatFunction(ids[1]);
+        for kind in [callable, heap.kind(owner).unwrap()] {
+            assert!(matches!(
+                heap.create_object(&Local, &mut budget, kind, None),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert!(matches!(
+            heap.replace_kind(&Local, &mut budget, function, callable),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            heap.batch()
+                .commit_kind(&Local, &mut budget, owner, ObjectKind::Ordinary),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(
+            ready(bound(&Local, &mut budget, &mut heap, owner)).unwrap(),
+            function
+        );
+    }
 }
 
 /// Exhaustion between constructing the function and installing its

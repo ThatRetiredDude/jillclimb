@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intl_option::Kind;
 use jillclimb_intl_record::{Data, PartField, publish_record};
 use jillclimb_intl_render::{Output, Pattern};
@@ -16,7 +16,7 @@ use jillclimb_locale_request::Goal;
 use jillclimb_number_localize::Part;
 use jillclimb_number_round::WIDTH;
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_relative_format::{Relative, Unit};
+use jillclimb_relative_format::{Finite, Relative, Unit};
 use jillclimb_relative_style::{Locale, Numeric, Options, Style};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -26,18 +26,18 @@ const RANGE: State = State::Error(ErrorKind::Range);
 
 /// Store only handles and resolved slots during guest callbacks.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<([Value; 2], Next)>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype(ObjectId),
+    Prototype(jillclimb_constructor_prototype::Lookup),
     Locales(ObjectId, jillclimb_locale_request::Resume),
-    Input(Input, jillclimb_intl_option::Resume),
+    Option(Settings, Field, jillclimb_intl_option::Resume),
+    Argument(Argument, jillclimb_intl_option::Conversion),
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Input {
-    Option(Settings, Field),
+enum Argument {
     Amount(Options, Output),
     Unit(Options, Output, f64),
 }
@@ -71,17 +71,22 @@ impl Field {
 // Finish each observable read before starting the next one. No input
 // driver remains on the native stack while rendering a result.
 enum State {
-    Start(Method),
+    Start(Method, Value, Option<ObjectId>),
     Reply(Next, Result<Value, Value>),
     Prototype(ObjectId),
     Locales(ObjectId, Option<(jillclimb_locale_request::Resume, Value)>),
     Options(ObjectId, Option<StringId>),
-    Read(Input, Option<(jillclimb_intl_option::Resume, Value)>),
+    Read(
+        Settings,
+        Field,
+        Option<(jillclimb_intl_option::Resume, Value)>,
+    ),
+    Convert(Argument, Option<(jillclimb_intl_option::Conversion, Value)>),
     Create(Settings),
     Resolved(Options),
-    Render(Options, Output, f64, &'static Unit),
+    Render(Options, Output, Finite, &'static Unit),
     Error(ErrorKind),
-    Invoke(CallStep<Resume>),
+    Invoke(CallStep<Next>),
 }
 
 struct Context<'a, H>
@@ -91,7 +96,7 @@ where
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
-    call: Call<'a>,
+    args: [Value; 2],
     state: State,
 }
 
@@ -100,15 +105,19 @@ where
     H: HeapHost,
 {
     async fn run(mut self) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        self.heap.check_payer(self.budget)?;
         self.budget.charge_fuel(self.host, 1).await?;
         let answer = loop {
             match self.state {
-                State::Start(method) => self.start(method)?,
+                State::Start(method, receiver, target) => self.start(method, receiver, target)?,
                 State::Reply(next, result) => self.reply(next, result)?,
                 State::Prototype(target) => pin!(self.prototype(target)).await?,
                 State::Locales(prototype, reply) => pin!(self.locales(prototype, reply)).await?,
                 State::Options(prototype, tag) => pin!(self.options(prototype, tag)).await?,
-                State::Read(input, reply) => pin!(self.collect(input, reply)).await?,
+                State::Read(settings, field, reply) => {
+                    pin!(self.collect(settings, field, reply)).await?
+                }
+                State::Convert(input, reply) => pin!(self.convert(input, reply)).await?,
                 State::Create(settings) => {
                     break BuiltinStep::Return(pin!(self.create(settings)).await?);
                 }
@@ -121,27 +130,38 @@ where
                     );
                 }
                 State::Error(kind) => break BuiltinStep::Error(kind),
-                State::Invoke(step) => return Ok(step),
+                State::Invoke(step) => {
+                    return step.try_map_resume(|next| {
+                        self.heap.suspend_getter((self.args, next)).map(Resume)
+                    });
+                }
             }
         };
         Ok(CallStep::Complete(answer))
     }
 
-    fn start(&mut self, method: Method) -> Result<(), Fault<H::Error>> {
+    fn start(
+        &mut self,
+        method: Method,
+        receiver: Value,
+        target: Option<ObjectId>,
+    ) -> Result<(), Fault<H::Error>> {
         if method == Method::Constructor {
-            self.state = self.call.new_target.map_or(TYPE, State::Prototype);
-        } else if self.call.new_target.is_some() {
+            self.state = target.map_or(TYPE, State::Prototype);
+        } else if target.is_some() {
             self.state = TYPE;
         } else if method == Method::SupportedLocalesOf {
             // Static locale filtering is dispatched through locale_array.
             return Err(Fault::InvalidState);
-        } else if let Value::Object(id) = self.call.receiver
+        } else if let Value::Object(id) = receiver
             && let ObjectKind::RelativeTimeFormat(options) = self.heap.kind(id)?
         {
             self.state = match method {
                 Method::ResolvedOptions => State::Resolved(options),
-                Method::Format => State::Read(Input::Amount(options, Output::Text), None),
-                Method::FormatToParts => State::Read(Input::Amount(options, Output::Parts), None),
+                Method::Format => State::Convert(Argument::Amount(options, Output::Text), None),
+                Method::FormatToParts => {
+                    State::Convert(Argument::Amount(options, Output::Parts), None)
+                }
                 Method::Constructor | Method::SupportedLocalesOf => {
                     return Err(Fault::InvalidState);
                 }
@@ -160,22 +180,18 @@ where
             return Ok(());
         }
         self.state = match next {
-            Next::Prototype(target) => {
-                let prototype = jillclimb_constructor_prototype::finish(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    target,
-                    value,
-                    PROTOTYPE,
-                )?;
+            Next::Prototype(lookup) => {
+                let prototype = lookup.finish(self.host, self.budget, self.heap, value)?;
                 match prototype {
                     Some(prototype) => State::Locales(prototype, None),
                     None => TYPE,
                 }
             }
             Next::Locales(prototype, next) => State::Locales(prototype, Some((next, value))),
-            Next::Input(input, next) => State::Read(input, Some((next, value))),
+            Next::Option(settings, field, next) => {
+                State::Read(settings, field, Some((next, value)))
+            }
+            Next::Argument(input, next) => State::Convert(input, Some((next, value))),
         };
         Ok(())
     }
@@ -194,7 +210,7 @@ where
                 State::Locales(prototype, None)
             }
             jillclimb_constructor_prototype::Step::Invoke(step) => {
-                State::Invoke(step.map_resume(|()| Resume(Next::Prototype(target))))
+                State::Invoke(step.map_resume(Next::Prototype))
             }
         };
         Ok(())
@@ -211,7 +227,7 @@ where
                     self.host,
                     self.budget,
                     self.heap,
-                    self.call.arg(0),
+                    self.args[0],
                     Goal::Available(Available::Number)
                 ))
                 .await
@@ -235,7 +251,7 @@ where
         self.state = match step {
             jillclimb_locale_request::Step::Ready(tag) => State::Options(prototype, tag),
             jillclimb_locale_request::Step::Invoke(step) => {
-                State::Invoke(step.map_resume(|next| Resume(Next::Locales(prototype, next))))
+                State::Invoke(step.map_resume(|next| Next::Locales(prototype, next)))
             }
         };
     }
@@ -245,7 +261,7 @@ where
         prototype: ObjectId,
         tag: Option<StringId>,
     ) -> Result<(), Fault<H::Error>> {
-        let Some(input) = jillclimb_intl_option::Options::coerce(self.call.arg(1)) else {
+        let Some(input) = jillclimb_intl_option::Options::coerce(self.args[1]) else {
             self.state = TYPE;
             return Ok(());
         };
@@ -267,13 +283,14 @@ where
                 ..Options::default()
             },
         };
-        self.state = State::Read(Input::Option(settings, Field::Matcher), None);
+        self.state = State::Read(settings, Field::Matcher, None);
         Ok(())
     }
 
     async fn collect(
         &mut self,
-        mut input: Input,
+        mut settings: Settings,
+        field: Field,
         reply: Option<(jillclimb_intl_option::Resume, Value)>,
     ) -> Result<(), Fault<H::Error>> {
         let step = if let Some((next, value)) = reply {
@@ -286,48 +303,81 @@ where
             ))
             .await
         } else {
-            pin!(self.read(&mut input)).await
+            let key: &[u16] = match field {
+                Field::Matcher => &b"localeMatcher".map(u16::from),
+                Field::System => &b"numberingSystem".map(u16::from),
+                Field::Style => &b"style".map(u16::from),
+                Field::Numeric => &b"numeric".map(u16::from),
+            };
+            pin!(
+                settings
+                    .input
+                    .read(self.host, self.budget, self.heap, key, Kind::String)
+            )
+            .await
         };
-        self.process(input, step?)
-    }
-
-    fn process(
-        &mut self,
-        input: Input,
-        step: jillclimb_intl_option::Step,
-    ) -> Result<(), Fault<H::Error>> {
-        let value = match step {
+        self.state = match step? {
             jillclimb_intl_option::Step::Invoke(step) => {
-                self.state =
-                    State::Invoke(step.map_resume(|next| Resume(Next::Input(input, next))));
-                return Ok(());
+                State::Invoke(step.map_resume(|next| Next::Option(settings, field, next)))
             }
-            jillclimb_intl_option::Step::Ready(value) => value,
-        };
-        self.state = match input {
-            Input::Option(mut settings, field) => {
+            jillclimb_intl_option::Step::Ready(value) => {
                 if let Some(value) = value
                     && let Err(error) = self.accept(&mut settings.options, field, value)?
                 {
                     State::Error(error)
                 } else if let Some(next) = field.next() {
-                    State::Read(Input::Option(settings, next), None)
+                    State::Read(settings, next, None)
                 } else {
                     State::Create(settings)
                 }
             }
-            Input::Amount(options, output) => {
-                let value = value.ok_or(Fault::InvalidState)?;
+        };
+        Ok(())
+    }
+
+    async fn convert(
+        &mut self,
+        input: Argument,
+        reply: Option<(jillclimb_intl_option::Conversion, Value)>,
+    ) -> Result<(), Fault<H::Error>> {
+        let step = if let Some((next, value)) = reply {
+            pin!(jillclimb_intl_option::resume_conversion(
+                self.host,
+                self.budget,
+                self.heap,
+                next,
+                Ok(value)
+            ))
+            .await?
+        } else {
+            let (arg, kind) = match input {
+                Argument::Amount(..) => (self.args[0], Kind::Number),
+                Argument::Unit(..) => (self.args[1], Kind::String),
+            };
+            pin!(jillclimb_intl_option::convert(
+                self.host,
+                self.budget,
+                self.heap,
+                arg,
+                kind
+            ))
+            .await?
+        };
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            self.state = State::Invoke(step.map_resume(|next| Next::Argument(input, next)));
+            return Ok(());
+        };
+        self.state = match input {
+            Argument::Amount(options, output) => {
                 // Even a non-finite number requires the unit conversion.
                 match to_number(self.host, self.budget, self.heap, value)? {
-                    Some(amount) => State::Read(Input::Unit(options, output, amount), None),
+                    Some(amount) => State::Convert(Argument::Unit(options, output, amount), None),
                     None => TYPE,
                 }
             }
-            Input::Unit(options, output, amount) => {
-                let value = value.ok_or(Fault::InvalidState)?;
+            Argument::Unit(options, output, amount) => {
                 if let Some(text) = Text::new(value)? {
-                    if amount.is_finite()
+                    if let Some(amount) = Finite::new(amount)
                         && let Some(unit) = Unit::parse(text.units(self.heap.strings()?)?)
                     {
                         State::Render(options, output, amount, unit)
@@ -340,40 +390,6 @@ where
             }
         };
         Ok(())
-    }
-
-    async fn read(
-        &mut self,
-        input: &mut Input,
-    ) -> Result<jillclimb_intl_option::Step, Fault<H::Error>> {
-        let (index, kind) = match input {
-            Input::Option(settings, field) => {
-                let key: &[u16] = match field {
-                    Field::Matcher => &b"localeMatcher".map(u16::from),
-                    Field::System => &b"numberingSystem".map(u16::from),
-                    Field::Style => &b"style".map(u16::from),
-                    Field::Numeric => &b"numeric".map(u16::from),
-                };
-                return pin!(settings.input.read(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    key,
-                    Kind::String
-                ))
-                .await;
-            }
-            Input::Amount(..) => (0, Kind::Number),
-            Input::Unit(..) => (1, Kind::String),
-        };
-        pin!(jillclimb_intl_option::convert(
-            self.host,
-            self.budget,
-            self.heap,
-            self.call.arg(index),
-            kind
-        ))
-        .await
     }
 
     fn accept(
@@ -464,7 +480,7 @@ where
 
     async fn render(
         &mut self,
-        amount: f64,
+        amount: Finite,
         unit: &Unit,
         options: Options,
         output: Output,
@@ -514,29 +530,29 @@ where
         host,
         budget,
         heap,
-        call,
-        state: State::Start(method),
+        args: [call.arg(0), call.arg(1)],
+        state: State::Start(method, call.receiver, call.new_target),
     }
     .run()
 }
 
-pub fn resume<'a, H>(
-    host: &'a H,
-    budget: &'a mut Budget,
-    heap: &'a mut Heap<H>,
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'a>,
     result: Result<Value, Value>,
-) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    Context {
+    let (args, next) = resume.0.enter(heap)?;
+    let context = Context {
         host,
         budget,
         heap,
-        call,
-        state: State::Reply(resume.0, result),
-    }
-    .run()
+        args,
+        state: State::Reply(next, result),
+    };
+    pin!(context.run()).await
 }

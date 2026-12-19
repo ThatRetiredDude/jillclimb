@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{Function, MethodKind, PrivateMethodKind};
 use jillclimb_functions::{Closure, Heritage};
-use jillclimb_heap::{Batch, Heap, HeapHost, PrivateElement};
+use jillclimb_heap::{Batch, FunctionHome, Heap, HeapHost, PrivateDeclaration};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PrivateId, PropertyKey, StringId, Value};
@@ -27,18 +27,18 @@ pub enum Definition {
 impl Definition {
     /// Publish a closure and its property or private element atomically.
     /// The caller reports a rejected definition as a guest `TypeError`.
-    /// The closure and metadata must come from the same verified instruction.
     pub async fn install<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        closure: Closure,
-        meta: Function,
+        closure: Closure<'_>,
     ) -> Result<bool, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        closure.check(budget, heap)?;
+        let meta = closure.meta();
         let (home, key, kind) = match self {
             Self::Public { object, key, kind } => (object, key, kind),
             Self::Private {
@@ -71,38 +71,26 @@ impl Definition {
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let name = name.intern(host, budget, &mut batch)?;
-        let method = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
-        batch.set_home(method, home)?;
+        let method = closure.create_reserved(host, budget, &mut batch, Some(name))?;
+        batch.set_home(method, FunctionHome::Method(home))?;
         if let Self::Private {
             class, id, kind, ..
         } = self
         {
             let element = match form {
-                Form::Method => PrivateElement::Method(method),
-                Form::Get => PrivateElement::Accessor {
-                    get: Some(method),
-                    set: None,
-                },
-                Form::Set => PrivateElement::Accessor {
-                    get: None,
-                    set: Some(method),
-                },
+                Form::Method => PrivateDeclaration::Method(method),
+                Form::Get => PrivateDeclaration::Get(method),
+                Form::Set => PrivateDeclaration::Set(method),
             };
             return batch.define_private_method(host, budget, class, id, element, kind.is_static());
         }
         let change = match form {
             Form::Method => Change::Data {
-                value: Some(Value::Object(method)),
+                value: Value::Object(method),
                 writable: Some(true),
             },
-            Form::Get => Change::Accessor {
-                get: Some(Some(method)),
-                set: None,
-            },
-            Form::Set => Change::Accessor {
-                get: None,
-                set: Some(Some(method)),
-            },
+            Form::Get => Change::Getter(Some(method)),
+            Form::Set => Change::Setter(Some(method)),
         };
         let descriptor = Partial {
             configurable: Some(true),
@@ -220,14 +208,15 @@ pub async fn create_function<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    closure: Closure,
-    meta: Function,
+    closure: Closure<'_>,
     name: FunctionName,
     heritage: Option<Heritage>,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    closure.check(budget, heap)?;
+    let meta = closure.meta();
     let (name, inferred) = match name {
         FunctionName::Fixed(id) if meta.name.is_some() == id.is_some() => (id, None),
         FunctionName::Inferred(key) if meta.name.is_none() => {
@@ -247,7 +236,7 @@ where
     } else {
         name
     };
-    let function = closure.create_with_heritage(host, budget, &mut batch, meta, name, heritage)?;
+    let function = closure.create_with_heritage(host, budget, &mut batch, name, heritage)?;
     budget.check(host)?;
     batch.commit();
     Ok(function)

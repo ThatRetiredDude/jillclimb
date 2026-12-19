@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::num::NonZeroU32;
+
 use jillclimb_value::{ObjectId, Value};
 
 /// All attributes of an own property. Accessor IDs must refer to callable objects.
@@ -121,7 +123,7 @@ impl Partial {
             configurable: None,
             enumerable: None,
             change: Change::Data {
-                value: Some(value),
+                value,
                 writable: None,
             },
         }
@@ -171,9 +173,7 @@ impl Partial {
                     writable: false, ..
                 },
             ) => {
-                if let Change::Data {
-                    value: Some(next), ..
-                } = self.change
+                if let Change::Data { value: next, .. } = self.change
                     && !same_value(next, value)?
                 {
                     return Ok(None);
@@ -194,35 +194,34 @@ impl Partial {
 
     fn merge(self, current: Descriptor) -> Descriptor {
         let kind = match self.change {
-            Change::Generic
-            | Change::Data {
-                value: None,
-                writable: None,
-            }
-            | Change::Accessor {
-                get: None,
-                set: None,
-            } => current.kind,
-            Change::Data { value, writable } => {
-                let (old_value, old_writable) = match current.kind {
-                    Kind::Data { value, writable } => (value, writable),
-                    Kind::Accessor { .. } => (Value::Undefined, false),
-                };
-                Kind::Data {
-                    value: value.unwrap_or(old_value),
-                    writable: writable.unwrap_or(old_writable),
-                }
-            }
-            Change::Accessor { get, set } => {
-                let (old_get, old_set) = match current.kind {
-                    Kind::Data { .. } => (None, None),
-                    Kind::Accessor { get, set } => (get, set),
-                };
-                Kind::Accessor {
-                    get: get.unwrap_or(old_get),
-                    set: set.unwrap_or(old_set),
-                }
-            }
+            Change::Generic => current.kind,
+            Change::Data { value, writable } => Kind::Data {
+                value,
+                writable: writable
+                    .unwrap_or(matches!(current.kind, Kind::Data { writable: true, .. })),
+            },
+            Change::Writable(writable) => Kind::Data {
+                value: match current.kind {
+                    Kind::Data { value, .. } => value,
+                    Kind::Accessor { .. } => Value::Undefined,
+                },
+                writable,
+            },
+            Change::Getter(get) => Kind::Accessor {
+                get,
+                set: match current.kind {
+                    Kind::Accessor { set, .. } => set,
+                    Kind::Data { .. } => None,
+                },
+            },
+            Change::Setter(set) => Kind::Accessor {
+                get: match current.kind {
+                    Kind::Accessor { get, .. } => get,
+                    Kind::Data { .. } => None,
+                },
+                set,
+            },
+            Change::Accessors { get, set } => Kind::Accessor { get, set },
         };
         Descriptor {
             configurable: self.configurable.unwrap_or(current.configurable),
@@ -239,38 +238,64 @@ impl From<Descriptor> for Partial {
             enumerable: Some(descriptor.enumerable),
             change: match descriptor.kind {
                 Kind::Data { value, writable } => Change::Data {
-                    value: Some(value),
+                    value,
                     writable: Some(writable),
                 },
-                Kind::Accessor { get, set } => Change::Accessor {
-                    get: Some(get),
-                    set: Some(set),
-                },
+                Kind::Accessor { get, set } => Change::Accessors { get, set },
             },
         }
     }
 }
 
-/// A descriptor cannot mix accessor fields with data fields. If neither
-/// field is supplied, the change is generic regardless of the variant.
+/// The supplied kind-specific fields of a descriptor.
+/// Only `Generic` supplies no fields. Each accessor named by the variant
+/// is present, with `None` denoting an explicit undefined value.
+/// Checked by `//tests/suites/descriptor_value:descriptor_clients`.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Change {
     #[default]
     Generic,
     Data {
-        value: Option<Value>,
+        value: Value,
         writable: Option<bool>,
     },
-    /// `None` leaves the field absent. `Some(None)` sets it to undefined.
-    Accessor {
-        get: Option<Option<ObjectId>>,
-        set: Option<Option<ObjectId>>,
+    Writable(bool),
+    Getter(Option<ObjectId>),
+    Setter(Option<ObjectId>),
+    Accessors {
+        get: Option<ObjectId>,
+        set: Option<ObjectId>,
     },
+}
+
+/// Store the length needed to include this element. Every non-zero length
+/// has exactly one last index, including an array of length `u32::MAX`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ArrayIndex(NonZeroU32);
+
+impl ArrayIndex {
+    pub const ZERO: Self = Self(NonZeroU32::MIN);
+
+    pub fn new(index: u32) -> Option<Self> {
+        NonZeroU32::MIN.checked_add(index).map(Self)
+    }
+
+    pub fn below(length: u32) -> impl DoubleEndedIterator<Item = Self> {
+        (0..length).map(|index| Self(NonZeroU32::MIN.saturating_add(index)))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get().saturating_sub(1)
+    }
+
+    pub const fn required_length(self) -> u32 {
+        self.0.get()
+    }
 }
 
 /// An array index is a canonical decimal string from "0" through "4294967294".
 /// The representation bound limits work to at most ten UTF-16 code units.
-pub fn array_index(units: &[u16]) -> Option<u32> {
+pub fn array_index(units: &[u16]) -> Option<ArrayIndex> {
     if units.len() > 10 || (units.len() > 1 && units.first() == Some(&u16::from(b'0'))) {
         return None;
     }
@@ -285,5 +310,5 @@ pub fn array_index(units: &[u16]) -> Option<u32> {
         }
         index = index.checked_mul(10)?.checked_add(u32::from(digit))?;
     }
-    (index != u32::MAX).then_some(index)
+    ArrayIndex::new(index)
 }

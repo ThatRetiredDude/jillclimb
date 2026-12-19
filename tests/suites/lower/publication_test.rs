@@ -6,15 +6,15 @@ use std::error::Error;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     CacheReader, Cancellation, CompileError, CompileOptions, ExecutionError, Fault, Goal,
     ImageHost, LowerFrame, LowerHost, Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost,
-    PatternSlot, Policy, Realm, Value, VerificationHost, VerificationSlot, compile, export_cache,
-    import_cache,
+    PatternSlot, Policy, Realm, Resource, Value, VerificationHost, VerificationSlot, compile,
+    export_cache, import_cache,
 };
 use jillclimb_host::{Local, run, storage};
 
@@ -37,7 +37,11 @@ const RESULT: &str = include_str!("publication_cases/result.js");
 struct Changing {
     views: Arc<AtomicUsize>,
     shorten: Option<usize>,
-    cancelled: AtomicBool,
+    rewrite: bool,
+    alternate: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    syntax_reads: Arc<AtomicUsize>,
+    cancel_read: Option<usize>,
     refuse: bool,
 }
 
@@ -59,7 +63,42 @@ impl ParseFrameHost for Changing {
 
 impl NodeHost for Changing {
     type Error = Refused;
-    slots!(ParseNodes, Node, parse_nodes);
+    type ParseNodes = Nodes;
+
+    async fn parse_nodes(&self, count: usize) -> Result<Nodes, Refused> {
+        Ok(Nodes {
+            cells: storage(count).map_err(|_| Refused {
+                purpose: "parse_nodes",
+                count,
+            })?,
+            cancelled: Arc::clone(&self.cancelled),
+            reads: Arc::clone(&self.syntax_reads),
+            cancel: self.cancel_read,
+        })
+    }
+}
+
+struct Nodes {
+    cells: Vec<Node>,
+    cancelled: Arc<AtomicBool>,
+    reads: Arc<AtomicUsize>,
+    cancel: Option<usize>,
+}
+
+impl AsRef<[Node]> for Nodes {
+    fn as_ref(&self) -> &[Node] {
+        if Some(self.reads.fetch_add(1, Relaxed)) == self.cancel {
+            self.cancelled.store(true, Relaxed);
+            return &[];
+        }
+        &self.cells
+    }
+}
+
+impl AsMut<[Node]> for Nodes {
+    fn as_mut(&mut self) -> &mut [Node] {
+        &mut self.cells
+    }
 }
 
 impl LowerHost for Changing {
@@ -79,6 +118,9 @@ impl ImageHost for Changing {
             bytes: storage(count).map_err(|_| refusal())?,
             views: Arc::clone(&self.views),
             shorten: self.shorten,
+            rewrite: self.rewrite,
+            alternate: Arc::clone(&self.alternate),
+            copy: OnceLock::new(),
         };
         if self.refuse {
             let mut resumed = false;
@@ -103,13 +145,23 @@ impl VerificationHost for Changing {
 }
 
 struct Image {
+    alternate: Arc<AtomicBool>,
+    copy: OnceLock<Vec<u8>>,
     bytes: Vec<u8>,
     views: Arc<AtomicUsize>,
     shorten: Option<usize>,
+    rewrite: bool,
 }
 
 impl AsRef<[u8]> for Image {
     fn as_ref(&self) -> &[u8] {
+        if self.alternate.load(Relaxed) {
+            return self.copy.get_or_init(|| {
+                let mut bytes = self.bytes.clone();
+                change_literal(&mut bytes);
+                bytes
+            });
+        }
         &self.bytes
     }
 }
@@ -117,6 +169,9 @@ impl AsRef<[u8]> for Image {
 impl AsMut<[u8]> for Image {
     fn as_mut(&mut self) -> &mut [u8] {
         let index = self.views.fetch_add(1, Relaxed);
+        if self.rewrite {
+            change_literal(&mut self.bytes);
+        }
         let end = self.bytes.len() - usize::from(self.shorten == Some(index));
         &mut self.bytes[..end]
     }
@@ -135,6 +190,16 @@ impl fmt::Display for Refused {
 }
 
 impl Error for Refused {}
+
+fn change_literal(bytes: &mut [u8]) {
+    let literal = 2.5_f64.to_le_bytes();
+    if let Some(at) = bytes
+        .windows(literal.len())
+        .position(|window| window == literal)
+    {
+        bytes[at..at + literal.len()].copy_from_slice(&4.5_f64.to_le_bytes());
+    }
+}
 
 /// Even a view that changes only for one write must abort compilation.
 /// The original and a fresh retry must execute identically after cache import.
@@ -166,7 +231,9 @@ fn each_mutable_image_view_is_checked() {
             let mut host = Changing::default();
             let program = run(pin!(compile(&host, &source, options, &policy))).unwrap();
             let writes = host.views.load(Relaxed);
-            assert!(writes > usize::try_from(program.layout().instructions).unwrap());
+            // Admission checks the provider once. Every row, forward patch,
+            // and the verifier borrow the following view without reopening it.
+            assert_eq!(writes, 2);
             let original = run(pin!(import_cache(
                 &Local,
                 &source,
@@ -202,14 +269,13 @@ fn each_mutable_image_view_is_checked() {
             let result = run(pin!(Realm::new(&Local, &policy).execute(&original)));
             let again = run(pin!(Realm::new(&Local, &policy).execute(&retry)));
             for result in [result, again] {
-                assert!(matches!(
-                    (goal, result),
-                    (Goal::Script, Ok(Value::Boolean(true)))
-                        | (
-                            Goal::Module,
-                            Err(ExecutionError::Exception(Value::Boolean(true)))
-                        )
-                ));
+                match goal {
+                    Goal::Script => assert_eq!(result.unwrap(), Value::Boolean(true)),
+                    Goal::Module => assert!(matches!(
+                        result,
+                        Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Boolean(true)
+                    )),
+                }
             }
         }
     }
@@ -269,4 +335,67 @@ fn suspension_before_emission_retains_the_cause_and_releases_storage() {
             })
         );
     }
+}
+
+/// Reopening emission storage can replace a valid numeric constant while
+/// preserving the source, packed layout and every structural check.
+#[test]
+fn verified_constants_are_the_emitted_constants() {
+    let source = include_str!("publication_cases/verified_constants_are_the_emitted_constants.js");
+    let options = CompileOptions::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Changing {
+            rewrite: true,
+            ..Changing::default()
+        };
+        let program = run(pin!(compile(&host, source, options, &policy))).unwrap();
+        assert_eq!(program.source(), Some(source));
+        let result = run(pin!(Realm::new(&Local, &policy).execute(&program))).unwrap();
+        assert_eq!(result, Value::Boolean(true));
+    }
+}
+
+/// A second image of the right size cannot supply a different verified constant.
+#[test]
+fn execution_keeps_the_published_image() {
+    let host = Changing::default();
+    let policy = Policy::default();
+    let source = include_str!("publication_cases/verified_constants_are_the_emitted_constants.js");
+    let program = run(pin!(compile(
+        &host,
+        source,
+        CompileOptions::default(),
+        &policy
+    )))
+    .unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let before = realm.used(Resource::MemoryBytes).unwrap();
+    host.alternate.store(true, Relaxed);
+    let result = run(pin!(realm.execute(&program)));
+    assert!(
+        matches!(result, Err(ExecutionError::Fault(Fault::Capacity))),
+        "{result:?}"
+    );
+    assert_eq!(realm.used(Resource::MemoryBytes).unwrap(), before);
+    assert_eq!(realm.used(Resource::Fuel).unwrap(), 0);
+    host.alternate.store(false, Relaxed);
+    let result = run(pin!(realm.execute(&program))).unwrap();
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Cancellation on the last syntax loan survives even if the view is lost.
+#[test]
+fn cancelled_lowering_input() {
+    let mut host = Changing::default();
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+
+    run(compile(&host, CHOOSE, options, &policy)).unwrap();
+    host.cancel_read = Some(host.syntax_reads.swap(0, Relaxed) - 1);
+    assert!(matches!(
+        run(compile(&host, CHOOSE, options, &policy)),
+        Err(CompileError::Fault(Fault::Cancelled))
+    ));
+    host.cancelled.store(false, Relaxed);
+    run(compile(&host, CHOOSE, options, &policy)).unwrap();
 }

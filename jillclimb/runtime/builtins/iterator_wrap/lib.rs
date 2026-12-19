@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorField, IteratorMethod};
-use jillclimb_iterator_record::{Checked, Progress, Record, Strings};
+use jillclimb_iterator_record::{Acquisition, Checked, Record, Strings};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
@@ -58,7 +58,7 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Acquire(jillclimb_iterator_record::Resume),
+    Acquire(jillclimb_iterator_record::Opening),
     Instance(Record, jillclimb_instanceof::Resume),
     ReturnMethod(Value, Return),
     Forward,
@@ -171,15 +171,14 @@ async fn acquire<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    progress: Checked,
+    progress: Checked<Acquisition>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let record = match pin!(progress.report(host, budget, heap)).await? {
-        Progress::Opened(record) => record,
-        Progress::Step(step) => return Ok(step.map_resume(|r| Resume(Next::Acquire(r)))),
-        Progress::Done | Progress::Value(_) => return Err(Fault::InvalidState),
+        Acquisition::Opened(record) => record,
+        Acquisition::Step(step) => return Ok(step.map_resume(|r| Resume(Next::Acquire(r)))),
     };
     // Read next before the prototype check, even if the result will
     // be the original iterator. Ignore overrides of @@hasInstance.
@@ -215,13 +214,9 @@ where
     if reuse {
         return Ok(returned(Value::Object(iterator)));
     }
-    let prototype = heap.intrinsic(Intrinsic::WrapForValidIteratorPrototype)?;
-    let kind = ObjectKind::WrappedIterator {
-        iterator,
-        next: record.next_method(),
-    };
+    let capture = jillclimb_heap::IteratorCapture::Wrapped(record.next_method());
     pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let object = heap.create_object(host, budget, kind, Some(prototype))?;
+    let object = heap.create_iterator_capture(host, budget, iterator, capture)?;
     Ok(returned(Value::Object(object)))
 }
 

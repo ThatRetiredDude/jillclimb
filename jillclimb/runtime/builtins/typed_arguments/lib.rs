@@ -14,15 +14,17 @@ use jillclimb_length::Length;
 use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_index::Index;
+use jillclimb_typed_methods::Search;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
+use jillclimb_view_reference::Pending;
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
+/// Search and replacement operands can retain an integer ID across conversion.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    source: Source,
-    phase: Phase,
+    operands: Pending<(Source, Phase)>,
     next: jillclimb_primitive::Resume,
 }
 
@@ -30,12 +32,12 @@ impl Resume {
     pub async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        let (source, phase) = self.operands.enter(views)?;
         let step = pin!(jillclimb_primitive::resume(
             views.host,
             views.budget,
@@ -44,7 +46,7 @@ impl Resume {
             result
         ))
         .await?;
-        pin!(self.source.advance(views, call, self.phase, step)).await
+        pin!(source.advance(views, phase, step)).await
     }
 }
 
@@ -58,7 +60,6 @@ impl Source {
     async fn advance<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         mut phase: Phase,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -68,34 +69,38 @@ impl Source {
         loop {
             views.budget.charge_fuel(views.host, 1).await?;
             let Complete(Return(value)) = step else {
-                return Ok(step.map_resume(|next| Resume {
-                    source: self,
-                    phase,
-                    next,
-                }));
+                return step.try_map_resume(|next| {
+                    Ok(Resume {
+                        operands: Pending::new(views, (self, phase))?,
+                        next,
+                    })
+                });
             };
-            if let Phase::Replace(index) = phase {
-                let plan = match jillclimb_typed_methods::with(
-                    views,
-                    self.object,
-                    self.length,
-                    index,
-                    value,
-                ) {
-                    Ok(plan) => plan,
-                    Err(error) => return Ok(Complete(error.completion()?)),
-                };
-                return Ok(Complete(match pin!(plan.finish(views)).await {
-                    Ok(id) => Return(Value::Object(id)),
-                    Err(error) => error.completion()?,
-                }));
-            }
+            let operation = match phase {
+                Phase::Index(operation) => operation,
+                Phase::Replace(index) => {
+                    let plan = match jillclimb_typed_methods::with(
+                        views,
+                        self.object,
+                        self.length,
+                        index,
+                        value,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(error) => return Ok(Complete(error.completion()?)),
+                    };
+                    return Ok(Complete(match pin!(plan.finish(views)).await {
+                        Ok(id) => Return(Value::Object(id)),
+                        Err(error) => error.completion()?,
+                    }));
+                }
+            };
             let index = match views.inputs().integer(value) {
                 Ok(i) => i,
                 Err(error) => return Ok(Complete(error.completion()?)),
             };
-            match phase {
-                Phase::At => {
+            match operation {
+                Operation::At => {
                     let value = if let Some(i) = self.length.relative_index(index) {
                         pin!(views.get(self.object, Index::At(i)))
                             .await?
@@ -105,29 +110,28 @@ impl Source {
                     };
                     return Ok(Complete(Return(value)));
                 }
-                Phase::Search(method) => {
+                Operation::Search(method, wanted) => {
                     let result = jillclimb_typed_methods::search_from(
                         views,
                         self.object,
                         self.length,
                         method,
-                        call.arg(0),
+                        wanted,
                         index,
                     )?;
                     return Ok(Complete(Return(result)));
                 }
-                Phase::With => {
+                Operation::With(replacement) => {
                     phase = Phase::Replace(index);
                     step = pin!(jillclimb_primitive::begin(
                         views.host,
                         views.budget,
                         views.heap,
-                        call.arg(1),
+                        replacement,
                         Hint::Number
                     ))
                     .await?;
                 }
-                Phase::Replace(_) => return Err(Fault::InvalidState),
             }
         }
     }
@@ -135,70 +139,73 @@ impl Source {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Search(TypedArrayMethod),
-    At,
-    With,
+    Index(Operation),
     Replace(i64),
 }
 
-/// Primitive-only operations use the same numeric kernels directly.
-pub fn handles(method: TypedArrayMethod, call: Call<'_>) -> bool {
-    if matches!(method, TypedArrayMethod::At | TypedArrayMethod::With)
-        && matches!(call.arg(0), Value::Object(_))
-    {
-        return true;
-    }
-    matches!(
-        method,
-        TypedArrayMethod::Includes
-            | TypedArrayMethod::IndexOf
-            | TypedArrayMethod::LastIndexOf
-            | TypedArrayMethod::With
-    ) && matches!(call.arg(1), Value::Object(_))
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Search(Search, Value),
+    At,
+    With(Value),
 }
 
-pub async fn begin<H>(
-    views: &mut Views<'_, H>,
-    method: TypedArrayMethod,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost + BufferHost + BigIntHost,
-{
-    let Some((object, length)) = views.receiver(call)? else {
-        return Ok(TYPE_ERROR);
-    };
-    let source = Source { object, length };
-    let (phase, index) = if method == TypedArrayMethod::At {
-        (Phase::At, 0)
-    } else if method == TypedArrayMethod::With {
-        (Phase::With, 0)
-    } else if matches!(
-        method,
-        TypedArrayMethod::Includes | TypedArrayMethod::IndexOf | TypedArrayMethod::LastIndexOf
-    ) {
-        if length.get() == 0 {
-            let value = jillclimb_typed_methods::search_from(
-                views,
-                object,
-                length,
-                method,
-                call.arg(0),
-                0,
-            )?;
-            return Ok(Complete(Return(value)));
-        }
-        (Phase::Search(method), 1)
-    } else {
-        return Err(Fault::InvalidState);
-    };
-    let step = pin!(jillclimb_primitive::begin(
-        views.host,
-        views.budget,
-        views.heap,
-        call.arg(index),
-        Hint::Number
-    ))
-    .await?;
-    pin!(source.advance(views, call, phase, step)).await
+/// Select only calls with observable argument conversions. Primitive-only
+/// calls use the same numeric kernels directly.
+pub struct Arguments<'a> {
+    call: Call<'a>,
+    operation: Operation,
+}
+
+impl<'a> Arguments<'a> {
+    pub fn select(method: TypedArrayMethod, call: Call<'a>) -> Option<Self> {
+        let first = call.arg(0);
+        let second = call.arg(1);
+        let operation = if method == TypedArrayMethod::At && matches!(first, Value::Object(_)) {
+            Operation::At
+        } else if method == TypedArrayMethod::With
+            && (matches!(first, Value::Object(_)) || matches!(second, Value::Object(_)))
+        {
+            Operation::With(second)
+        } else if matches!(second, Value::Object(_)) {
+            Operation::Search(Search::select(method)?, first)
+        } else {
+            return None;
+        };
+        Some(Self { call, operation })
+    }
+
+    pub async fn begin<H>(
+        self,
+        views: &mut Views<'_, H>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let Some((object, length)) = views.receiver(self.call)? else {
+            return Ok(TYPE_ERROR);
+        };
+        let source = Source { object, length };
+        let index = match self.operation {
+            Operation::At | Operation::With(_) => self.call.arg(0),
+            Operation::Search(method, wanted) => {
+                if length.get() == 0 {
+                    let value = jillclimb_typed_methods::search_from(
+                        views, object, length, method, wanted, 0,
+                    )?;
+                    return Ok(Complete(Return(value)));
+                }
+                self.call.arg(1)
+            }
+        };
+        let step = pin!(jillclimb_primitive::begin(
+            views.host,
+            views.budget,
+            views.heap,
+            index,
+            Hint::Number
+        ))
+        .await?;
+        pin!(source.advance(views, Phase::Index(self.operation), step)).await
+    }
 }

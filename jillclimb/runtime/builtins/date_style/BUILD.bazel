@@ -10,6 +10,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/civil_time",
         "//jillclimb/runtime/builtins/date_language",
         "//jillclimb/runtime/builtins/intl_choice",
         "//jillclimb/runtime/builtins/numbering_system",

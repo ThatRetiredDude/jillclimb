@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_duration::{Duration, Unit};
-use jillclimb_temporal::{DateTime, Instant, NS_PER_DAY, NS_PER_MINUTE, Time};
+use jillclimb_temporal::{DateTime, FractionDigits, Instant, NS_PER_DAY, NS_PER_MINUTE, Time};
 use jillclimb_temporal_math::{
-    Rounding, RoundingMode, add_duration, add_instant, add_time, fraction, round, total,
+    Increment, Rounding, RoundingMode, Step, add_duration, add_instant, add_time, fraction, round,
+    total,
 };
 
 /// Instants round as if positive while duration ties depend on sign.
@@ -23,16 +24,28 @@ fn negative_ties() {
         (RoundingMode::HalfTrunc, -20, -10),
         (RoundingMode::HalfEven, -20, -20),
     ] {
-        let r = Rounding::fraction(Some(8), mode).unwrap();
+        let r = Rounding::fraction(Some(FractionDigits::Eight), mode);
         assert_eq!(r.instant(Instant::new(-15).unwrap()), Instant::new(instant));
         assert_eq!(r.difference(-15, Unit::Second).unwrap().day_time(), signed);
-        assert_eq!(round(15, 10, mode.negated()), Some(-signed));
+        assert_eq!(
+            round(15, Step::new(10).unwrap(), mode.negated()),
+            Some(-signed)
+        );
     }
-    assert_eq!(round(-25, 10, RoundingMode::HalfEven), Some(-20));
-    assert_eq!(round(i128::MIN, 1, RoundingMode::Expand), Some(i128::MIN));
-    assert_eq!(round(i128::MAX, 2, RoundingMode::Expand), None);
-    assert_eq!(round(0, 0, RoundingMode::Floor), None);
-    assert_eq!(round(i128::MIN, -1, RoundingMode::Floor), None);
+    assert_eq!(
+        round(-25, Step::new(10).unwrap(), RoundingMode::HalfEven),
+        Some(-20)
+    );
+    assert_eq!(
+        round(i128::MIN, Step::new(1).unwrap(), RoundingMode::Expand),
+        Some(i128::MIN)
+    );
+    assert_eq!(
+        round(i128::MAX, Step::new(2).unwrap(), RoundingMode::Expand),
+        None
+    );
+    assert_eq!(Step::new(0), None);
+    assert_eq!(Step::new(-1), None);
 }
 
 /// Half-even parity resets on clock boundaries. Carries wrap a time of
@@ -42,7 +55,7 @@ fn clock_fields() {
     let r = Rounding {
         unit: Unit::Minute,
         mode: RoundingMode::HalfEven,
-        increment: 20,
+        increment: Increment::new(20).unwrap(),
     };
     let minutes = i128::from(NS_PER_MINUTE);
     let instant = Instant::new(70 * minutes).unwrap();
@@ -56,14 +69,14 @@ fn clock_fields() {
 
     let midnight = Rounding {
         unit: Unit::Day,
-        increment: 1,
+        increment: Increment::ONE,
         ..r
     };
     assert_eq!(midnight.date_time(dt).unwrap().nanoseconds(), 0);
     assert_eq!(midnight.time(dt.time), None);
     assert_eq!(midnight.instant(instant), None);
     let two_days = Rounding {
-        increment: 2,
+        increment: Increment::new(2).unwrap(),
         ..midnight
     };
     assert_eq!(two_days.date_time(dt), None);
@@ -77,34 +90,34 @@ fn increments() {
     let r = Rounding {
         unit: Unit::Minute,
         mode: RoundingMode::Trunc,
-        increment: 1440,
+        increment: Increment::new(1440).unwrap(),
     };
     for increment in [1440, 90, 60, 16] {
-        let r = Rounding { increment, ..r };
+        let r = Rounding {
+            increment: Increment::new(increment).unwrap(),
+            ..r
+        };
         assert_eq!(r.instant(instant), Instant::new(0));
         assert_eq!(r.time(instant.utc().time), None);
         assert_eq!(r.difference(1, Unit::Hour), None);
     }
-    for increment in [0, 7, 61, 1441, u32::MAX] {
-        let r = Rounding { increment, ..r };
+    for increment in [7, 61, 1441] {
+        let r = Rounding {
+            increment: Increment::new(increment).unwrap(),
+            ..r
+        };
         assert_eq!(r.instant(instant), None);
         assert!(!r.is_valid_difference(Unit::Hour));
     }
     let r = Rounding {
         unit: Unit::Nanosecond,
-        increment: 1_000_000_000,
+        increment: Increment::new(1_000_000_000).unwrap(),
         ..r
     };
     assert_eq!(r.instant(instant), Instant::new(0));
-    assert_eq!(
-        Rounding {
-            increment: 2_000_000_000,
-            ..r
-        }
-        .instant(instant),
-        None
-    );
-    assert_eq!(Rounding::fraction(Some(10), r.mode), None);
+    for invalid in [0, 1_000_000_001, 2_000_000_000, u32::MAX] {
+        assert_eq!(Increment::new(invalid), None);
+    }
 }
 
 /// `PlainTime` ignores dates and wraps in either direction. Instant rejects
@@ -141,9 +154,9 @@ fn add() {
 #[test]
 fn duration_balance() {
     let d = Duration::join([1.0, 2.0, 3.0], [1.0, 23.0, 58.0, 119.0, 999.0, 900.0, 0.0]).unwrap();
-    let keep = Rounding::fraction(None, RoundingMode::HalfExpand).unwrap();
+    let keep = Rounding::fraction(None, RoundingMode::HalfExpand);
     assert_eq!(keep.duration_format(d), Some(d));
-    let ms = Rounding::fraction(Some(3), keep.mode).unwrap();
+    let ms = Rounding::fraction(Some(FractionDigits::MILLISECOND), keep.mode);
     assert_eq!(
         ms.duration_format(d).unwrap().fields(),
         [1.0, 2.0, 3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -165,7 +178,7 @@ fn duration_balance() {
 
     let day = Rounding {
         unit: Unit::Day,
-        increment: 2,
+        increment: Increment::new(2).unwrap(),
         ..ms
     };
     let d = Duration::balance([0.0; 3], i128::from(NS_PER_DAY), Unit::Hour).unwrap();
@@ -206,4 +219,38 @@ fn exact_totals() {
     assert_eq!(fraction(0, 1).unwrap().to_bits(), 0);
     assert_eq!(fraction((1 << 53) + 1, 1), Some(2.0f64.powi(53)));
     assert_eq!(fraction((1 << 53) + 3, 1), Some(2.0f64.powi(53) + 4.0));
+}
+
+/// Adjacent Numbers straddle precision boundaries without wrapping or saturation.
+#[test]
+fn digit_steps() {
+    for count in 0..=9_u8 {
+        let edge = f64::from(count);
+        let digits = FractionDigits::from_number(edge).unwrap();
+        assert_eq!(digits.get(), count);
+        assert_eq!(FractionDigits::from_number(edge.next_up()), Some(digits));
+        assert_eq!(
+            FractionDigits::from_number((edge + 1.0).next_down()),
+            Some(digits)
+        );
+        let rounding = Rounding::fraction(Some(digits), RoundingMode::Trunc);
+        assert_eq!(
+            rounding.step(),
+            Step::new(10_i128.pow(9 - u32::from(count)))
+        );
+    }
+    assert_eq!(
+        FractionDigits::from_number(-0.0),
+        Some(FractionDigits::Zero)
+    );
+    for invalid in [
+        f64::NEG_INFINITY,
+        0_f64.next_down(),
+        10.0,
+        4_294_967_296.0,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        assert!(FractionDigits::from_number(invalid).is_none());
+    }
 }

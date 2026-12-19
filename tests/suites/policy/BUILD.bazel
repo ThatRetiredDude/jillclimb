@@ -1,4 +1,16 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "units_test",
+    src = "units.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+    ],
+)
 
 host_test(
     name = "policy_test",

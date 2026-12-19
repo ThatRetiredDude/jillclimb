@@ -1,0 +1,2 @@
+(memory 0) (data (offset global.get 3 {adds}) "X")
+(data (global.get 0) "Y") (func (export "retire") data.drop 0)

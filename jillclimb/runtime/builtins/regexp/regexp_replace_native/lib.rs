@@ -4,17 +4,16 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_exec::{MatchStack, RegExpAccess};
-use jillclimb_regexp_history::{History, Tracking};
+use jillclimb_regexp_history::History;
 use jillclimb_regexp_instance::PatternSource;
-use jillclimb_regexp_replace::Sequence;
-use jillclimb_regexp_result::Captures;
+use jillclimb_regexp_replace::{FirstCallback, MatchCursor, Sequence};
+use jillclimb_regexp_result::{Captures, Found};
 use jillclimb_regexp_steps::Op;
 use jillclimb_regexp_substitute::{Replacement, Subject};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
@@ -22,16 +21,27 @@ pub struct Resume {
     after: After,
 }
 
+impl Resume {
+    /// The outer protocol must verify the owner before handling an abrupt return.
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.cursor.sequence.capture(heap)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum After {
-    Prepared,
+    Prepared(FirstCallback),
     Called,
     Text(jillclimb_regexp_steps::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Cursor {
-    sequence: Sequence,
+    sequence: MatchCursor,
     callee: ObjectId,
     input: Value,
     filled: usize,
@@ -39,7 +49,11 @@ struct Cursor {
 
 impl Cursor {
     fn record_slots<E>(&self) -> Result<usize, Fault<E>> {
-        self.sequence.count.checked_mul(3).ok_or(Fault::Overflow)
+        self.sequence
+            .count
+            .get()
+            .checked_mul(3)
+            .ok_or(Fault::Overflow)
     }
 
     fn current_record<'r, E>(
@@ -54,15 +68,18 @@ impl Cursor {
 
     /// Advance the frozen sequence and locate the position and subject
     /// after the captures in the reusable callback arguments.
-    fn advance<E>(
+    fn advance<H>(
         &mut self,
-        input: &[u16],
-        captures: &Captures<'_, '_>,
+        captures: &Captures<'_, '_, '_, H>,
         groups: u32,
-    ) -> Result<usize, Fault<E>> {
+        unicode: bool,
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let range = captures.range();
         self.sequence.first = if range.is_empty() {
-            jillclimb_regexp_index::advance(input, range.end, self.sequence.unicode)
+            jillclimb_regexp_index::advance(captures.subject()?, range.end, unicode)
                 .ok_or(Fault::Overflow)?
         } else {
             range.end
@@ -86,6 +103,7 @@ impl Cursor {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         window: Window<'_>,
+        commit: Option<FirstCallback>,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
@@ -94,50 +112,45 @@ impl Cursor {
         let first = records.len();
         let record = self.current_record(records)?;
         let sequence = &self.sequence;
-        let original = PatternSource::original(heap, sequence.source, sequence.flags)?;
+        let matcher = sequence.capture(heap)?;
+        let original = PatternSource::original(heap, matcher.source, matcher.flags)?;
         let mut history = None;
         let batch = {
-            let (original, mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = match pin!(original.parse_original(host, &mut live, slots.as_mut())).await
-            {
-                Ok(pattern) => pattern,
-                Err(error) => return Err(error.widen()),
-            };
-            let text = Text::converted(self.input)?;
-            let input = text.units(heap.strings()?)?;
-            let mut stack = MatchStack::empty();
+            let mut slots = None;
+            let prepared = pin!(original.reserve(host, budget, &mut slots)).await?;
+            let (pattern, live) = pin!(prepared.parse_original(host))
+                .await
+                .map_err(Fault::widen)?;
+            let mut stack = MatchStack::new(host, live)?;
             // All exec calls precede the first replacer. Replay the final
-            // success under the same budget so guest frames need not retain
-            // an extra array of captures. Later callbacks preserve re-entry.
-            let mut save_history = self.filled == 0;
-            let matched = loop {
-                let replay = save_history && sequence.count > 1;
-                let start = if replay {
-                    usize::try_from(sequence.last_match).map_err(|_| Fault::Overflow)?
-                } else {
-                    sequence.first
-                };
-                let Some(matched) = pin!(stack.run(host, &mut live, input, pattern, start)).await?
-                else {
-                    return Err(Fault::InvalidState);
-                };
-                if save_history {
-                    let tracking = Tracking::receiver(heap, sequence.object, self.input)?;
-                    history = tracking.matched(host, &mut live, pattern.captures(), &matched)?;
-                }
-                if !replay {
-                    break matched;
-                }
-                save_history = false;
-            };
-            let captures = pin!(Captures::primitive(
-                host, &mut live, heap, self.input, pattern, matched
+            // success under the same budget without retaining another array.
+            if let Some(first) = commit
+                && sequence.count.get() > 1
+            {
+                let start = usize::try_from(first.last_match).map_err(|_| Fault::Overflow)?;
+                let mut last = pin!(Found::search(
+                    host, &mut stack, heap, self.input, pattern, start
+                ))
+                .await?
+                .ok_or(Fault::InvalidState)?;
+                history = last.history(host, matcher.object)?;
+            }
+            let mut matched = pin!(Found::search(
+                host,
+                &mut stack,
+                heap,
+                self.input,
+                pattern,
+                sequence.first
             ))
-            .await?;
-            let offset = self.advance(input, &captures, pattern.captures())?;
-            pin!(heap.reserve(host, &mut live, captures.slots(), captures.units())).await?;
-            let mut batch = heap.batch();
-            pin!(captures.arguments(host, &mut live, &mut batch, args)).await?;
+            .await?
+            .ok_or(Fault::InvalidState)?;
+            if commit.is_some() && sequence.count.get() == 1 {
+                history = matched.history(host, matcher.object)?;
+            }
+            let captures = pin!(matched.measure(host)).await?;
+            let offset = self.advance(&captures, pattern.captures(), matcher.unicode)?;
+            let (batch, _) = pin!(captures.arguments(host, args)).await?;
             let (Some(&matched), Some(&[position, input @ Value::String(_), ..])) =
                 (args.first(), args.get(offset..))
             else {
@@ -147,16 +160,20 @@ impl Cursor {
             self.input = input;
             batch
         };
-        self.publish(host, budget, batch, history.as_ref(), first)
+        let write = commit
+            .and_then(|first| first.update)
+            .map(|(key, index)| (matcher.object, key, Value::Number(f64::from(index))));
+        self.publish(host, budget, batch, write, history.as_ref(), first)
     }
 
     /// Publish the final index and history before the first callback.
     /// Later callbacks commit their arguments without touching either.
     fn publish<H>(
-        mut self,
+        self,
         host: &H,
         budget: &mut Budget,
         batch: Batch<'_, H>,
+        write: Option<(ObjectId, PropertyKey, Value)>,
         history: Option<&History>,
         first: usize,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
@@ -165,11 +182,6 @@ impl Cursor {
     {
         // Scratch release can itself request cancellation.
         budget.check(host)?;
-        let write = self
-            .sequence
-            .update
-            .take()
-            .map(|(key, index)| (self.sequence.object, key, Value::Number(f64::from(index))));
         batch.commit_regexp(host, budget, history, write, None)?;
         Ok(WorkStep::Run(CallStep::Forward {
             callee: self.callee,
@@ -201,7 +213,7 @@ impl Cursor {
         *output = value;
         self.filled = self.filled.checked_add(3).ok_or(Fault::Overflow)?;
         if self.filled < window.records.len() {
-            return pin!(self.invoke(host, budget, heap, window)).await;
+            return pin!(self.invoke(host, budget, heap, window, None)).await;
         }
         let Value::String(input) = self.input else {
             return Err(Fault::InvalidState);
@@ -237,14 +249,8 @@ impl<'a> Window<'a> {
 
 /// One checked work window holds a triple for each result and the
 /// reusable argument list. No result arrays or indices reach the heap.
-pub fn begin<E>(
-    sequence: Sequence,
-    input: Value,
-    callee: ObjectId,
-) -> Result<WorkStep<Resume>, Fault<E>> {
-    if sequence.count == 0 || sequence.arguments < 3 {
-        return Err(Fault::InvalidState);
-    }
+pub fn begin<E>(plan: Sequence) -> Result<WorkStep<Resume>, Fault<E>> {
+    let (sequence, input, callee, commit) = plan.into_parts();
     let cursor = Cursor {
         sequence,
         callee,
@@ -259,7 +265,7 @@ pub fn begin<E>(
         slots,
         resume: Resume {
             cursor,
-            after: After::Prepared,
+            after: After::Prepared(commit),
         },
     })
 }
@@ -275,6 +281,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
+    resume.check_heap(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -284,11 +291,11 @@ where
     let cursor = resume.cursor;
     let window = Window::new(&cursor, registers)?;
     let step = match resume.after {
-        After::Prepared => {
+        After::Prepared(commit) => {
             if !matches!(value, Value::Undefined) {
                 return Err(Fault::InvalidState);
             }
-            return pin!(cursor.invoke(host, budget, heap, window)).await;
+            return pin!(cursor.invoke(host, budget, heap, window, Some(commit))).await;
         }
         After::Called => {
             pin!(jillclimb_regexp_steps::begin(

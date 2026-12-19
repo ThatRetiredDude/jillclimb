@@ -5,13 +5,12 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_canonical_tag::Likely;
-use jillclimb_coerce::to_boolean;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
-use jillclimb_intl_option::{Kind, Options, Step};
+use jillclimb_intl_option::Kind;
 use jillclimb_intrinsic::{Intrinsic, LocaleMethod};
 use jillclimb_language_tag::LanguageTag;
 use jillclimb_locale_list::Fuel;
-use jillclimb_locale_options::Settings;
+use jillclimb_locale_options::{Action, Cursor, Pending, Ready, Settings};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -26,24 +25,12 @@ pub struct Resume(Next);
 #[derive(Debug, Clone, Copy)]
 enum Next {
     Prototype {
-        target: ObjectId,
+        lookup: jillclimb_constructor_prototype::Lookup,
         tag: Value,
         options: Value,
     },
-    Argument(Input, jillclimb_intl_option::Resume),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Input {
-    Tag { prototype: ObjectId, options: Value },
-    Option(Progress),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Progress {
-    prototype: ObjectId,
-    options: Options,
-    settings: Settings,
+    Tag(ObjectId, Value, jillclimb_intl_option::Conversion),
+    Option(ObjectId, Pending),
 }
 
 struct Context<'a, H>
@@ -65,11 +52,11 @@ where
         tag: Value,
         options: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let mut step = match tag {
-            Value::String(_) => Step::Ready(Some(tag)),
+        let step = match tag {
+            Value::String(_) => CallStep::Complete(BuiltinStep::Return(tag)),
             Value::Object(id) => {
                 if let ObjectKind::Locale(name) = self.heap.kind(id)? {
-                    Step::Ready(Some(Value::String(name)))
+                    CallStep::Complete(BuiltinStep::Return(Value::String(name)))
                 } else {
                     pin!(jillclimb_intl_option::convert(
                         self.host,
@@ -88,115 +75,49 @@ where
             | Value::Symbol(_)
             | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
         };
-        let mut input = Input::Tag { prototype, options };
-        pin!(self.advance(&mut input, &mut step)).await
+        pin!(self.tag(prototype, options, step)).await
+    }
+
+    async fn tag(
+        &mut self,
+        prototype: ObjectId,
+        options: Value,
+        step: CallStep<jillclimb_intl_option::Conversion>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        self.budget.charge_fuel(self.host, 1).await?;
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(step.map_resume(|next| Resume(Next::Tag(prototype, options, next))));
+        };
+        let mut settings = match pin!(Settings::new(
+            self.host,
+            self.budget,
+            self.heap,
+            value,
+            options
+        ))
+        .await?
+        {
+            Ok(settings) => settings,
+            Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+        };
+        pin!(self.advance(prototype, settings.start())).await
     }
 
     async fn advance(
         &mut self,
-        input: &mut Input,
-        step: &mut Step,
+        prototype: ObjectId,
+        cursor: Cursor<'_>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let result = loop {
-            self.budget.charge_fuel(self.host, 1).await?;
-            let supplied = match step {
-                Step::Ready(supplied) => *supplied,
-                Step::Invoke(call) => {
-                    return Ok(call.map_resume(|next| Resume(Next::Argument(*input, next))));
-                }
-            };
-            let absent = matches!(
-                input,
-                Input::Tag {
-                    options: Value::Undefined,
-                    ..
-                }
-            );
-            let progress = match pin!(self.accept(input, supplied)).await? {
-                Ok(progress) => progress,
-                Err(error) => break BuiltinStep::Error(error),
-            };
-            if !absent && let Some(name) = progress.settings.name() {
-                *step = pin!(self.get(progress, name)).await?;
-                continue;
+        let action = pin!(cursor.advance(self.host, self.budget, self.heap)).await?;
+        match action {
+            Action::Invoke(call) => {
+                Ok(call.map_resume(|pending| Resume(Next::Option(prototype, pending))))
             }
-            break pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
-        };
-        Ok(CallStep::Complete(result))
-    }
-
-    /// Borrow the retained settings across runtime polls to keep full
-    /// copies of the continuation off the native stack.
-    async fn accept<'a>(
-        &mut self,
-        input: &'a mut Input,
-        mut supplied: Option<Value>,
-    ) -> Result<Result<&'a mut Progress, ErrorKind>, Fault<H::Error>> {
-        match input {
-            Input::Tag { prototype, options } => {
-                let value = supplied.ok_or(Fault::InvalidState)?;
-                let Some(options) = Options::coerce(*options) else {
-                    return Ok(Err(ErrorKind::Type));
-                };
-                let settings = match pin!(Settings::new(
-                    self.host,
-                    self.budget,
-                    self.heap.strings()?,
-                    value
-                ))
-                .await?
-                {
-                    Ok(settings) => settings,
-                    Err(error) => return Ok(Err(error)),
-                };
-                *input = Input::Option(Progress {
-                    prototype: *prototype,
-                    options,
-                    settings,
-                });
-            }
-            Input::Option(progress) => {
-                if progress.settings.numeric()
-                    && let Some(value) = supplied
-                {
-                    supplied = Some(Value::Boolean(to_boolean(self.heap, value)?));
-                }
-                if let Err(error) = pin!(progress.settings.accept(
-                    self.host,
-                    self.budget,
-                    self.heap.strings()?,
-                    supplied
-                ))
-                .await?
-                {
-                    return Ok(Err(error));
-                }
+            Action::Render(ready) => {
+                let result = pin!(self.create(prototype, Source::New(ready))).await?;
+                Ok(CallStep::Complete(result))
             }
         }
-        let Input::Option(progress) = input else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(Ok(progress))
-    }
-
-    async fn get(&mut self, progress: &mut Progress, name: &str) -> Result<Step, Fault<H::Error>> {
-        // All option keys are fixed ASCII names in the specification.
-        let mut units = [0; 16];
-        let target = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
-        for (unit, byte) in target.iter_mut().zip(name.bytes()) {
-            *unit = u16::from(byte);
-        }
-        let kind = if progress.settings.numeric() {
-            Kind::Raw
-        } else {
-            Kind::String
-        };
-        pin!(
-            progress
-                .options
-                .read(self.host, self.budget, self.heap, target, kind)
-        )
-        .await
     }
 
     async fn create(
@@ -209,10 +130,7 @@ where
         pin!(self.heap.reserve(host, self.budget, 2, n)).await?;
         let mut batch = self.heap.batch();
         let tag = pin!(batch.create_string_async(host, self.budget, n, &source)).await?;
-        let object =
-            batch.create_object(host, self.budget, ObjectKind::Locale(tag), Some(prototype))?;
-        self.budget.check(host)?;
-        batch.commit();
+        let object = batch.commit_locale(host, self.budget, tag, Some(prototype))?;
         Ok(BuiltinStep::Return(Value::Object(object)))
     }
 
@@ -246,7 +164,7 @@ where
 }
 
 enum Source<'a> {
-    New(&'a Settings),
+    New(Ready<'a>),
     Likely(StringId, Likely),
 }
 
@@ -262,7 +180,7 @@ where
         output: Option<&mut [u16]>,
     ) -> Result<usize, Fault<H::Error>> {
         match *self {
-            Source::New(settings) => pin!(settings.write(host, budget, strings, output)).await,
+            Source::New(ref settings) => pin!(settings.write(host, budget, strings, output)).await,
             Source::Likely(id, form) => {
                 let mut step = Fuel::new(host, budget);
                 let raw = strings.get(id).ok_or(Fault::InvalidState)?;
@@ -288,6 +206,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let mut context = Context { host, budget, heap };
     if let (LocaleMethod::Constructor, Some(target)) = (method, call.new_target) {
@@ -305,9 +224,9 @@ where
             jillclimb_constructor_prototype::Step::Ready(id) => {
                 pin!(context.start(id, tag, options)).await
             }
-            jillclimb_constructor_prototype::Step::Invoke(call) => Ok(call.map_resume(|()| {
+            jillclimb_constructor_prototype::Step::Invoke(call) => Ok(call.map_resume(|lookup| {
                 Resume(Next::Prototype {
-                    target,
+                    lookup,
                     tag,
                     options,
                 })
@@ -338,6 +257,12 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    match &waiting.0 {
+        Next::Prototype { lookup, .. } => lookup.check_heap(heap)?,
+        Next::Tag(_, _, next) => next.check_heap(heap)?,
+        Next::Option(_, pending) => pending.check_heap(heap)?,
+    }
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -347,25 +272,17 @@ where
     let mut context = Context { host, budget, heap };
     match waiting.0 {
         Next::Prototype {
-            target,
+            lookup,
             tag,
             options,
         } => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host,
-                context.budget,
-                context.heap,
-                target,
-                value,
-                PROTOTYPE,
-            )?
-            else {
+            let Some(id) = lookup.finish(host, context.budget, context.heap, value)? else {
                 return Ok(CallStep::Complete(TYPE));
             };
             pin!(context.start(id, tag, options)).await
         }
-        Next::Argument(ref mut input, next) => {
-            let mut step = pin!(jillclimb_intl_option::resume(
+        Next::Tag(prototype, options, next) => {
+            let step = pin!(jillclimb_intl_option::resume_conversion(
                 host,
                 context.budget,
                 context.heap,
@@ -373,7 +290,10 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(context.advance(input, &mut step)).await
+            pin!(context.tag(prototype, options, step)).await
+        }
+        Next::Option(prototype, ref mut pending) => {
+            pin!(context.advance(prototype, pending.resume(value))).await
         }
     }
 }

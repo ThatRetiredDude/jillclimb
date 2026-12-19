@@ -1,11 +1,12 @@
 //! Resolve number and plural options in ECMA-402 observable order.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_boolean, to_number};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intl_available::Available;
 use jillclimb_intl_option::Kind;
 use jillclimb_number_style::{
@@ -45,6 +46,9 @@ macro_rules! keys {
     };
 }
 
+const MAX_SIGNIFICANT: u8 = 21;
+const MAX_FRACTION: u8 = 100;
+
 /// Share accepted spellings with resolvedOptions.
 pub trait Name {
     fn name(self) -> &'static str;
@@ -66,62 +70,95 @@ impl Resolved {
     }
 }
 
+/// Retain the caller's destination alongside the service through every
+/// locale and property read. Single-service callers can use `Infallible`
+/// as the other destination.
+/// Checked by `//tests/suites/intl_option:intl_clients`.
 #[derive(Clone, Copy, Debug)]
-pub enum Service {
-    NumberFormat,
-    PluralRules,
+pub enum Service<N, P> {
+    NumberFormat(N),
+    PluralRules(P),
 }
 
-/// Resolution returns immutable options, requests guest code, or completes
-/// abruptly. Only property receivers and pending values survive guest entry.
+/// A completed service returns its own destination and immutable options.
 #[derive(Clone, Copy, Debug)]
-pub enum Step {
-    Ready(Resolved),
-    Plural(PluralOptions),
-    Invoke(CallStep<Resume>),
+pub enum Step<N: Copy, P: Copy> {
+    Ready(N, Resolved),
+    Plural(P, PluralOptions),
+    Invoke(CallStep<Resume<N, P>>),
 }
 
-impl Step {
+impl<N: Copy, P: Copy> Step<N, P> {
     const fn error(kind: ErrorKind) -> Self {
         Self::Invoke(CallStep::Complete(BuiltinStep::Error(kind)))
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume<N, P>(Next<N, P>);
 
-#[derive(Clone, Copy, Debug)]
-enum Next {
-    List(jillclimb_locale_request::Resume, Value, Service),
-    Option(Builder, Field, jillclimb_intl_option::Resume),
+impl<N, P> Resume<N, P>
+where
+    N: Copy,
+    P: Copy,
+{
+    /// The requesting formatter can use this same proof before handling throws.
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match &self.0 {
+            Next::List(next) => next.enter(heap).map(|_| ()),
+            Next::Option(_, _, next) => next.check_heap(heap),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Builder {
+enum Next<N, P> {
+    List(PendingGetter<Selection<N, P>>),
+    Option(Builder<N, P>, Field, jillclimb_intl_option::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Selection<N, P> {
+    next: jillclimb_locale_request::Resume,
+    options: Value,
+    service: Service<N, P>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Builder<N, P> {
     input: jillclimb_intl_option::Options,
     extension: Option<System>,
     options: Options,
     style: StyleName,
-    plural: Option<(PluralLocale, PluralKind)>,
+    service: Service<N, (P, PluralLocale, PluralKind)>,
     digits: Digits,
 }
 
-impl Builder {
-    fn resolved(self) -> Step {
-        if let Some((locale, kind)) = self.plural {
-            return Step::Plural(PluralOptions {
-                locale,
-                kind,
-                notation: self.options.notation,
-                mode: self.options.mode,
-                trailing: self.options.trailing,
-                digits: self.options.digits,
-            });
+impl<N: Copy, P: Copy> Builder<N, P> {
+    fn resolved(self) -> Step<N, P> {
+        match self.service {
+            Service::PluralRules((target, locale, kind)) => Step::Plural(
+                target,
+                PluralOptions {
+                    locale,
+                    kind,
+                    notation: self.options.notation,
+                    mode: self.options.mode,
+                    trailing: self.options.trailing,
+                    digits: self.options.digits,
+                },
+            ),
+            Service::NumberFormat(target) => Step::Ready(
+                target,
+                Resolved {
+                    options: self.options,
+                    extended: Some(self.options.system) == self.extension,
+                },
+            ),
         }
-        Step::Ready(Resolved {
-            options: self.options,
-            extended: Some(self.options.system) == self.extension,
-        })
     }
 
     async fn advance<H>(
@@ -131,7 +168,7 @@ impl Builder {
         heap: &mut Heap<H>,
         mut field: Field,
         mut step: jillclimb_intl_option::Step,
-    ) -> Result<Step, Fault<H::Error>>
+    ) -> Result<Step<N, P>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -157,7 +194,9 @@ impl Builder {
             };
             let next = match request {
                 Request::Get(key) => key,
-                Request::DigitsDone if self.plural.is_none() => Key::CompactDisplay,
+                Request::DigitsDone if matches!(self.service, Service::NumberFormat(_)) => {
+                    Key::CompactDisplay
+                }
                 Request::Bound(bound, value) => {
                     field = Field::Number(bound);
                     step = if matches!(value, Value::Undefined) {
@@ -171,6 +210,7 @@ impl Builder {
                             Kind::Number
                         ))
                         .await?
+                        .into()
                     };
                     continue;
                 }
@@ -183,7 +223,8 @@ impl Builder {
                         value,
                         Kind::String
                     ))
-                    .await?;
+                    .await?
+                    .into();
                     continue;
                 }
                 Request::Done | Request::DigitsDone => {
@@ -211,14 +252,16 @@ impl Builder {
         let next = match key {
             Key::LocaleMatcher => {
                 jillclimb_locale_list::parse_matcher(r.host, r.budget, r.heap, r.value)??;
-                if self.plural.is_some() {
+                if matches!(self.service, Service::PluralRules(_)) {
                     Key::PluralType
                 } else {
                     Key::NumberingSystem
                 }
             }
             Key::PluralType => {
-                let (_, kind) = self.plural.as_mut().ok_or(Fault::InvalidState)?;
+                let Service::PluralRules((_, _, kind)) = &mut self.service else {
+                    return Err(Fault::InvalidState.into());
+                };
                 *kind = r.choice()?;
                 Key::Notation
             }
@@ -297,7 +340,7 @@ impl Builder {
                 self.options.notation = r.choice()?;
                 // PluralRules reads compactDisplay before digit options.
                 // NumberFormat reads it after all active digit conversions.
-                if self.plural.is_some() {
+                if matches!(self.service, Service::PluralRules(_)) {
                     Key::CompactDisplay
                 } else {
                     Key::MinimumInteger
@@ -310,19 +353,19 @@ impl Builder {
             // Save the original values. Later getters can replace the
             // properties, and inactive bounds must never be coerced.
             Key::MinimumFraction => {
-                self.digits.fmin = r.raw().into();
+                self.digits.fmin = DigitInput::capture(r.raw(), MAX_FRACTION);
                 Key::MaximumFraction
             }
             Key::MaximumFraction => {
-                self.digits.fmax = r.raw().into();
+                self.digits.fmax = DigitInput::capture(r.raw(), MAX_FRACTION);
                 Key::MinimumSignificant
             }
             Key::MinimumSignificant => {
-                self.digits.smin = r.raw().into();
+                self.digits.smin = DigitInput::capture(r.raw(), MAX_SIGNIFICANT);
                 Key::MaximumSignificant
             }
             Key::MaximumSignificant => {
-                self.digits.smax = r.raw().into();
+                self.digits.smax = DigitInput::capture(r.raw(), MAX_SIGNIFICANT);
                 Key::Increment
             }
             Key::Increment => {
@@ -353,7 +396,7 @@ impl Builder {
                     self.options.notation = Notation::Compact(value);
                     self.options.grouping = Grouping::Min2;
                 }
-                if self.plural.is_some() {
+                if matches!(self.service, Service::PluralRules(_)) {
                     Key::MinimumInteger
                 } else {
                     Key::Grouping
@@ -472,7 +515,10 @@ impl Digits {
             fmax: DigitInput::Undefined,
             smin: DigitInput::Undefined,
             smax: DigitInput::Undefined,
-            significant: Range { min: 1, max: 21 },
+            significant: Range {
+                min: 1,
+                max: MAX_SIGNIFICANT,
+            },
             min: None,
         }
     }
@@ -509,26 +555,28 @@ impl Digits {
     {
         let precision = match bound {
             Bound::MinSignificant => {
-                self.significant.min = r.digit(1, 21)?.unwrap_or(1);
+                self.significant.min = r.digit(1, MAX_SIGNIFICANT)?.unwrap_or(1);
                 return Ok(Request::Bound(Bound::MaxSignificant, self.smax.value()));
             }
             Bound::MaxSignificant => {
-                self.significant.max = r.digit(self.significant.min, 21)?.unwrap_or(21);
+                self.significant.max = r
+                    .digit(self.significant.min, MAX_SIGNIFICANT)?
+                    .unwrap_or(MAX_SIGNIFICANT);
                 if self.priority != Priority::Auto {
                     return Ok(Request::Bound(Bound::MinFraction, self.fmin.value()));
                 }
                 Precision::Significant(self.significant)
             }
             Bound::MinFraction => {
-                self.min = r.digit(0, 100)?;
+                self.min = r.digit(0, MAX_FRACTION)?;
                 return Ok(Request::Bound(Bound::MaxFraction, self.fmax.value()));
             }
             Bound::MaxFraction => {
-                let max = r.digit(0, 100)?;
+                let max = r.digit(0, MAX_FRACTION)?;
                 let defaults = fraction_defaults(options.style, options.notation, self.increment)?;
                 let min = self
                     .min
-                    .unwrap_or_else(|| defaults.min.min(max.unwrap_or(100)));
+                    .unwrap_or_else(|| defaults.min.min(max.unwrap_or(MAX_FRACTION)));
                 let max = max.unwrap_or_else(|| defaults.max.max(min));
                 let fraction = Range { min, max };
                 match self.priority {
@@ -553,15 +601,17 @@ impl Digits {
     }
 }
 
-/// Four unconverted inputs can coexist in a guest continuation. Keeping
-/// binary64 as bytes avoids alignment padding without changing its bits
-/// or coercing a value that may turn out to be inactive.
+/// Four bounds may survive across guest calls. For a Number in the fixed
+/// range, truncation preserves every subsequent integer lower-bound test.
+/// Out-of-range Numbers must still pass through the metered conversion
+/// when active. No other input is coerced here.
 #[derive(Clone, Copy, Debug)]
 enum DigitInput {
     Undefined,
     Null,
     Boolean(bool),
-    Number([u8; 8]),
+    Number(u8),
+    OutOfRange,
     String(StringId),
     Object(ObjectId),
     Symbol(SymbolId),
@@ -569,31 +619,38 @@ enum DigitInput {
 }
 
 impl DigitInput {
-    const fn value(self) -> Value {
-        match self {
-            Self::Undefined => Value::Undefined,
-            Self::Null => Value::Null,
-            Self::Boolean(value) => Value::Boolean(value),
-            Self::Number(bits) => Value::Number(f64::from_ne_bytes(bits)),
-            Self::String(id) => Value::String(id),
-            Self::Object(id) => Value::Object(id),
-            Self::Symbol(id) => Value::Symbol(id),
-            Self::BigInt(id) => Value::BigInt(id),
-        }
-    }
-}
-
-impl From<Value> for DigitInput {
-    fn from(value: Value) -> Self {
+    fn capture(value: Value, max: u8) -> Self {
         match value {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Boolean(b) => Self::Boolean(b),
-            Value::Number(n) => Self::Number(n.to_ne_bytes()),
+            Value::Number(n) => {
+                if !(0.0..=f64::from(max)).contains(&n) {
+                    return Self::OutOfRange;
+                }
+                match u8::try_from(jillclimb_binary::to_integer_saturating(n)) {
+                    Ok(integer) => Self::Number(integer),
+                    Err(_) => Self::OutOfRange,
+                }
+            }
             Value::String(id) => Self::String(id),
             Value::Object(id) => Self::Object(id),
             Value::Symbol(id) => Self::Symbol(id),
             Value::BigInt(id) => Self::BigInt(id),
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Boolean(value) => Value::Boolean(value),
+            Self::Number(n) => Value::Number(f64::from(n)),
+            Self::OutOfRange => Value::Number(f64::NAN),
+            Self::String(id) => Value::String(id),
+            Self::Object(id) => Value::Object(id),
+            Self::Symbol(id) => Value::Symbol(id),
+            Self::BigInt(id) => Value::BigInt(id),
         }
     }
 }
@@ -817,32 +874,35 @@ where
         heap,
         locales,
         options,
-        Service::NumberFormat
+        Service::<(), Infallible>::NumberFormat(())
     ))
     .await?
     {
-        Step::Ready(resolved) => Ok(Ok(resolved)),
-        Step::Plural(_) => Err(Fault::InvalidState),
+        Step::Ready((), resolved) => Ok(Ok(resolved)),
+        Step::Plural(never, _) => match never {},
         Step::Invoke(CallStep::Complete(BuiltinStep::Error(error))) => Ok(Err(error)),
         Step::Invoke(_) => Err(Fault::Unsupported),
     }
 }
 
 /// Validate the complete locale list before touching any options.
-pub async fn begin<H>(
+pub async fn begin<H, N, P>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     locales: Value,
     options: Value,
-    service: Service,
-) -> Result<Step, Fault<H::Error>>
+    service: Service<N, P>,
+) -> Result<Step<N, P>, Fault<H::Error>>
 where
     H: HeapHost,
+    N: Copy,
+    P: Copy,
 {
+    heap.check_payer(budget)?;
     let available = match service {
-        Service::NumberFormat => Available::Number,
-        Service::PluralRules => Available::Plural,
+        Service::NumberFormat(_) => Available::Number,
+        Service::PluralRules(_) => Available::Plural,
     };
     let goal = jillclimb_locale_request::Goal::Available(available);
     let selection = pin!(jillclimb_locale_request::begin(
@@ -852,18 +912,26 @@ where
     pin!(selected(host, budget, heap, selection, options, service)).await
 }
 
-pub async fn resume<H>(
+pub async fn resume<H, N, P>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    resume: Resume,
+    resume: Resume<N, P>,
     result: Result<Value, Value>,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<Step<N, P>, Fault<H::Error>>
 where
     H: HeapHost,
+    N: Copy,
+    P: Copy,
 {
+    heap.check_payer(budget)?;
     match resume.0 {
-        Next::List(next, options, service) => {
+        Next::List(next) => {
+            let Selection {
+                next,
+                options,
+                service,
+            } = next.enter(heap)?;
             let selection = pin!(jillclimb_locale_request::resume(
                 host, budget, heap, next, result
             ))
@@ -880,33 +948,44 @@ where
     }
 }
 
-async fn selected<H>(
+async fn selected<H, N, P>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     selection: jillclimb_locale_request::Step,
     options: Value,
-    service: Service,
-) -> Result<Step, Fault<H::Error>>
+    service: Service<N, P>,
+) -> Result<Step<N, P>, Fault<H::Error>>
 where
     H: HeapHost,
+    N: Copy,
+    P: Copy,
 {
     let selected = match selection {
         jillclimb_locale_request::Step::Ready(selected) => selected,
         jillclimb_locale_request::Step::Invoke(call) => {
+            let next = match call {
+                CallStep::Complete(result) => return Ok(Step::Invoke(CallStep::Complete(result))),
+                CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+            };
+            let pending = heap.suspend_getter(Selection {
+                next,
+                options,
+                service,
+            })?;
             return Ok(Step::Invoke(
-                call.map_resume(|next| Resume(Next::List(next, options, service))),
+                call.map_resume(|_| Resume(Next::List(pending))),
             ));
         }
     };
-    let (locale, extension, plural) = match service {
-        Service::NumberFormat => {
+    let (locale, extension, service) = match service {
+        Service::NumberFormat(target) => {
             let name = pin!(jillclimb_locale_list::number(host, budget, heap, selected))
                 .await?
                 .unwrap_or_default();
-            (name.locale, name.extension, None)
+            (name.locale, name.extension, Service::NumberFormat(target))
         }
-        Service::PluralRules => {
+        Service::PluralRules(target) => {
             let locale = pin!(jillclimb_locale_list::with_selected(
                 host,
                 budget,
@@ -919,7 +998,11 @@ where
             ))
             .await?
             .unwrap_or_default();
-            (Locale::English, None, Some((locale, PluralKind::Cardinal)))
+            (
+                Locale::English,
+                None,
+                Service::PluralRules((target, locale, PluralKind::Cardinal)),
+            )
         }
     };
     let Some(input) = jillclimb_intl_option::Options::coerce(options) else {
@@ -935,7 +1018,7 @@ where
         },
         digits: Digits::new(),
         style: StyleName::Decimal,
-        plural,
+        service,
     };
     if matches!(options, Value::Undefined) {
         budget.check(host)?;

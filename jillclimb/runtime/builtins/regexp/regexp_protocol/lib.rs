@@ -7,12 +7,12 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::RegExpMethod;
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::Modes;
-use jillclimb_regexp_steps::Op;
+use jillclimb_regexp_steps::{Op, suspend};
 use jillclimb_regexp_symbols::TextProtocol;
 use jillclimb_value::{ObjectId, Value};
 
@@ -20,7 +20,25 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const ZERO: Value = Value::Number(0.0);
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(After);
+pub enum Method {
+    Text(TextProtocol),
+    Next,
+}
+
+impl Method {
+    pub const fn select(method: RegExpMethod) -> Option<Self> {
+        if let Some(protocol) = TextProtocol::from_method(method) {
+            Some(Self::Text(protocol))
+        } else if matches!(method, RegExpMethod::Next) {
+            Some(Self::Next)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(PendingGetter<After>);
 
 #[derive(Clone, Copy, Debug)]
 enum After {
@@ -72,7 +90,7 @@ impl Input {
             .await
         }?;
         let CallStep::Complete(BuiltinStep::Return(input)) = step else {
-            return Ok(step.map_resume(|r| Resume(After::Input(self, r))));
+            return suspend(heap, step, Resume, |r| After::Input(self, r));
         };
         budget.check(host)?;
         let Self { protocol, receiver } = self;
@@ -110,7 +128,7 @@ impl Input {
                     host, budget, heap, receiver, check
                 ))
                 .await?;
-                Ok(selected(subject, step))
+                selected(heap, subject, step)
             }
         }
     }
@@ -163,7 +181,7 @@ impl Then {
     /// Both new and resumed operations can complete here or park another call.
     fn handle<H, R>(
         self,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         result: Result<CallStep<R>, Fault<H::Error>>,
         after: impl FnOnce(Self, R) -> After,
     ) -> Result<Action, Fault<H::Error>>
@@ -175,7 +193,9 @@ impl Then {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             self.receive(heap, value)
         } else {
-            Ok(Action::Call(step.map_resume(|r| Resume(after(self, r)))))
+            Ok(Action::Call(suspend(heap, step, Resume, |r| {
+                after(self, r)
+            })?))
         }
     }
 
@@ -244,13 +264,21 @@ impl Then {
     }
 }
 
-fn selected(subject: Subject, step: jillclimb_regexp_species::Step) -> CallStep<Resume> {
+fn selected<H>(
+    heap: &mut Heap<H>,
+    subject: Subject,
+    step: jillclimb_regexp_species::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     match step {
         jillclimb_regexp_species::Step::Ready(request) => {
-            request.forward(Resume(After::Construct(subject, request.modes)))
+            let next = heap.suspend_getter(After::Construct(subject, request.modes))?;
+            Ok(request.forward(Resume(next)))
         }
         jillclimb_regexp_species::Step::Other(step) => {
-            step.map_resume(|after| Resume(After::Species(subject, after)))
+            suspend(heap, step, Resume, |after| After::Species(subject, after))
         }
     }
 }
@@ -270,7 +298,7 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: RegExpMethod,
+    method: Method,
     call: Call<'_>,
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -282,35 +310,38 @@ where
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
     let Value::Object(receiver) = call.receiver else {
+        let Method::Text(protocol) = method else {
+            return Ok(CallStep::Complete(TYPE_ERROR));
+        };
         let error = pin!(jillclimb_regexp_symbols::primitive_receiver(
-            host, budget, heap, method
+            host,
+            budget,
+            heap,
+            protocol.method()
         ))
         .await?;
         return Ok(CallStep::Complete(error));
     };
-    let action = if method == RegExpMethod::Next {
-        let outcome = pin!(jillclimb_regexp_iterator::next(
-            host, budget, heap, receiver
-        ))
-        .await;
-        match outcome {
-            Err(Fault::Unsupported) => (),
-            result => return Ok(CallStep::Complete(result?)),
-        }
-        let ObjectKind::RegExpStringIterator { regexp, input, .. } = heap.kind(receiver)? else {
-            return Err(Fault::InvalidState);
-        };
-        let subject = Subject {
-            receiver: regexp,
-            input: Value::String(input),
-        };
-        Action::Exec(subject, Then::Matched(receiver))
-    } else if let Some(protocol) = TextProtocol::from_method(method) {
+    if let Method::Text(protocol) = method {
         let input = Input { protocol, receiver };
         return pin!(input.start(host, budget, heap, call.arg(0), None, check)).await;
-    } else {
+    }
+    let outcome = pin!(jillclimb_regexp_iterator::next(
+        host, budget, heap, receiver
+    ))
+    .await;
+    match outcome {
+        Err(Fault::Unsupported) => (),
+        result => return Ok(CallStep::Complete(result?)),
+    }
+    let ObjectKind::RegExpStringIterator { regexp, input, .. } = heap.kind(receiver)? else {
         return Err(Fault::InvalidState);
     };
+    let subject = Subject {
+        receiver: regexp,
+        input: Value::String(input),
+    };
+    let action = Action::Exec(subject, Then::Matched(receiver));
     pin!(drive(host, budget, heap, action)).await
 }
 
@@ -327,6 +358,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
+    let after = state.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -336,7 +368,7 @@ where
         }
     };
     heap.check_value(value)?;
-    let action = match state.0 {
+    let action = match after {
         After::Input(input, after) => {
             return pin!(input.start(host, budget, heap, value, Some(after), check)).await;
         }
@@ -372,7 +404,7 @@ where
                 &check
             ))
             .await?;
-            return Ok(selected(subject, step));
+            return selected(heap, subject, step);
         }
         After::Construct(subject, modes) => {
             let Value::Object(receiver) = value else {
@@ -474,7 +506,7 @@ where
         ))
         .await?;
         let then = Then::Copied(subject, modes);
-        return Ok(step.map_resume(|r| Resume(After::Property(then, r))));
+        return suspend(heap, step, Resume, |r| After::Property(then, r));
     }
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
@@ -528,5 +560,7 @@ where
         }
     ))
     .await?;
-    Ok(step.map_resume(|r| Resume(After::Property(Then::Advanced(id, hit), r))))
+    suspend(heap, step, Resume, |r| {
+        After::Property(Then::Advanced(id, hit), r)
+    })
 }

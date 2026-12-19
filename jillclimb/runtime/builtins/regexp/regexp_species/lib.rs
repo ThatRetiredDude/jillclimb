@@ -22,8 +22,11 @@ const CONSTRUCTOR: &[u8; 11] = b"constructor";
 
 /// The matcher ID is only valid while its batch is live. Keep both private
 /// so neither a discarded clone nor a failed index conversion can leak it.
+/// Publication uses the same cancellation authority and fuel account.
 #[must_use]
 pub struct PendingMatcher<'h, H: HeapHost> {
+    host: &'h H,
+    budget: &'h mut Budget,
     batch: Batch<'h, H>,
     receiver: ObjectId,
     matcher: ObjectId,
@@ -34,8 +37,8 @@ impl<'h, H: HeapHost> PendingMatcher<'h, H> {
     /// `SpeciesConstructor` precedes the observable flags read. Splitting adds
     /// the sticky flag without altering the receiver or its original flags.
     pub async fn new(
-        host: &H,
-        budget: &mut Budget,
+        host: &'h H,
+        budget: &'h mut Budget,
         heap: &'h mut Heap<H>,
         receiver: ObjectId,
         force_sticky: bool,
@@ -51,15 +54,16 @@ impl<'h, H: HeapHost> PendingMatcher<'h, H> {
         let Some(text) = jillclimb_regexp_get::native_flags(host, budget, heap, receiver)? else {
             return Ok(Err(Rejection::Type));
         };
-        let modes = Modes::scan(host, budget, text.units(heap)?)?;
-        let clone = IntrinsicClone::read(host, budget, heap, receiver, target)?;
-        let mut batch = heap.batch();
-        let mut flags = pin!(text.intern(host, budget, &mut batch)).await?;
+        let modes = Modes::scan(host, budget, text.units()?)?;
+        let clone = IntrinsicClone::read(host, budget, text.heap(), receiver, target)?;
+        let (mut batch, mut flags) = pin!(text.intern(host, budget)).await?;
         if force_sticky && !modes.sticky {
             flags = pin!(with_sticky(host, budget, &mut batch, flags)).await?;
         }
         let result = pin!(clone.initialize(host, budget, &mut batch, flags)).await?;
         Ok(result.map(|matcher| Self {
+            host,
+            budget,
             batch,
             receiver,
             matcher,
@@ -74,10 +78,9 @@ impl<'h, H: HeapHost> PendingMatcher<'h, H> {
     /// Publish the iterator, its matcher, and the initial index together.
     pub fn commit(
         mut self,
-        host: &H,
-        budget: &mut Budget,
         subject: &Text,
     ) -> Result<Result<ObjectId, Rejection>, Fault<H::Error>> {
+        let (host, budget) = (self.host, self.budget);
         let value = read(
             host,
             budget,
@@ -90,7 +93,7 @@ impl<'h, H: HeapHost> PendingMatcher<'h, H> {
         };
         let value = Value::Number(Length::from_number(start).number());
         let last = LastIndex::get(host, budget, &self.batch, self.matcher)?;
-        if !last.writable {
+        if !last.writable() {
             return Ok(Err(Rejection::Type));
         }
         let input = subject.intern(host, budget, &mut self.batch)?;
@@ -103,7 +106,7 @@ impl<'h, H: HeapHost> PendingMatcher<'h, H> {
             self.modes,
         )?;
         self.batch
-            .commit_set(host, budget, self.matcher, last.key, value)?;
+            .commit_set(host, budget, self.matcher, last.key(), value)?;
         Ok(Ok(result))
     }
 }
@@ -408,15 +411,14 @@ pub fn install<H>(
 where
     H: HeapHost,
 {
-    let kind = ObjectKind::RegExpStringIterator {
+    let capture = jillclimb_heap::RegExpIteration {
         regexp,
         input,
         global: modes.global,
         unicode: modes.unicode,
-        done: false,
     };
     let prototype = heap.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
-    heap.create_object(host, budget, kind, Some(prototype))
+    heap.create_regexp_iterator(host, budget, capture, Some(prototype))
 }
 
 pub async fn with_sticky<H>(

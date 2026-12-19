@@ -135,24 +135,19 @@ where
         return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
     }
     pin!(heap.reserve(host, budget, 1, size)).await?;
-    let id = heap.create_string(host, budget, size, |strings, mut tail, budget| {
+    let id = heap.create_exact_string(host, budget, size, |strings, output, budget| {
         let mut input = op.transform(text.units(strings)?);
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
-            // The first pass validated this immutable string.
+            // Reject a malformed host view even after successful sizing.
             let Some(chunk) = input.next_chunk().map_err(|_| Fault::InvalidState)? else {
                 break;
             };
-            let (dest, rest) = tail
-                .split_at_mut_checked(chunk.len())
-                .ok_or(Fault::Capacity)?;
-            dest.copy_from_slice(chunk);
-            tail = rest;
+            for &unit in chunk {
+                output.push(unit).map_err(Fault::widen)?;
+            }
         }
-        if !tail.is_empty() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(size)
+        Ok(())
     })?;
     Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))))
 }

@@ -1,0 +1,1 @@
+var a = new WebAssembly.Module(new Uint8Array({:?})); new WebAssembly.Module(new Uint8Array({:?}))

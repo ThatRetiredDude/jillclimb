@@ -4,11 +4,11 @@
 use core::pin::pin;
 
 use jillclimb_buffer_ops::Source;
-use jillclimb_buffers::{BufferHost, BufferId, Buffers, Resized};
+use jillclimb_buffers::{BufferHost, BufferId, Buffers, Resized, TransferError};
 use jillclimb_call::BuiltinStep::{Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
-use jillclimb_heap::{HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{
     ArrayBufferMethod as Method, Builtin, Intrinsic, SharedArrayBufferMethod as Shared,
 };
@@ -25,13 +25,13 @@ const TYPE_ERROR: CallStep<Resume> = Complete(jillclimb_call::BuiltinStep::Error
 /// Guest calls retain only the next step and the inputs specified to
 /// precede it. Backing storage is always acquired anew on resumption.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Number(Input, jillclimb_primitive::Resume),
     Maximum(Constructor, usize),
-    Prototype(Buffer, ObjectId),
+    Prototype(Buffer, jillclimb_constructor_prototype::Lookup),
     Species(Slice, jillclimb_species_constructor::Resume),
     Target(Slice),
 }
@@ -43,6 +43,7 @@ enum Action {
     Prototype(Buffer, ObjectId),
     Resize(BufferId, Buffer),
     Create(Buffer, ObjectId, Source),
+    Transfer(BufferId, Option<usize>, Transfer),
     Species(Slice),
 }
 
@@ -77,7 +78,7 @@ impl Input {
             Self::Maximum(ctor, size) => ctor.prepare(size, Some(state.inputs().index(value)?)),
             Self::Resize(id) => {
                 let n = state.inputs().index(value)?;
-                let shape = state.buffers.shape(state.host, id)?;
+                let shape = state.heap.buffer_shape(state.host, state.buffers, id)?;
                 let shape = if shape.is_shared() {
                     shape.grown(n)?
                 } else {
@@ -87,7 +88,7 @@ impl Input {
             }
             Self::Transfer(id, mode) => {
                 let size = state.inputs().index(value)?;
-                transfer(state, id, Some(size), mode)
+                Ok(Action::Transfer(id, Some(size), mode))
             }
             Self::First(mut slice, end) => {
                 slice.start = slice.length.clamped_index(state.inputs().integer(value)?);
@@ -193,7 +194,11 @@ impl Slice {
         H: HeapHost + BufferHost,
     {
         let Complete(Return(Value::Object(callee))) = step else {
-            return Ok(step.map_resume(|next| Resume(Next::Species(self, next))));
+            return suspend(
+                state.heap,
+                step.map_resume(|next| Next::Species(self, next)),
+                Resume,
+            );
         };
         if callee != state.heap.intrinsic(self.default())? {
             return Ok(CallStep::Forward {
@@ -203,7 +208,7 @@ impl Slice {
                 args: jillclimb_call::Source::Values(Arguments::One(Value::Number(
                     self.length.number(),
                 ))),
-                resume: Resume(Next::Target(self)),
+                resume: Resume(state.heap.suspend_getter(Next::Target(self))?),
             });
         }
         // The intrinsic constructor has a fixed prototype and receives
@@ -279,6 +284,8 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost,
 {
+    let next = next.0.enter(state.heap)?;
+    state.heap.check_buffers(state.buffers)?;
     state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -288,7 +295,7 @@ where
         }
     };
     state.heap.check_value(value)?;
-    let action = match next.0 {
+    let action = match next {
         Next::Number(input, more) => {
             let step = pin!(jillclimb_primitive::resume(
                 state.host,
@@ -299,21 +306,17 @@ where
             ))
             .await?;
             let Complete(Return(value)) = step else {
-                return Ok(step.map_resume(|more| Resume(Next::Number(input, more))));
+                return suspend(
+                    state.heap,
+                    step.map_resume(|more| Next::Number(input, more)),
+                    Resume,
+                );
             };
             input.converted(state, value)
         }
         Next::Maximum(ctor, size) => ctor.maximum(size, value),
-        Next::Prototype(shape, target) => {
-            let Some(proto) = jillclimb_constructor_prototype::finish(
-                state.host,
-                state.budget,
-                state.heap,
-                target,
-                value,
-                prototype(shape.is_shared()),
-            )?
-            else {
+        Next::Prototype(shape, lookup) => {
+            let Some(proto) = lookup.finish(state.host, state.budget, state.heap, value)? else {
                 return Ok(TYPE_ERROR);
             };
             Ok(Action::Create(shape, proto, Source::Empty))
@@ -325,6 +328,26 @@ where
         Next::Target(slice) => return pin!(slice.finish(state, value)).await,
     };
     pin!(advance(state, action)).await
+}
+
+/// Pair detached conversions with the heap that issued their object and
+/// backing indices. Synchronous outcomes need no identity or batch check.
+pub fn suspend<H, R, T>(
+    heap: &mut Heap<H>,
+    step: CallStep<R>,
+    wrap: impl FnOnce(PendingGetter<R>) -> T,
+) -> Result<CallStep<T>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+    T: Copy,
+{
+    let next = match step {
+        Complete(outcome) => return Ok(Complete(outcome)),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    let pending = heap.suspend_getter(next)?;
+    Ok(step.map_resume(|_| wrap(pending)))
 }
 
 async fn advance<H>(
@@ -349,6 +372,27 @@ where
                     Resized::Outgrown => jillclimb_call::BuiltinStep::Error(ErrorKind::Range),
                 }));
             }
+            Action::Transfer(id, size, mode) => {
+                let plan = match state.buffers.transfer(state.host, id, size, mode) {
+                    Ok(plan) => plan,
+                    Err(TransferError::Fault(fault)) => return Err(fault),
+                    Err(TransferError::Shape(error)) => {
+                        return Ok(Complete(Failure::from(error).completion()?));
+                    }
+                };
+                let prototype = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
+                let shape = plan.shape();
+                if !Buffers::<H>::addressable(shape) {
+                    pin!(check_initial_block(state, shape)).await?;
+                    return Ok(Complete(jillclimb_call::BuiltinStep::Error(
+                        ErrorKind::Range,
+                    )));
+                }
+                let backing = pin!(plan.prepare(state.budget)).await?;
+                let object =
+                    pin!(state.heap.publish_buffer(backing, Some(prototype), None)).await?;
+                return Ok(Complete(Return(Value::Object(object))));
+            }
             Action::Create(shape, prototype, source) => {
                 // Block feasibility follows any observable prototype lookup.
                 if !Buffers::<H>::addressable(shape) {
@@ -370,7 +414,11 @@ where
                 ))
                 .await?;
                 let Complete(Return(value)) = step else {
-                    return Ok(step.map_resume(|more| Resume(Next::Number(input, more))));
+                    return suspend(
+                        state.heap,
+                        step.map_resume(|more| Next::Number(input, more)),
+                        Resume,
+                    );
                 };
                 input.converted(state, value)
             }
@@ -385,7 +433,11 @@ where
                 ))
                 .await?;
                 let Complete(Return(value)) = step else {
-                    return Ok(step.map_resume(|()| Resume(Next::Maximum(ctor, size))));
+                    return suspend(
+                        state.heap,
+                        step.map_resume(|()| Next::Maximum(ctor, size)),
+                        Resume,
+                    );
                 };
                 ctor.maximum(size, value)
             }
@@ -403,7 +455,11 @@ where
                         Ok(Action::Create(shape, proto, Source::Empty))
                     }
                     jillclimb_constructor_prototype::Step::Invoke(step) => {
-                        return Ok(step.map_resume(|()| Resume(Next::Prototype(shape, target))));
+                        return suspend(
+                            state.heap,
+                            step.map_resume(|lookup| Next::Prototype(shape, lookup)),
+                            Resume,
+                        );
                     }
                 }
             }
@@ -447,26 +503,6 @@ const fn prototype(shared: bool) -> Intrinsic {
     } else {
         Intrinsic::ArrayBufferPrototype
     }
-}
-
-fn transfer<H>(
-    state: &State<'_, H>,
-    id: BufferId,
-    size: Option<usize>,
-    mode: Transfer,
-) -> Result<Action, Failure<H::Error>>
-where
-    H: HeapHost + BufferHost,
-{
-    let shape = state
-        .buffers
-        .shape(state.host, id)?
-        .transferred(size, mode)?;
-    Ok(Action::Create(
-        shape,
-        state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?,
-        Source::Transfer(id, mode),
-    ))
 }
 
 fn plan<H>(
@@ -545,7 +581,7 @@ where
                 Transfer::Fixed
             };
             if matches!(first, Value::Undefined) {
-                return transfer(state, id, None, mode);
+                return Ok(Action::Transfer(id, None, mode));
             }
             return Ok(Action::Convert(Input::Transfer(id, mode), first));
         }

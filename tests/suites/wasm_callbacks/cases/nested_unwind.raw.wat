@@ -1,0 +1,10 @@
+(module
+  (import "" "" (func $host))
+  (tag $fail)
+  (global $g (export "g") (mut i32) (i32.const 7))
+  (func (export "x") (call $a))
+  (func $a (call $b))
+  (func $b (call $c))
+  (func $c (call $d))
+  (func $d try call $e catch $fail end i32.const 99 global.set $g call $host)
+  (func $e (call $host) throw $fail))

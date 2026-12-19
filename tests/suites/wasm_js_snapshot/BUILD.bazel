@@ -8,10 +8,12 @@ host_test(
         "cases/*.js",
         "cases/*.js.in",
         "cases/*.wat",
+        "cases/*.wat.in",
         "historical.rs",
     ]),
     deps = [
         "//extensions/wasm",
+        "//extensions/wasm/snapshot",
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
@@ -23,9 +25,13 @@ host_test(
 )
 
 compile_fail_test(
-    name = "mirror_clients",
+    name = "clients",
     src = "clients.rs",
-    deps = ["//willclimb"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//willclimb",
+    ],
 )
 
 compile_fail_test(

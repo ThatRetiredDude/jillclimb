@@ -1,0 +1,5 @@
+var W = WebAssembly, mod = new W.Module(new Uint8Array({module:?}));
+function table() {{ return new W.Table({{element: "externref", initial: 1}}); }}
+var first = table(), second = table(), original = {{}}, later = {{}};
+function make(table, x) {{ new W.Instance(mod, {{js: {{table, x}}}}); }}
+var w = {{read() {{ return first.get(0) === original ? 42 : 0; }} }};

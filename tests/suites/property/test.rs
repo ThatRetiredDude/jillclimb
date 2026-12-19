@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_property::{Change, Descriptor, Kind, Partial, array_index};
+use jillclimb_property::{ArrayIndex, Change, Descriptor, Kind, Partial, array_index};
 use jillclimb_value::{ObjectId, Value};
 
 fn without_comparison(update: Partial, current: Descriptor) -> Option<Descriptor> {
@@ -42,10 +42,7 @@ fn conversion() {
     let current = Descriptor::data(Value::Null);
     let id = ObjectId::new(1);
     let change = Partial {
-        change: Change::Accessor {
-            get: Some(Some(id)),
-            set: None,
-        },
+        change: Change::Getter(Some(id)),
         ..Partial::default()
     };
     let accessor = without_comparison(change, current).unwrap();
@@ -75,10 +72,7 @@ fn accessors() {
         kind: Kind::Accessor { get, set },
     };
     let clear = Partial {
-        change: Change::Accessor {
-            get: Some(None),
-            set: None,
-        },
+        change: Change::Getter(None),
         ..Partial::default()
     };
     assert!(without_comparison(clear, current).is_none());
@@ -99,7 +93,7 @@ fn lock_data() {
     };
     let lock = Partial {
         change: Change::Data {
-            value: Some(Value::Boolean(true)),
+            value: Value::Boolean(true),
             writable: Some(false),
         },
         ..Partial::default()
@@ -122,10 +116,7 @@ fn lock_data() {
             ..lock
         },
         Partial {
-            change: Change::Accessor {
-                get: None,
-                set: Some(None),
-            },
+            change: Change::Setter(None),
             ..lock
         },
     ] {
@@ -173,14 +164,26 @@ fn frozen_identity() {
     assert!(result.is_none());
 }
 
+/// A valid length can exceed the largest index. Neither direction of
+/// enumeration may invent an element at that length.
+#[test]
+fn index_limits() {
+    assert_eq!(ArrayIndex::new(0), Some(ArrayIndex::ZERO));
+    assert_eq!(ArrayIndex::new(u32::MAX), None);
+    assert_eq!(ArrayIndex::below(0).next_back(), None);
+    assert_eq!(ArrayIndex::below(1).next(), Some(ArrayIndex::ZERO));
+    let last = ArrayIndex::below(u32::MAX).next_back().unwrap();
+    assert_eq!(last.get(), u32::MAX - 1);
+    assert_eq!(last.required_length(), u32::MAX);
+}
+
 /// Numeric key ordering applies only to canonical unsigned array indices.
 #[test]
 fn canonical_indices() {
     for (key, expected) in [("0", 0), ("12", 12), ("4294967294", u32::MAX - 1)] {
-        assert_eq!(
-            array_index(&key.encode_utf16().collect::<Vec<_>>()),
-            Some(expected)
-        );
+        let index = array_index(&key.encode_utf16().collect::<Vec<_>>()).unwrap();
+        assert_eq!(index.get(), expected);
+        assert_eq!(index.required_length(), expected + 1);
     }
     for key in [
         "",

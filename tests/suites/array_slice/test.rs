@@ -97,6 +97,11 @@ fn sparse_suffix() {
 /// can mutate later elements. The final length setter may throw.
 #[test]
 fn species_effect_order() {
+    species_effect_order_with_fuel(false);
+    species_effect_order_with_fuel(true);
+}
+
+fn species_effect_order_with_fuel(exhaust: bool) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 24, 12)).unwrap();
@@ -171,7 +176,7 @@ fn species_effect_order() {
             &mut budget,
             &mut heap,
             next,
-            call,
+            call.args,
             Ok(Value::Number(bound)),
         ))
         .unwrap();
@@ -194,7 +199,7 @@ fn species_effect_order() {
         &mut budget,
         &mut heap,
         next,
-        call,
+        call.args,
         Ok(Value::Object(target)),
     ))
     .unwrap();
@@ -225,7 +230,7 @@ fn species_effect_order() {
         &mut budget,
         &mut heap,
         next,
-        call,
+        call.args,
         Ok(Value::Number(4.0)),
     ))
     .unwrap();
@@ -249,7 +254,7 @@ fn species_effect_order() {
             &mut budget,
             &mut heap,
             next,
-            call,
+            call.args,
             Err(Value::Null)
         ))
         .unwrap(),
@@ -263,11 +268,30 @@ fn species_effect_order() {
             &mut Budget::new(&policy),
             &mut heap,
             next,
-            call,
+            call.args,
             Ok(Value::Null)
         )),
-        Err(Fault::Exhausted(Resource::Fuel))
+        Err(Fault::InvalidState)
     ));
+    if exhaust {
+        let Limit::Finite(limit) = budget.policy().limit(Resource::Fuel) else {
+            panic!()
+        };
+        let spare = limit - budget.used(Resource::Fuel);
+        budget.charge(&Local, Resource::Fuel, spare).unwrap();
+        assert!(matches!(
+            ready(resume(
+                &Local,
+                &mut budget,
+                &mut heap,
+                next,
+                call.args,
+                Ok(Value::Null)
+            )),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        return;
+    }
     assert_eq!(
         returned(
             ready(resume(
@@ -275,7 +299,7 @@ fn species_effect_order() {
                 &mut budget,
                 &mut heap,
                 next,
-                call,
+                call.args,
                 Ok(Value::Null)
             ))
             .unwrap()

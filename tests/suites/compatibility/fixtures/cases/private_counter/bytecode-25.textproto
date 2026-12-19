@@ -1,0 +1,140 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 2016
+  memory_bytes: 1966
+}
+stream_sha256: "0486ad224c767927437b0ca817746ad684c707f7d9ec3bcf231c7287f4745d26"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 318
+    registers: 4
+    constant_count: 30
+    instruction_count: 68
+    text_units: 135
+    function_count: 6
+    module_entry_count: 0
+    verification_work: 389
+    payload {
+      source_line: "// Both private accessor functions persist alongside the implicit BigInt zero.\n"
+      source_line: "class Counter {\n"
+      source_line: "  #count = 0n;\n"
+      source_line: "  get #value() { return this.#count; }\n"
+      source_line: "  set #value(n) { this.#count = n; }\n"
+      source_line: "  get current() { return this.#value; }\n"
+      source_line: "  next() { return ++this.#value; }\n"
+      source_line: "}\n"
+      source_line: "const counter = new Counter();\n"
+      source_line: "counter.current === 0n;\n"
+      constant { id: 0 text: "Counter" }
+      constant { id: 1 text: "counter" }
+      constant { id: 2 text: "Counter" }
+      constant { id: 3 text: "#count" }
+      constant { id: 4 text: "#value" }
+      constant { id: 5 text: "prototype" }
+      constant { id: 6 text: "#count" }
+      constant { id: 7 text: "current" }
+      constant { id: 8 text: "next" }
+      constant { id: 9 text: "#value" }
+      constant { id: 10 text: "#value" }
+      constant { id: 11 text: "counter" }
+      constant { id: 12 text: "Counter" }
+      constant { id: 13 text: "counter" }
+      constant { id: 14 text: "current" }
+      constant { id: 15 bigint_limbs_le: "" }
+      constant { id: 16 special: UNDEFINED }
+      constant { id: 17 padding_le: "\x00\x00\x00\x00" text: "#count" }
+      constant { id: 18 bigint_limbs_le: "" }
+      constant { id: 19 special: UNDEFINED }
+      constant { id: 20 padding_le: "\x00\x00\x00\x00" text: "#value" }
+      constant { id: 21 special: UNDEFINED }
+      constant { id: 22 text: "#value" }
+      constant { id: 23 special: UNDEFINED }
+      constant { id: 24 text: "#count" }
+      constant { id: 25 special: UNDEFINED }
+      constant { id: 26 text: "n" }
+      constant { id: 27 text: "#count" }
+      constant { id: 28 text: "n" }
+      constant { id: 29 special: UNDEFINED }
+      function { id: 0 kind: "DefaultBase" strict: true entry_pc: 29 registers: 1 length: 0 name_constant: 2 source_start: 79 source_end: 262 }
+      function { id: 1 kind: "Initializer" strict: true entry_pc: 32 registers: 3 length: 0 source_start: 0 source_end: 0 }
+      function { id: 2 kind: "Method" strict: true entry_pc: 38 registers: 1 length: 0 source_start: 188 source_end: 225 }
+      function { id: 3 kind: "Method" strict: true entry_pc: 44 registers: 2 length: 0 source_start: 228 source_end: 260 }
+      function { id: 4 kind: "Method" strict: true entry_pc: 53 registers: 1 length: 0 source_start: 112 source_end: 148 }
+      function { id: 5 kind: "Method" strict: true entry_pc: 59 registers: 2 length: 1 source_start: 151 source_end: 185 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Let" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "EnterScope" }
+      instruction { pc: 3 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 4 opcode: "Declare" name: 3 kind: "PrivateName" }
+      instruction { pc: 5 opcode: "Declare" name: 4 kind: "PrivateName" }
+      instruction { pc: 6 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 7 opcode: "LoadConstant" dst: 3 constant: 5 }
+      instruction { pc: 8 opcode: "GetProperty" dst: 2 object: 1 key: 3 }
+      instruction { pc: 9 opcode: "LoadConstant" dst: 3 constant: 6 }
+      instruction { pc: 10 opcode: "AddField" class: 1 key: 3 function: 1 }
+      instruction { pc: 11 opcode: "LoadConstant" dst: 3 constant: 7 }
+      instruction { pc: 12 opcode: "DefineMethod" object: 2 key: 3 function: 2 kind: "ClassGetter" }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 3 constant: 8 }
+      instruction { pc: 14 opcode: "DefineMethod" object: 2 key: 3 function: 3 kind: "ClassMethod" }
+      instruction { pc: 15 opcode: "DefinePrivateMethod" class: 1 name: 9 function: 4 kind: "InstanceGetter" }
+      instruction { pc: 16 opcode: "DefinePrivateMethod" class: 1 name: 10 function: 5 kind: "InstanceSetter" }
+      instruction { pc: 17 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 18 opcode: "LeaveScope" }
+      instruction { pc: 19 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 20 opcode: "LoadName" dst: 1 name: 12 strict: false }
+      instruction { pc: 21 opcode: "Construct" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 22 opcode: "Initialize" name: 11 src: 1 }
+      instruction { pc: 23 opcode: "LoadName" dst: 0 name: 13 strict: false }
+      instruction { pc: 24 opcode: "LoadConstant" dst: 1 constant: 14 }
+      instruction { pc: 25 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 26 opcode: "LoadConstant" dst: 1 constant: 15 }
+      instruction { pc: 27 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 28 opcode: "Return" src: 0 }
+      instruction { pc: 29 opcode: "RunField" index: 0 }
+      instruction { pc: 30 opcode: "LoadConstant" dst: 0 constant: 16 }
+      instruction { pc: 31 opcode: "Return" src: 0 }
+      instruction { pc: 32 opcode: "This" dst: 0 }
+      instruction { pc: 33 opcode: "Argument" dst: 1 index: 0 }
+      instruction { pc: 34 opcode: "LoadConstant" dst: 2 constant: 18 }
+      instruction { pc: 35 opcode: "AddPrivate" object: 0 name: 17 value: 2 }
+      instruction { pc: 36 opcode: "LoadConstant" dst: 0 constant: 19 }
+      instruction { pc: 37 opcode: "Return" src: 0 }
+      instruction { pc: 38 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 39 opcode: "This" dst: 0 }
+      instruction { pc: 40 opcode: "GetPrivate" dst: 0 object: 0 name: 20 }
+      instruction { pc: 41 opcode: "Return" src: 0 }
+      instruction { pc: 42 opcode: "LoadConstant" dst: 0 constant: 21 }
+      instruction { pc: 43 opcode: "Return" src: 0 }
+      instruction { pc: 44 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 45 opcode: "This" dst: 0 }
+      instruction { pc: 46 opcode: "GetPrivate" dst: 1 object: 0 name: 22 }
+      instruction { pc: 47 opcode: "Unary" dst: 1 src: 1 op: "Increment" }
+      instruction { pc: 48 opcode: "SetPrivate" object: 0 name: 22 value: 1 }
+      instruction { pc: 49 opcode: "Move" dst: 0 src: 1 }
+      instruction { pc: 50 opcode: "Return" src: 0 }
+      instruction { pc: 51 opcode: "LoadConstant" dst: 0 constant: 23 }
+      instruction { pc: 52 opcode: "Return" src: 0 }
+      instruction { pc: 53 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 54 opcode: "This" dst: 0 }
+      instruction { pc: 55 opcode: "GetPrivate" dst: 0 object: 0 name: 24 }
+      instruction { pc: 56 opcode: "Return" src: 0 }
+      instruction { pc: 57 opcode: "LoadConstant" dst: 0 constant: 25 }
+      instruction { pc: 58 opcode: "Return" src: 0 }
+      instruction { pc: 59 opcode: "Declare" name: 26 kind: "Var" }
+      instruction { pc: 60 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 61 opcode: "StoreName" name: 26 src: 0 strict: true }
+      instruction { pc: 62 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 63 opcode: "This" dst: 0 }
+      instruction { pc: 64 opcode: "LoadName" dst: 1 name: 28 strict: true }
+      instruction { pc: 65 opcode: "SetPrivate" object: 0 name: 27 value: 1 }
+      instruction { pc: 66 opcode: "LoadConstant" dst: 0 constant: 29 }
+      instruction { pc: 67 opcode: "Return" src: 0 }
+    }
+  }
+}

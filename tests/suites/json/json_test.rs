@@ -255,7 +255,8 @@ fn decode_rechecks_length() {
 #[test]
 fn raw_json_is_primitive() {
     for input in ["true", "null", "1e400", "9007199254740993", r#"" x ""#] {
-        assert_eq!(jillclimb_json::raw(&units(input), UNLIMITED), Ok(()));
+        let text = units(input);
+        assert_eq!(jillclimb_json::raw(&text, UNLIMITED).unwrap().units(), text);
     }
     for input in ["", " 0", "0\n", "false\t", "[]", "{}", "1e", "false true"] {
         assert!(matches!(

@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_string_builtin::Wrapper;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -21,8 +21,8 @@ const RANGE: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
 
 struct State {
     host: Provider,
-    heap: Heap<Provider>,
-    budget: Budget,
+    heap: OwnedHeap<Provider>,
+    budget: OwnedBudget,
 }
 
 impl State {
@@ -1062,8 +1062,7 @@ fn nested_iteration() {
     assert_eq!(state.heap.string(id).unwrap(), pair);
 }
 
-/// The native iterator rejects an offset in the middle of a surrogate
-/// pair or past the end without modifying the cursor or allocating a result.
+/// Raw cursor observations cannot allocate live iterators, even at legal boundaries.
 #[test]
 fn invalid_iterator_offsets() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -1072,20 +1071,17 @@ fn invalid_iterator_offsets() {
         let Value::String(string) = state.input(&[0xd800, 0xdc00]) else {
             panic!()
         };
-        for index in [1, usize::MAX] {
+        ready(state.heap.reserve(&state.host, &mut state.budget, 1, 0)).unwrap();
+        let slots = state.heap.slot_count().unwrap();
+        let memory = state.budget.used(Resource::MemoryBytes);
+        for index in [0, 1, 2, usize::MAX] {
             let kind = ObjectKind::StringIterator { string, index };
-            ready(state.heap.reserve(&state.host, &mut state.budget, 1, 0)).unwrap();
-            let id = state
-                .heap
-                .create_object(&state.host, &mut state.budget, kind, None)
-                .unwrap();
-            let slots = state.heap.slot_count().unwrap();
-            let memory = state.budget.used(Resource::MemoryBytes);
             assert!(matches!(
-                ready(state.start(StringMethod::Next, Value::Object(id), &[])),
+                state
+                    .heap
+                    .create_object(&state.host, &mut state.budget, kind, None),
                 Err(Fault::InvalidState)
             ));
-            assert_eq!(state.heap.kind(id).unwrap(), kind);
             assert_eq!(state.heap.slot_count().unwrap(), slots);
             assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
         }
@@ -1312,4 +1308,38 @@ fn locale_selection() {
         state.units(StringMethod::ToLowerCase, text, &[locales]),
         &[105]
     );
+}
+
+/// A foreign budget cannot use a numeric conversion paid for by the owner.
+#[test]
+fn cached_code_keeps_its_payer() {
+    use jillclimb_string_builtin::CodeNumbers;
+
+    let mut state = State::new(&Policy::permissive());
+    let value = state.input(&[54, 53]);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut other = Budget::new(&policy);
+    let mut codes = CodeNumbers::new(&state.host, &mut state.budget, &state.heap).unwrap();
+    assert_eq!(ready(codes.convert(value)).unwrap(), Some(65.0));
+    assert!(matches!(
+        CodeNumbers::new(&state.host, &mut other, &state.heap),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(ready(codes.convert(value)).unwrap(), Some(65.0));
+}
+
+/// Cache hits observe cancellation even after the provider clears its signal.
+#[test]
+fn cached_number_stops_with_its_payer() {
+    use jillclimb_string_builtin::CodeNumbers;
+
+    let mut state = State::new(&Policy::permissive());
+    let value = state.input(&[54, 53]);
+    let mut codes = CodeNumbers::new(&state.host, &mut state.budget, &state.heap).unwrap();
+    assert_eq!(ready(codes.convert(value)).unwrap(), Some(65.0));
+    *state.host.request.lock().unwrap() = Request::Cancel;
+    assert!(matches!(ready(codes.convert(value)), Err(Fault::Cancelled)));
+    *state.host.request.lock().unwrap() = Request::Ready;
+    assert!(matches!(ready(codes.convert(value)), Err(Fault::Cancelled)));
 }

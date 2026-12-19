@@ -7,7 +7,10 @@ host_test(
     compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/iterator_joint",
         "//jillclimb/runtime/builtins/iterator_joint_step",
+        "//jillclimb/runtime/builtins/iterator_state",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

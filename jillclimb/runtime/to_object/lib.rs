@@ -3,7 +3,7 @@
 
 use core::pin::pin;
 
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, WrapperData};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Kind;
@@ -18,7 +18,7 @@ pub enum Prototype {
 
 enum Conversion {
     Existing(Option<ObjectId>),
-    Wrapper(ObjectKind, ObjectId),
+    Wrapper(WrapperData, ObjectId),
 }
 
 impl Conversion {
@@ -36,11 +36,11 @@ impl Conversion {
         let (kind, prototype) = match value {
             Value::Undefined | Value::Null => return Ok(Self::Existing(None)),
             Value::Object(object) => return Ok(Self::Existing(Some(object))),
-            Value::Boolean(value) => (ObjectKind::Boolean(value), Intrinsic::BooleanPrototype),
-            Value::Number(value) => (ObjectKind::Number(value), Intrinsic::NumberPrototype),
-            Value::String(id) => (ObjectKind::String(id), Intrinsic::StringPrototype),
-            Value::BigInt(id) => (ObjectKind::BigInt(id), Intrinsic::BigIntPrototype),
-            Value::Symbol(id) => (ObjectKind::Symbol(id), Intrinsic::SymbolPrototype),
+            Value::Boolean(value) => (WrapperData::Boolean(value), Intrinsic::BooleanPrototype),
+            Value::Number(value) => (WrapperData::Number(value), Intrinsic::NumberPrototype),
+            Value::String(id) => (WrapperData::String(id), Intrinsic::StringPrototype),
+            Value::BigInt(id) => (WrapperData::BigInt(id), Intrinsic::BigIntPrototype),
+            Value::Symbol(id) => (WrapperData::Symbol(id), Intrinsic::SymbolPrototype),
         };
 
         Ok(Self::Wrapper(kind, heap.intrinsic(prototype)?))
@@ -57,7 +57,7 @@ impl Conversion {
     {
         match self {
             Self::Existing(id) => Ok(id),
-            Self::Wrapper(kind, prototype) => Ok(Some(heap.create_object(
+            Self::Wrapper(kind, prototype) => Ok(Some(heap.create_wrapper(
                 host,
                 budget,
                 kind,

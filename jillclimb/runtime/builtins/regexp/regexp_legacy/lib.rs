@@ -5,16 +5,18 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, RegExpLegacyMethod};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_history::Field;
 use jillclimb_regexp_steps::Op;
-use jillclimb_value::Value;
-
-pub use jillclimb_regexp_steps::Resume;
+use jillclimb_value::{RealmId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// Only a setter that passed the constructor check can suspend an assignment.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(PendingGetter<(RealmId, jillclimb_regexp_steps::Resume)>);
 
 /// All aliases use the same private slots. Check the original constructor
 /// before touching history or invoking any guest conversion.
@@ -28,6 +30,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let constructor = heap.intrinsic(Intrinsic::RegExp)?;
     if !call.receiver.same_value(Value::Object(constructor)) {
@@ -53,15 +56,15 @@ where
         RegExpLegacyMethod::RightContext | RegExpLegacyMethod::RightContextAlias => {
             Field::RightContext
         }
-        RegExpLegacyMethod::Capture1 => Field::Capture(1),
-        RegExpLegacyMethod::Capture2 => Field::Capture(2),
-        RegExpLegacyMethod::Capture3 => Field::Capture(3),
-        RegExpLegacyMethod::Capture4 => Field::Capture(4),
-        RegExpLegacyMethod::Capture5 => Field::Capture(5),
-        RegExpLegacyMethod::Capture6 => Field::Capture(6),
-        RegExpLegacyMethod::Capture7 => Field::Capture(7),
-        RegExpLegacyMethod::Capture8 => Field::Capture(8),
-        RegExpLegacyMethod::Capture9 => Field::Capture(9),
+        RegExpLegacyMethod::Capture1 => Field::Capture1,
+        RegExpLegacyMethod::Capture2 => Field::Capture2,
+        RegExpLegacyMethod::Capture3 => Field::Capture3,
+        RegExpLegacyMethod::Capture4 => Field::Capture4,
+        RegExpLegacyMethod::Capture5 => Field::Capture5,
+        RegExpLegacyMethod::Capture6 => Field::Capture6,
+        RegExpLegacyMethod::Capture7 => Field::Capture7,
+        RegExpLegacyMethod::Capture8 => Field::Capture8,
+        RegExpLegacyMethod::Capture9 => Field::Capture9,
     };
     let text = pin!(jillclimb_regexp_history::get(host, budget, heap, field)).await?;
     Ok(CallStep::Complete(match text {
@@ -82,6 +85,11 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    let (realm, state) = state.0.enter(heap)?;
+    if heap.realm() != realm {
+        return Err(Fault::InvalidState);
+    }
     let step = pin!(jillclimb_regexp_steps::resume(
         host, budget, heap, state, result
     ))
@@ -93,13 +101,14 @@ async fn assign<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    step: CallStep<Resume>,
+    step: CallStep<jillclimb_regexp_steps::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(step);
+        let realm = heap.realm();
+        return jillclimb_regexp_steps::suspend(heap, step, Resume, |state| (realm, state));
     };
     pin!(jillclimb_regexp_history::set_input(
         host, budget, heap, value

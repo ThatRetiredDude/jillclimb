@@ -4,10 +4,11 @@
 use core::pin::pin;
 
 use jillclimb_binary::to_uint32;
-use jillclimb_call::ErrorKind;
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_canonical_tag::{Error, Overrides};
-use jillclimb_coerce::Text;
-use jillclimb_heap::Strings;
+use jillclimb_coerce::{Text, to_boolean};
+use jillclimb_heap::{Heap, HeapHost, Strings};
+use jillclimb_intl_option::{Kind, Options, Resume, Step};
 use jillclimb_language_tag::{Keyword, LanguageField, LanguageTag, Work, weekday_name};
 use jillclimb_locale_list::Fuel;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
@@ -32,8 +33,8 @@ const ORDER: [Field; 11] = [
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     tag: Saved,
-    fields: [Option<Saved>; ORDER.len()],
-    next: u8,
+    fields: [Property; ORDER.len()],
+    options: Options,
 }
 
 impl Settings {
@@ -41,12 +42,18 @@ impl Settings {
     pub async fn new<H>(
         host: &H,
         budget: &mut Budget,
-        strings: Strings<'_>,
+        heap: &mut Heap<H>,
         value: Value,
+        options: Value,
     ) -> Result<Result<Self, ErrorKind>, Fault<H::Error>>
     where
-        H: Host,
+        H: HeapHost,
     {
+        let absent = matches!(options, Value::Undefined);
+        let Some(options) = Options::coerce(options) else {
+            return Ok(Err(ErrorKind::Type));
+        };
+        let strings = heap.strings()?;
         budget.charge(host, Resource::Fuel, 1)?;
         let Some(text) = Text::new(value)? else {
             return Ok(Err(ErrorKind::Type));
@@ -60,26 +67,171 @@ impl Settings {
         }
         Ok(Ok(Self {
             tag: Saved::retain(value)?,
-            fields: [None; ORDER.len()],
-            next: 0,
+            fields: [if absent {
+                Property::Missing
+            } else {
+                Property::Unread
+            }; ORDER.len()],
+            options,
         }))
     }
 
-    pub fn name(&self) -> Option<&'static str> {
-        ORDER.get(usize::from(self.next)).map(|field| field.name())
+    pub const fn start(&mut self) -> Cursor<'_> {
+        Cursor {
+            settings: self,
+            pending: None,
+        }
+    }
+}
+
+/// The conversion and the retained receiver cannot be resumed separately.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    settings: Settings,
+    resume: Resume,
+}
+
+impl Pending {
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.resume.check_heap(heap)
     }
 
-    pub fn numeric(&self) -> bool {
-        matches!(
-            ORDER.get(usize::from(self.next)),
-            Some(Field::Key(Keyword::Numeric))
-        )
+    pub const fn resume(&mut self, value: Value) -> Cursor<'_> {
+        Cursor {
+            settings: &mut self.settings,
+            pending: Some((self.resume, value)),
+        }
+    }
+}
+
+/// Borrow retained settings across polls to avoid copying every field
+/// on the native stack. Each callback result may advance only one field.
+pub struct Cursor<'a> {
+    settings: &'a mut Settings,
+    pending: Option<(Resume, Value)>,
+}
+
+impl<'a> Cursor<'a> {
+    pub async fn advance<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Action<'a>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let settings = self.settings;
+        // Eleven fixed keys. After a guest call, skip the prefix whose
+        // observable getters and conversions have already completed.
+        let mut fields = settings.fields.iter_mut().zip(ORDER);
+        loop {
+            let Some((slot, field)) = fields.next() else {
+                return Ok(Action::Render(Ready(settings)));
+            };
+            if !matches!(slot, Property::Unread) {
+                continue;
+            }
+            let mut request = Request {
+                options: &mut settings.options,
+                slot,
+                field,
+            };
+            let step = match self.pending.take() {
+                Some((resume, value)) => {
+                    pin!(jillclimb_intl_option::resume(
+                        host,
+                        budget,
+                        heap,
+                        resume,
+                        Ok(value)
+                    ))
+                    .await?
+                }
+                None => pin!(request.read(host, budget, heap)).await?,
+            };
+            budget.charge_fuel(host, 1).await?;
+            let mut supplied = match step {
+                Step::Ready(supplied) => supplied,
+                Step::Invoke(call) => return Ok(Action::Invoke(Interrupted { settings, call })),
+            };
+            if request.numeric()
+                && let Some(value) = supplied
+            {
+                supplied = Some(Value::Boolean(to_boolean(heap, value)?));
+            }
+            let accepted = pin!(request.accept(host, budget, heap.strings()?, supplied)).await?;
+            if let Err(error) = accepted {
+                let call = CallStep::Complete(BuiltinStep::Error(error));
+                return Ok(Action::Invoke(Interrupted { settings, call }));
+            }
+        }
+    }
+}
+
+pub enum Action<'a> {
+    Invoke(Interrupted<'a>),
+    Render(Ready<'a>),
+}
+
+pub struct Interrupted<'a> {
+    settings: &'a Settings,
+    call: CallStep<Resume>,
+}
+
+impl Interrupted<'_> {
+    pub fn map_resume<T>(self, wrap: impl FnOnce(Pending) -> T) -> CallStep<T>
+    where
+        T: Copy,
+    {
+        self.call.map_resume(|resume| {
+            wrap(Pending {
+                settings: *self.settings,
+                resume,
+            })
+        })
+    }
+}
+
+/// A single pending property. Accepting its value consumes the request.
+struct Request<'a> {
+    options: &'a mut Options,
+    slot: &'a mut Property,
+    field: Field,
+}
+
+impl Request<'_> {
+    async fn read<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let name = self.field.name();
+        // All option keys are fixed ASCII names in the specification.
+        let mut units = [0; 16];
+        let target = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
+        for (unit, byte) in target.iter_mut().zip(name.bytes()) {
+            *unit = u16::from(byte);
+        }
+        let kind = if self.numeric() {
+            Kind::Raw
+        } else {
+            Kind::String
+        };
+        pin!(self.options.read(host, budget, heap, target, kind)).await
     }
 
     /// None denotes a missing property. An explicit primitive undefined
     /// returned by an object's conversion still goes through `ToString`.
-    pub async fn accept<H>(
-        &mut self,
+    async fn accept<H>(
+        self,
         host: &H,
         budget: &mut Budget,
         strings: Strings<'_>,
@@ -89,8 +241,7 @@ impl Settings {
         H: Host,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let index = usize::from(self.next);
-        let &field = ORDER.get(index).ok_or(Fault::InvalidState)?;
+        let field = self.field;
         if let Some(value) = value {
             let Some(text) = Text::new(value)? else {
                 return Ok(Err(ErrorKind::Type));
@@ -107,12 +258,22 @@ impl Settings {
                 }
                 Saved::retain(value)?
             };
-            *self.fields.get_mut(index).ok_or(Fault::InvalidState)? = Some(saved);
+            *self.slot = Property::Supplied(saved);
+        } else {
+            *self.slot = Property::Missing;
         }
-        self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Ok(()))
     }
 
+    const fn numeric(&self) -> bool {
+        matches!(self.field, Field::Key(Keyword::Numeric))
+    }
+}
+
+/// Validated settings retained across both length and rendering passes.
+pub struct Ready<'a>(&'a Settings);
+
+impl Ready<'_> {
     pub async fn write<H>(
         &self,
         host: &H,
@@ -124,15 +285,15 @@ impl Settings {
         H: Host,
     {
         let mut tag_literal = [0; 8];
-        let units = self.tag.units(strings, &mut tag_literal)?;
+        let units = self.0.tag.units(strings, &mut tag_literal)?;
         let mut step = Fuel::new(host, budget);
         let tag = pin!(LanguageTag::parse_with(units, &mut step))
             .await?
             .ok_or(Fault::InvalidState)?;
         let mut inline = [[0u16; 8]; ORDER.len()];
         let mut options = Overrides::default();
-        for ((field, saved), literal) in ORDER.into_iter().zip(&self.fields).zip(&mut inline) {
-            if let Some(value) = saved {
+        for ((field, saved), literal) in ORDER.into_iter().zip(&self.0.fields).zip(&mut inline) {
+            if let Property::Supplied(value) = saved {
                 let units = value.units(strings, literal)?;
                 if !pin!(field.add(&mut options, units, &mut step)).await? {
                     return Err(Fault::InvalidState);
@@ -143,6 +304,14 @@ impl Settings {
             .await
             .map_err(fault)
     }
+}
+
+/// A missing property has completed an observable read.
+#[derive(Clone, Copy, Debug)]
+enum Property {
+    Unread,
+    Missing,
+    Supplied(Saved),
 }
 
 #[derive(Clone, Copy)]

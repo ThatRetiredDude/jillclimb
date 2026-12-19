@@ -362,7 +362,7 @@ fn begin(
 ) -> CallStep<Resume> {
     ready(jillclimb_uint8_builtin::begin(
         v,
-        method,
+        jillclimb_uint8_builtin::Method::parse(method).unwrap(),
         Call {
             receiver,
             args,
@@ -423,7 +423,7 @@ fn encode_getters() {
         let step = ready(jillclimb_uint8_builtin::resume(v, resume, Ok(alphabet))).unwrap();
         let resume = called(step, second, Value::Object(options));
         let backing = v.indexed(target).unwrap().backing.id;
-        v.buffers.get_mut(backing).unwrap().1[0] = 0xff;
+        v.buffers.get_mut(v.host, v.budget, backing).unwrap().1[0] = 0xff;
         let step = ready(jillclimb_uint8_builtin::resume(
             v,
             resume,
@@ -524,4 +524,116 @@ fn cancelled_getter() {
             assert_eq!(v.buffers.get(backing).unwrap().1, [0x88]);
         });
     }
+}
+
+/// Identical receiver, string and options IDs do not authorize a setter
+/// on another heap. Rejection leaves both calls usable on their own heap.
+#[test]
+fn getter_is_bound_to_the_original_heap() {
+    fn prepare(v: &mut Views<'_, TestHost>) -> (ObjectId, Resume) {
+        let zeros = text(v, "00");
+        let target = object(call(v, Method::FromHex, Value::Undefined, &[zeros]));
+        let first = v.heap.intrinsic(Intrinsic::String).unwrap();
+        let opts = options(v, &[]);
+        let Value::Object(id) = opts else { panic!() };
+        getter(v, id, "alphabet", first);
+        let input = text(v, "/w==");
+        let step = begin(
+            v,
+            Method::SetFromBase64,
+            Value::Object(target),
+            &[input, opts],
+        );
+        (target, called(step, first, opts))
+    }
+
+    realm(&Policy::default(), |v| {
+        let (target, pending) = prepare(v);
+        realm(&Policy::default(), |other| {
+            let (slot, own) = prepare(other);
+            assert_eq!(slot, target);
+            let backing = other.indexed(slot).unwrap().backing.id;
+            let fuel = other.budget.used(Resource::Fuel);
+            let outcome = ready(jillclimb_uint8_builtin::resume(
+                other,
+                pending,
+                Ok(Value::Undefined),
+            ));
+            assert_eq!(other.buffers.get(backing).unwrap().1, [0]);
+            assert!(matches!(outcome, Err(Fault::InvalidState)));
+            assert_eq!(other.budget.used(Resource::Fuel), fuel);
+            object(completed(
+                ready(jillclimb_uint8_builtin::resume(
+                    other,
+                    own,
+                    Ok(Value::Undefined),
+                ))
+                .unwrap(),
+            ));
+            assert_eq!(other.buffers.get(backing).unwrap().1, [255]);
+        });
+        let step = ready(jillclimb_uint8_builtin::resume(
+            v,
+            pending,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        object(completed(step));
+        let backing = v.indexed(target).unwrap().backing.id;
+        assert_eq!(v.buffers.get(backing).unwrap().1, [255]);
+    });
+}
+
+/// A rollback can recycle an option or input slot. No pending getter may
+/// escape a provisional heap or accept provisional results.
+#[test]
+fn getter_requires_published_slots() {
+    realm(&Policy::default(), |v| {
+        let first = v.heap.intrinsic(Intrinsic::String).unwrap();
+        let opts = options(v, &[]);
+        let Value::Object(id) = opts else { panic!() };
+        getter(v, id, "alphabet", first);
+        let input = text(v, "AQ==");
+        let pending = called(
+            begin(v, Method::FromBase64, Value::Undefined, &[input, opts]),
+            first,
+            opts,
+        );
+        {
+            let mut batch = v.heap.batch();
+            let mut temp = Views {
+                host: v.host,
+                budget: v.budget,
+                heap: &mut batch,
+                buffers: v.buffers,
+                integers: v.integers,
+            };
+            let provisional = text(&mut temp, "Ag==");
+            let outcome = ready(jillclimb_uint8_builtin::begin(
+                &mut temp,
+                jillclimb_uint8_builtin::Method::parse(Method::FromBase64).unwrap(),
+                Call {
+                    receiver: Value::Undefined,
+                    args: &[provisional, opts],
+                    new_target: None,
+                },
+            ));
+            assert!(matches!(outcome, Err(Fault::InvalidState)));
+            let outcome = ready(jillclimb_uint8_builtin::resume(
+                &mut temp,
+                pending,
+                Err(provisional),
+            ));
+            assert!(matches!(outcome, Err(Fault::InvalidState)));
+        }
+        let step = ready(jillclimb_uint8_builtin::resume(
+            v,
+            pending,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        let result = object(completed(step));
+        let backing = v.indexed(result).unwrap().backing.id;
+        assert_eq!(v.buffers.get(backing).unwrap().1, [1]);
+    });
 }

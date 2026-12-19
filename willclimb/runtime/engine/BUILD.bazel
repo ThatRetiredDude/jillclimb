@@ -3,9 +3,23 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "engine",
     src = "lib.rs",
-    visibility = ["//willclimb:__subpackages__"],
+    visibility = [
+        "//extensions/wasm:__pkg__",
+        "//extensions/wasm/execution:__pkg__",
+        "//extensions/wasm/operands:__pkg__",
+        "//extensions/wasm/resources:__pkg__",
+        "//extensions/wasm/snapshot:__pkg__",
+        "//extensions/wasm/strings:__pkg__",
+        "//extensions/wasm/transfer:__pkg__",
+        "//extensions/wasm/values:__pkg__",
+        "//tests/suites/wasm_aggregate:__pkg__",
+        "//tests/suites/wasm_snapshot:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
     deps = [
+        "//lib/runtime/buffer_bytes",
         "//lib/runtime/credit",
+        "//lib/runtime/identity",
         "//lib/runtime/mirror",
         "//willclimb/module",
         "//willclimb/module/decode",
@@ -18,5 +32,6 @@ interpreter_library(
         "//willclimb/runtime/stack",
         "//willclimb/runtime/task",
         "//willclimb/runtime/value",
+        "//willclimb/storage",
     ],
 )

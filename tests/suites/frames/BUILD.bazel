@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "frames_test",
@@ -26,5 +27,16 @@ host_test(
         "//tests/conformance/host",
         "//tests/suites/frames/register_provider",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "resume_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/registers",
+        "//jillclimb/runtime/value",
     ],
 )

@@ -4,35 +4,38 @@
 
 use core::pin::pin;
 
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_environment::EvaluationTarget;
+use jillclimb_heap::{Batch, FreshPromise, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{
-    Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, RealmTarget, Resolver,
-    Settlement,
+    Callbacks, JobHost, Jobs, Promise, Reactions, RealmTarget, Resolver, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_promise_elements::{Element, Link};
-use jillclimb_property::{Descriptor, Kind};
-use jillclimb_value::{ObjectId, PropertyKey, RealmId, StringId, Value};
+use jillclimb_property::Descriptor;
+use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
 
 pub use jillclimb_function_realm::job_funded;
+pub use jillclimb_heap::{PromiseFunctions as Functions, ReactionKind};
 
 struct Selector<'a, H: HeapHost> {
-    host: &'a H,
-    budget: &'a mut Budget,
     heap: &'a Heap<H>,
     last: Option<(RealmTarget, RealmId)>,
 }
 
-impl<H: HeapHost> jillclimb_jobs::RealmSelector<H::Error> for Selector<'_, H> {
-    async fn select(&mut self, target: RealmTarget) -> Result<RealmId, Fault<H::Error>> {
+impl<H: HeapHost> jillclimb_jobs::RealmSelector<H> for Selector<'_, H> {
+    async fn select(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        target: RealmTarget,
+    ) -> Result<RealmId, Fault<H::Error>> {
         if let Some((prior, realm)) = self.last
             && prior == target
         {
-            self.budget.charge_fuel(self.host, 1).await?;
+            budget.charge_fuel(host, 1).await?;
             return Ok(realm);
         }
-        let realm = pin!(job_funded(self.host, self.budget, self.heap, target)).await?;
+        let realm = pin!(job_funded(host, budget, self.heap, target)).await?;
         self.last = Some((target, realm));
         Ok(realm)
     }
@@ -58,17 +61,20 @@ impl Capability {
         Ok(())
     }
 
-    /// Install callbacks on the private, still-open evaluation promise of
-    /// a module whose dependencies have finished.
+    /// Reuse the result reserved by a deferred module. Otherwise create
+    /// the top-level capability before running its body.
     pub async fn module<H>(
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        promise: ObjectId,
+        start: EvaluationTarget,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let Some(promise) = start.into_promise(budget, heap.current_results(budget)?)? else {
+            return pin!(Self::intrinsic(host, budget, heap)).await;
+        };
         let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
             return Err(Fault::InvalidState);
         };
@@ -103,10 +109,10 @@ impl Capability {
     }
 }
 
-/// An unpublished iterator disposal result. Its ID is a handle, not
-/// evidence of ownership: each use checks the phase on the current heap.
+/// A detached iterator disposal result. The key identifies the issuing
+/// heap. Each use also checks the live phase after guest reentry.
 #[derive(Clone, Copy, Debug)]
-pub struct DisposalOutput(ObjectId);
+pub struct DisposalOutput(jillclimb_heap::DisposalKey);
 
 impl DisposalOutput {
     pub async fn new<H>(
@@ -119,16 +125,18 @@ impl DisposalOutput {
     {
         let proto = heap.intrinsic(Intrinsic::PromisePrototype)?;
         pin!(heap.reserve(host, budget, 1, 0)).await?;
-        let mut batch = heap.batch();
-        let id = batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?;
-        batch.set_kind(id, ObjectKind::Promise(Promise::unpublished_disposal(id)))?;
-        budget.check(host)?;
-        batch.commit();
-        Ok(Self(id))
+        Ok(Self(heap.create_disposal(host, budget, proto)?))
     }
 
     pub const fn promise(self) -> ObjectId {
-        self.0
+        self.0.promise()
+    }
+
+    pub fn check<H>(self, heap: &Heap<H>, budget: &Budget) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_disposal(budget, self.0)
     }
 }
 
@@ -136,177 +144,110 @@ impl DisposalOutput {
 /// suspension or on immediate completion. They retain its identity until
 /// settlement, even after the caller has received the promise.
 #[derive(Clone, Copy, Debug)]
-pub enum AsyncOutput {
-    Initial(Capability),
-    Returned(Capability),
+pub struct AsyncOutput {
+    callbacks: jillclimb_jobs::AwaitOutput,
+    promise: ObjectId,
+    returned: bool,
 }
 
 impl AsyncOutput {
-    pub const fn capability(self) -> Capability {
-        match self {
-            Self::Initial(cap) | Self::Returned(cap) => cap,
-        }
-    }
-
-    pub const fn output(self) -> Option<ObjectId> {
-        match self {
-            Self::Initial(cap) => Some(cap.promise),
-            Self::Returned(_) => None,
-        }
-    }
-
-    pub const fn take_output(&mut self) -> Value {
-        match *self {
-            Self::Initial(cap) => {
-                *self = Self::Returned(cap);
-                Value::Object(cap.promise)
-            }
-            Self::Returned(_) => Value::Undefined,
-        }
-    }
-}
-
-/// Interning the names requires at most three slots and ten code units.
-/// Each function takes three more slots for the function and its properties.
-pub struct Functions<'a, H: HeapHost> {
-    host: &'a H,
-    budget: &'a mut Budget,
-    heap: &'a mut Heap<H>,
-    prototype: ObjectId,
-    length: StringId,
-    name: StringId,
-    empty: StringId,
-}
-
-impl<'a, H: HeapHost> Functions<'a, H> {
-    pub fn new(
-        host: &'a H,
-        budget: &'a mut Budget,
-        heap: &'a mut Heap<H>,
-    ) -> Result<Self, Fault<H::Error>> {
+    pub fn initial<H>(heap: &Heap<H>, cap: Capability) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        cap.check_intrinsic(heap)?;
         Ok(Self {
-            prototype: heap.intrinsic(Intrinsic::FunctionPrototype)?,
-            length: heap.intern_str(host, budget, "length")?,
-            name: heap.intern_str(host, budget, "name")?,
-            empty: heap.intern_str(host, budget, "")?,
-            host,
-            budget,
-            heap,
+            callbacks: heap.await_output(cap.callbacks)?,
+            promise: cap.promise,
+            returned: false,
         })
     }
 
-    pub fn callbacks(&mut self, pair: Resolver) -> Result<Callbacks, Fault<H::Error>> {
-        Ok(Callbacks {
-            resolve: self.function(Function::Resolve(pair))?,
-            reject: self.function(Function::Reject(pair))?,
-        })
-    }
-
-    /// Create a callback to receive the two functions provided by a
-    /// guest constructor during `NewPromiseCapability`.
-    pub fn executor(&mut self) -> Result<ObjectId, Fault<H::Error>> {
-        self.captured(2, |id| Function::Executor {
-            id,
-            capture: Capture::Empty,
-        })
-    }
-
-    /// Stage an anonymous element function that refers to its own
-    /// one-shot state. Metadata is shared with the resolving functions.
-    pub fn element(
-        &mut self,
-        link: impl FnOnce(ObjectId) -> Link,
-    ) -> Result<ObjectId, Fault<H::Error>> {
-        self.captured(1, |id| Function::Element(Element::new(id, link(id))))
-    }
-
-    fn captured(
-        &mut self,
-        length: u8,
-        make: impl FnOnce(ObjectId) -> Function,
-    ) -> Result<ObjectId, Fault<H::Error>> {
-        let id = self.heap.create_object(
-            self.host,
-            self.budget,
-            ObjectKind::Ordinary,
-            Some(self.prototype),
-        )?;
-        self.heap
-            .set_kind(id, ObjectKind::PromiseFunction(make(id)))?;
-        self.metadata(id, length)?;
-        Ok(id)
-    }
-
-    /// Make both cleanup callbacks for a dynamic call to `then`.
-    pub fn finally(
-        &mut self,
-        ctor: ObjectId,
-        callback: ObjectId,
-    ) -> Result<[ObjectId; 2], Fault<H::Error>> {
-        let mut make = |rejected| {
-            self.function(Function::Finally {
-                ctor,
-                callback,
-                rejected,
-            })
-        };
-        Ok([make(false)?, make(true)?])
-    }
-
-    /// A zero-argument callback reinstates the original completion.
-    pub fn thunk(&mut self, outcome: Settlement) -> Result<ObjectId, Fault<H::Error>> {
-        self.function(Function::Thunk(outcome))
-    }
-
-    fn function(&mut self, kind: Function) -> Result<ObjectId, Fault<H::Error>> {
-        let length = u8::from(!matches!(kind, Function::Thunk(_)));
-        self.create(ObjectKind::PromiseFunction(kind), length)
-    }
-
-    /// Stage a callable native reaction with length one and an empty name.
-    pub fn reaction(&mut self, kind: ObjectKind) -> Result<ObjectId, Fault<H::Error>> {
-        if !kind.is_callable() {
+    /// A parked frame has already returned its promise.
+    pub fn restore<H>(
+        heap: &Heap<H>,
+        owner: ObjectId,
+        expected: Capability,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let callbacks = heap.parked_callbacks(owner)?;
+        if heap.await_callbacks(callbacks)? != expected.callbacks {
             return Err(Fault::InvalidState);
         }
-        // Complete ordinary metadata before hiding either await handler.
-        let id = self.create(ObjectKind::Ordinary, 1)?;
-        self.heap.set_kind(id, kind)?;
-        Ok(id)
+        expected.check_intrinsic(heap)?;
+        Ok(Self {
+            callbacks,
+            promise: expected.promise,
+            returned: true,
+        })
     }
 
-    fn create(&mut self, kind: ObjectKind, length: u8) -> Result<ObjectId, Fault<H::Error>> {
-        let id = self
-            .heap
-            .create_object(self.host, self.budget, kind, Some(self.prototype))?;
-        self.metadata(id, length)?;
-        Ok(id)
-    }
-
-    fn metadata(&mut self, id: ObjectId, length: u8) -> Result<(), Fault<H::Error>> {
-        for (key, value) in [
-            (self.length, Value::Number(f64::from(length))),
-            (self.name, Value::String(self.empty)),
-        ] {
-            let descriptor = Descriptor {
-                configurable: true,
-                enumerable: false,
-                kind: Kind::Data {
-                    value,
-                    writable: false,
-                },
-            };
-            if !self.heap.define(
-                self.host,
-                self.budget,
-                id,
-                PropertyKey::String(key),
-                descriptor.into(),
-            )? {
-                return Err(Fault::InvalidState);
-            }
+    pub fn gc_parked(mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result<Self> {
+        if !self.returned {
+            return Err(Fault::InvalidState);
         }
-        Ok(())
+        self.callbacks.gc(gc)?;
+        self.promise = gc.object(self.promise)?;
+        Ok(self)
     }
+
+    pub const fn callbacks(self) -> jillclimb_jobs::AwaitOutput {
+        self.callbacks
+    }
+
+    pub fn take_output<H>(&mut self, heap: &Heap<H>) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.await_callbacks(self.callbacks)?;
+        if self.returned {
+            Ok(Value::Undefined)
+        } else {
+            self.returned = true;
+            Ok(Value::Object(self.promise))
+        }
+    }
+
+    /// Recover the resolving pair only on the heap that issued it. Another
+    /// heap can have the same promise and both functions at identical indices.
+    pub fn settlement<H>(
+        self,
+        heap: &Heap<H>,
+    ) -> Result<(Capability, Option<ObjectId>), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let cap = Capability {
+            callbacks: heap.await_callbacks(self.callbacks)?,
+            promise: self.promise,
+        };
+        cap.check_intrinsic(heap)?;
+        Ok((
+            cap,
+            if self.returned {
+                None
+            } else {
+                Some(cap.promise)
+            },
+        ))
+    }
+}
+
+/// Build metadata and release both resolving functions with their delivery.
+pub fn issue_callbacks<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: Batch<'_, H>,
+    jobs: &mut Jobs<H>,
+    prepared: jillclimb_jobs::Issue,
+) -> Result<Callbacks, Fault<H::Error>>
+where
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
+{
+    let prototype = batch.intrinsic(Intrinsic::FunctionPrototype)?;
+    batch.issue_callbacks(host, budget, jobs, prepared, Some(prototype))
 }
 
 /// Stage a fresh promise in one reserved slot.
@@ -319,11 +260,9 @@ pub fn new_promise<H>(
 where
     H: HeapHost,
 {
-    let object = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    let (promise, pair) = Promise::new(object);
-    heap.set_kind(object, ObjectKind::Promise(promise))?;
+    let object = heap.create_promise(host, budget, FreshPromise::Pending, Some(prototype))?;
     budget.check(host)?;
-    Ok(pair)
+    Ok(Promise::new(object).1)
 }
 
 /// Return a settled intrinsic promise for a synchronous disposal method.
@@ -343,8 +282,7 @@ where
     let proto = heap.intrinsic(Intrinsic::PromisePrototype)?;
     pin!(heap.reserve(host, budget, 1, 0)).await?;
     let mut batch = heap.batch();
-    let id = batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?;
-    batch.set_kind(id, ObjectKind::Promise(Promise::completed(id, result)))?;
+    let id = batch.create_promise(host, budget, FreshPromise::Completed(result), Some(proto))?;
     budget.check(host)?;
     batch.commit();
     Ok(id)
@@ -380,21 +318,15 @@ pub async fn settle<H>(
     result: Settlement,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
-    let count = usize::try_from(promise.dormant().count()).map_err(|_| Fault::Overflow)?;
+    heap.check_jobs(jobs, budget)?;
+    let count = usize::try_from(promise.dormant_count()).map_err(|_| Fault::Overflow)?;
     budget.check_charge(host, Resource::Jobs, count)?;
-    let source = pair.promise();
-    let selector = Selector {
-        host,
-        budget,
-        heap,
-        last: None,
-    };
-    let plan = pin!(jobs.prepare_settlement_async(promise, pair, result, selector)).await?;
-    heap.transition(host, budget, source, |budget| {
-        Ok(ObjectKind::Promise(plan.commit(host, budget)?))
-    })
+    let selector = Selector { heap, last: None };
+    let plan =
+        pin!(jobs.prepare_settlement_async(host, budget, promise, pair, result, selector)).await?;
+    heap.settle_promise(host, budget, plan)
 }
 
 /// The result belongs to this reaction, not a guest-selected species.
@@ -409,25 +341,16 @@ pub async fn await_disposal<H>(
     output: DisposalOutput,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
     if source == output.promise() {
         return Err(Fault::InvalidState);
     }
-    let realm = heap.realm_of(output.promise())?;
+    output.check(heap, budget)?;
+    heap.check_jobs(jobs, budget)?;
+    budget.check(host)?;
     pin!(jobs.reserve(host, budget)).await?;
-    heap.transition_promises(
-        host,
-        budget,
-        source,
-        output.promise(),
-        |budget, promise, result| {
-            let reaction = result
-                .await_disposal(source, output.promise())
-                .ok_or(Fault::InvalidState)?;
-            jobs.then(host, budget, promise, reaction, realm)
-        },
-    )
+    heap.queue_disposal(host, budget, jobs, source, output.0)
 }
 
 /// A missing return method or an abrupt completion settles the still
@@ -442,19 +365,7 @@ pub fn finish_disposal<H>(
 where
     H: HeapHost,
 {
-    let id = output.promise();
-    let ObjectKind::Promise(promise) = heap.kind(id)? else {
-        return Err(Fault::InvalidState);
-    };
-    if promise != Promise::unpublished_disposal(id) {
-        return Err(Fault::InvalidState);
-    }
-    if let Err(reason) = result {
-        heap.check_value(reason)?;
-    }
-    heap.transition(host, budget, id, |_| {
-        Ok(ObjectKind::Promise(Promise::completed(id, result)))
-    })
+    heap.finish_disposal(host, budget, output.0, result)
 }
 
 /// Commit a single `PerformPromiseThen` with any staged result capability
@@ -468,9 +379,10 @@ pub async fn attach<H>(
     reactions: Reactions,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
-    let ObjectKind::Promise(mut promise) = batch.kind(source)? else {
+    batch.check_jobs(jobs, budget)?;
+    let ObjectKind::Promise(promise) = batch.kind(source)? else {
         return Err(Fault::InvalidState);
     };
     let realm = if let Some(result) = promise.result() {
@@ -480,10 +392,7 @@ where
     } else {
         RealmId::PRIMARY
     };
-    batch.commit_transition(host, budget, source, |budget| {
-        jobs.then(host, budget, &mut promise, reactions, realm)?;
-        Ok(ObjectKind::Promise(promise))
-    })
+    batch.commit_reaction(host, budget, jobs, source, reactions, realm)
 }
 
 /// Stage the result of `Promise.withResolvers` in seven slots and twenty units.
@@ -515,45 +424,4 @@ where
         }
     }
     Ok(object)
-}
-
-/// Record the constructor's arguments once. A second call is a guest
-/// error unless both stored arguments are still undefined.
-pub fn capture<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    id: ObjectId,
-    resolve: Value,
-    reject: Value,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let ObjectKind::PromiseFunction(Function::Executor { id: owner, capture }) = heap.kind(id)?
-    else {
-        return Err(Fault::InvalidState);
-    };
-    if id != owner {
-        return Err(Fault::InvalidState);
-    }
-    if capture != Capture::Empty {
-        return Ok(false);
-    }
-    let capture = match (resolve, reject) {
-        (Value::Undefined, Value::Undefined) => return Ok(true),
-        (Value::Object(resolve), Value::Object(reject))
-            if heap.kind(resolve)?.is_callable() && heap.kind(reject)?.is_callable() =>
-        {
-            Capture::Ready(Callbacks { resolve, reject })
-        }
-        _ => Capture::Invalid,
-    };
-    heap.transition(host, budget, id, |_| {
-        Ok(ObjectKind::PromiseFunction(Function::Executor {
-            id,
-            capture,
-        }))
-    })?;
-    Ok(true)
 }

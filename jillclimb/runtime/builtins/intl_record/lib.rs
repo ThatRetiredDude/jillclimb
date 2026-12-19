@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use jillclimb_array_like::{array_from_list, create_index, list_capacity};
+use jillclimb_array_like::{ArrayIndex, array_from_list, create_index, list_capacity};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
@@ -136,11 +136,9 @@ impl Parts {
         else {
             return Err(Fault::InvalidState);
         };
-        if length == u32::MAX {
-            return Err(Fault::Overflow);
-        }
+        let index = ArrayIndex::new(length).ok_or(Fault::Overflow)?;
         let value = record(host, budget, heap, part_fields(kind, text, field.into()))?;
-        create_index(host, budget, heap, self.0, length, value)
+        create_index(host, budget, heap, self.0, index, value)
     }
 
     pub const fn value(&self) -> Value {
@@ -240,7 +238,10 @@ where
     let list = array_from_list(host, budget, heap, &[])?;
     for (i, name) in names.enumerate() {
         budget.charge(host, Resource::Fuel, 1)?;
-        let index = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+        let index = u32::try_from(i)
+            .ok()
+            .and_then(ArrayIndex::new)
+            .ok_or(Fault::Overflow)?;
         let item = heap.intern_str(host, budget, name)?;
         create_index(host, budget, heap, list, index, Value::String(item))?;
     }

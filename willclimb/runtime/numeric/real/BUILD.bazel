@@ -3,10 +3,12 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "real",
     src = "lib.rs",
-    visibility = ["//willclimb/runtime/numeric:__subpackages__"],
+    visibility = [
+        "//tests/suites/wasm_numeric:__pkg__",
+        "//willclimb/runtime/numeric:__subpackages__",
+    ],
     deps = [
         "//lib/runtime/float",
-        "//willclimb/module/opcode",
         "//willclimb/runtime/value",
     ],
 )

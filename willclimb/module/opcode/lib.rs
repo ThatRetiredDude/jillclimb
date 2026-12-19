@@ -6,12 +6,12 @@
 // A single table supplies both the decoder and the names used by validation
 // and execution. Unassigned holes must fail here, before reading immediates.
 macro_rules! instructions {
-    ($($decode:ident, $family:ident { $($code:literal => $name:ident($arg:ident),)+ })+) => {
+    ($($decode:ident, $family:ident { $($code:literal => $name:ident($arg:ident $(($detail:expr))?),)+ })+) => {
         $($(
             pub const $name: Opcode = Opcode {
                 family: Family::$family,
                 code: $code,
-                operand: Operand::$arg,
+                operand: Operand::$arg $(($detail))?,
             };
         )+)+
 
@@ -325,20 +325,20 @@ instructions! {
         0x12 => I64X2_SPLAT(None),
         0x13 => F32X4_SPLAT(None),
         0x14 => F64X2_SPLAT(None),
-        0x15 => I8X16_EXTRACT_LANE_S(Lane),
-        0x16 => I8X16_EXTRACT_LANE_U(Lane),
-        0x17 => I8X16_REPLACE_LANE(Lane),
-        0x18 => I16X8_EXTRACT_LANE_S(Lane),
-        0x19 => I16X8_EXTRACT_LANE_U(Lane),
-        0x1a => I16X8_REPLACE_LANE(Lane),
-        0x1b => I32X4_EXTRACT_LANE(Lane),
-        0x1c => I32X4_REPLACE_LANE(Lane),
-        0x1d => I64X2_EXTRACT_LANE(Lane),
-        0x1e => I64X2_REPLACE_LANE(Lane),
-        0x1f => F32X4_EXTRACT_LANE(Lane),
-        0x20 => F32X4_REPLACE_LANE(Lane),
-        0x21 => F64X2_EXTRACT_LANE(Lane),
-        0x22 => F64X2_REPLACE_LANE(Lane),
+        0x15 => I8X16_EXTRACT_LANE_S(Lane(LaneOp::Extract(LaneShape::I8))),
+        0x16 => I8X16_EXTRACT_LANE_U(Lane(LaneOp::ExtractI8Unsigned)),
+        0x17 => I8X16_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::I8))),
+        0x18 => I16X8_EXTRACT_LANE_S(Lane(LaneOp::Extract(LaneShape::I16))),
+        0x19 => I16X8_EXTRACT_LANE_U(Lane(LaneOp::ExtractI16Unsigned)),
+        0x1a => I16X8_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::I16))),
+        0x1b => I32X4_EXTRACT_LANE(Lane(LaneOp::Extract(LaneShape::I32))),
+        0x1c => I32X4_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::I32))),
+        0x1d => I64X2_EXTRACT_LANE(Lane(LaneOp::Extract(LaneShape::I64))),
+        0x1e => I64X2_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::I64))),
+        0x1f => F32X4_EXTRACT_LANE(Lane(LaneOp::Extract(LaneShape::F32))),
+        0x20 => F32X4_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::F32))),
+        0x21 => F64X2_EXTRACT_LANE(Lane(LaneOp::Extract(LaneShape::F64))),
+        0x22 => F64X2_REPLACE_LANE(Lane(LaneOp::Replace(LaneShape::F64))),
 
         0x23 => I8X16_EQ(None),
         0x24 => I8X16_NE(None),
@@ -681,7 +681,7 @@ enum Family {
     Atomic,
 }
 
-/// Wire format of the immediate, independent of the instruction's stack effect.
+/// Wire format of the immediate. Lane operations also carry their scalar shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operand {
     None,
@@ -701,7 +701,36 @@ pub enum Operand {
     Heap,
     Cast,
     V128,
-    Lane,
+    Lane(LaneOp),
+}
+
+/// Numeric lane operations. Only the two subword shapes have unsigned extracts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneOp {
+    Replace(LaneShape),
+    Extract(LaneShape),
+    ExtractI8Unsigned,
+    ExtractI16Unsigned,
+}
+
+impl LaneOp {
+    pub const fn shape(self) -> LaneShape {
+        match self {
+            Self::Replace(shape) | Self::Extract(shape) => shape,
+            Self::ExtractI8Unsigned => LaneShape::I8,
+            Self::ExtractI16Unsigned => LaneShape::I16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneShape {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
 }
 
 pub const fn is_prefix(byte: u8) -> bool {

@@ -3,16 +3,16 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, SymbolMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, SymbolId, Value};
 
 struct Fixture {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Fixture {
@@ -125,7 +125,12 @@ fn receiver_brand() {
     ready(f.heap.reserve(&Local, &mut f.budget, 2, 0)).unwrap();
     let wrapper = f
         .heap
-        .create_object(&Local, &mut f.budget, ObjectKind::Symbol(id), None)
+        .create_wrapper(
+            &Local,
+            &mut f.budget,
+            jillclimb_heap::WrapperData::Symbol(id),
+            None,
+        )
         .unwrap();
     let ordinary = f
         .heap

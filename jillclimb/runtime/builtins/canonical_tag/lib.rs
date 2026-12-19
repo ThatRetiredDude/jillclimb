@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use jillclimb_language_tag::{
-    Keyword, LanguageField, LanguageTag, RegionKey, Work, synchronous, type_with,
+    Immediate, Keyword, LanguageField, LanguageTag, RegionKey, Work, synchronous, type_with,
 };
 
 const EMPTY: Subtag = [0; 8];
@@ -69,9 +69,10 @@ impl Likely {
         self,
         tag: LanguageTag<'_>,
         output: Option<&mut [u16]>,
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        synchronous(self.apply_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+        synchronous(self.apply_with(tag, output, &mut Immediate(step)))
+            .unwrap_or(Err(Error::Overflow))
     }
 
     pub async fn apply_with<E>(
@@ -116,9 +117,10 @@ impl RegionPreference {
     /// A separate regional override may have more specific service data.
     pub fn of<E>(
         tag: LanguageTag<'_>,
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<Self, Error<E>> {
-        let mut out = Output::new(None, &mut step);
+        let mut work = Immediate(step);
+        let mut out = Output::new(None, &mut work);
         let region = if let Some(code) = tag.region() {
             part(code)?
         } else if let Some(code) = out.subdivision(tag, RegionKey::Subdivision)? {
@@ -165,9 +167,9 @@ impl<'a> Overrides<'a> {
         &mut self,
         field: LanguageField,
         text: &'a [u16],
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        synchronous(self.language_with(field, text, &mut step)).unwrap_or(Ok(false))
+        synchronous(self.language_with(field, text, &mut Immediate(step))).unwrap_or(Ok(false))
     }
 
     pub async fn language_with<E>(
@@ -195,9 +197,9 @@ impl<'a> Overrides<'a> {
         &mut self,
         key: Keyword,
         text: &'a [u16],
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        synchronous(self.keyword_with(key, text, &mut step)).unwrap_or(Ok(false))
+        synchronous(self.keyword_with(key, text, &mut Immediate(step))).unwrap_or(Ok(false))
     }
 
     pub async fn keyword_with<E>(
@@ -224,9 +226,10 @@ impl<'a> Overrides<'a> {
         &self,
         tag: LanguageTag<'_>,
         output: Option<&mut [u16]>,
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        synchronous(self.apply_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+        synchronous(self.apply_with(tag, output, &mut Immediate(step)))
+            .unwrap_or(Err(Error::Overflow))
     }
 
     pub async fn apply_with<E>(
@@ -810,9 +813,10 @@ impl Id {
 pub fn canonicalize<E>(
     tag: LanguageTag<'_>,
     output: Option<&mut [u16]>,
-    mut step: impl FnMut() -> Result<(), E>,
+    step: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
-    synchronous(canonicalize_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+    synchronous(canonicalize_with(tag, output, &mut Immediate(step)))
+        .unwrap_or(Err(Error::Overflow))
 }
 
 pub async fn canonicalize_with<E>(
@@ -827,9 +831,9 @@ pub async fn canonicalize_with<E>(
 /// Language matching does not require materializing the remaining subtags.
 pub fn language<E>(
     tag: LanguageTag<'_>,
-    mut step: impl FnMut() -> Result<(), E>,
+    step: impl FnMut() -> Result<(), E>,
 ) -> Result<[u8; 8], Error<E>> {
-    synchronous(language_with(tag, &mut step)).unwrap_or(Err(Error::Overflow))
+    synchronous(language_with(tag, &mut Immediate(step))).unwrap_or(Err(Error::Overflow))
 }
 
 pub async fn language_with<E>(
@@ -854,7 +858,7 @@ pub fn is_canonical<E>(
     let mut writer = Output {
         sink: Sink::Compare(Some(text)),
         len: 0,
-        step: &mut step,
+        step: &mut Immediate(step),
     };
     synchronous(writer.run(tag, Change::None)).unwrap_or(Err(Error::Overflow))?;
     Ok(matches!(writer.sink, Sink::Compare(Some([]))))
@@ -864,9 +868,10 @@ pub fn is_canonical<E>(
 /// absent. Unrecognized languages need not have a likely script.
 pub fn writing_system<E>(
     tag: LanguageTag<'_>,
-    mut step: impl FnMut() -> Result<(), E>,
+    step: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<[u8; 4]>, Error<E>> {
-    let mut out = Output::new(None, &mut step);
+    let mut work = Immediate(step);
+    let mut out = Output::new(None, &mut work);
     out.tick()?;
     let script = if let Some(script) = tag.script() {
         part(script)?

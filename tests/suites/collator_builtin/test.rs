@@ -12,10 +12,10 @@ use std::task::{Context, Waker};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_collator_builtin::{begin, invoke};
 use jillclimb_collator_style::{CaseFirst, Options};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, CollatorMethod, IntlMethod};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_value::{ObjectId, Value};
 
 const PAIR: Call<'static> = Call {
@@ -27,7 +27,7 @@ const PAIR: Call<'static> = Call {
 #[derive(Default)]
 struct Probe {
     mode: Mutex<Mode>,
-    requests: AtomicUsize,
+    requests: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -56,12 +56,13 @@ impl HeapHost for Probe {
             Mode::Long => count + 1,
             Mode::Refuse => return Err("refused".parse::<bool>().unwrap_err()),
             Mode::Suspend => pending().await,
-            Mode::Ready | Mode::Grow | Mode::Shrink | Mode::CancelOnDrop => count,
+            Mode::Ready | Mode::Replace | Mode::Grow | Mode::Shrink | Mode::CancelOnDrop => count,
         };
         Ok(Scratch {
             data: vec![0xffff; len],
             mode,
             admitted: false,
+            requests: Arc::clone(&self.requests),
             stopped: Arc::clone(&self.stopped),
         })
     }
@@ -71,6 +72,7 @@ struct Scratch {
     data: Vec<u16>,
     mode: Mode,
     admitted: bool,
+    requests: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -84,6 +86,10 @@ impl Drop for Scratch {
 
 impl AsRef<[u16]> for Scratch {
     fn as_ref(&self) -> &[u16] {
+        if matches!(self.mode, Mode::Replace) && self.requests.load(Relaxed) > 1 {
+            const REVERSED: [u16; 4] = [50, 48, 49, 57];
+            return &REVERSED;
+        }
         &self.data
     }
 }
@@ -115,9 +121,10 @@ enum Mode {
     Refuse,
     Suspend,
     CancelOnDrop,
+    Replace,
 }
 
-fn setup(host: &Probe, policy: &Policy) -> (Budget, Heap<Probe>, ObjectId) {
+fn setup(host: &Probe, policy: &Policy) -> (OwnedBudget, OwnedHeap<Probe>, ObjectId) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     ready(heap.reserve(host, &mut budget, 1, 0)).unwrap();
@@ -133,6 +140,37 @@ fn setup(host: &Probe, policy: &Policy) -> (Budget, Heap<Probe>, ObjectId) {
         )
         .unwrap();
     (budget, heap, id)
+}
+
+/// Sizing and collation must see the same strings even if requesting
+/// scratch changes which same-sized backing the heap exposes next.
+#[test]
+fn compare_keeps_the_sized_inputs() {
+    let host = Probe::default();
+    let (mut payer, mut heap, id) = setup(&host, &Policy::default());
+    *host.mode.lock().unwrap() = Mode::Replace;
+    ready(heap.reserve(&host, &mut payer, 2, 4)).unwrap();
+    let left = heap.intern_str(&host, &mut payer, "19").unwrap();
+    let right = heap.intern_str(&host, &mut payer, "20").unwrap();
+    *host.mode.lock().unwrap() = Mode::Ready;
+    let resident = payer.used(Resource::MemoryBytes);
+    let call = Call {
+        args: &[Value::String(left), Value::String(right)],
+        ..PAIR
+    };
+    let result = ready(invoke(&host, &mut payer, &mut heap, id, call));
+    assert!(
+        matches!(
+            result,
+            Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(-1.0))))
+        ),
+        "{result:?}"
+    );
+    assert!(matches!(heap.string(left), Err(Fault::InvalidState)));
+    host.requests.store(1, Relaxed);
+    assert_eq!(heap.string(left).unwrap(), b"19".map(u16::from));
+    assert_eq!(heap.string(right).unwrap(), b"20".map(u16::from));
+    assert_eq!(payer.used(Resource::MemoryBytes), resident);
 }
 
 /// Refused, malformed and suspended storage leaves a valid unchanged collator.
@@ -362,4 +400,53 @@ fn collator_dispatch_boundary() {
     ));
     assert_eq!(host.requests.load(Relaxed), 0);
     assert_eq!(heap.slot_count().unwrap(), 1);
+}
+
+/// A suspended left comparison cannot acquire a new right operand or
+/// return a throw on another heap or payer.
+#[test]
+fn retained_comparison() {
+    use jillclimb_collator_builtin::resume;
+    use jillclimb_intrinsic::{Intrinsic, StringMethod};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let receiver = Value::Object(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap());
+    let call = Call {
+        receiver,
+        new_target: None,
+        args: &[Value::Number(3.)],
+    };
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Builtin::String(StringMethod::LocaleCompare),
+        call,
+    ))
+    .unwrap();
+    let CallStep::Call { resume: next, .. } = step else {
+        panic!("{step:?}")
+    };
+    let mut peer = Budget::new(&Policy::default());
+    let mut other = ready(jillclimb_bootstrap::initialize(&Local, &mut peer)).unwrap();
+    let spent = peer.used(Resource::Fuel);
+    for result in [Err(receiver), Ok(Value::Number(2.))] {
+        let reply = ready(resume(&Local, &mut peer, &mut other, next, result));
+        assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+        let reply = ready(resume(&Local, &mut peer, &mut heap, next, result));
+        assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+    }
+    assert_eq!(peer.used(Resource::Fuel), spent);
+    let step = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        next,
+        Ok(Value::Number(2.)),
+    ))
+    .unwrap();
+    assert!(
+        matches!(step,CallStep::Complete(BuiltinStep::Return(Value::Number(n))) if n < 0.),
+        "{step:?}"
+    );
 }

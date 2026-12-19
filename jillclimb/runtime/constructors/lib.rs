@@ -2,7 +2,7 @@
 #![no_std]
 
 use jillclimb_bytecode::FunctionId;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind};
+use jillclimb_heap::{Heap, HeapHost, ProxyKind, ProxyTarget};
 use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_value::ObjectId;
@@ -46,6 +46,9 @@ where
     H: HeapHost,
     P: ProgramHost,
 {
+    // The two stores may use different host error types. This comparison
+    // consults only the heap's payer, before spending traversal fuel.
+    heap.check_payer(budget).map_err(|_| Fault::InvalidState)?;
     is_constructor_with(heap, programs, id, || {
         budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
     })
@@ -65,24 +68,18 @@ where
 {
     loop {
         charge()?;
-        let kind = heap.kind_compact(id).map_err(Fault::widen::<P::Error>)?;
-        if let ObjectKind::BoundFunction { target, .. } = kind {
-            if target.index() >= id.index() {
-                return Err(Fault::InvalidState.into());
+        match heap.proxy_target(id).map_err(Fault::widen::<P::Error>)? {
+            ProxyTarget::Known(kind) => return Ok(kind == ProxyKind::Constructor),
+            ProxyTarget::Bound(target) => {
+                if target.index() >= id.index() {
+                    return Err(Fault::InvalidState.into());
+                }
+                id = target;
             }
-            id = target;
-        } else if let ObjectKind::Proxy { kind, .. } = kind {
-            return Ok(kind == ProxyKind::Constructor);
-        } else if let ObjectKind::HostMethod { constructor, .. } = kind {
-            return Ok(constructor);
-        } else if let ObjectKind::Function {
-            program, function, ..
-        } = kind
-        {
-            let meta = programs.function(CodeId(program), FunctionId(function))?;
-            return Ok(meta.kind.is_constructor());
-        } else {
-            return Ok(matches!(kind, ObjectKind::Builtin(builtin) if builtin.is_constructor()));
+            ProxyTarget::Program { program, function } => {
+                let meta = programs.linked_function(heap, CodeId(program), FunctionId(function))?;
+                return Ok(meta.kind.is_constructor());
+            }
         }
     }
 }

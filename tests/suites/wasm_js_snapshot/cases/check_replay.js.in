@@ -1,0 +1,1 @@
+var m = new WebAssembly.Module(new Uint8Array({bytes:?})); var e = new WebAssembly.Instance(m).exports; e.add(1); e.g.value

@@ -13,11 +13,11 @@ use std::thread;
 
 use jillclimb::{
     CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump,
-    FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey, ModuleLoader,
+    Goal, Host, HostBinding, HostDispatch, HostResult, Limit, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, Request,
-    Resource, SnapshotError, Value, compile,
+    Resource, SnapshotError, Value, ValueHandle, compile,
 };
-use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
+use jillclimb_host::{Local, RealmFuel, Wakes, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const SCRIPT: &str = include_str!("cases/script.js");
@@ -25,7 +25,7 @@ const IMPORT: &str = include_str!("cases/import.js");
 
 #[derive(Default)]
 struct Agent {
-    pump: FuelPump<RealmSlot<FuelState>>,
+    pump: FuelPump<RealmFuel>,
     cancelled: AtomicBool,
     allow_import: jillclimb_host::Imports,
     resolutions: AtomicUsize,
@@ -61,20 +61,18 @@ jillclimb_host::implement_storage!(Agent; imports);
 
 impl ExtensionHost for Agent {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         assert_eq!(service.index(), 7);
-        self.started.fetch_add(1, SeqCst);
+        host.started.fetch_add(1, SeqCst);
         suspend().await;
-        self.finished.fetch_add(1, SeqCst);
-        let input = call.arguments()[0];
-        Ok(Some(if self.throws {
-            HostResult::Throw(input)
+        host.finished.fetch_add(1, SeqCst);
+        Ok(if host.throws {
+            call.throw_argument(0)
         } else {
-            HostResult::Return(input)
-        }))
+            call.return_argument(0)
+        })
     }
 }
 
@@ -180,7 +178,7 @@ fn busy(realm: &Realm<'_, Agent>, script: &Program<Vec<u8>>) {
         Err(ExecutionError::Busy)
     ));
     assert!(matches!(
-        realm.error_kind(Value::Null),
+        realm.error_kind(ValueHandle::Null),
         Err(ExecutionError::Busy)
     ));
     let mut output = Output::new(Encoding::Fixed);
@@ -224,7 +222,7 @@ fn check_transfer(script: &Program<Vec<u8>>) {
                     Action::Resume => assert_eq!(run(execution).unwrap(), Value::Number(42.0)),
                     Action::Throw => assert!(matches!(
                         run(execution),
-                        Err(ExecutionError::Exception(Value::Number(23.0)))
+                        Err(ExecutionError::Exception(v)) if v.raw() == Value::Number(23.0)
                     )),
                     Action::Cancel => {
                         host.cancelled.store(true, SeqCst);
@@ -346,11 +344,11 @@ fn check_fuel(script: &Program<Vec<u8>>) {
             if allowance < fuel {
                 assert!(poll(execution.as_mut()).is_pending());
                 let ticket = host.pump.request().unwrap();
-                assert_eq!(ticket.request().resource, Resource::Fuel);
-                assert_eq!(ticket.request().minimum.get(), 1);
+                assert_eq!(ticket.request().resource(), Resource::Fuel);
+                assert_eq!(ticket.request().minimum().get(), 1);
                 busy(&realm, script);
                 assert_eq!(host.finished.load(SeqCst), 1);
-                ticket.grant(ticket.request().minimum).unwrap();
+                ticket.grant_minimum().unwrap();
             }
             assert_eq!(run(execution).unwrap(), Value::Number(42.0));
             assert_eq!(host.started.load(SeqCst), 1);
@@ -378,11 +376,15 @@ fn execution_and_allocation_credit() {
     start(task.as_mut());
     busy(&realm, &script);
     let cpu = host.pump.request().unwrap();
-    assert_eq!(cpu.request().resource, Resource::Fuel);
-    cpu.grant(NonZeroUsize::new(10_000_000).unwrap()).unwrap();
+    assert_eq!(cpu.request().resource(), Resource::Fuel);
+    host.pump
+        .request()
+        .unwrap()
+        .grant(NonZeroUsize::new(10_000_000).unwrap())
+        .unwrap();
     assert!(poll(task.as_mut()).is_pending());
     let bytes = host.pump.request().unwrap();
-    assert_eq!(bytes.request().resource, Resource::MemoryBytes);
+    assert_eq!(bytes.request().resource(), Resource::MemoryBytes);
     assert!(cpu.grant(NonZeroUsize::MIN).is_err());
     bytes
         .grant(NonZeroUsize::new(64 * 1024 * 1024).unwrap())
@@ -425,12 +427,12 @@ fn single_step_through_host_call_and_allocation() {
         assert!(task.as_mut().poll(&mut cx).is_pending());
         assert_eq!(wakes.0.load(SeqCst), before);
         let request = ticket.request();
-        match request.resource {
+        match request.resource() {
             Resource::Fuel => cpu += 1,
             Resource::MemoryBytes => allocated_after_call |= host.finished.load(SeqCst) == 1,
             unexpected => panic!("unexpected grant for {unexpected:?}"),
         }
-        ticket.grant(request.minimum).unwrap();
+        ticket.grant(request.minimum()).unwrap();
         assert_eq!(wakes.0.load(SeqCst), before + 1);
     }
     assert!(cpu > 10 && allocated_after_call);
@@ -452,7 +454,7 @@ fn stop_a_parked_loop() {
         start(task.as_mut());
         let ticket = host.pump.request().unwrap();
         assert!(poll(task.as_mut()).is_pending());
-        ticket.grant(ticket.request().minimum).unwrap();
+        ticket.grant_minimum().unwrap();
     }
     assert!(poll(task.as_mut()).is_pending());
     host.cancelled.store(true, SeqCst);
@@ -537,11 +539,13 @@ fn competing_calls_have_one_owner() {
         let host = Agent::default();
         let realm = Realm::new(&host, &policy);
         install(&realm);
-        let Value::Object(add) = run(pin!(realm.execute(&setup))).unwrap() else {
+        let Some(add) = run(pin!(realm.execute_object(&setup))).unwrap() else {
             panic!("missing guest function")
         };
-        let mut left = pin!(realm.call(add, Value::Undefined, &[Value::Number(3.0)]));
-        let mut right = pin!(realm.call(add, Value::Undefined, &[Value::Number(5.0)]));
+        let lhs = [ValueHandle::Number(3.0)];
+        let rhs = [ValueHandle::Number(5.0)];
+        let mut left = pin!(realm.call(add, ValueHandle::Undefined, &lhs));
+        let mut right = pin!(realm.call(add, ValueHandle::Undefined, &rhs));
         let gate = Barrier::new(2);
         let (a, b) = thread::scope(|scope| {
             let other = scope.spawn(|| {
@@ -560,13 +564,13 @@ fn competing_calls_have_one_owner() {
         assert_eq!(host.started.load(SeqCst), 1);
         assert_eq!(host.finished.load(SeqCst), 0);
         busy(&realm, &read);
-        assert_eq!(run(owner).unwrap(), Value::Number(expected));
+        assert_eq!(run(owner).unwrap(), ValueHandle::Number(expected));
         assert_eq!(host.finished.load(SeqCst), 1);
 
-        let args = [Value::Number(retry)];
-        let mut later = pin!(realm.call(add, Value::Undefined, &args));
+        let args = [ValueHandle::Number(retry)];
+        let mut later = pin!(realm.call(add, ValueHandle::Undefined, &args));
         start(later.as_mut());
-        assert_eq!(run(later).unwrap(), Value::Number(19.0));
+        assert_eq!(run(later).unwrap(), ValueHandle::Number(19.0));
         assert_eq!(
             run(pin!(realm.execute(&read))).unwrap(),
             Value::Number(19.0)
@@ -705,13 +709,13 @@ fn check_search(script: &Program<Vec<u8>>) {
         }
         let ticket = host.pump.request().unwrap();
         let request = ticket.request();
-        assert_eq!(request.resource, Resource::Fuel);
-        consecutive = if request.minimum.get() == 1 {
+        assert_eq!(request.resource(), Resource::Fuel);
+        consecutive = if request.minimum().get() == 1 {
             consecutive + 1
         } else {
             0
         };
-        ticket.grant(request.minimum).unwrap();
+        ticket.grant(request.minimum()).unwrap();
         if consecutive == 200 && !transferred {
             start(task.as_mut());
             transferred = true;

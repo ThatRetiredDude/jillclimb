@@ -67,16 +67,23 @@ impl Buffer {
     }
 
     /// An embedding service owns the detach key of this fixed local block.
-    pub const fn protect(self, active: bool) -> Result<Self, Error> {
+    pub const fn protected(self) -> Result<Self, Error> {
         if !self.is_fixed_length() || !matches!(self.kind, Kind::Ordinary | Kind::Protected) {
             return Err(Error::WrongKind);
         }
         Ok(Self {
-            kind: if active {
-                Kind::Protected
-            } else {
-                Kind::Ordinary
-            },
+            kind: Kind::Protected,
+            ..self
+        })
+    }
+
+    /// Only a protected mirror can be detached by its owning service.
+    pub const fn detached_mirror(self) -> Result<Self, Error> {
+        if !self.is_protected() {
+            return Err(Error::WrongKind);
+        }
+        Ok(Self {
+            kind: Kind::Detached,
             ..self
         })
     }

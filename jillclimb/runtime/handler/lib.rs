@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 
-use jillclimb_bytecode::{Instruction, Program, Register, Target};
+use jillclimb_bytecode::{FunctionId, Instruction, Program, Register, Target};
 use jillclimb_policy::{Budget, Cancellation, Resource, Stop};
 
 /// Destination for a *guest* throw. Terminal faults bypass all handlers.
@@ -15,25 +15,52 @@ pub struct Handler {
     pub scopes: u32,
 }
 
-impl Handler {
-    /// Locate the innermost region enclosing the faulting instruction.
-    /// On unwinding a callee, use the caller's call site as `at`.
-    pub fn find<B>(
-        cancel: &impl Cancellation,
-        budget: &mut Budget,
-        program: &Program<B>,
-        bounds: Range<Target>,
+/// An instruction in one verified program body. Keep the bounds and the
+/// program together so a caller cannot narrow the search to skip a handler,
+/// or apply another frame's bounds to this image.
+pub struct FrameSite<'a> {
+    program: &'a Program<&'a [u8]>,
+    bounds: Range<Target>,
+    at: Target,
+}
+
+impl<'a> FrameSite<'a> {
+    pub fn new(
+        program: &'a Program<&'a [u8]>,
+        function: Option<FunctionId>,
         at: Target,
-    ) -> Result<Option<Self>, Stop>
-    where
-        B: AsRef<[u8]>,
-    {
-        budget.poll(cancel)?;
-        let start = bounds.start.0;
-        let end = bounds.end.0;
-        if at.0 < start || at.0 >= end || end > program.layout().instructions {
+    ) -> Result<Self, Stop> {
+        let bounds = program.bounds(function).ok_or(Stop::InvalidState)?;
+        if at.0 < bounds.start.0
+            || at.0 >= bounds.end.0
+            || bounds.end.0 > program.layout().instructions
+        {
             return Err(Stop::InvalidState);
         }
+        Ok(Self {
+            program,
+            bounds,
+            at,
+        })
+    }
+
+    /// Exclusive end of the body, including its catch and finally regions.
+    pub const fn end(&self) -> Target {
+        self.bounds.end
+    }
+
+    /// Locate the innermost region enclosing the faulting instruction.
+    /// On unwinding a callee, use the caller's call site.
+    pub fn handler(
+        &self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+    ) -> Result<Option<Handler>, Stop> {
+        budget.poll(cancel)?;
+        let start = self.bounds.start.0;
+        let end = self.end().0;
+        let at = self.at;
+        let program = self.program;
         if !program.may_have_handler(at) {
             return Ok(None);
         }
@@ -53,7 +80,7 @@ impl Handler {
                 }
                 // Throwing in a catch or finally body never re-enters it.
                 if at.0 < target.0 {
-                    return Ok(Some(Self {
+                    return Ok(Some(Handler {
                         target,
                         dst,
                         scopes,

@@ -142,6 +142,49 @@ pub enum Goal {
     Eval,
 }
 
+impl Goal {
+    pub const fn top_level(self) -> Option<TopLevelGoal> {
+        match self {
+            Self::Script => Some(TopLevelGoal::Script),
+            Self::Module => Some(TopLevelGoal::Module),
+            Self::Eval => None,
+        }
+    }
+}
+
+/// Eval inherits a caller environment. Only scripts and modules can
+/// be compiled, cached or entered directly by the embedder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TopLevelOptions {
+    pub goal: TopLevelGoal,
+    pub strict: bool,
+}
+
+impl From<TopLevelOptions> for CompileOptions {
+    fn from(options: TopLevelOptions) -> Self {
+        Self {
+            goal: options.goal.into(),
+            strict: options.strict,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TopLevelGoal {
+    #[default]
+    Script,
+    Module,
+}
+
+impl From<TopLevelGoal> for Goal {
+    fn from(goal: TopLevelGoal) -> Self {
+        match goal {
+            TopLevelGoal::Script => Self::Script,
+            TopLevelGoal::Module => Self::Module,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Layout {
     pub registers: u32,
@@ -169,19 +212,18 @@ pub struct Sections {
     pub module_entries: u32,
 }
 
-/// Checked section boundaries. The VM never reads pointers from the image.
+/// Counts and lengths cannot change independently of their derived offsets.
+/// Source encoding and verifier work do not affect the placement of records.
 #[derive(Clone, Copy)]
 pub struct Image {
-    pub layout: Layout,
-    pub sections: Sections,
-    pub source: usize,
+    layout: Layout,
+    sections: Sections,
+    source: usize,
     pub encoding: SourceEncoding,
     constants: usize,
-    functions: usize,
-    module_entries: usize,
     code: usize,
-    pub bytes: usize,
-    pub work: usize,
+    bytes: usize,
+    work: usize,
 }
 
 impl Image {
@@ -209,12 +251,37 @@ impl Image {
             encoding: SourceEncoding::Utf8,
             sections,
             constants: pool_end,
-            functions: constants_end,
-            module_entries,
             code,
             bytes,
             work,
         })
+    }
+
+    /// Includes at least the fixed traversal charge derived from the layout.
+    pub const fn work(&self) -> usize {
+        self.work
+    }
+
+    /// Record additional traversal without discounting the admitted tables.
+    pub fn add_work(&mut self, additional: usize) -> Option<()> {
+        self.work = self.work.checked_add(additional)?;
+        Some(())
+    }
+
+    pub const fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub const fn sections(&self) -> Sections {
+        self.sections
+    }
+
+    pub const fn source(&self) -> usize {
+        self.source
+    }
+
+    pub const fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// A slot from this image is meaningful only in the full admitted view.
@@ -260,12 +327,26 @@ impl Image {
         })
     }
 
-    pub const fn constants(&self) -> Range<usize> {
-        self.constants..self.functions
+    // Derive the less frequently used boundaries from the checked counts.
+    // This leaves room for the bytecode location without enlarging programs.
+    pub fn constants(&self) -> Option<Range<usize>> {
+        Some(self.constants..self.function_start()?)
     }
 
-    pub const fn functions(&self) -> Range<usize> {
-        self.functions..self.module_entries
+    pub fn functions(&self) -> Option<Range<usize>> {
+        Some(self.function_start()?..self.entry_start()?)
+    }
+
+    fn function_start(&self) -> Option<usize> {
+        let count = usize::try_from(self.layout.constants).ok()?;
+        self.constants
+            .checked_add(count.checked_mul(CONSTANT_BYTES)?)
+    }
+
+    fn entry_start(&self) -> Option<usize> {
+        let count = usize::try_from(self.sections.module_entries).ok()?;
+        self.code
+            .checked_sub(count.checked_mul(MODULE_ENTRY_BYTES)?)
     }
 
     pub const fn instructions(&self) -> Range<usize> {
@@ -278,7 +359,7 @@ impl Image {
 
     pub fn function(&self, id: FunctionId) -> Option<Range<usize>> {
         slot(
-            self.functions,
+            self.function_start()?,
             FUNCTION_BYTES,
             id.0,
             self.sections.functions,
@@ -287,7 +368,7 @@ impl Image {
 
     pub fn module_entry(&self, id: ModuleEntryId) -> Option<Range<usize>> {
         slot(
-            self.module_entries,
+            self.entry_start()?,
             MODULE_ENTRY_BYTES,
             id.0,
             self.sections.module_entries,

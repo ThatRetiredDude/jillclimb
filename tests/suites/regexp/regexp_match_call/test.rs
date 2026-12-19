@@ -1,11 +1,13 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::pin::pin;
+
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_match_call::{Resume, begin, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -14,15 +16,19 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const _: () = assert!(size_of::<Resume>() <= 144);
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     hook: ObjectId,
     slots: Vec<Value>,
 }
 
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         ready(heap.reserve(&Local, &mut budget, 80, 160)).unwrap();
         let hook = heap.intrinsic(Intrinsic::String).unwrap();
@@ -104,21 +110,21 @@ impl Realm {
             new_target: None,
             args: &args,
         };
-        let future = begin(&Local, &mut self.budget, &mut self.heap, call);
-        assert!(size_of_val(&future) <= 8192);
+        let future = pin!(begin(&Local, &mut self.budget, &mut self.heap, call));
+        assert!(size_of_val(future.as_ref().get_ref()) <= 8192);
         ready(future).unwrap()
     }
 
     fn pass(&mut self, state: Resume, value: Value) -> WorkStep<Resume> {
-        let future = resume(
+        let future = pin!(resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             &mut self.slots,
             state,
             Ok(value),
-        );
-        assert!(size_of_val(&future) <= 8192);
+        ));
+        assert!(size_of_val(future.as_ref().get_ref()) <= 8192);
         ready(future).unwrap()
     }
 
@@ -309,7 +315,11 @@ fn primitive_matches_and_maximum_index() {
 fn failed_work_and_publication() {
     let mut needed = 0;
     for offset in [None, Some(1), Some(0)] {
-        let mut f = Realm::new();
+        let mut policy = Policy::permissive();
+        if let Some(offset) = offset {
+            policy.set(Resource::Fuel, Limit::Finite(needed - offset));
+        }
+        let mut f = Realm::with_policy(&policy);
         let rx = f.matcher("g");
         let input = f.string("subject");
         let hit = f.object();
@@ -355,36 +365,40 @@ fn failed_work_and_publication() {
         ));
         assert!(matches!(failed, Err(Fault::Capacity)));
         assert_eq!(before, f.heap.slot_count().unwrap());
-        let mut policy = Policy::permissive();
-        if let Some(offset) = offset {
-            policy.set(Resource::Fuel, Limit::Finite(needed - offset));
-        }
-        let mut budget = Budget::new(&policy);
         let result = ready(resume(
             &Local,
-            &mut budget,
+            &mut f.budget,
             &mut f.heap,
             &mut f.slots,
             exec,
             Ok(Value::Null),
         ));
         if offset.is_none() {
-            needed = budget.used(Resource::Fuel);
+            needed = f.budget.used(Resource::Fuel);
         }
-        let result = if offset == Some(1) {
+        // Exhaustion is terminal. Inspect without changing the payer;
+        // the next trial retries publication with the inclusive limit.
+        let mut observer = Budget::new(&Policy::permissive());
+        let spelling = f
+            .heap
+            .find(&Local, &mut observer, &b"917374".map(u16::from))
+            .unwrap();
+        if offset == Some(1) {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert_eq!(before, f.heap.slot_count().unwrap());
-            assert!(
-                f.heap
-                    .find(&Local, &mut f.budget, &b"917374".map(u16::from))
-                    .unwrap()
-                    .is_none()
-            );
-            array(f.pass(exec, Value::Null))
+            assert!(spelling.is_none());
         } else {
-            array(result.unwrap())
-        };
-        assert_eq!(f.get(result, "0"), f.string("917374"));
+            let id = array(result.unwrap());
+            let got = jillclimb_regexp_instance::read(
+                &Local,
+                &mut observer,
+                &f.heap,
+                id,
+                &[u16::from(b'0')],
+            )
+            .unwrap();
+            assert_eq!(got, Value::String(spelling.unwrap()));
+        }
     }
 }
 
@@ -426,4 +440,42 @@ fn native_after_flags() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A suspended flags getter cannot start matching on a same-numbered peer.
+#[test]
+fn peer_match() {
+    let pair = || {
+        let mut f = Realm::new();
+        let id = f.matcher("g");
+        f.access(id, "flags");
+        f.set(id, "lastIndex", Value::Number(7.0));
+        let flags = f.string("g");
+        let step = f.start(Value::Object(id), flags);
+        let after = f.checked(step, id, &[]);
+        (f, id, flags, after)
+    };
+    let (mut a, id, flags, after) = pair();
+    let (mut b, peer, _, own) = pair();
+    assert_eq!(id, peer);
+    for value in [Ok(flags), Err(Value::Null)] {
+        let spent = b.budget.used(Resource::Fuel);
+        let result = ready(resume(
+            &Local,
+            &mut b.budget,
+            &mut b.heap,
+            &mut b.slots,
+            after,
+            value,
+        ));
+        let charged = b.budget.used(Resource::Fuel);
+        assert_eq!(b.get(id, "lastIndex"), Value::Number(7.0));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(charged, spent);
+    }
+    for (r, pending) in [(&mut a, after), (&mut b, own)] {
+        let step = r.pass(pending, flags);
+        r.checked(step, id, &[flags]);
+        assert_eq!(r.get(id, "lastIndex"), Value::Number(0.0));
+    }
 }

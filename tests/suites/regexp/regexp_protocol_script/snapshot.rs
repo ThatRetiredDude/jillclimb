@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use jillclimb::{
-    CompileOptions, ExtensionHost, FuelPump, FuelState, Host, Limit, Policy, PumpError, Realm,
-    Request, Resource, Value, compile,
+    CompileOptions, ExtensionHost, FuelPump, Host, Limit, Policy, PumpError, Realm, Request,
+    Resource, Value, ValueHandle, compile,
 };
-use jillclimb_host::{Local, RealmSlot, poll, run};
+use jillclimb_host::{Local, RealmFuel, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
 struct Metered {
-    pump: FuelPump<RealmSlot<FuelState>>,
+    pump: FuelPump<RealmFuel>,
     checks: AtomicUsize,
 }
 
@@ -66,7 +66,7 @@ fn custom_matcher() {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
-            let Some(step) = run(original.execute_object(&program)).unwrap() else {
+            let Some(step) = run(original.execute_owned_object(&program)).unwrap() else {
                 panic!()
             };
             let mut saved = Output::new(encoding);
@@ -81,8 +81,17 @@ fn custom_matcher() {
                 &mut saved.input(),
             ))
             .unwrap();
-            let blocked = denied.trusted_restored_object(step.id()).unwrap();
-            assert!(poll(denied.call_object(&blocked, Value::Undefined, &[])).is_pending());
+            let stopped = denied
+                .restored_object(checkpoint.object(step.key()).unwrap())
+                .unwrap();
+            assert!(
+                poll(denied.call(
+                    denied.object_handle(&stopped).unwrap(),
+                    ValueHandle::Undefined,
+                    &[]
+                ))
+                .is_pending()
+            );
             let resumed = run(Realm::restore(
                 &Local,
                 &policy,
@@ -90,11 +99,19 @@ fn custom_matcher() {
                 &mut saved.input(),
             ))
             .unwrap();
-            let resumed_step = resumed.trusted_restored_object(step.id()).unwrap();
-            for (realm, step) in [(&original, &step), (&resumed, &resumed_step)] {
+            let restored = resumed
+                .restored_object(checkpoint.object(step.key()).unwrap())
+                .unwrap();
+            for (realm, step) in [(&original, &step), (&resumed, &restored)] {
                 for expected in [2220.0, 3221.0, 3221.0] {
                     assert_eq!(
-                        run(realm.call_object(step, Value::Undefined, &[])).unwrap(),
+                        run(realm.call(
+                            realm.object_handle(step).unwrap(),
+                            ValueHandle::Undefined,
+                            &[]
+                        ))
+                        .unwrap()
+                        .raw(),
                         Value::Number(expected)
                     );
                 }
@@ -140,7 +157,7 @@ fn restore_before_each_call(source: String) {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
-            let Some(step) = run(original.execute_object(&program)).unwrap() else {
+            let Some(step) = run(original.execute_owned_object(&program)).unwrap() else {
                 panic!("expected step closure")
             };
             for _ in 0..3 {
@@ -153,10 +170,18 @@ fn restore_before_each_call(source: String) {
                     &mut saved.input(),
                 ))
                 .unwrap();
-                let resumed_step = resumed.trusted_restored_object(step.id()).unwrap();
-                for (realm, step) in [(&original, &step), (&resumed, &resumed_step)] {
+                let restored = resumed
+                    .restored_object(checkpoint.object(step.key()).unwrap())
+                    .unwrap();
+                for (realm, step) in [(&original, &step), (&resumed, &restored)] {
                     assert_eq!(
-                        run(realm.call_object(step, Value::Undefined, &[])).unwrap(),
+                        run(realm.call(
+                            realm.object_handle(step).unwrap(),
+                            ValueHandle::Undefined,
+                            &[]
+                        ))
+                        .unwrap()
+                        .raw(),
                         Value::Boolean(true)
                     );
                 }
@@ -222,14 +247,14 @@ fn backtracking_resumes_with_exact_fuel() {
             }
             let ticket = host.pump.request().unwrap();
             let request = ticket.request();
-            assert_eq!(request.resource, Resource::Fuel);
-            if request.minimum.get() == 1 {
+            assert_eq!(request.resource(), Resource::Fuel);
+            if request.minimum().get() == 1 {
                 consecutive += 1;
                 longest = longest.max(consecutive);
             } else {
                 consecutive = 0;
             }
-            ticket.grant(request.minimum).unwrap();
+            ticket.grant(request.minimum()).unwrap();
         }
         // Charging the entire search on return would not produce these pauses.
         assert!(longest > 100, "{expr}");
@@ -283,9 +308,9 @@ fn nested_named_alternatives_resume() {
             }
             let ticket = host.pump.request().unwrap();
             let request = ticket.request();
-            assert_eq!(request.resource, Resource::Fuel);
+            assert_eq!(request.resource(), Resource::Fuel);
             *pauses += 1;
-            ticket.grant(request.minimum).unwrap();
+            ticket.grant(request.minimum()).unwrap();
         }
         assert_eq!(
             limited.used(Resource::Fuel).unwrap(),

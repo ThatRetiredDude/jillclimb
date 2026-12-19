@@ -5,17 +5,17 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_object_iterable::{Resume, begin, resume};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Test {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     f: ObjectId,
     items: ObjectId,
     result: ObjectId,
@@ -141,15 +141,7 @@ impl Test {
         r: Resume,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
-        let args = [Value::Object(self.items), Value::Object(self.f)];
-        ready(resume(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            r,
-            call(&args),
-            result,
-        ))
+        ready(resume(&Local, &mut self.budget, &mut self.heap, r, result))
     }
 
     fn next(&mut self, r: Resume, result: Result<Value, Value>) -> Resume {
@@ -426,7 +418,9 @@ fn uninitialized_entry() {
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))
     ));
     t.heap
-        .set_export(&Local, &mut t.budget, cell, Value::Number(4.0))
+        .edit_export(cell, 1)
+        .unwrap()
+        .set(&Local, &mut t.budget, Value::Number(4.0))
         .unwrap();
     let r = t.begin(ObjectMethod::FromEntries);
     let r = t.next(r, Ok(Value::Object(t.result)));
@@ -642,4 +636,108 @@ fn publication_budget() {
             }
         }
     }
+}
+
+// A key conversion releases the heap borrow, but cannot publish into
+// another consumer's hidden target even at identical slot numbers.
+#[test]
+fn suspended_keys_stay_with_their_hidden_target() {
+    for method in [ObjectMethod::FromEntries, ObjectMethod::GroupBy] {
+        let mut a = Test::new();
+        let mut b = Test::new();
+        let (target, key, first) = a.key_conversion(method);
+        let (other, same, second) = b.key_conversion(method);
+        assert_eq!((target, key), (other, same));
+        let fuel = b.budget.used(Resource::Fuel);
+        let slots = b.heap.slot_count().unwrap();
+        for reply in [Ok(Value::String(key)), Err(Value::Null)] {
+            let outcome = b.reply(first, reply);
+            assert!(matches!(outcome, Err(Fault::InvalidState)), "{outcome:?}");
+        }
+        assert_eq!(b.budget.used(Resource::Fuel), fuel);
+        assert_eq!(b.heap.slot_count().unwrap(), slots);
+        let next = a.next(first, Ok(Value::String(key)));
+        assert!(matches!(
+            b.reply(next, Ok(Value::Object(b.result))),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(b.budget.used(Resource::Fuel), fuel);
+        let peer = b.next(second, Ok(Value::String(key)));
+        assert_eq!(a.finish(next), target);
+        assert_eq!(b.finish(peer), other);
+    }
+}
+
+/// Equal callback and iterator IDs in another heap do not confer ownership.
+#[test]
+fn grouping_stays_on_the_validating_heap() {
+    use jillclimb_iterable_entries::{Entry, Progress, Source};
+
+    let mut a = Test::new();
+    let mut b = Test::new();
+    assert_eq!((a.f, a.items, a.result), (b.f, b.items, b.result));
+    a.set(a.items, "mark", Value::Number(1.0));
+    b.set(b.items, "mark", Value::Number(2.0));
+    let items = Value::Object(a.items);
+    let callback = Value::Object(a.f);
+    let source = Source::group_by(&mut a.heap, items, callback)
+        .unwrap()
+        .unwrap();
+    let fuel = b.budget.used(Resource::Fuel);
+    let wrong = ready(source.open(&Local, &mut b.budget, &mut b.heap));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    let source = Source::group_by(&mut a.heap, items, callback)
+        .unwrap()
+        .unwrap();
+    let step = ready(source.open(&Local, &mut a.budget, &mut a.heap)).unwrap();
+    let CallStep::Call { resume, .. } = step else {
+        panic!()
+    };
+    let Progress::Step(CallStep::Call { resume, .. }) = resume
+        .resume(&Local, &mut a.budget, &a.heap, Ok(items))
+        .unwrap()
+    else {
+        panic!()
+    };
+    a.set(a.result, "value", items);
+    let Progress::Step(CallStep::Call { resume, .. }) = resume
+        .resume(&Local, &mut a.budget, &a.heap, Ok(Value::Object(a.result)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        resume.resume(&Local, &mut b.budget, &a.heap, Ok(Value::Null)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        resume.resume(&Local, &mut a.budget, &a.heap.batch(), Ok(Value::Null)),
+        Err(Fault::InvalidState)
+    ));
+    let wrong = resume.resume(&Local, &mut b.budget, &b.heap, Ok(Value::Null));
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    let Progress::Item(cursor, Entry::Pair(Value::Null, item)) = resume
+        .resume(&Local, &mut a.budget, &a.heap, Ok(Value::Null))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(item, items);
+    let mark = PropertyKey::String(a.text("mark"));
+    assert_eq!(a.own(a.items, mark), Value::Number(1.0));
+    assert!(matches!(
+        cursor.advance(&Local, &mut b.budget, &b.heap),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        cursor.close(
+            &Local,
+            &mut b.budget,
+            &b.heap,
+            BuiltinStep::Throw(Value::Null)
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    cursor.advance(&Local, &mut a.budget, &a.heap).unwrap();
 }

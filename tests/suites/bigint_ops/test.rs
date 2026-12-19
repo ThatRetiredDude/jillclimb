@@ -8,10 +8,10 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_ops::{
     Operand, binary, compare, constant, from_number, from_string, to_number, truncate,
-    truncate_string, unary,
+    truncate_string, truncate_value, unary,
 };
 use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_bytecode::{BinaryOp, UnaryOp};
+use jillclimb_bytecode::{NumericOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::{BigIntId, Value};
@@ -70,7 +70,7 @@ impl Host for OneUnit {
         &self,
         request: jillclimb_policy::Request,
     ) -> Result<std::num::NonZeroUsize, jillclimb_policy::PumpError> {
-        assert_eq!(request.resource, Resource::Fuel);
+        assert_eq!(request.resource(), Resource::Fuel);
         let mut ready = false;
         std::future::poll_fn(|cx| {
             if ready {
@@ -120,7 +120,7 @@ fn dispatch() {
         &Runtime,
         &mut meter,
         &mut store,
-        [255].into_iter(),
+        &[255].map(u32::to_le_bytes),
     ))
     .unwrap();
     let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true))
@@ -147,10 +147,10 @@ fn dispatch() {
         value
     );
     for (op, x, y, expected) in [
-        (BinaryOp::Subtract, value, value, zero),
-        (BinaryOp::BitAnd, value, minus_one, value),
-        (BinaryOp::BitOr, value, minus_one, minus_one),
-        (BinaryOp::Remainder, value, minus_one, zero),
+        (NumericOp::Subtract, value, value, zero),
+        (NumericOp::BitAnd, value, minus_one, value),
+        (NumericOp::BitOr, value, minus_one, minus_one),
+        (NumericOp::Remainder, value, minus_one, zero),
     ] {
         assert_eq!(
             returned(finish(binary(&Runtime, &mut meter, &mut store, op, x, y)).unwrap()),
@@ -167,8 +167,8 @@ fn failures() {
     let mut store = BigInts::new();
     let zero = BigIntId::new(0);
     for (op, kind) in [
-        (BinaryOp::Divide, ErrorKind::Range),
-        (BinaryOp::UnsignedRightShift, ErrorKind::Type),
+        (NumericOp::Divide, ErrorKind::Range),
+        (NumericOp::UnsignedRightShift, ErrorKind::Type),
     ] {
         assert_eq!(
             finish(binary(&Runtime, &mut meter, &mut store, op, zero, zero)),
@@ -202,7 +202,7 @@ fn conversions() {
         &Runtime,
         &mut meter,
         &mut store,
-        [1, 1 << 21].into_iter(),
+        &[1, 1 << 21].map(u32::to_le_bytes),
     ))
     .unwrap();
     let rounded = 9_007_199_254_740_992.0;
@@ -300,7 +300,7 @@ fn constant_canonicality() {
     let mut budget = Budget::new(&Policy::default());
     let mut table = BigInts::new();
     assert_eq!(
-        finish(constant(&Runtime, &mut budget, &mut table, [].into_iter())),
+        finish(constant(&Runtime, &mut budget, &mut table, &[])),
         Ok(BigIntId::new(0))
     );
     assert_eq!(
@@ -308,7 +308,7 @@ fn constant_canonicality() {
             &Runtime,
             &mut budget,
             &mut table,
-            [1, 0].into_iter()
+            &[1, 0].map(u32::to_le_bytes)
         )),
         Err(Fault::InvalidState)
     );
@@ -323,9 +323,16 @@ fn borrowed_width_and_representation() {
     let mut budget = Budget::new(&Policy::permissive());
     let mut store = BigInts::new();
     let input = jillclimb_bigint::BigInt::new(false, &[0x1ff]).unwrap();
-    let id = finish(truncate(&Runtime, &mut budget, &mut store, input, 8, true))
-        .unwrap()
-        .unwrap();
+    let id = finish(truncate_value(
+        &Runtime,
+        &mut budget,
+        &mut store,
+        input,
+        8,
+        true,
+    ))
+    .unwrap()
+    .unwrap();
     assert_eq!(id.index(), 1);
     assert_eq!(store.bits64(id).unwrap(), u64::MAX);
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
@@ -346,7 +353,7 @@ fn borrowed_width_and_representation() {
             &Runtime,
             &mut budget,
             &mut store,
-            BinaryOp::LeftShift,
+            NumericOp::LeftShift,
             id,
             count
         )),
@@ -356,7 +363,7 @@ fn borrowed_width_and_representation() {
         &Runtime,
         &mut budget,
         &mut store,
-        BinaryOp::RightShift,
+        NumericOp::RightShift,
         id,
         count,
     ))
@@ -410,7 +417,7 @@ fn result_width() {
         &host,
         &mut budget,
         &mut store,
-        BinaryOp::Add,
+        NumericOp::Add,
         max,
         zero,
     ))
@@ -460,7 +467,7 @@ fn powers() {
         &Runtime,
         &mut budget,
         &mut store,
-        BinaryOp::Exponentiate,
+        NumericOp::Exponentiate,
         base,
         base,
     ))
@@ -472,7 +479,7 @@ fn powers() {
             &Runtime,
             &mut budget,
             &mut store,
-            BinaryOp::Exponentiate,
+            NumericOp::Exponentiate,
             base,
             minus
         )),
@@ -483,7 +490,7 @@ fn powers() {
             &Runtime,
             &mut budget,
             &mut store,
-            BinaryOp::Exponentiate,
+            NumericOp::Exponentiate,
             base,
             huge
         )),
@@ -494,7 +501,7 @@ fn powers() {
             &Runtime,
             &mut budget,
             &mut store,
-            BinaryOp::Exponentiate,
+            NumericOp::Exponentiate,
             base,
             exponent
         )),
@@ -555,42 +562,19 @@ fn staged_string_conversion() {
     }
 }
 
-/// The constant loader must check the actual word count even for zero.
-/// A lying iterator or a refused reservation cannot consume an identity.
+/// A refused allocation or noncanonical magnitude cannot consume an identity.
 #[test]
 fn rejected_constants_preserve_the_integer_table() {
-    struct Words {
-        declared: usize,
-        actual: std::ops::Range<u32>,
-    }
-
-    impl Iterator for Words {
-        type Item = u32;
-
-        fn next(&mut self) -> Option<u32> {
-            self.actual.next()
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            (self.declared, Some(self.declared))
-        }
-    }
-
-    impl ExactSizeIterator for Words {}
-
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut store = BigInts::default();
         let first = finish(store.intern64(&Runtime, &mut budget, 9, false)).unwrap();
         let memory = budget.used(Resource::MemoryBytes);
-        for (declared, actual, error) in [
-            (0, 1..2, Fault::InvalidState),
-            (2, 1..2, Fault::InvalidState),
-            (1, 1..3, Fault::InvalidState),
-            (usize::MAX, 1..2, Fault::Overflow),
-            (1025, 1..1026, Fault::Host(fmt::Error)),
+        assert_eq!(store.check_size(usize::MAX), Err(Fault::Overflow));
+        for (input, error) in [
+            (&[[0; 4]][..], Fault::InvalidState),
+            (&[[1; 4]; 1025][..], Fault::Host(fmt::Error)),
         ] {
-            let input = Words { declared, actual };
             assert_eq!(
                 finish(constant(&Runtime, &mut budget, &mut store, input)),
                 Err(error)
@@ -599,7 +583,13 @@ fn rejected_constants_preserve_the_integer_table() {
             assert!(!store.contains(BigIntId::new(2)));
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
         }
-        let second = finish(constant(&Runtime, &mut budget, &mut store, 1u32..3)).unwrap();
+        let second = finish(constant(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            &[1, 2].map(u32::to_le_bytes),
+        ))
+        .unwrap();
         assert_eq!(second.index(), 2);
         assert_eq!(store.get(second).unwrap().limbs(), [1, 2]);
     }
@@ -705,7 +695,7 @@ fn high_words_control_truthiness_and_shift_bounds() {
             &Runtime,
             &mut budget,
             &mut store,
-            [0, 0, 1].into_iter(),
+            &[0, 0, 1].map(u32::to_le_bytes),
         ))
         .unwrap();
         let memory = budget.used(Resource::MemoryBytes);
@@ -730,17 +720,16 @@ fn high_words_control_truthiness_and_shift_bounds() {
             Err(Fault::Unsupported)
         );
         for (op, expected) in [
-            (BinaryOp::Less, Err(Fault::Unsupported)),
             (
-                BinaryOp::RightShift,
+                NumericOp::RightShift,
                 Ok(BuiltinStep::Return(Value::BigInt(zero))),
             ),
             (
-                BinaryOp::LeftShift,
+                NumericOp::LeftShift,
                 Ok(BuiltinStep::Error(ErrorKind::Range)),
             ),
             (
-                BinaryOp::Exponentiate,
+                NumericOp::Exponentiate,
                 Ok(BuiltinStep::Error(ErrorKind::Range)),
             ),
         ] {
@@ -798,12 +787,12 @@ fn single_unit_grants() {
             .unwrap();
             returned(step)
         };
-        let square = operate(BinaryOp::Multiply, a, a);
-        assert_eq!(operate(BinaryOp::Divide, square, a), a);
-        assert_eq!(operate(BinaryOp::Remainder, square, a), BigIntId::new(0));
-        let power = operate(BinaryOp::Exponentiate, a, b);
-        let shifted = operate(BinaryOp::LeftShift, power, b);
-        assert_eq!(operate(BinaryOp::RightShift, shifted, b), power);
+        let square = operate(NumericOp::Multiply, a, a);
+        assert_eq!(operate(NumericOp::Divide, square, a), a);
+        assert_eq!(operate(NumericOp::Remainder, square, a), BigIntId::new(0));
+        let power = operate(NumericOp::Exponentiate, a, b);
+        let shifted = operate(NumericOp::LeftShift, power, b);
+        assert_eq!(operate(NumericOp::RightShift, shifted, b), power);
         let result = store.get(power).unwrap();
         assert!(result.negative());
         (result.limbs().to_vec(), budget.used(Resource::Fuel), grants)
@@ -839,7 +828,7 @@ fn dense_power_storage() {
                 &Runtime,
                 &mut meter,
                 &mut store,
-                BinaryOp::Exponentiate,
+                NumericOp::Exponentiate,
                 base,
                 exponent,
             ));
@@ -854,4 +843,67 @@ fn dense_power_storage() {
             assert_eq!(meter.used(Resource::MemoryBytes), memory);
         }
     }
+}
+
+/// Equal slots from differently funded tables cannot substitute the Number
+/// conversion or comparison, or spend the requesting meter's fuel.
+#[test]
+fn operands_keep_their_payer() {
+    let mut meter = Budget::new(&Policy::permissive());
+    let mut other = Budget::new(&Policy::permissive());
+    let mut values = BigInts::new();
+    let mut foreign = BigInts::new();
+    let local = finish(values.intern_i128(&Runtime, &mut meter, 12)).unwrap();
+    let alias = finish(foreign.intern_i128(&Runtime, &mut other, 37)).unwrap();
+    assert_eq!(local, alias);
+    let fuel = meter.used(Resource::Fuel);
+    assert_eq!(
+        to_number(&Runtime, &mut meter, &foreign, local),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        finish(compare(
+            &Runtime,
+            &mut meter,
+            &foreign,
+            local,
+            Operand::Number(12.0)
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        finish(unary(
+            &Runtime,
+            &mut meter,
+            &mut foreign,
+            UnaryOp::ToNumeric,
+            local
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        finish(binary(
+            &Runtime,
+            &mut meter,
+            &mut foreign,
+            NumericOp::Divide,
+            local,
+            BigIntId::new(0)
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        finish(truncate(
+            &Runtime,
+            &mut meter,
+            &mut foreign,
+            local,
+            2,
+            false
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(meter.used(Resource::Fuel), fuel);
+    assert_eq!(to_number(&Runtime, &mut meter, &values, local), Ok(12.0));
+    assert_eq!(to_number(&Runtime, &mut other, &foreign, alias), Ok(37.0));
 }

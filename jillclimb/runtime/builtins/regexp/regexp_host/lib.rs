@@ -125,33 +125,56 @@ impl PatternExtent {
     }
 
     /// Select and call the provider only after both memory and host-operation
-    /// admission. The caller charges work and checks each subsequent view.
+    /// admission. The caller charges work.
     pub async fn reserve<'a, H>(
         self,
         host: &H,
         budget: &'a mut Budget,
-    ) -> Result<(PatternBuffer<H>, Reservation<'a>), Fault<H::PatternError>>
+    ) -> Result<PatternStorage<'a, PatternBuffer<H>>, Fault<H::PatternError>>
     where
         H: PatternAccess,
     {
         let count = self.slots();
-        pin!(budget.storage(host, count, || {
+        let (buffer, guard) = pin!(budget.storage(host, count, || {
             host.pattern_provider().regexp_pattern(count)
         }))
         .await
-        .map_err(|fault| fault.map_host(Into::into))
+        .map_err(|fault| fault.map_host(Into::into))?;
+        Ok(PatternStorage {
+            buffer,
+            extent: self,
+            guard,
+        })
     }
+}
 
-    /// Borrow the entire current view only if it matches the reserved count.
-    /// Check again on each borrow, including after the provider's first view.
-    pub const fn view(
-        self,
-        slots: &mut [PatternSlot],
-    ) -> Result<&mut [PatternSlot], Fault<Infallible>> {
-        if slots.len() != self.slots() {
+/// A successful reservation authenticates only the initial views. Keep the
+/// provider opaque and drop it before releasing its memory charge.
+#[derive(Debug)]
+pub struct PatternStorage<'a, B> {
+    buffer: B,
+    extent: PatternExtent,
+    guard: Reservation<'a>,
+}
+
+impl<'a, B: AsMut<[PatternSlot]>> PatternStorage<'a, B> {
+    /// Poll after borrowing from the host, before reporting any mismatch.
+    pub fn view(
+        &mut self,
+        host: &impl Cancellation,
+    ) -> Result<(&mut [PatternSlot], &mut Budget), Fault<Infallible>> {
+        let slots = self.buffer.as_mut();
+        self.guard.poll(host).map_err(Stop::fault)?;
+        if slots.len() != self.extent.slots() {
             return Err(Fault::Capacity);
         }
-        Ok(slots)
+        Ok((slots, &mut self.guard))
+    }
+
+    /// Release host storage before polling for cancellation from its destructor.
+    pub fn release(self) -> Reservation<'a> {
+        drop(self.buffer);
+        self.guard
     }
 }
 

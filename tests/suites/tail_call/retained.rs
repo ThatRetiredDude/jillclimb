@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Pristine, Realm,
-    Resource, Value, compile,
+    Resource, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -111,20 +111,20 @@ fn every_retained_read_checks_the_complete_extent() {
         let baseline = Arc::strong_count(&host.reads);
         let trial = |change, extend| {
             let realm = Realm::from_template(&host, &policy, &pristine);
-            let Value::Object(caller) = run(realm.execute(&code[0])).unwrap() else {
+            let Some(caller) = run(realm.execute_object(&code[0])).unwrap() else {
                 panic!("expected a function")
             };
-            let callee = run(realm.execute(&code[1])).unwrap();
+            let callee = run(realm.execute_value(&code[1])).unwrap();
             run(realm.execute(&code[2])).unwrap();
             *host.reads.lock().unwrap() = Reads {
                 change,
                 extend,
                 ..Reads::default()
             };
-            let result = run(realm.call(caller, Value::Undefined, &[callee]));
+            let result = run(realm.call(caller, ValueHandle::Undefined, &[callee]));
             let reads = core::mem::take(&mut *host.reads.lock().unwrap());
             if change == 0 {
-                assert_eq!(result.unwrap(), Value::Number(7.0));
+                assert_eq!(result.unwrap(), ValueHandle::Number(7.0));
             } else {
                 assert!(
                     matches!(result, Err(ExecutionError::Fault(Fault::Capacity))),

@@ -1,0 +1,5 @@
+var w = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module:?}))).exports;
+var mem = w.mem;
+var old = new Uint8Array(mem.buffer);
+old[0] = 42;
+Object.defineProperty(old.buffer, "detached", {{value: true}});

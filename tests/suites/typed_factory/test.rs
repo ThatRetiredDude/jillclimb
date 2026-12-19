@@ -3,7 +3,8 @@
 #![cfg(test)]
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -85,19 +86,25 @@ fn factory_limit_precedes_indexed_read() {
     let bytes = 2_u32 * 1024 * 1024;
     let probe = |policy: &Policy| {
         let realm = Realm::new(&Local, policy);
-        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
             panic!()
         };
         assert_eq!(
-            run(realm.call(f, Value::Undefined, &[Value::Number(1.0)])).unwrap(),
+            run(realm.call(f, ValueHandle::Undefined, &[ValueHandle::Number(1.0)]))
+                .unwrap()
+                .raw(),
             Value::Boolean(true)
         );
-        jillclimb_host::poll(realm.call(f, Value::Undefined, &[Value::Number(f64::from(bytes))]))
+        jillclimb_host::poll(realm.call(
+            f,
+            ValueHandle::Undefined,
+            &[ValueHandle::Number(f64::from(bytes))],
+        ))
     };
     for mut policy in [Policy::default(), Policy::permissive()] {
         assert!(matches!(
             probe(&policy),
-            std::task::Poll::Ready(Ok(Value::Boolean(true)))
+            std::task::Poll::Ready(Ok(v)) if v.raw() == Value::Boolean(true)
         ));
         policy.set(
             Resource::MemoryBytes,

@@ -9,6 +9,7 @@ use jillclimb_intrinsic::{
     ArrayMethod, AsyncIteratorMethod, Builtin, ErrorMethod, FunctionMethod, IteratorMethod, Key,
     MathMethod, ModuleSourceMethod, Role, WellKnownSymbol,
 };
+use jillclimb_key_scope::{KeyOwner, Pending, Retained};
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -21,17 +22,17 @@ pub use jillclimb_regexp_builtin::{MatchAccess, MatchFrame, MatchHost, RegExpAcc
 // A nested poll returns only unit, avoiding a separate CallStep temporary
 // for every arm on the native stack even in unoptimized builds.
 macro_rules! invoke {
-    ($slot:ident, $family:ident, $handler:expr) => {
+    ($slot:ident, $args:expr, $family:ident, $handler:expr) => {
         pin!(jillclimb_call::wrap(
             pin!($handler),
-            |next| Resume(Next::$family(next)),
+            |next| Resume(Next::$family(next), $args),
             &mut $slot
         ))
         .await
     };
-    ($family:ident, $handler:expr) => {{
+    ($args:expr, $family:ident, $handler:expr) => {{
         let mut output = Err(Fault::InvalidState);
-        invoke!(output, $family, $handler);
+        invoke!(output, $args, $family, $handler);
         output
     }};
 }
@@ -44,15 +45,39 @@ impl<H> BuiltinHost for H where
 {
 }
 
-/// An instruction for the VM to retain in the initiating native frame.
+/// Direct dispatch keeps borrowing the original arguments, even when
+/// another call of the same arity runs before the reply.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume<'a>(Next, &'a [Value]);
 
-impl Resume {
+impl Resume<'_> {
+    /// The VM can move its register stack while running guest code.
+    pub fn park(self, slots: jillclimb_frame_slots::ArgumentSlots<'_>) -> Option<Parked> {
+        slots.park(self.1, self.0).map(Parked)
+    }
+
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: BuiltinHost,
+    {
+        self.0.retained().abandon(budget, heap)
+    }
+}
+
+/// A stack continuation can borrow arguments only from live frame slots.
+#[derive(Clone, Copy, Debug)]
+pub struct Parked(jillclimb_frame_slots::Saved<Next>);
+
+impl Parked {
+    pub fn in_frame(self, slots: jillclimb_frame_slots::ArgumentSlots<'_>) -> Option<Resume<'_>> {
+        let (next, args) = self.0.enter(slots)?;
+        Some(Resume(next, args))
+    }
+
     /// Function.prototype.call, apply and Reflect.apply require tail calls.
     pub const fn forwards(&self) -> bool {
-        matches!(self.0, Next::Forward)
-            || matches!(&self.0, Next::Reflect(phase) if phase.forwards())
+        matches!(self.0.state(), Next::Forward(_))
+            || matches!(self.0.state(), Next::Reflect(phase) if phase.forwards())
     }
 
     /// Release a pending property list when its caller cannot run a guest step.
@@ -60,52 +85,38 @@ impl Resume {
     where
         H: BuiltinHost,
     {
-        if let Next::Object(next) = self.0 {
-            next.abandon(budget, heap)?;
-        } else if let Next::Reflect(next) = self.0 {
-            next.abandon(budget, heap)?;
-        }
-        Ok(())
+        self.0.state().retained().abandon(budget, heap)
     }
 }
 
-/// Own the continuation until validation transfers it to the native handler.
-struct Pending<'a, H: BuiltinHost> {
-    realm: Option<(&'a mut Budget, &'a mut Heap<H>)>,
-    resume: Resume,
-}
-
-impl<H> Pending<'_, H>
-where
-    H: BuiltinHost,
-{
-    /// Keep ownership during every check that can fail before dispatch.
-    fn validate(
-        &mut self,
-        host: &H,
-        call: Call<'_>,
-        result: Result<Value, Value>,
-    ) -> Result<(), Fault<H::Error>> {
-        let (budget, heap) = self.realm.as_mut().ok_or(Fault::InvalidState)?;
-        check_call(host, budget, heap, call)?;
-        let (Ok(value) | Err(value)) = result;
-        heap.check_value(value)
-    }
-}
-
-impl<H: BuiltinHost> Drop for Pending<'_, H> {
-    fn drop(&mut self) {
-        if let Some((budget, heap)) = self.realm.take()
-            && self.resume.abandon(budget, heap).is_err()
-        {
-            budget.invalidate();
+impl KeyOwner for Next {
+    fn retained(&self) -> Retained {
+        match self {
+            Self::Object(next) => next.retained(),
+            Self::Reflect(next) => next.retained(),
+            Self::Forward(owner) => Retained::pending(*owner),
+            Self::Iterator(next) => Retained::pending(next.owner()),
+            Self::Math(next) => Retained::pending(next.owner()),
+            Self::Array(_)
+            | Self::Bind(_)
+            | Self::Boolean(_)
+            | Self::Date(_)
+            | Self::Disposable(_)
+            | Self::Error(_)
+            | Self::ErrorStack(_)
+            | Self::HasInstance(_)
+            | Self::Intl(_)
+            | Self::RegExp(_)
+            | Self::String(_)
+            | Self::Symbol(_)
+            | Self::Uri(_) => Retained::new(None),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Forward,
+    Forward(jillclimb_heap::PendingGetter<()>),
     Array(ArrayResume),
     Bind(jillclimb_function_builtin::Bind),
     Boolean(jillclimb_boolean_builtin::Resume),
@@ -135,72 +146,93 @@ enum ArrayResume {
 }
 
 impl ArrayResume {
-    async fn begin<H>(
+    async fn begin<'f, H>(
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         method: ArrayMethod,
-        call: Call<'_>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
-    where
+        call: Call<'f>,
+        output: &mut Result<CallStep<Resume<'f>>, Fault<H::Error>>,
+    ) where
         H: BuiltinHost,
     {
+        // Reuse one output across handlers. Copies of every possible
+        // continuation crowd deep writes off the module-job poll stack.
+        let args = call.args;
         if jillclimb_array_callback::handles(method) {
-            let step = pin!(jillclimb_array_callback::call(
-                host, budget, heap, method, call
+            pin!(jillclimb_call::wrap(
+                pin!(jillclimb_array_callback::call(
+                    host, budget, heap, method, call
+                )),
+                |next| Resume(Next::Array(Self::Callback(next)), args),
+                output,
             ))
-            .await?;
-            return Ok(step.map_resume(Self::Callback));
-        }
-        if matches!(
+            .await;
+        } else if matches!(
             method,
             ArrayMethod::Keys | ArrayMethod::Values | ArrayMethod::Entries | ArrayMethod::Next
         ) {
-            let step = pin!(jillclimb_array_iterator::begin(
-                host, budget, heap, method, call
+            pin!(jillclimb_call::wrap(
+                pin!(jillclimb_array_iterator::begin(
+                    host, budget, heap, method, call
+                )),
+                |next| Resume(Next::Array(Self::Iterator(next)), args),
+                output,
             ))
-            .await?;
-            return Ok(step.map_resume(Self::Iterator));
+            .await;
+        } else {
+            pin!(jillclimb_call::wrap(
+                pin!(jillclimb_array_builtin::begin(
+                    host, budget, heap, method, call
+                )),
+                |next| Resume(Next::Array(Self::Method(next)), args),
+                output,
+            ))
+            .await;
         }
-        let step = pin!(jillclimb_array_builtin::begin(
-            host, budget, heap, method, call
-        ))
-        .await?;
-        Ok(step.map_resume(Self::Method))
     }
 
-    async fn resume<H>(
+    async fn resume<'f, H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
+        args: &'f [Value],
         result: Result<Value, Value>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
-    where
+        output: &mut Result<CallStep<Resume<'f>>, Fault<H::Error>>,
+    ) where
         H: BuiltinHost,
     {
         match self {
             Self::Method(next) => {
-                let step = pin!(jillclimb_array_builtin::resume(
-                    host, budget, heap, next, call, result
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_array_builtin::resume(
+                        host, budget, heap, next, args, result
+                    )),
+                    |next| Resume(Next::Array(Self::Method(next)), args),
+                    output,
                 ))
-                .await?;
-                Ok(step.map_resume(Self::Method))
+                .await
             }
             Self::Callback(next) => {
-                let step = pin!(jillclimb_array_callback::resume(
-                    host, budget, heap, next, result
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_array_callback::resume(
+                        host, budget, heap, next, result
+                    )),
+                    |next| Resume(Next::Array(Self::Callback(next)), args),
+                    output,
                 ))
-                .await?;
-                Ok(step.map_resume(Self::Callback))
+                .await
             }
             Self::Iterator(next) => {
-                let step = pin!(jillclimb_array_iterator::resume(
-                    host, budget, heap, next, result
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_array_iterator::resume(
+                        host, budget, heap, next, result
+                    )),
+                    |next| Resume(Next::Array(Self::Iterator(next)), args),
+                    output,
                 ))
-                .await?;
-                Ok(step.map_resume(Self::Iterator))
+                .await
             }
         }
     }
@@ -259,13 +291,13 @@ where
 
 /// Start a native operation. The VM validates references to its integer store,
 /// checks constructor eligibility of the new target and schedules guest calls.
-pub async fn begin<H>(
+pub async fn begin<'f, H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     builtin: Builtin,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+    call: Call<'f>,
+) -> Result<CallStep<Resume<'f>>, Fault<H::Error>>
 where
     H: BuiltinHost + ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
 {
@@ -281,105 +313,153 @@ where
     };
     if let Builtin::Function(FunctionMethod::HasInstance) = builtin {
         return invoke!(
+            call.args,
             HasInstance,
             jillclimb_instanceof::ordinary(host, budget, heap, call.receiver, call.arg(0))
         );
     }
-    if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
-        return function_step(host, budget, heap, method, call);
+    if builtin == Builtin::Function(FunctionMethod::Call) {
+        return function_step(host, budget, heap, jillclimb_forward::Method::Call, call);
+    }
+    if builtin == Builtin::Function(FunctionMethod::Apply) {
+        return function_step(host, budget, heap, jillclimb_forward::Method::Apply, call);
     }
     if builtin == Builtin::Function(FunctionMethod::Bind) {
         return invoke!(
+            call.args,
             Bind,
             jillclimb_function_builtin::bind(host, budget, heap, call)
         );
     }
     if let Builtin::Array(method) = builtin {
-        return invoke!(Array, ArrayResume::begin(host, budget, heap, method, call));
+        let mut output = Err(Fault::InvalidState);
+        pin!(ArrayResume::begin(
+            host,
+            budget,
+            heap,
+            method,
+            call,
+            &mut output
+        ))
+        .await;
+        return output;
     }
     if let Builtin::Iterator(method) = builtin {
         return invoke!(
+            call.args,
             Iterator,
             jillclimb_iterator_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Symbol(method) = builtin {
         return invoke!(
+            call.args,
             Symbol,
             jillclimb_symbol_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Disposable(method) = builtin {
         return invoke!(
+            call.args,
             Disposable,
             jillclimb_disposable_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Uri(method) = builtin {
         return invoke!(
+            call.args,
             Uri,
             jillclimb_uri_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Some(method) = jillclimb_intl_dispatch::Method::select(builtin) {
-        return invoke!(Intl, method.begin(host, budget, heap, call));
+        return invoke!(call.args, Intl, method.begin(host, budget, heap, call));
     }
     if let Builtin::Date(method) = builtin {
         return invoke!(
+            call.args,
             Date,
             jillclimb_date_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Error(method) = builtin {
-        if matches!(method, ErrorMethod::GetStack | ErrorMethod::SetStack) {
-            return invoke!(
-                ErrorStack,
-                jillclimb_error_stack::begin(host, budget, heap, method, call)
-            );
-        }
+        let accessor = match method {
+            ErrorMethod::GetStack => jillclimb_error_stack::Accessor::Get,
+            ErrorMethod::SetStack => jillclimb_error_stack::Accessor::Set,
+            ErrorMethod::Constructor
+            | ErrorMethod::TypeError
+            | ErrorMethod::EvalError
+            | ErrorMethod::RangeError
+            | ErrorMethod::ReferenceError
+            | ErrorMethod::SyntaxError
+            | ErrorMethod::UriError
+            | ErrorMethod::AggregateError
+            | ErrorMethod::SuppressedError
+            | ErrorMethod::IsError
+            | ErrorMethod::ToString => {
+                return invoke!(
+                    call.args,
+                    Error,
+                    jillclimb_error_builtin::begin(host, budget, heap, method, call)
+                );
+            }
+        };
         return invoke!(
-            Error,
-            jillclimb_error_builtin::begin(host, budget, heap, method, call)
+            call.args,
+            ErrorStack,
+            jillclimb_error_stack::begin(host, budget, heap, accessor, call)
         );
     }
     if let Builtin::RegExpLegacy(method) = builtin {
         return invoke!(
+            call.args,
             RegExp,
             jillclimb_regexp_builtin::legacy(host, budget, heap, method, call)
         );
     }
     if let Builtin::RegExp(method) = builtin {
         return invoke!(
+            call.args,
             RegExp,
             jillclimb_regexp_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::String(method) = builtin {
+        // Replacements may need a register window after a guest hook. Do
+        // not start the hook through an adapter unable to finish the call.
+        let Some(method) = jillclimb_string_call::Ordinary::select(method) else {
+            return Err(Fault::Unsupported);
+        };
         return invoke!(
+            call.args,
             String,
             jillclimb_string_call::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Boolean(method) = builtin {
         return invoke!(
+            call.args,
             Boolean,
             jillclimb_boolean_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Math(method) = builtin {
         return invoke!(
+            call.args,
             Math,
             jillclimb_math_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Object(method) = builtin {
         return invoke!(
+            call.args,
             Object,
             jillclimb_object_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Reflect(method) = builtin {
         return invoke!(
+            call.args,
             Reflect,
             jillclimb_reflect_builtin::call(host, budget, heap, method, call)
         );
@@ -389,40 +469,43 @@ where
 }
 
 /// Pass only guest returns and throws here. A terminal fault unwinds the VM
-/// without resuming any native frame. `call` belongs to the original frame.
-pub fn resume<'a, H>(
+/// without resuming any native frame. Only variadic methods read the
+/// original argument slots. Receivers and construction targets cannot change.
+pub fn resume<'a, 'f, H>(
     host: &H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
-    resume: Resume,
-    call: Call<'_>,
+    resume: Resume<'f>,
     result: Result<Value, Value>,
-) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+) -> impl Future<Output = Result<CallStep<Resume<'f>>, Fault<H::Error>>>
 where
     H: BuiltinHost,
 {
     // Even an unpolled future must own the scratch retained by its guest call.
-    let pending = Pending {
-        realm: Some((budget, heap)),
-        resume,
-    };
-    resume_pending(host, pending, call, result)
+    let Resume(saved, args) = resume;
+    let pending = Pending::new(saved, budget, heap);
+    resume_pending(host, pending, args, result)
 }
 
-async fn resume_pending<H>(
+async fn resume_pending<'f, H>(
     host: &H,
-    mut pending: Pending<'_, H>,
-    call: Call<'_>,
+    pending: Pending<'_, H, Next>,
+    args: &'f [Value],
     result: Result<Value, Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Resume<'f>>, Fault<H::Error>>
 where
     H: BuiltinHost,
 {
-    pending.validate(host, call, result)?;
+    let (resume, budget, heap) = pending.enter(|_, budget, heap| {
+        budget.check(host)?;
+        let (Ok(value) | Err(value)) = result;
+        heap.check_value(value)?;
+        budget.charge(host, Resource::Fuel, 1)?;
+        check_arguments(host, budget, heap, args)
+    })?;
     let mut output = Err(Fault::InvalidState);
-    let (budget, heap) = pending.realm.take().ok_or(Fault::InvalidState)?;
-    match pending.resume.0 {
-        Next::Forward => {
+    match resume {
+        Next::Forward(_) => {
             return Ok(CallStep::Complete(match result {
                 Ok(value) => BuiltinStep::Return(value),
                 Err(thrown) => BuiltinStep::Throw(thrown),
@@ -430,76 +513,111 @@ where
         }
         Next::Symbol(next) => invoke!(
             output,
+            args,
             Symbol,
             jillclimb_symbol_builtin::resume(host, budget, heap, next, result)
         ),
         Next::Disposable(next) => invoke!(
             output,
+            args,
             Disposable,
             jillclimb_disposable_builtin::resume(host, budget, heap, next, result)
         ),
         Next::Uri(next) => invoke!(
             output,
+            args,
             Uri,
             jillclimb_uri_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Array(next) => invoke!(output, Array, next.resume(host, budget, heap, call, result)),
+        Next::Array(next) => {
+            pin!(next.resume(host, budget, heap, args, result, &mut output)).await;
+        }
         Next::Bind(next) => invoke!(
             output,
+            args,
             Bind,
-            jillclimb_function_builtin::resume_bind(host, budget, heap, call, next, result)
+            jillclimb_function_builtin::resume_bind(
+                host,
+                budget,
+                heap,
+                args.get(1..).unwrap_or_default(),
+                next,
+                result
+            )
         ),
         Next::Iterator(next) => invoke!(
             output,
+            args,
             Iterator,
             jillclimb_iterator_builtin::resume(host, budget, heap, next, result)
         ),
         Next::HasInstance(next) => invoke!(
             output,
+            args,
             HasInstance,
             jillclimb_instanceof::resume(host, budget, heap, next, result)
         ),
         Next::Date(next) => invoke!(
             output,
+            args,
             Date,
-            jillclimb_date_builtin::resume(host, budget, heap, next, call, result)
+            jillclimb_date_builtin::resume(host, budget, heap, next, result)
         ),
         Next::ErrorStack(next) => {
-            invoke!(output, ErrorStack, next.resume(host, budget, heap, result))
+            invoke!(
+                output,
+                args,
+                ErrorStack,
+                next.resume(host, budget, heap, result)
+            )
         }
         Next::Error(next) => invoke!(
             output,
+            args,
             Error,
-            jillclimb_error_builtin::resume(host, budget, heap, next, call, result)
+            jillclimb_error_builtin::resume(host, budget, heap, next, result)
         ),
         Next::RegExp(next) => invoke!(
             output,
+            args,
             RegExp,
             jillclimb_regexp_builtin::resume(host, budget, heap, next, result)
         ),
         Next::String(next) => invoke!(
             output,
+            args,
             String,
-            jillclimb_string_call::resume(host, budget, heap, next, call, result)
+            jillclimb_string_call::resume(host, budget, heap, next, args, result)
         ),
         Next::Boolean(next) => invoke!(
             output,
+            args,
             Boolean,
             jillclimb_boolean_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Intl(next) => invoke!(output, Intl, next.resume(host, budget, heap, call, result)),
-        Next::Math(next) => invoke!(
-            output,
-            Math,
-            jillclimb_math_builtin::resume(host, budget, heap, next, call, result)
-        ),
+        Next::Intl(next) => invoke!(output, args, Intl, next.resume(host, budget, heap, result)),
+        Next::Math(next) => {
+            use jillclimb_math_builtin::{Reply, Resume};
+            let reply = match next {
+                Resume::Fixed(next) => Reply::Fixed(next),
+                Resume::Many(next) => Reply::Many(next, args),
+            };
+            invoke!(
+                output,
+                args,
+                Math,
+                jillclimb_math_builtin::resume(host, budget, heap, reply, result)
+            )
+        }
         Next::Object(next) => invoke!(
             output,
+            args,
             Object,
-            jillclimb_object_builtin::resume(host, budget, heap, next, call, result)
+            jillclimb_object_builtin::resume(host, budget, heap, next, args, result)
         ),
         Next::Reflect(next) => invoke!(
             output,
+            args,
             Reflect,
             jillclimb_reflect_builtin::resume(host, budget, heap, next, result)
         ),
@@ -508,19 +626,19 @@ where
 }
 
 /// Route cached date and comparison functions through their original objects.
-pub async fn format<H>(
+pub async fn format<'f, H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     formatter: ObjectId,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+    call: Call<'f>,
+) -> Result<CallStep<Resume<'f>>, Fault<H::Error>>
 where
     H: BuiltinHost + ClockHost<<H as Host>::Error>,
 {
     check_call(host, budget, heap, call)?;
     let method = jillclimb_intl_dispatch::Method::bound(heap, formatter)?;
-    invoke!(Intl, method.begin(host, budget, heap, call))
+    invoke!(call.args, Intl, method.begin(host, budget, heap, call))
 }
 
 /// Validate all incoming handles before a built-in can grow the heap.
@@ -533,6 +651,7 @@ pub fn check_call<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge(host, Resource::Fuel, 1)?;
     // Check all incoming handles before any heap growth can make a stale
     // out-of-range ID appear valid.
@@ -540,7 +659,19 @@ where
     if let Some(target) = call.new_target {
         heap.kind(target)?;
     }
-    for &arg in call.args {
+    check_arguments(host, budget, heap, call.args)
+}
+
+fn check_arguments<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    args: &[Value],
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    for &arg in args {
         budget.charge(host, Resource::Fuel, 1)?;
         heap.check_value(arg)?;
     }
@@ -580,18 +711,21 @@ fn immediate(builtin: Builtin, call: Call<'_>) -> Option<BuiltinStep> {
 
 // These methods can forward to a guest function without awaiting storage.
 // Widen their continuations outside the poll frame used by async handlers.
-fn function_step<H>(
+fn function_step<'f, H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
-    method: FunctionMethod,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+    heap: &mut Heap<H>,
+    method: jillclimb_forward::Method,
+    call: Call<'f>,
+) -> Result<CallStep<Resume<'f>>, Fault<H::Error>>
 where
     H: BuiltinHost,
 {
     let step = jillclimb_forward::begin(host, budget, heap, method, call)?;
-    Ok(step.map_resume(|()| Resume(Next::Forward)))
+    step.try_map_resume(|()| {
+        let owner = heap.suspend_getter(())?;
+        Ok(Resume(Next::Forward(owner), call.args))
+    })
 }
 
 async fn direct<H>(

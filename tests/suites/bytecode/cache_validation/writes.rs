@@ -149,13 +149,16 @@ fn every_record_rechecks_the_image() {
                     &host,
                     &mut budget,
                     source,
-                    options,
+                    options.into(),
                     original.layout(),
                     original.sections(),
                 ))
                 .unwrap();
                 copy_records(&original, &host, &mut b);
-                let rebuilt = run(b.finish(&host, &mut memory)).unwrap();
+                let rebuilt = run(b.finish(&host, &mut memory))
+                    .unwrap()
+                    .into_top_level()
+                    .unwrap();
                 assert_eq!(rebuilt.verify_work(), original.verify_work());
                 let mut expected = export_cache(&original);
                 let mut actual = export_cache(&rebuilt);
@@ -195,7 +198,7 @@ fn pending_writes_recheck_the_image() {
                     &host,
                     &mut budget,
                     include_str!("writes_cases/pending_writes_recheck_the_image_source.raw.js"),
-                    CompileOptions::default(),
+                    CompileOptions::default().into(),
                     layout,
                     4,
                 ))
@@ -227,12 +230,12 @@ fn pending_writes_recheck_the_image() {
                 let result = run(b.finish(&host, &mut memory));
                 if hidden == 1 {
                     patched.unwrap();
-                    let p = result.unwrap();
+                    let p = result.unwrap().into_top_level().unwrap();
                     assert_eq!(
                         p.instruction(Target(0)),
                         Some(Instruction::Jump { target: entry })
                     );
-                    assert!(p.limbs(limbs).unwrap().eq([17]));
+                    assert_eq!(p.limbs(limbs).unwrap(), [17].map(u32::to_le_bytes));
                     assert!(matches!(
                         run(Realm::new(&Local, &policy).execute(&p)).unwrap(),
                         Value::BigInt(_)

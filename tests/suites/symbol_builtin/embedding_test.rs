@@ -3,12 +3,16 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    CompileOptions, ErrorKind, ExecutionError, Policy, Pristine, Realm, Value, compile,
+    CompileOptions, ErrorKind, ExecutionError, Policy, Pristine, Realm, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
+    eval_value(realm, source).raw()
+}
+
+fn eval_value(realm: &Realm<'_, Local>, source: &str) -> ValueHandle {
     let program = run(compile(
         &Local,
         source,
@@ -16,7 +20,7 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
         &Policy::default(),
     ))
     .unwrap();
-    run(realm.execute(&program)).unwrap_or_else(|error| panic!("{source}: {error}"))
+    run(realm.execute_value(&program)).unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
 /// Registered keys persist across evaluations. Compiled code and a pristine
@@ -87,7 +91,7 @@ fn primitive_operations() {
     ] {
         assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
     }
-    let Value::String(id) = eval(
+    let ValueHandle::String(id) = eval_value(
         &realm,
         include_str!("embedding_cases/primitive_operations_9.js"),
     ) else {

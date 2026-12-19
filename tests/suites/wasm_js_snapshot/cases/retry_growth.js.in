@@ -1,0 +1,3 @@
+mem.grow(DELTA) === PAGES &&
+  mem.buffer.byteLength === (PAGES + DELTA) * 65536 &&
+  (!shared || new Uint8Array(mem.buffer)[0] === 42);

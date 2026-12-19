@@ -233,3 +233,31 @@ fn float64_payloads() {
         assert_eq!(bytes, expected.to_be_bytes());
     }
 }
+
+/// Each input slot accepts the coercion prescribed by its element tag.
+#[test]
+fn coercion_slots() {
+    for element in ELEMENTS {
+        let mut raw = element.zero();
+        let expected = match raw.input() {
+            jillclimb_binary::Input::Number(slot) => {
+                assert!(!element.is_bigint());
+                slot.set(7.0);
+                Numeric::Number(7.0)
+            }
+            jillclimb_binary::Input::BigInt(slot) => {
+                assert!(element.is_bigint());
+                slot.set(u64::MAX);
+                if element == ElementType::BigInt64 {
+                    Numeric::BigInt64(-1)
+                } else {
+                    Numeric::BigUint64(u64::MAX)
+                }
+            }
+        };
+        assert_eq!(raw.bytes().len(), element.size());
+        assert_eq!(raw.decode(ByteOrder::Little), expected);
+        raw.reorder(ByteOrder::Big);
+        assert_eq!(raw.decode(ByteOrder::Big), expected);
+    }
+}

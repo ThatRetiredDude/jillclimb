@@ -9,10 +9,10 @@ use jillclimb_duration::{Duration, Unit};
 use jillclimb_heap::HeapHost;
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_temporal::{Calendar, DateTime, Slots, Time};
-use jillclimb_temporal_fields::Fields;
+use jillclimb_temporal_fields::{DateTarget, Fields};
 use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer, options};
 use jillclimb_temporal_read::{Cast, Request};
-use jillclimb_temporal_source::{Goal, OffsetOption, Settings, Source};
+use jillclimb_temporal_source::{OffsetOption, Settings, Source, Target};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -95,15 +95,20 @@ impl Input {
                 calendar = t.slots().calendar();
             }
         }
-        let fields = Fields::new(calendar.unwrap_or(Calendar::Iso));
-        let (data, stage) = if class == Class::Duration {
-            (Data::Duration([0.0; 10]), Stage::Fields)
-        } else if class == Class::Instant {
-            (Data::Fields(fields), Stage::String)
-        } else if class == Class::PlainTime || calendar.is_some() {
-            (Data::Fields(fields), Stage::Fields)
-        } else {
-            (Data::Fields(fields), Stage::Calendar)
+        let dated = |target| match calendar {
+            Some(c) => (Data::Fields(Fields::dated(c, target)), Stage::Fields),
+            None => (Data::AwaitCalendar(target), Stage::Calendar),
+        };
+        let (data, stage) = match class {
+            Class::Duration => (Data::Duration([0.0; 10]), Stage::Fields),
+            Class::Instant => (Data::AwaitString, Stage::String),
+            Class::PlainTime => (Data::Fields(Fields::clock()), Stage::Fields),
+            Class::PlainDate => dated(DateTarget::Date),
+            Class::PlainDateTime => dated(DateTarget::DateTime),
+            Class::PlainYearMonth => dated(DateTarget::YearMonth),
+            Class::PlainMonthDay => dated(DateTarget::MonthDay),
+            Class::ZonedDateTime if mode == Mode::Relative => dated(DateTarget::Relative),
+            Class::ZonedDateTime => dated(DateTarget::Zoned),
         };
         Ok(Self::prepare(class, mode, Some(id), data, stage))
     }
@@ -242,12 +247,15 @@ impl Input {
                 self.stage = Stage::Options;
             }
             Stage::Calendar => {
-                let Data::Fields(ref mut fields) = self.data else {
+                let Data::AwaitCalendar(target) = self.data else {
                     return Err(Fault::InvalidState.into());
                 };
-                if !absent {
-                    fields.calendar = cx.calendar(value, Identifier::Like)?;
-                }
+                let calendar = if absent {
+                    Calendar::Iso
+                } else {
+                    cx.calendar(value, Identifier::Like)?
+                };
+                self.data = Data::Fields(Fields::dated(calendar, target));
                 self.stage = Stage::Fields;
             }
             Stage::Fields => {
@@ -255,7 +263,7 @@ impl Input {
                 if !absent {
                     self.any = true;
                     match &mut self.data {
-                        Data::Fields(fields) => fields.set(cx, self.class, key, value)?,
+                        Data::Fields(fields) => fields.set(cx, key, value)?,
                         Data::Duration(fields) => {
                             let i = Unit::ALL
                                 .iter()
@@ -264,7 +272,10 @@ impl Input {
                             *fields.get_mut(i).ok_or(Fault::InvalidState)? =
                                 cx.integer(value, Integer::Exact)?;
                         }
-                        Data::Copy(_) | Data::Text(_) => return Err(Fault::InvalidState.into()),
+                        Data::AwaitString
+                        | Data::AwaitCalendar(_)
+                        | Data::Copy(_)
+                        | Data::Text(_) => return Err(Fault::InvalidState.into()),
                     }
                 } else if key == "timeZone" && self.mode == Mode::Full {
                     return Err(ErrorKind::Type.into());
@@ -361,7 +372,7 @@ impl Input {
 
     fn include(&self, key: &str) -> bool {
         match key {
-            "era" | "eraYear" => matches!(&self.data,Data::Fields(f) if f.calendar.supports_era()),
+            "era" | "eraYear" => matches!(&self.data,Data::Fields(f) if f.supports_era()),
             "offset" => self.class == Class::ZonedDateTime,
             "timeZone" => self.class == Class::ZonedDateTime && self.mode != Mode::With,
             _ => true,
@@ -372,27 +383,22 @@ impl Input {
     where
         H: HeapHost + BigIntHost,
     {
-        let relative = self.mode == Mode::Relative;
         match &self.data {
+            Data::AwaitString | Data::AwaitCalendar(_) => Err(Fault::InvalidState.into()),
             Data::Copy(slots) => Ok(Instance::new(*slots)?),
             Data::Duration(fields) => Ok(Instance::Duration(
                 Duration::new(*fields).ok_or(ErrorKind::Range)?,
             )),
-            Data::Text(source) => {
-                let class = if relative {
-                    source.relative_class()
-                } else {
-                    self.class
-                };
-                Ok(source.finish(class, self.settings)?)
-            }
-            Data::Fields(fields) => fields.finish(cx, self.class, self.settings, relative),
+            Data::Text(source) => Ok(source.finish(self.settings)?),
+            Data::Fields(fields) => fields.finish(cx, self.settings),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Data {
+    AwaitString,
+    AwaitCalendar(DateTarget),
     Copy(Slots),
     Duration([f64; 10]),
     Text(Source),
@@ -452,21 +458,22 @@ impl Data {
     {
         let units = cx.heap.string(id)?;
         let charge = |n| cx.budget.charge(cx.host, Resource::Fuel, n);
-        let goal = match class {
+        let target = match class {
             Class::Duration => {
                 let d = jillclimb_duration_string::parse(units, charge)?.ok_or(ErrorKind::Range)?;
                 return Ok(Self::Duration(d.fields()));
             }
-            Class::Instant => Goal::Instant,
-            Class::PlainDate | Class::PlainDateTime => Goal::DateTime,
-            Class::PlainMonthDay => Goal::MonthDay,
-            Class::PlainYearMonth => Goal::YearMonth,
-            Class::PlainTime => Goal::Time,
-            Class::ZonedDateTime if mode == Mode::Relative => Goal::RelativeTo,
-            Class::ZonedDateTime => Goal::Zoned,
+            Class::Instant => Target::Instant,
+            Class::PlainDate => Target::PlainDate,
+            Class::PlainDateTime => Target::PlainDateTime,
+            Class::PlainMonthDay => Target::PlainMonthDay,
+            Class::PlainYearMonth => Target::PlainYearMonth,
+            Class::PlainTime => Target::PlainTime,
+            Class::ZonedDateTime if mode == Mode::Relative => Target::RelativeTo,
+            Class::ZonedDateTime => Target::ZonedDateTime,
         };
         Ok(Self::Text(
-            Source::parse(units, goal, charge)?.ok_or(ErrorKind::Range)?,
+            Source::parse(units, target, charge)?.ok_or(ErrorKind::Range)?,
         ))
     }
 }

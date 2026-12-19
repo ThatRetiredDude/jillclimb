@@ -5,8 +5,8 @@
 use std::pin::pin;
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Goal, Limit, Policy, Program, Realm, Resource, Value, compile,
-    export_cache, import_cache,
+    CompileOptions, ExecutionError, Goal, Limit, OwnedObject, Policy, Program, Realm, Resource,
+    Value, ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -49,27 +49,8 @@ fn repeated_roots() {
         for codec in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);
             let mut replay = Realm::new(&Local, &policy);
-            let start = |realm: &Realm<'_, Local>, body: &Program<Vec<u8>>| {
-                run(pin!(realm.execute(&setup))).unwrap();
-                let roots = [0, 1, 2].map(|i| {
-                    let Value::Object(id) = run(pin!(realm.execute(body))).unwrap() else {
-                        panic!("missing evaluation promise");
-                    };
-                    assert_eq!(realm.promise_result(id).unwrap(), None);
-                    let promise = realm.retain(Value::Object(id)).unwrap().persist().unwrap();
-                    let token = run(pin!(realm.execute(&script(&format!(
-                        include_str!("cases/repeated_roots.js.in"),
-                        i = i
-                    )))))
-                    .unwrap();
-                    assert!(matches!(token, Value::Object(_)));
-                    (promise, realm.retain(token).unwrap().persist().unwrap())
-                });
-                assert!(!run(pin!(realm.run_next_job())).unwrap());
-                roots
-            };
-            let roots = start(&live, &fresh);
-            let cached_roots = start(&replay, &cached);
+            let roots = start(&live, &setup, &fresh);
+            let mut replay_roots = start(&replay, &setup, &cached);
             // Three await resumptions, three finally resumptions and three
             // module completion reactions follow the release.
             for cut in 0..=10 {
@@ -81,6 +62,12 @@ fn repeated_roots() {
                 for &resource in Resource::ALL {
                     assert_eq!(direct.budget().used(resource), mark.budget().used(resource));
                 }
+                let selected = replay_roots.map(|(promise, token)| {
+                    (
+                        mark.object(promise.key()).unwrap(),
+                        mark.object(token.key()).unwrap(),
+                    )
+                });
                 replay = run(pin!(Realm::restore(
                     &Local,
                     &policy,
@@ -88,6 +75,12 @@ fn repeated_roots() {
                     &mut saved.input()
                 )))
                 .unwrap();
+                replay_roots = selected.map(|(id, token)| {
+                    (
+                        replay.restored_object(id).unwrap(),
+                        replay.restored_object(token).unwrap(),
+                    )
+                });
                 for realm in [&live, &replay] {
                     if cut == 0 {
                         run(pin!(realm.execute(&release))).unwrap();
@@ -96,22 +89,20 @@ fn repeated_roots() {
                     }
                 }
             }
-            for (realm, roots) in [(&live, roots), (&replay, cached_roots)] {
+            for (realm, roots) in [(&live, roots), (&replay, replay_roots)] {
                 assert_eq!(
                     run(pin!(realm.execute(&check))).unwrap(),
                     Value::Boolean(true)
                 );
-                let roots = roots.map(|(id, token)| {
-                    let Value::Object(id) = realm.claim(id).unwrap().get().unwrap() else {
-                        panic!("expected promise")
-                    };
-                    (id, realm.claim(token).unwrap().get().unwrap())
-                });
                 assert_eq!(
-                    realm.promise_result(roots[1].0).unwrap(),
-                    Some(Value::Undefined)
+                    realm
+                        .promise_result(realm.object_handle(&roots[1].0).unwrap())
+                        .unwrap(),
+                    Some(ValueHandle::Undefined)
                 );
-                for (id, token) in [roots[0], roots[2]] {
+                for (promise, reason) in [&roots[0], &roots[2]] {
+                    let id = realm.object_handle(promise).unwrap();
+                    let token = realm.value_handle(reason.as_value()).unwrap();
                     assert!(
                         matches!(realm.promise_result(id), Err(ExecutionError::Exception(value)) if value == token)
                     );
@@ -119,4 +110,32 @@ fn repeated_roots() {
             }
         }
     }
+}
+
+fn start<'r>(
+    realm: &'r Realm<'_, Local>,
+    setup: &Program<Vec<u8>>,
+    body: &Program<Vec<u8>>,
+) -> [(OwnedObject<'r>, OwnedObject<'r>); 3] {
+    run(pin!(realm.execute(setup))).unwrap();
+    let roots = [0, 1, 2].map(|i| {
+        let promise = run(pin!(realm.execute_owned_object(body)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            realm
+                .promise_result(realm.object_handle(&promise).unwrap())
+                .unwrap(),
+            None
+        );
+        let token = run(pin!(realm.execute_owned_object(&script(&format!(
+            include_str!("cases/repeated_roots.js.in"),
+            i = i
+        )))))
+        .unwrap()
+        .unwrap();
+        (promise, token)
+    });
+    assert!(!run(pin!(realm.run_next_job())).unwrap());
+    roots
 }

@@ -1,1 +1,1 @@
-export const x = 1;
+globalThis.effects = (globalThis.effects ?? 0) + 1;

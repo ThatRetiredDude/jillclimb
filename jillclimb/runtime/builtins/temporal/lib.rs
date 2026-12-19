@@ -2,17 +2,17 @@
 
 #![no_std]
 
+use jillclimb_civil_time::NS_PER_MILLISECOND;
 use jillclimb_date_style::TimeZone;
 use jillclimb_zone_rules::{Possible, Rules};
 
 pub use jillclimb_calendar::{Calendar, MonthCode, Overflow};
+pub use jillclimb_civil_time::{
+    MinuteOffset, NS_PER_DAY, NS_PER_HOUR, NS_PER_MINUTE, NS_PER_SECOND, OffsetMatch, Time,
+    UtcOffset, round_offset,
+};
 pub use jillclimb_gregorian::Date;
 
-pub const NS_PER_SECOND: i64 = 1_000_000_000;
-pub const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
-pub const NS_PER_HOUR: i64 = 60 * NS_PER_MINUTE;
-pub const NS_PER_DAY: i64 = 24 * NS_PER_HOUR;
-const MAX_EPOCH_NS: i128 = 8_640_000_000_000_000_000_000;
 const MIN_DATE: i32 = -100_000_001;
 const MAX_DATE: i32 = 100_000_000;
 
@@ -76,7 +76,9 @@ pub struct Instant(DateTime);
 
 impl Instant {
     pub fn new(nanoseconds: i128) -> Option<Self> {
-        if !(-MAX_EPOCH_NS..=MAX_EPOCH_NS).contains(&nanoseconds) {
+        let limit = i128::from(jillclimb_date::Time::MAX_MILLIS)
+            .saturating_mul(i128::from(NS_PER_MILLISECOND));
+        if !(limit.saturating_neg()..=limit).contains(&nanoseconds) {
             return None;
         }
         Some(Self(DateTime::from_nanoseconds(nanoseconds)?))
@@ -94,7 +96,17 @@ impl Instant {
         // Days use floor division. Both terms and their sum fit in 53 bits.
         i64::from(self.0.date.epoch_days())
             .saturating_mul(86_400_000)
-            .saturating_add(self.0.time.nanoseconds().div_euclid(1_000_000))
+            .saturating_add(self.0.time.nanoseconds().div_euclid(NS_PER_MILLISECOND))
+    }
+}
+
+impl From<jillclimb_date::Time> for Instant {
+    fn from(instant: jillclimb_date::Time) -> Self {
+        // The two instant types share their inclusive endpoints. UTC parts
+        // already use floor division, and a sub-day value fits in 47 bits.
+        let (date, millis) = instant.utc_parts();
+        let time = Time::at_nanoseconds(i64::from(millis).saturating_mul(NS_PER_MILLISECOND));
+        Self(DateTime { date, time })
     }
 }
 
@@ -112,7 +124,7 @@ impl DateTime {
         let nanos = i64::try_from(ns.rem_euclid(i128::from(NS_PER_DAY))).ok()?;
         Some(Self {
             date: Date::from_epoch_days(day),
-            time: Time(nanos),
+            time: Time::from_nanoseconds(nanos)?,
         })
     }
 
@@ -124,132 +136,147 @@ impl DateTime {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Time(i64);
+/// Fixed fractional-second precision for Temporal timestamps and durations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FractionDigits {
+    Zero,
+    One,
+    Two,
+    Three,
+    Four,
+    Five,
+    Six,
+    Seven,
+    Eight,
+    Nine,
+}
 
-impl Time {
-    pub const MIDNIGHT: Self = Self(0);
-    pub const RADICES: [u32; 6] = [24, 60, 60, 1000, 1000, 1000];
+impl FractionDigits {
+    pub const SECOND: Self = Self::Zero;
+    pub const MILLISECOND: Self = Self::Three;
+    pub const MICROSECOND: Self = Self::Six;
+    pub const NANOSECOND: Self = Self::Nine;
 
-    /// Hour through nanosecond, without balancing any overflowing field.
-    pub fn new(fields: [u32; 6]) -> Option<Self> {
-        let mut ns = 0i64;
-        for (field, radix) in fields.into_iter().zip(Self::RADICES) {
-            if field >= radix {
-                return None;
-            }
-            ns = ns
-                .checked_mul(i64::from(radix))?
-                .checked_add(i64::from(field))?;
+    /// Floor the original Number without integer wrapping or saturation.
+    pub fn from_number(n: f64) -> Option<Self> {
+        match n {
+            0.0..1.0 => Some(Self::Zero),
+            1.0..2.0 => Some(Self::One),
+            2.0..3.0 => Some(Self::Two),
+            3.0..4.0 => Some(Self::Three),
+            4.0..5.0 => Some(Self::Four),
+            5.0..6.0 => Some(Self::Five),
+            6.0..7.0 => Some(Self::Six),
+            7.0..8.0 => Some(Self::Seven),
+            8.0..9.0 => Some(Self::Eight),
+            9.0..10.0 => Some(Self::Nine),
+            _ => None,
         }
-        Some(Self(ns))
     }
 
-    pub fn from_nanoseconds(nanos: i64) -> Option<Self> {
-        (0..NS_PER_DAY).contains(&nanos).then_some(Self(nanos))
-    }
-
-    pub fn fields(self) -> [u32; 6] {
-        let mut fields = [0; 6];
-        let mut ns = self.0;
-        for (field, radix) in fields.iter_mut().rev().zip(Self::RADICES.into_iter().rev()) {
-            // Remainder is non-negative and strictly below 1000.
-            *field = u32::try_from(ns.rem_euclid(i64::from(radix))).unwrap_or_default();
-            ns = ns.div_euclid(i64::from(radix));
+    pub const fn get(self) -> u8 {
+        match self {
+            Self::Zero => 0,
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Three => 3,
+            Self::Four => 4,
+            Self::Five => 5,
+            Self::Six => 6,
+            Self::Seven => 7,
+            Self::Eight => 8,
+            Self::Nine => 9,
         }
-        fields
-    }
-
-    pub const fn nanoseconds(self) -> i64 {
-        self.0
     }
 }
 
 /// Preserve the requested identifier of a named zone, including a Link.
 /// Equality for Temporal methods compares primary identities separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Zone(ZoneKind);
+pub enum Zone {
+    Named(jillclimb_time_zone::Zone),
+    Offset(MinuteOffset),
+}
 
 impl Zone {
-    pub const UTC: Self = Self(ZoneKind::Named(jillclimb_time_zone::Zone::UTC));
+    pub const UTC: Self = Self::Named(jillclimb_time_zone::Zone::UTC);
     pub const VERSION: u32 = jillclimb_time_zone::Zone::VERSION;
 
     pub fn offset(minutes: i16) -> Option<Self> {
-        (-1439..=1439)
-            .contains(&minutes)
-            .then_some(Self(ZoneKind::Offset(minutes)))
+        Some(Self::Offset(MinuteOffset::new(minutes)?))
     }
 
     pub fn from_token(version: u32, token: u16) -> Option<Self> {
         let name = jillclimb_time_zone::Zone::from_token(version, token)?;
-        Some(Self(ZoneKind::Named(name)))
+        Some(Self::Named(name))
     }
 
     pub fn parse(text: &[u16]) -> Option<Self> {
         if let Some(offset) = TimeZone::parse_offset(text) {
-            return Self::offset(offset.offset_minutes());
+            return Some(Self::Offset(offset));
         }
         let name = jillclimb_time_zone::Zone::parse(text)?;
-        Some(Self(ZoneKind::Named(name)))
+        Some(Self::Named(name))
     }
 
     pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            ZoneKind::Named(zone) => Some(zone.name()),
-            ZoneKind::Offset(_) => None,
+        match self {
+            Self::Named(zone) => Some(zone.name()),
+            Self::Offset(_) => None,
         }
     }
 
     pub const fn token(self) -> Option<u16> {
-        match self.0 {
-            ZoneKind::Named(zone) => Some(zone.token()),
-            ZoneKind::Offset(_) => None,
+        match self {
+            Self::Named(zone) => Some(zone.token()),
+            Self::Offset(_) => None,
         }
     }
 
     pub const fn minutes(self) -> Option<i16> {
-        match self.0 {
-            ZoneKind::Named(_) => None,
-            ZoneKind::Offset(m) => Some(m),
+        match self {
+            Self::Named(_) => None,
+            Self::Offset(m) => Some(m.offset_minutes()),
         }
     }
 
     pub fn equivalent(self, other: Self) -> bool {
-        if let (ZoneKind::Named(a), ZoneKind::Named(b)) = (self.0, other.0) {
+        if let (Self::Named(a), Self::Named(b)) = (self, other) {
             return a.primary() == b.primary();
         }
         self == other
     }
 
-    pub fn offset_at(self, instant: Instant) -> i64 {
-        match self.0 {
-            ZoneKind::Named(zone) => {
-                let seconds = Rules::new(zone).offset_seconds(instant.nanoseconds());
-                i64::from(seconds).saturating_mul(NS_PER_SECOND)
+    pub fn offset_at(self, instant: Instant) -> Option<UtcOffset> {
+        match self {
+            Self::Named(zone) => {
+                let seconds = Rules::new(zone.primary()).offset_seconds(instant.nanoseconds());
+                // The zone_rules generator checks every offset is less than a day.
+                UtcOffset::from_nanoseconds(i64::from(seconds).checked_mul(NS_PER_SECOND)?)
             }
-            ZoneKind::Offset(m) => i64::from(m).saturating_mul(NS_PER_MINUTE),
+            Self::Offset(m) => Some(UtcOffset::from_minutes(m)),
         }
     }
 
     pub fn next_transition(self, instant: Instant) -> Option<Instant> {
-        let ZoneKind::Named(zone) = self.0 else {
+        let Self::Named(zone) = self else {
             return None;
         };
-        Instant::new(Rules::new(zone).next_transition(instant.nanoseconds())?)
+        Instant::new(Rules::new(zone.primary()).next_transition(instant.nanoseconds())?)
     }
 
     pub fn previous_transition(self, instant: Instant) -> Option<Instant> {
-        let ZoneKind::Named(zone) = self.0 else {
+        let Self::Named(zone) = self else {
             return None;
         };
-        Instant::new(Rules::new(zone).previous_transition(instant.nanoseconds())?)
+        Instant::new(Rules::new(zone.primary()).previous_transition(instant.nanoseconds())?)
     }
 
     pub fn local(self, instant: Instant) -> Option<DateTime> {
         DateTime::from_nanoseconds(
             instant
                 .nanoseconds()
-                .checked_add(i128::from(self.offset_at(instant)))?,
+                .checked_add(i128::from(self.offset_at(instant)?.nanoseconds()))?,
         )
     }
 
@@ -279,11 +306,9 @@ impl Zone {
         disambiguation: Disambiguation,
         offset: Offset,
     ) -> Option<Instant> {
-        if let Offset::Use(ns) = offset {
-            if ns.unsigned_abs() >= NS_PER_DAY.unsigned_abs() {
-                return None;
-            }
-            return Instant::new(local.nanoseconds().checked_sub(i128::from(ns))?);
+        if let Offset::Use(explicit) = offset {
+            let ns = i128::from(explicit.nanoseconds());
+            return Instant::new(local.nanoseconds().checked_sub(ns)?);
         }
         // InterpretISODateTimeOffset compares candidate offsets against
         // the unadjusted UTC day. CheckISODaysRange precedes that search.
@@ -311,7 +336,7 @@ impl Zone {
         };
         if let Offset::Prefer(expected) | Offset::Reject(expected) = offset {
             for candidate in [Some(first), last].into_iter().flatten() {
-                if expected.matches(self.offset_at(candidate)) {
+                if expected.matches(self.offset_at(candidate)?) {
                     return Some(candidate);
                 }
             }
@@ -332,20 +357,14 @@ impl Zone {
 
     fn possible(self, local: DateTime) -> Option<Possible> {
         let ns = local.nanoseconds();
-        match self.0 {
-            ZoneKind::Named(name) => Rules::new(name).possible(ns),
-            ZoneKind::Offset(minutes) => {
-                let offset = i128::from(minutes).checked_mul(i128::from(NS_PER_MINUTE))?;
+        match self {
+            Self::Named(name) => Rules::new(name.primary()).possible(ns),
+            Self::Offset(minutes) => {
+                let offset = i128::from(UtcOffset::from_minutes(minutes).nanoseconds());
                 Some(Possible::Single(ns.checked_sub(offset)?))
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ZoneKind {
-    Named(jillclimb_time_zone::Zone),
-    Offset(i16),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -360,34 +379,7 @@ pub enum Disambiguation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Offset {
     Wall,
-    Use(i64),
+    Use(UtcOffset),
     Prefer(OffsetMatch),
     Reject(OffsetMatch),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OffsetMatch {
-    Exact(i64),
-    Minutes(i64),
-}
-
-impl OffsetMatch {
-    const fn matches(self, ns: i64) -> bool {
-        match self {
-            Self::Exact(expected) => ns == expected,
-            Self::Minutes(expected) => ns == expected || round_offset(ns) == expected,
-        }
-    }
-}
-
-/// RFC 9557 minute precision uses half-expand rounding, including historical
-/// offsets west of UTC. All IANA offsets have magnitude below one day.
-pub const fn round_offset(ns: i64) -> i64 {
-    let minutes = ns
-        .saturating_abs()
-        .saturating_add(30_000_000_000)
-        .div_euclid(NS_PER_MINUTE);
-    minutes
-        .saturating_mul(NS_PER_MINUTE)
-        .saturating_mul(ns.signum())
 }

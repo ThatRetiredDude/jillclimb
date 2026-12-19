@@ -10,7 +10,7 @@ use std::thread;
 
 use jillclimb::{
     CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, SnapshotError,
-    Value, compile,
+    Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, Wakes, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -239,9 +239,11 @@ fn module_closes_captured_stack() {
             // settles, when the module's rejection handler is queued.
             for prefix in [0, 2] {
                 let realm = Realm::new(&Local, &policy);
-                let Value::Object(result) = run(pin!(realm.execute(&program))).unwrap() else {
+                let ValueHandle::Object(result) = run(pin!(realm.execute_value(&program))).unwrap()
+                else {
                     panic!("expected a module promise");
                 };
+                let result = realm.retain_object(result).unwrap();
                 assert_eq!(
                     eval(
                         &realm,
@@ -261,7 +263,15 @@ fn module_closes_captured_stack() {
                     &mut image.input()
                 )))
                 .unwrap();
-                for current in [&realm, &restored] {
+                let copy = restored
+                    .restored_object(checkpoint.object(result.key()).unwrap())
+                    .unwrap();
+                for (current, result) in [(&realm, &result), (&restored, &copy)] {
+                    let outcome = || {
+                        current
+                            .promise_result(current.object_handle(result).unwrap())
+                            .unwrap()
+                    };
                     for check in [
                         include_str!("script_cases/module_closes_captured_stack_3.js"),
                         include_str!("script_cases/module_closes_captured_stack_4.js"),
@@ -272,13 +282,10 @@ fn module_closes_captured_stack() {
                     {
                         assert!(next_job(current));
                         assert_eq!(eval(current, check), Value::Boolean(true), "{check}");
-                        assert_eq!(current.promise_result(result).unwrap(), None);
+                        assert_eq!(outcome(), None);
                     }
                     assert!(next_job(current));
-                    assert_eq!(
-                        current.promise_result(result).unwrap(),
-                        Some(Value::Undefined)
-                    );
+                    assert_eq!(outcome(), Some(ValueHandle::Undefined));
                     assert!(!next_job(current));
                     assert!(!current.has_unhandled_rejection().unwrap());
                 }

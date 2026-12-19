@@ -4,13 +4,12 @@
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_binary::{ByteOrder, ElementType, Numeric};
+use jillclimb_binary::{ByteOrder, Element, ElementType, Input, Numeric};
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Limit, Resource};
 use jillclimb_typed_array::{Buffer, TypedArray};
 
-const MAX_ELEMENT_BYTES: usize = ElementType::Float64.size();
 const SWAP_ELEMENTS: usize = 2;
 const CHUNK_ELEMENTS: usize = 256;
 
@@ -71,7 +70,7 @@ impl Span {
     where
         H: BufferHost,
     {
-        let shared = self.check_target(host, buffers)?;
+        let shared = self.check_target(host, budget, buffers)?;
         let shape = buffers.shape(host, source.id)?;
         if shape.is_detached()
             || source.end > shape.byte_length()
@@ -81,15 +80,6 @@ impl Span {
             return Err(Fault::InvalidState);
         }
         let same = buffers.same_block(host, source.id, self.id)?;
-        let backwards = match overlap {
-            Overlap::Forward | Overlap::Clone => false,
-            Overlap::Within => {
-                if !same || self.element != source.element {
-                    return Err(Fault::InvalidState);
-                }
-                source.start < self.start && self.start < source.end
-            }
-        };
         // Equal-kind shared copies use ordered Uint8 accesses. Aligned
         // isolated elements can be copied as a unit, even on overlap.
         let (target, source) = if shared && self.element == source.element {
@@ -97,9 +87,7 @@ impl Span {
         } else {
             (self, source)
         };
-        let order = if backwards {
-            Order::Backward
-        } else if same && overlap != Overlap::Clone {
+        let order = if same && overlap == Overlap::Forward {
             Order::Forward
         } else {
             Order::Original
@@ -145,7 +133,9 @@ impl Span {
     where
         H: BufferHost,
     {
-        pin!(self.run(host, budget, buffers, Operation::Fill(value))).await
+        let mut raw = self.element.zero();
+        raw.set(value).map_err(|_| Fault::InvalidState)?;
+        pin!(self.run(host, budget, buffers, Operation::Fill(raw))).await
     }
 
     /// Convert exactly once in source order. A guest error preserves the
@@ -155,17 +145,22 @@ impl Span {
         host: &H,
         budget: &mut Budget,
         buffers: &mut Buffers<H>,
-        mut convert: impl FnMut(&mut Budget, usize) -> Result<Result<Numeric, E>, Fault<H::Error>>,
+        mut convert: impl FnMut(&mut Budget, usize, Input<'_>) -> Result<Result<(), E>, Fault<H::Error>>,
     ) -> Result<Option<E>, Fault<H::Error>>
     where
         H: BufferHost,
     {
         pin!(self.edit(host, budget, buffers, async |transfer, meter| {
             while !transfer.remaining.is_empty() {
-                let value = match convert(meter, transfer.remaining.start)? {
-                    Ok(value) => value,
-                    Err(error) => return Ok(Some(error)),
-                };
+                let mut value = self.element.zero();
+                let converted = convert(meter, transfer.remaining.start, value.input());
+                match &transfer.output {
+                    Output::Local { original, .. } => original.check_payer::<H::Error>(meter)?,
+                    Output::Shared(store) => store.check_payer::<H::Error>(meter)?,
+                }
+                if let Err(error) = converted? {
+                    return Ok(Some(error));
+                }
                 let chunk = pin!(transfer.fund(meter, Operation::Assign(value))).await?;
                 chunk.apply()?;
             }
@@ -202,7 +197,7 @@ impl Span {
     where
         H: BufferHost,
     {
-        if self.check_target(host, buffers)? {
+        if self.check_target(host, budget, buffers)? {
             let mut transfer = Transfer::new(host, self, Output::Shared(buffers))?;
             return pin!(edit(&mut transfer, budget)).await;
         }
@@ -226,7 +221,7 @@ impl Span {
     where
         H: BufferHost,
     {
-        if !self.check_target(host, buffers)? {
+        if !self.check_target(host, budget, buffers)? {
             return pin!(buffers.update(host, budget, self.id, |_, data, meter| {
                 write(data.get_mut(self.range()).ok_or(Fault::Capacity)?, meter)
             }))
@@ -265,10 +260,16 @@ impl Span {
         pin!(transfer.run(&mut memory, Operation::Publish(out))).await
     }
 
-    fn check_target<H>(self, host: &H, buffers: &Buffers<H>) -> Result<bool, Fault<H::Error>>
+    fn check_target<H>(
+        self,
+        host: &H,
+        budget: &Budget,
+        buffers: &Buffers<H>,
+    ) -> Result<bool, Fault<H::Error>>
     where
         H: BufferHost,
     {
+        buffers.check_payer(budget)?;
         let shape = buffers.shape(host, self.id)?;
         if shape.is_immutable() || shape.is_detached() || self.end > shape.byte_length() {
             return Err(Fault::InvalidState);
@@ -309,8 +310,66 @@ impl Span {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Overlap {
     Forward,
-    Within,
     Clone,
+}
+
+/// Two ranges in a single view. Neither the element type, backing identity
+/// nor count can differ. The store may still detach or shrink before copying.
+#[derive(Clone, Copy)]
+pub struct Within {
+    target: Span,
+    start: usize,
+    end: usize,
+}
+
+impl Within {
+    pub fn new<E>(
+        id: BufferId,
+        view: TypedArray,
+        shape: Buffer,
+        to: usize,
+        from: usize,
+        count: usize,
+    ) -> Result<Self, Fault<E>> {
+        let target = Span::elements(id, view, shape, to, count)?;
+        let source = Span::elements(id, view, shape, from, count)?;
+        Ok(Self {
+            target,
+            start: source.start,
+            end: source.end,
+        })
+    }
+
+    pub async fn copy<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
+        let target = self.target;
+        let extent = Span {
+            start: self.start.min(target.start),
+            end: self.end.max(target.end),
+            ..target
+        };
+        let shared = extent.check_target(host, budget, buffers)?;
+        // Shared copies use ordered byte accesses, including on overlap.
+        let target = if shared { target.raw() } else { target };
+        let source = Span {
+            start: self.start,
+            end: self.end,
+            ..target
+        };
+        let order = if self.start < target.start && target.start < self.end {
+            Order::Backward
+        } else {
+            Order::Forward
+        };
+        pin!(target.run(host, budget, buffers, Operation::Copy(source, order))).await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -323,8 +382,8 @@ enum Order {
 #[derive(Clone, Copy)]
 enum Operation<'a> {
     Copy(Span, Order),
-    Fill(Numeric),
-    Assign(Numeric),
+    Fill(Element),
+    Assign(Element),
     Reverse,
     Publish(&'a [u8]),
 }
@@ -413,7 +472,9 @@ impl<H: BufferHost> FundedChunk<'_, '_, H> {
             }
             .ok_or(Fault::InvalidState)?;
             match self.op {
-                Operation::Fill(value) | Operation::Assign(value) => self.set(index, value)?,
+                Operation::Fill(value) | Operation::Assign(value) => {
+                    self.write(index, value.bytes())?
+                }
                 Operation::Copy(source, order) => self.copy(source, order, index)?,
                 Operation::Publish(bytes) => {
                     let width = self.transfer.target.element.size();
@@ -431,43 +492,33 @@ impl<H: BufferHost> FundedChunk<'_, '_, H> {
         Ok(())
     }
 
-    fn set(&mut self, index: usize, value: Numeric) -> Result<(), Fault<H::Error>> {
-        let element = self.transfer.target.element;
-        let mut raw = [0; MAX_ELEMENT_BYTES];
-        let bytes = raw.get_mut(..element.size()).ok_or(Fault::InvalidState)?;
-        element
-            .set(bytes, ByteOrder::Little, value)
-            .map_err(|_| Fault::InvalidState)?;
-        self.write(index, bytes)
-    }
-
     fn swap(&mut self, lower: usize, upper: usize) -> Result<(), Fault<H::Error>> {
         let target = self.transfer.target;
-        let size = target.element.size();
-        let mut a = [0; MAX_ELEMENT_BYTES];
-        let mut b = [0; MAX_ELEMENT_BYTES];
-        let left = a.get_mut(..size).ok_or(Fault::InvalidState)?;
-        let right = b.get_mut(..size).ok_or(Fault::InvalidState)?;
-        self.read(target, lower, true, left)?;
-        self.read(target, upper, true, right)?;
-        self.write(lower, right)?;
-        self.write(upper, left)
+        let mut a = target.element.zero();
+        let mut b = target.element.zero();
+        self.read(target, lower, true, a.bytes_mut())?;
+        self.read(target, upper, true, b.bytes_mut())?;
+        self.write(lower, b.bytes())?;
+        self.write(upper, a.bytes())
     }
 
     fn copy(&mut self, source: Span, order: Order, index: usize) -> Result<(), Fault<H::Error>> {
-        let mut storage = [0; MAX_ELEMENT_BYTES];
-        let raw = storage
-            .get_mut(..source.element.size())
-            .ok_or(Fault::InvalidState)?;
-        self.read(source, index, !matches!(order, Order::Original), raw)?;
-        if source.element == self.transfer.target.element {
-            self.write(index, raw)
+        let mut raw = source.element.zero();
+        self.read(
+            source,
+            index,
+            !matches!(order, Order::Original),
+            raw.bytes_mut(),
+        )?;
+        let target = self.transfer.target.element;
+        if source.element == target {
+            self.write(index, raw.bytes())
         } else {
-            let value = source
-                .element
-                .get(raw, ByteOrder::Little)
+            let mut encoded = target.zero();
+            encoded
+                .set(raw.decode(ByteOrder::Little))
                 .map_err(|_| Fault::InvalidState)?;
-            self.set(index, value)
+            self.write(index, encoded.bytes())
         }
     }
 

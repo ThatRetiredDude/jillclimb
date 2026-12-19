@@ -8,7 +8,7 @@ use jillclimb_number_localize::Part;
 use jillclimb_number_round::WIDTH;
 use jillclimb_numbering_system::System;
 use jillclimb_policy::Fault;
-use jillclimb_relative_format::{Relative, Unit};
+use jillclimb_relative_format::{Finite, Relative, Unit};
 use jillclimb_relative_style::{Locale, Numeric, Options, Style};
 
 fn unit(name: &str) -> &'static Unit {
@@ -21,8 +21,14 @@ fn parts(
     options: Options,
 ) -> Vec<(&'static str, String, Option<&'static str>)> {
     let mut digits = [0; WIDTH];
-    let time =
-        Relative::new::<Infallible>(value, unit(name), options, &mut digits, |_| Ok(())).unwrap();
+    let time = Relative::new::<Infallible>(
+        Finite::new(value).unwrap(),
+        unit(name),
+        options,
+        &mut digits,
+        |_| Ok(()),
+    )
+    .unwrap();
     let mut parts = Vec::new();
     time.parts::<Infallible>(|kind, part, unit| {
         let text = match part {
@@ -115,18 +121,6 @@ fn date_fields() {
         assert!(Unit::parse(&bad.encode_utf16().collect::<Vec<_>>()).is_none());
     }
     assert!(Unit::parse(&[0xd800]).is_none());
-    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        assert!(
-            Relative::new::<Infallible>(
-                value,
-                unit("day"),
-                Options::default(),
-                &mut [0; WIDTH],
-                |_| Ok(())
-            )
-            .is_err()
-        );
-    }
 }
 
 /// Only the localized numeric parts carry a singular unit, including
@@ -159,7 +153,7 @@ fn digits() {
 fn failed_output() {
     let mut digits = [0; WIDTH];
     let value = Relative::new::<Infallible>(
-        1234.5,
+        Finite::new(1234.5).unwrap(),
         unit("year"),
         Options::default(),
         &mut digits,
@@ -240,9 +234,22 @@ fn failed_selection() {
     };
     let mut digits = [0; WIDTH];
     let stop = |_| Err(Fault::<Infallible>::Cancelled);
-    Relative::new(2.0, unit("day"), options, &mut digits, stop).unwrap();
+    Relative::new(
+        Finite::new(2.0).unwrap(),
+        unit("day"),
+        options,
+        &mut digits,
+        stop,
+    )
+    .unwrap();
     assert!(matches!(
-        Relative::new(2.0001, unit("day"), options, &mut digits, stop),
+        Relative::new(
+            Finite::new(2.0001).unwrap(),
+            unit("day"),
+            options,
+            &mut digits,
+            stop
+        ),
         Err(Fault::Cancelled)
     ));
     // An inflected literal still depends on metered plural selection.
@@ -251,7 +258,13 @@ fn failed_selection() {
         ..Options::default()
     };
     assert!(matches!(
-        Relative::new(2.0, unit("year"), options, &mut digits, stop),
+        Relative::new(
+            Finite::new(2.0).unwrap(),
+            unit("year"),
+            options,
+            &mut digits,
+            stop
+        ),
         Err(Fault::Cancelled)
     ));
 }

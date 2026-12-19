@@ -4,19 +4,19 @@
 use core::pin::pin;
 
 use jillclimb_access::{Get, Selection, select_named};
-use jillclimb_call::{Arguments, CallStep};
+use jillclimb_call::CallStep;
 use jillclimb_coerce::to_boolean;
-use jillclimb_heap::{Heap, HeapHost, PropertyRead};
-use jillclimb_intrinsic::ReflectMethod;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter, PropertyRead};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Change, Partial};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_proxy_trap::Reflect;
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Read {
     Complete(Partial),
     Invalid,
-    Intercept(Resume),
+    Intercept(Intercept),
     Getter {
         callee: ObjectId,
         receiver: ObjectId,
@@ -24,35 +24,58 @@ pub enum Read {
     },
 }
 
-/// Only fields already observed are retained. A getter can change a later
-/// field on the object or anywhere along its prototype chain.
+/// Continuation for a getter or a dispatched internal method.
+/// A continuation cannot issue an interception request.
+/// Checked by `//tests/suites/descriptor_value:descriptor_clients`.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    object: ObjectId,
-    field: Field,
-    phase: Phase,
-    update: Partial,
-    mixed: bool,
-}
+pub struct Resume(PendingGetter<Fields<Method>>);
 
 impl Resume {
+    /// Admit a reply before its caller charges fuel or propagates a throw.
+    pub fn check<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0.enter(heap)?;
+        Ok(())
+    }
+
     /// Continue with a normal return. The caller propagates a
     /// throw without resuming the read or changing the target property.
     pub fn read<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         returned: Value,
     ) -> Result<Read, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let fields = self.0.enter(heap)?;
         budget.check(host)?;
         heap.check_value(returned)?;
-        self.advance(host, budget, heap, Some(returned))
+        let value = match (fields.method, returned) {
+            (Method::Has, Value::Boolean(true)) => {
+                return Ok(Read::Intercept(Intercept(Self(
+                    heap.suspend_getter(fields.with_method(Method::Get))?,
+                ))));
+            }
+            (Method::Has, Value::Boolean(false)) => None,
+            (Method::Has, _) => return Err(Fault::InvalidState),
+            (Method::Get, value) => Some(value),
+        };
+        fields
+            .with_method(())
+            .advance(host, budget, heap, Next::Returned(value))
     }
+}
 
+/// A pending request cannot be resumed until dispatched.
+#[derive(Clone, Copy, Debug)]
+pub struct Intercept(Resume);
+
+impl Intercept {
     /// A has trap can alter the chain before the subsequent Get. Both
     /// operations must start at the original attributes object.
     pub async fn intercept<H>(
@@ -60,24 +83,24 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let method = match self.phase {
-            Phase::Ordinary => return Err(Fault::InvalidState),
-            Phase::Has => ReflectMethod::Has,
-            Phase::Get => ReflectMethod::Get,
-        };
         let mut units = [0; "configurable".len()];
-        let name = self.field.name(&mut units).ok_or(Fault::InvalidState)?;
+        let Resume(pending) = self.0;
+        let fields = pending.enter(heap)?;
+        let name = fields.field.name(&mut units).ok_or(Fault::InvalidState)?;
         let request = |heap: &Heap<H>, key| {
-            jillclimb_proxy_trap::reflect(
-                heap,
-                method,
-                Arguments::Two([Value::Object(self.object), Value::String(key)]),
-                self,
-            )
+            let key = PropertyKey::String(key).into();
+            let method = match fields.method {
+                Method::Has => Reflect::Has(key),
+                Method::Get => Reflect::Get {
+                    key,
+                    receiver: None,
+                },
+            };
+            jillclimb_proxy_trap::reflect(heap, fields.object, method, self.0)
         };
         if let Some(key) = heap.find(host, budget, name)? {
             return request(heap, key);
@@ -90,35 +113,55 @@ impl Resume {
         batch.commit();
         Ok(step)
     }
+}
 
+/// Only fields already observed are retained. A getter can change a later
+/// field on the object or anywhere along its prototype chain.
+#[derive(Clone, Copy, Debug)]
+struct Fields<M> {
+    method: M,
+    object: ObjectId,
+    field: Field,
+    configurable: Option<bool>,
+    enumerable: Option<bool>,
+}
+
+impl<M> Fields<M> {
+    fn with_method<N>(self, method: N) -> Fields<N> {
+        Fields {
+            method,
+            object: self.object,
+            field: self.field,
+            configurable: self.configurable,
+            enumerable: self.enumerable,
+        }
+    }
+}
+
+impl Fields<()> {
     fn advance<H>(
         mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
-        mut returned: Option<Value>,
+        heap: &mut Heap<H>,
+        mut next: Next,
     ) -> Result<Read, Fault<H::Error>>
     where
         H: HeapHost,
     {
         loop {
-            let value = match (self.phase, returned.take()) {
-                (Phase::Has, Some(Value::Boolean(true))) => {
-                    self.phase = Phase::Get;
-                    return Ok(Read::Intercept(self));
-                }
-                (Phase::Has, Some(Value::Boolean(false))) => None,
-                (Phase::Has, _) | (Phase::Get, None) => return Err(Fault::InvalidState),
-                (Phase::Ordinary | Phase::Get, Some(value)) => Some(value),
-                (Phase::Ordinary, None) => {
+            let value = match core::mem::replace(&mut next, Next::Lookup) {
+                Next::Returned(value) => value,
+                Next::Lookup => {
                     let mut units = [0; "configurable".len()];
                     let name = self.field.name(&mut units).ok_or(Fault::InvalidState)?;
                     match select_named(host, budget, heap, self.object, name)? {
                         Selection::Absent | Selection::Namespace(PropertyRead::Absent) => None,
                         Selection::Indexed(..) => return Err(Fault::InvalidState),
                         Selection::Proxy(_) | Selection::Namespace(PropertyRead::Uninitialized) => {
-                            self.phase = Phase::Has;
-                            return Ok(Read::Intercept(self));
+                            return Ok(Read::Intercept(Intercept(Resume(
+                                heap.suspend_getter(self.with_method(Method::Has))?,
+                            ))));
                         }
                         Selection::Own(desc)
                         | Selection::Namespace(PropertyRead::Present(desc)) => {
@@ -128,7 +171,9 @@ impl Resume {
                                     return Ok(Read::Getter {
                                         callee,
                                         receiver: self.object,
-                                        resume: self,
+                                        resume: Resume(
+                                            heap.suspend_getter(self.with_method(Method::Get))?,
+                                        ),
                                     });
                                 }
                             }
@@ -136,74 +181,66 @@ impl Resume {
                     }
                 }
             };
-            self.phase = Phase::Ordinary;
-            if let Some(value) = value {
-                match self.field {
-                    Field::Enumerable => self.update.enumerable = Some(to_boolean(heap, value)?),
-                    Field::Configurable => {
-                        self.update.configurable = Some(to_boolean(heap, value)?)
-                    }
-                    Field::Value => {
-                        self.update.change = Change::Data {
-                            value: Some(value),
-                            writable: None,
-                        };
-                    }
-                    Field::Writable => {
-                        let writable = Some(to_boolean(heap, value)?);
-                        if let Change::Data { writable: slot, .. } = &mut self.update.change {
-                            *slot = writable;
-                        } else {
-                            self.update.change = Change::Data {
-                                value: None,
-                                writable,
-                            };
-                        }
-                    }
-                    Field::Get | Field::Set => {
-                        let accessor = if let Value::Object(id) = value
-                            && heap.kind(id)?.is_callable()
-                        {
-                            Some(id)
-                        } else if matches!(value, Value::Undefined) {
-                            None
-                        } else {
-                            // An invalid get field prevents reading set.
-                            return Ok(Read::Invalid);
-                        };
-                        match &mut self.update.change {
-                            Change::Data { .. } => self.mixed = true,
-                            Change::Accessor { set, .. } => *set = Some(accessor),
-                            Change::Generic => {
-                                self.update.change = if self.field == Field::Get {
-                                    Change::Accessor {
-                                        get: Some(accessor),
-                                        set: None,
-                                    }
-                                } else {
-                                    Change::Accessor {
-                                        get: None,
-                                        set: Some(accessor),
-                                    }
-                                };
-                            }
-                        }
-                    }
-                }
-            }
             self.field = match self.field {
-                Field::Enumerable => Field::Configurable,
-                Field::Configurable => Field::Value,
-                Field::Value => Field::Writable,
-                Field::Writable => Field::Get,
-                Field::Get => Field::Set,
-                Field::Set => {
+                Field::Enumerable => {
+                    self.enumerable = value.map(|v| to_boolean(heap, v)).transpose()?;
+                    Field::Configurable
+                }
+                Field::Configurable => {
+                    self.configurable = value.map(|v| to_boolean(heap, v)).transpose()?;
+                    Field::Value
+                }
+                Field::Value => Field::Writable(value),
+                Field::Writable(data) => Field::Accessor(AccessorField::Get {
+                    value: data,
+                    writable: value.map(|v| to_boolean(heap, v)).transpose()?,
+                }),
+                Field::Accessor(field) => {
+                    let accessor = match value {
+                        None => None,
+                        Some(Value::Undefined) => Some(Accessor(None)),
+                        Some(Value::Object(id)) if heap.kind(id)?.is_callable() => {
+                            Some(Accessor(Some(id)))
+                        }
+                        // An invalid get field prevents reading set.
+                        Some(_) => return Ok(Read::Invalid),
+                    };
+                    let change = match (field, accessor) {
+                        (AccessorField::Get { value, writable }, get) => {
+                            self.field = Field::Accessor(match (value, writable, get) {
+                                (value, writable, None) => AccessorField::Set(value, writable),
+                                (None, None, Some(get)) => AccessorField::SetWithGetter(get),
+                                (_, _, Some(_)) => AccessorField::Mixed,
+                            });
+                            continue;
+                        }
+                        (AccessorField::Set(None, None), None) => Some(Change::Generic),
+                        (AccessorField::Set(Some(value), writable), None) => {
+                            Some(Change::Data { value, writable })
+                        }
+                        (AccessorField::Set(None, Some(flag)), None) => {
+                            Some(Change::Writable(flag))
+                        }
+                        (AccessorField::Set(None, None), Some(Accessor(set))) => {
+                            Some(Change::Setter(set))
+                        }
+                        (AccessorField::SetWithGetter(Accessor(get)), None) => {
+                            Some(Change::Getter(get))
+                        }
+                        (AccessorField::SetWithGetter(Accessor(get)), Some(Accessor(set))) => {
+                            Some(Change::Accessors { get, set })
+                        }
+                        (AccessorField::Mixed, _) | (AccessorField::Set(..), Some(_)) => None,
+                    };
                     budget.check(host)?;
-                    // Reject mixed properties only after observing both accessors.
-                    if self.mixed {
+                    let Some(change) = change else {
                         return Ok(Read::Invalid);
-                    }
-                    return Ok(Read::Complete(self.update));
+                    };
+                    return Ok(Read::Complete(Partial {
+                        configurable: self.configurable,
+                        enumerable: self.enumerable,
+                        change,
+                    }));
                 }
             };
         }
@@ -211,20 +248,18 @@ impl Resume {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Phase {
-    Ordinary,
+enum Method {
     Has,
     Get,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum Field {
     Enumerable,
     Configurable,
     Value,
-    Writable,
-    Get,
-    Set,
+    Writable(Option<Value>),
+    Accessor(AccessorField),
 }
 
 impl Field {
@@ -233,9 +268,11 @@ impl Field {
             Self::Enumerable => "enumerable",
             Self::Configurable => "configurable",
             Self::Value => "value",
-            Self::Writable => "writable",
-            Self::Get => "get",
-            Self::Set => "set",
+            Self::Writable(_) => "writable",
+            Self::Accessor(AccessorField::Get { .. }) => "get",
+            Self::Accessor(
+                AccessorField::Set(..) | AccessorField::SetWithGetter(_) | AccessorField::Mixed,
+            ) => "set",
         };
         let dest = units.get_mut(..name.len())?;
         for (unit, byte) in dest.iter_mut().zip(name.bytes()) {
@@ -245,10 +282,31 @@ impl Field {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AccessorField {
+    Get {
+        value: Option<Value>,
+        writable: Option<bool>,
+    },
+    Set(Option<Value>, Option<bool>),
+    SetWithGetter(Accessor),
+    /// Even when get conflicts with a data field, set must still be observed.
+    /// Neither conflicting payload is needed across that call.
+    Mixed,
+}
+
+enum Next {
+    Lookup,
+    Returned(Option<Value>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Accessor(Option<ObjectId>);
+
 pub fn read<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     object: ObjectId,
 ) -> Result<Read, Fault<H::Error>>
 where
@@ -256,12 +314,12 @@ where
 {
     budget.check(host)?;
     heap.check_value(Value::Object(object))?;
-    Resume {
+    Fields {
+        method: (),
         object,
         field: Field::Enumerable,
-        phase: Phase::Ordinary,
-        update: Partial::default(),
-        mixed: false,
+        configurable: None,
+        enumerable: None,
     }
-    .advance(host, budget, heap, None)
+    .advance(host, budget, heap, Next::Lookup)
 }

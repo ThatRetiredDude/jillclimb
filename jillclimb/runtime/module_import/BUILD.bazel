@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "module_import",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/module_import:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/bootstrap",
@@ -17,7 +20,7 @@ interpreter_library(
         "//jillclimb/runtime/operand",
         "//jillclimb/runtime/own_properties",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
     ],

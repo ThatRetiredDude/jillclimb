@@ -1,0 +1,6 @@
+(module
+        (type $a (array i32))
+        (global $n i32 (i32.const 1))
+        (global $a (ref $a) ({constructor}))
+        (global (mut (ref $a)) (array.new_fixed $a 0))
+        (func (export "length") (result i32) (array.len (global.get $a))))

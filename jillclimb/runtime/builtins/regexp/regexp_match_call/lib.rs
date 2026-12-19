@@ -3,22 +3,23 @@
 
 #![no_std]
 
+use core::ops::ControlFlow;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_result::List;
-use jillclimb_regexp_steps::Op;
+use jillclimb_regexp_steps::{Op, suspend};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(After);
+pub struct Resume(PendingGetter<After>);
 
 #[derive(Clone, Copy, Debug)]
 enum After {
@@ -38,14 +39,14 @@ impl Subject {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
     ) -> Result<Action, Fault<H::Error>>
     where
         H: HeapHost,
     {
         match jillclimb_regexp_get::native_flags(host, budget, heap, self.receiver) {
             Ok(Some(text)) => {
-                let modes = Modes::scan(host, budget, text.units(heap)?)?;
+                let modes = Modes::scan(host, budget, text.units()?)?;
                 Ok(Action::Start(self, modes))
             }
             Ok(None) => Ok(Action::Complete(TYPE_ERROR)),
@@ -101,19 +102,17 @@ impl Scan {
         H: HeapHost,
     {
         let prefix = registers.get(..self.count).ok_or(Fault::Capacity)?;
-        let mut size = List::primitive(self.subject.input)?.ok_or(Fault::InvalidState)?;
+        let mut size = List::primitive(heap, self.subject.input)?.ok_or(Fault::InvalidState)?;
+        let mut count = size.count(heap)?;
         for &text in prefix {
-            pin!(size.append_text(host, budget, heap, text)).await?;
+            pin!(count.append_text(host, budget, text)).await?;
         }
         pin!(size.reserve(host, budget, heap)).await?;
-        let mut batch = heap.batch();
-        let (mut writer, id) = size.write(host, budget, &mut batch)?;
+        let mut writer = size.write(host, budget, heap)?;
         for &text in prefix {
-            pin!(writer.append_text(host, budget, &mut batch, text)).await?;
+            pin!(writer.pass().append_text(host, budget, text)).await?;
         }
-        if size.length() != writer.length() {
-            return Err(Fault::InvalidState);
-        }
+        let (batch, id) = writer.finish()?;
         budget.check(host)?;
         batch.commit();
         Ok(id)
@@ -141,7 +140,7 @@ impl Then {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         value: Value,
     ) -> Result<Action, Fault<H::Error>>
     where
@@ -225,8 +224,27 @@ pub async fn resume<H>(
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
+    let action = match pin!(receive(host, budget, heap, registers.len(), state, result)).await? {
+        ControlFlow::Break(step) => return Ok(step),
+        ControlFlow::Continue(action) => action,
+    };
+    pin!(drive(host, budget, heap, registers, action)).await
+}
+
+async fn receive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    capacity: usize,
+    state: Resume,
+    result: Result<Value, Value>,
+) -> Result<ControlFlow<WorkStep<Resume>, Action>, Fault<H::Error>>
+where
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
+{
+    let saved = state.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
-    let required = match state.0 {
+    let required = match saved {
         After::Property(then, _) => then.count(),
         After::Exec(scan, _) => scan.count,
         After::Grow(scan, _) => {
@@ -236,15 +254,17 @@ where
             scan.slots()?
         }
     };
-    if registers.len() < required {
+    if capacity < required {
         return Err(Fault::Capacity);
     }
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
-        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
+        return Ok(ControlFlow::Break(WorkStep::Run(CallStep::Complete(
+            BuiltinStep::Throw(value),
+        ))));
     }
-    let action = match state.0 {
+    match saved {
         After::Property(then, after) => {
             let step = pin!(jillclimb_regexp_steps::resume(
                 host,
@@ -254,12 +274,7 @@ where
                 Ok(value)
             ))
             .await?;
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(WorkStep::Run(
-                    step.map_resume(|r| Resume(After::Property(then, r))),
-                ));
-            };
-            then.receive(host, budget, heap, value)?
+            finish_property(host, budget, heap, then, step)
         }
         After::Exec(scan, after) => {
             let step = pin!(jillclimb_regexp_exec::resume(
@@ -270,16 +285,10 @@ where
                 Ok(value)
             ))
             .await?;
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(WorkStep::Run(
-                    step.map_resume(|r| Resume(After::Exec(scan, r))),
-                ));
-            };
-            scan.received(value)?
+            finish_exec(heap, scan, step)
         }
-        After::Grow(scan, text) => Action::Append(scan, text),
-    };
-    pin!(drive(host, budget, heap, registers, action)).await
+        After::Grow(scan, text) => Ok(ControlFlow::Continue(Action::Append(scan, text))),
+    }
 }
 
 async fn drive<H>(
@@ -297,12 +306,10 @@ where
         action = match action {
             Action::Get(op, then) => {
                 let step = pin!(jillclimb_regexp_steps::begin(host, budget, heap, op)).await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(WorkStep::Run(
-                        step.map_resume(|r| Resume(After::Property(then, r))),
-                    ));
-                };
-                then.receive(host, budget, heap, value)?
+                match finish_property(host, budget, heap, then, step)? {
+                    ControlFlow::Break(step) => return Ok(step),
+                    ControlFlow::Continue(action) => action,
+                }
             }
             Action::Start(subject, modes) => {
                 let scan = Scan {
@@ -343,19 +350,17 @@ where
                     scan.subject.input
                 ))
                 .await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(WorkStep::Run(
-                        step.map_resume(|r| Resume(After::Exec(scan, r))),
-                    ));
-                };
-                scan.received(value)?
+                match finish_exec(heap, scan, step)? {
+                    ControlFlow::Break(step) => return Ok(step),
+                    ControlFlow::Continue(action) => action,
+                }
             }
             Action::Append(mut scan, text) => {
                 let slots = scan.slots()?;
                 let Some(slot) = registers.get_mut(scan.count) else {
                     return Ok(WorkStep::Prepare {
                         slots,
-                        resume: Resume(After::Grow(scan, text)),
+                        resume: Resume(heap.suspend_getter(After::Grow(scan, text))?),
                     });
                 };
                 *slot = text;
@@ -377,4 +382,38 @@ where
             Action::Complete(step) => return Ok(WorkStep::Run(CallStep::Complete(step))),
         };
     }
+}
+
+fn finish_property<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    then: Then,
+    step: CallStep<jillclimb_regexp_steps::Resume>,
+) -> Result<ControlFlow<WorkStep<Resume>, Action>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+        return Ok(ControlFlow::Continue(
+            then.receive(host, budget, heap, value)?,
+        ));
+    }
+    let step = suspend(heap, step, Resume, |r| After::Property(then, r))?;
+    Ok(ControlFlow::Break(WorkStep::Run(step)))
+}
+
+fn finish_exec<H>(
+    heap: &mut Heap<H>,
+    scan: Scan,
+    step: CallStep<jillclimb_regexp_exec::Resume>,
+) -> Result<ControlFlow<WorkStep<Resume>, Action>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+        return Ok(ControlFlow::Continue(scan.received(value)?));
+    }
+    let step = suspend(heap, step, Resume, |r| After::Exec(scan, r))?;
+    Ok(ControlFlow::Break(WorkStep::Run(step)))
 }

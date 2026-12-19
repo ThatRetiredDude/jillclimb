@@ -1,0 +1,1 @@
+(module (import "" "small" (memory 0)) (data (offset i32.const 65408 {adds}) "x"))

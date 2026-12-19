@@ -6,13 +6,15 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, Strings};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PendingGetter, Strings};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_property::Descriptor;
 use jillclimb_regexp::{Pattern, Slot};
-use jillclimb_regexp_history::History;
+use jillclimb_regexp_history::{History, Tracking};
+use jillclimb_regexp_instance::MatchIndex;
 use jillclimb_regexp_match::Match;
+use jillclimb_regexp_stack::{MatchAccess, MatchStack};
 use jillclimb_utf16::CodePoint;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -26,6 +28,7 @@ const SHORT_CAPTURE: usize = 8;
 pub struct Pending<'h, H: HeapHost> {
     batch: Batch<'h, H>,
     result: ObjectId,
+    history: Option<History>,
     update: Option<(ObjectId, PropertyKey, Value)>,
 }
 
@@ -35,21 +38,130 @@ where
 {
     /// Release pattern and matcher scratch before publishing. The host may
     /// request cancellation while dropping those buffers.
-    pub fn commit(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        history: Option<&History>,
-    ) -> Result<ObjectId, Fault<H::Error>> {
+    pub fn commit(self, host: &H, budget: &mut Budget) -> Result<ObjectId, Fault<H::Error>> {
         self.batch
-            .commit_regexp(host, budget, history, self.update, None)?;
+            .commit_regexp(host, budget, self.history.as_ref(), self.update, None)?;
         Ok(self.result)
     }
 }
 
-/// Captures and their measured storage needs. The immutable pattern and
-/// search buffers are borrowed until the result has been written.
-pub struct Captures<'p, 'w> {
+/// Offsets refer to this exact subject and pattern. Keep the heap and the
+/// search scratch borrowed until the result has been staged.
+pub struct Found<'h, 'p, 'w, H: HeapHost> {
+    heap: &'h mut Heap<H>,
+    budget: &'w mut Budget,
+    input: Value,
+    pattern: Pattern<'p>,
+    matched: Match<'w>,
+}
+
+impl<'h, 'p, 'w, H> Found<'h, 'p, 'w, H>
+where
+    H: HeapHost,
+{
+    pub async fn search(
+        host: &H,
+        stack: &'w mut MatchStack<'_, H::MatchBuffer>,
+        heap: &'h mut Heap<H>,
+        input: Value,
+        pattern: Pattern<'p>,
+        start: usize,
+    ) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: MatchAccess<MatchError = <H as Host>::Error>,
+    {
+        heap.check_payer(stack.budget())?;
+        let text = Text::converted(input)?;
+        let (matched, budget) =
+            pin!(stack.run(host, text.units(heap.strings()?)?, pattern, start)).await?;
+        Ok(matched.map(|matched| Self {
+            heap,
+            budget,
+            input,
+            pattern,
+            matched,
+        }))
+    }
+
+    pub fn history(
+        &mut self,
+        host: &H,
+        receiver: ObjectId,
+    ) -> Result<Option<History>, Fault<H::Error>> {
+        Tracking::receiver(self.heap, receiver, self.input)?.matched(
+            host,
+            self.budget,
+            self.pattern.captures(),
+            &self.matched,
+        )
+    }
+
+    pub const fn range(&self) -> Range<usize> {
+        self.matched.whole()
+    }
+
+    pub async fn measure(self, host: &H) -> Result<Captures<'h, 'p, 'w, H>, Fault<H::Error>> {
+        self.budget.charge_fuel(host, 1).await?;
+        let whole = self.range();
+        let input = Text::converted(self.input)?;
+        let len = input.units(self.heap.strings()?)?.len();
+        let mut layout = pin!(Layout::measure(
+            host,
+            self.budget,
+            len,
+            self.pattern,
+            &self.matched
+        ))
+        .await?;
+        if !matches!(self.input, Value::String(_)) {
+            layout.add(1, len)?;
+        }
+        Ok(Captures {
+            heap: self.heap,
+            budget: self.budget,
+            input,
+            pattern: self.pattern,
+            matched: self.matched,
+            whole,
+            layout,
+        })
+    }
+
+    /// Stage history and any `lastIndex` write from the same successful
+    /// search. Scratch can then be released before publishing the result.
+    pub async fn prepare(
+        mut self,
+        host: &H,
+        last: MatchIndex,
+    ) -> Result<Pending<'h, H>, Fault<H::Error>> {
+        let receiver = last.receiver(self.heap)?;
+        let last = last.index();
+        let flags = self.pattern.flags();
+        let update = if flags.global() || flags.sticky() {
+            if !last.writable() {
+                return Err(Fault::InvalidState);
+            }
+            Some((receiver, last.key(), number(self.range().end)?))
+        } else {
+            None
+        };
+        let history = self.history(host, receiver)?;
+        let captured = pin!(self.measure(host)).await?;
+        let (batch, result, _) = pin!(captured.write(host, 0, 0)).await?;
+        Ok(Pending {
+            batch,
+            result,
+            history,
+            update,
+        })
+    }
+}
+
+/// The storage bound belongs to one match, not to a set of independent
+/// offsets and strings the caller can replace after measurement.
+pub struct Captures<'h, 'p, 'w, H: HeapHost> {
+    heap: &'h mut Heap<H>,
+    budget: &'w mut Budget,
     input: Text,
     pattern: Pattern<'p>,
     matched: Match<'w>,
@@ -57,65 +169,12 @@ pub struct Captures<'p, 'w> {
     layout: Layout,
 }
 
-impl<'p, 'w> Captures<'p, 'w> {
-    pub async fn measure<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        input: StringId,
-        pattern: Pattern<'p>,
-        matched: Match<'w>,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        pin!(Self::primitive(
-            host,
-            budget,
-            heap,
-            Value::String(input),
-            pattern,
-            matched
-        ))
-        .await
-    }
-
-    /// Size an already converted subject. Its previously private spelling
-    /// becomes observable only when the result or callback arguments commit.
-    pub async fn primitive<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        input: Value,
-        pattern: Pattern<'p>,
-        matched: Match<'w>,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        budget.charge_fuel(host, 1).await?;
-        let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
-        let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
-        let len = text.units(heap.strings()?)?.len();
-        let mut layout = pin!(Layout::measure(host, budget, len, pattern, &matched)).await?;
-        if !matches!(input, Value::String(_)) {
-            layout.add(1, len)?;
-        }
-        Ok(Self {
-            input: text,
-            pattern,
-            matched,
-            whole,
-            layout,
-        })
-    }
-
-    pub const fn slots(&self) -> usize {
-        self.layout.slots
-    }
-
-    pub const fn units(&self) -> usize {
-        self.layout.units
+impl<'h, 'w, H> Captures<'h, '_, 'w, H>
+where
+    H: HeapHost,
+{
+    pub fn subject(&self) -> Result<&[u16], Fault<H::Error>> {
+        self.input.units(self.heap.strings()?)
     }
 
     pub const fn range(&self) -> &Range<usize> {
@@ -132,26 +191,28 @@ impl<'p, 'w> Captures<'p, 'w> {
     /// Stage callable replacement arguments in the caller's private work
     /// registers. Their contents are valid only after the batch commits.
     /// Neither a result array nor indices are observable to the replacer.
-    pub async fn arguments<H>(
+    pub async fn arguments(
         self,
         host: &H,
-        budget: &mut Budget,
-        batch: &mut Batch<'_, H>,
         registers: &mut [Value],
-    ) -> Result<usize, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        budget.check(host)?;
+    ) -> Result<(Batch<'h, H>, usize), Fault<H::Error>> {
         let count = self.argument_count().ok_or(Fault::Overflow)?;
         let registers = registers.get_mut(..count).ok_or(Fault::Capacity)?;
+        let budget = self.budget;
+        pin!(
+            self.heap
+                .reserve(host, budget, self.layout.slots, self.layout.units)
+        )
+        .await?;
+        let mut batch = self.heap.batch();
+        budget.check(host)?;
         let mut next = registers.iter_mut();
         let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
-        let input = self.input.intern(host, budget, batch)?;
+        let input = self.input.intern(host, budget, &mut batch)?;
         let mut builder = Builder {
             host,
             budget,
-            heap: batch,
+            heap: &mut batch,
             prototype,
         };
         let groups = builder.groups(&self.layout)?;
@@ -167,36 +228,47 @@ impl<'p, 'w> Captures<'p, 'w> {
             *next.next().ok_or(Fault::Capacity)? = Value::Object(groups);
         }
         budget.check(host)?;
-        Ok(count)
+        Ok((batch, count))
     }
 
-    /// Write into pre-reserved, unpublished storage. The caller may stage
-    /// an iterator result in the same transaction before releasing scratch.
-    pub async fn write<H>(
+    /// An iterator may need space in this same transaction for its
+    /// iterator result. No reservation can detach the match from its heap.
+    pub async fn write(
         self,
         host: &H,
-        budget: &mut Budget,
-        batch: &mut Batch<'_, H>,
-    ) -> Result<ObjectId, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+        extra_slots: usize,
+        extra_units: usize,
+    ) -> Result<(Batch<'h, H>, ObjectId, &'w mut Budget), Fault<H::Error>> {
+        let slots = self
+            .layout
+            .slots
+            .checked_add(extra_slots)
+            .ok_or(Fault::Overflow)?;
+        let units = self
+            .layout
+            .units
+            .checked_add(extra_units)
+            .ok_or(Fault::Overflow)?;
+        let budget = self.budget;
+        pin!(self.heap.reserve(host, budget, slots, units)).await?;
+        let mut batch = self.heap.batch();
         let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
-        let input = self.input.intern(host, budget, batch)?;
+        let input = self.input.intern(host, budget, &mut batch)?;
         let mut builder = Builder {
             host,
             budget,
-            heap: batch,
+            heap: &mut batch,
             prototype,
         };
-        pin!(builder.build(
+        let result = pin!(builder.build(
             input,
             self.pattern,
             &self.matched,
             &self.layout,
             self.whole.start,
         ))
-        .await
+        .await?;
+        Ok((batch, result, budget))
     }
 }
 
@@ -204,50 +276,58 @@ impl<'p, 'w> Captures<'p, 'w> {
 /// symbol methods. The first pass sizes storage. The second runs inside the
 /// caller's batch and must repeat the same inert search.
 pub struct List {
+    owner: PendingGetter<()>,
     input: Subject,
-    phase: Phase,
+    layout: Layout,
 }
 
 impl List {
-    pub const fn measure(input: StringId) -> Self {
-        Self::new(Subject::Stored(input))
-    }
-
     /// Keep primitive spellings out of the heap until a substring is needed.
-    pub fn primitive<E>(value: Value) -> Result<Option<Self>, Fault<E>> {
-        if let Value::String(id) = value {
-            return Ok(Some(Self::measure(id)));
-        }
-        let Some(text) = Text::new(value)? else {
+    pub fn primitive<H>(heap: &mut Heap<H>, value: Value) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let input = if let Value::String(id) = value {
+            Subject::Stored(id)
+        } else if let Some(text) = Text::new(value)? {
+            Subject::Primitive(text)
+        } else {
             return Ok(None);
         };
-        Ok(Some(Self::new(Subject::Primitive(text))))
+        Ok(Some(Self {
+            owner: heap.suspend_getter(())?,
+            input,
+            layout: Layout {
+                length: 0,
+                named: false,
+                slots: 1,
+                units: 0,
+            },
+        }))
     }
 
     pub fn subject<'a, H>(&'a self, heap: &'a Heap<H>) -> Result<&'a [u16], Fault<H::Error>>
     where
         H: HeapHost,
     {
+        self.owner.enter(heap)?;
         self.input.units(heap.strings()?)
     }
 
-    const fn new(input: Subject) -> Self {
-        Self {
-            input,
-            phase: Phase::Measure(Layout {
-                length: 0,
-                named: false,
-                slots: 1,
-                units: 0,
-            }),
-        }
+    pub const fn length(&self) -> u32 {
+        self.layout.length
     }
 
-    pub const fn length(&self) -> u32 {
-        match &self.phase {
-            Phase::Measure(layout) => layout.length,
-            Phase::Write { length, .. } => *length,
-        }
+    pub fn count<'a, H>(&'a mut self, heap: &'a mut Heap<H>) -> Result<Pass<'a, H>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.owner.enter(heap)?;
+        Ok(Pass {
+            input: self.input,
+            heap,
+            phase: Phase::Measure(&mut self.layout),
+        })
     }
 
     pub async fn reserve<H>(
@@ -259,57 +339,118 @@ impl List {
     where
         H: HeapHost,
     {
-        let Phase::Measure(layout) = &self.phase else {
-            return Err(Fault::InvalidState);
-        };
+        self.owner.enter(heap)?;
+        let layout = &self.layout;
         pin!(heap.reserve(host, budget, layout.slots, layout.units)).await
     }
 
-    /// Call after reservation, inside an unpublished heap batch. Before
-    /// committing, verify the returned writer reaches the measured length.
-    pub fn write<H>(
+    /// Keep the result private until its measured length has been written.
+    pub fn write<'h, H>(
         &self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<(Self, ObjectId), Fault<H::Error>>
+        heap: &'h mut Heap<H>,
+    ) -> Result<Writer<'h, H>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let Phase::Measure(layout) = &self.phase else {
-            return Err(Fault::InvalidState);
-        };
-        let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+        self.owner.enter(heap)?;
+        heap.check_payer(budget)?;
+        let mut batch = heap.batch();
+        let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
         let mut builder = Builder {
             host,
             budget,
-            heap,
+            heap: &mut batch,
             prototype,
         };
-        let array = builder.array(layout.length)?;
-        let writer = Self {
+        let array = builder.array(self.layout.length)?;
+        Ok(Writer {
+            batch,
             input: self.input,
+            array,
+            prototype,
+            length: 0,
+            total: self.layout.length,
+        })
+    }
+}
+
+/// Dropping a writer rolls back its array and prevents further writes into
+/// the same slots if a subsequent batch reuses them.
+#[must_use]
+pub struct Writer<'h, H: HeapHost> {
+    batch: Batch<'h, H>,
+    input: Subject,
+    array: ObjectId,
+    prototype: ObjectId,
+    length: u32,
+    total: u32,
+}
+
+impl<'h, H> Writer<'h, H>
+where
+    H: HeapHost,
+{
+    pub fn pass(&mut self) -> Pass<'_, H> {
+        Pass {
+            input: self.input,
+            heap: &mut self.batch,
             phase: Phase::Write {
-                array,
-                prototype,
-                length: 0,
-                total: layout.length,
+                array: self.array,
+                prototype: self.prototype,
+                length: &mut self.length,
+                total: self.total,
             },
-        };
-        Ok((writer, array))
+        }
+    }
+
+    pub fn finish(self) -> Result<(Batch<'h, H>, ObjectId), Fault<H::Error>> {
+        if self.length != self.total {
+            return Err(Fault::InvalidState);
+        }
+        Ok((self.batch, self.array))
+    }
+}
+
+/// The same capture search can measure and fill a result, without access
+/// to a replaceable heap or a detached mutable array record.
+pub struct Pass<'a, H: HeapHost> {
+    input: Subject,
+    heap: &'a mut Heap<H>,
+    phase: Phase<'a>,
+}
+
+impl<H> Pass<'_, H>
+where
+    H: HeapHost,
+{
+    pub const fn length(&self) -> u32 {
+        match &self.phase {
+            Phase::Measure(layout) => layout.length,
+            Phase::Write { length, .. } => **length,
+        }
+    }
+
+    /// Length from the counting pass, available only while filling the array.
+    pub const fn measured(&self) -> Option<u32> {
+        match self.phase {
+            Phase::Measure(_) => None,
+            Phase::Write { total, .. } => Some(total),
+        }
+    }
+
+    pub fn subject(&self) -> Result<&[u16], Fault<H::Error>> {
+        self.input.units(self.heap.strings()?)
     }
 
     /// An absent range contributes an own array element with value undefined.
-    pub async fn push<H>(
+    pub async fn push(
         &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
         range: Option<Range<usize>>,
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+    ) -> Result<(), Fault<H::Error>> {
         let element = match range {
             Some(range) => Element::Substring {
                 start: range.start,
@@ -317,28 +458,26 @@ impl List {
             },
             None => Element::Capture(Value::Undefined),
         };
-        pin!(self.append(host, budget, heap, element)).await
+        pin!(self.append(host, budget, element)).await
     }
 
     /// A custom global matcher can return a primitive for its whole
     /// match. Stage its string spelling together with the result array.
-    pub async fn append_text<H>(
+    pub async fn append_text(
         &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
         value: Value,
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+    ) -> Result<(), Fault<H::Error>> {
         if matches!(value, Value::String(_)) {
-            return pin!(self.append(host, budget, heap, Element::Capture(value))).await;
+            return pin!(self.append(host, budget, Element::Capture(value))).await;
         }
+        self.heap.check_payer(budget)?;
         budget.charge_fuel(host, 1).await?;
         let Some(text) = Text::new(value)? else {
             return Err(Fault::InvalidState);
         };
+        let heap = &mut *self.heap;
         let value = match &mut self.phase {
             Phase::Measure(layout) => {
                 layout.add(1, text.units(heap.strings()?)?.len())?;
@@ -346,23 +485,21 @@ impl List {
             }
             Phase::Write { .. } => Value::String(text.intern(host, budget, heap)?),
         };
-        pin!(self.append(host, budget, heap, Element::Capture(value))).await
+        pin!(self.append(host, budget, Element::Capture(value))).await
     }
 
     /// Custom splitters may return arbitrary captures. Preserve their
     /// identity and type without coercing them or inspecting properties.
-    pub async fn append<H>(
+    pub async fn append(
         &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
         element: Element,
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+    ) -> Result<(), Fault<H::Error>> {
+        self.heap.check_payer(budget)?;
         budget.charge_fuel(host, 1).await?;
         let i = self.length();
+        let heap = &mut *self.heap;
         let next = i.checked_add(1).ok_or(Fault::Overflow)?;
         match &mut self.phase {
             Phase::Measure(layout) => {
@@ -400,7 +537,7 @@ impl List {
                     Element::Capture(value) => value,
                 };
                 builder.define(*array, key, value)?;
-                *length = next;
+                **length = next;
             }
         }
         Ok(())
@@ -429,12 +566,12 @@ impl Subject {
     }
 }
 
-enum Phase {
-    Measure(Layout),
+enum Phase<'a> {
+    Measure(&'a mut Layout),
     Write {
         array: ObjectId,
         prototype: ObjectId,
-        length: u32,
+        length: &'a mut u32,
         total: u32,
     },
 }
@@ -479,7 +616,7 @@ impl Layout {
         }
         for i in 0..length {
             budget.charge_fuel(host, 1).await?;
-            let range = matched.capture(i);
+            let range = matched.capture(i).map_err(|_| Fault::InvalidState)?;
             if indices {
                 // One element on the indices array. Present captures add a
                 // fresh pair array with two properties.
@@ -695,7 +832,7 @@ where
         } else {
             None
         };
-        let value = if let Some(range) = matched.capture(i) {
+        let value = if let Some(range) = matched.capture(i).map_err(|_| Fault::InvalidState)? {
             Value::String(pin!(self.substring(Subject::Stored(input), range)).await?)
         } else {
             Value::Undefined
@@ -741,11 +878,12 @@ where
             if let Some((record, keys)) = indices {
                 // Each numbered pair is distinct. Its corresponding named
                 // entry aliases the same object, even when ranges coincide.
-                let pair = if let Some(range) = matched.capture(i) {
-                    Value::Object(self.pair(range, keys)?)
-                } else {
-                    Value::Undefined
-                };
+                let pair =
+                    if let Some(range) = matched.capture(i).map_err(|_| Fault::InvalidState)? {
+                        Value::Object(self.pair(range, keys)?)
+                    } else {
+                        Value::Undefined
+                    };
                 self.capture(record, index, name, pair)?;
             }
         }
@@ -785,66 +923,6 @@ where
 struct Record {
     array: ObjectId,
     groups: Option<ObjectId>,
-}
-
-/// Create all guest-visible results of a match in one transaction. For a
-/// global or sticky pattern, the caller supplies the previously checked own
-/// writable `lastIndex` data property to update as part of publication.
-pub async fn prepare<'h, H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &'h mut Heap<H>,
-    input: StringId,
-    pattern: Pattern<'_>,
-    matched: Match<'_>,
-    update: Option<(ObjectId, PropertyKey)>,
-) -> Result<Pending<'h, H>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(prepare_primitive(
-        host,
-        budget,
-        heap,
-        Value::String(input),
-        pattern,
-        matched,
-        update
-    ))
-    .await
-}
-
-/// Stage a text-compatible primitive and the complete result together.
-/// The caller must finish observable subject conversion before matching.
-pub async fn prepare_primitive<'h, H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &'h mut Heap<H>,
-    input: Value,
-    pattern: Pattern<'_>,
-    matched: Match<'_>,
-    update: Option<(ObjectId, PropertyKey)>,
-) -> Result<Pending<'h, H>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let captured = pin!(Captures::primitive(
-        host, budget, heap, input, pattern, matched
-    ))
-    .await?;
-    let update = if let Some((id, key)) = update {
-        Some((id, key, number(captured.range().end)?))
-    } else {
-        None
-    };
-    pin!(heap.reserve(host, budget, captured.slots(), captured.units())).await?;
-    let mut batch = heap.batch();
-    let result = pin!(captured.write(host, budget, &mut batch)).await?;
-    Ok(Pending {
-        batch,
-        result,
-        update,
-    })
 }
 
 fn number<E>(index: usize) -> Result<Value, Fault<E>> {

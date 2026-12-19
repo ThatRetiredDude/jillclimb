@@ -1,15 +1,17 @@
 //! Array sort and `toSorted`. Source reads, comparisons and ordered writes
 //! are separate phases. Work values live in the invoking native frame.
 #![no_std]
+#![forbid(unsafe_code)]
 
+use core::ops::ControlFlow::{self, Break, Continue};
 use core::pin::pin;
 
 use jillclimb_array_read::Mode;
 use jillclimb_array_write::Action;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intrinsic::ArrayMethod;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
+use jillclimb_intrinsic::SortMethod;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, Value};
@@ -35,15 +37,6 @@ enum Phase {
 }
 
 impl Phase {
-    const fn length(self) -> usize {
-        match self {
-            Self::Length(..) => 0,
-            Self::Prepared(sort) | Self::Compare(sort, ..) => sort.length,
-            Self::Reading(read, _) => read.sort.length,
-            Self::Writing(write, _) => write.length,
-        }
-    }
-
     fn check<H>(
         self,
         host: &H,
@@ -55,8 +48,17 @@ impl Phase {
     where
         H: HeapHost,
     {
+        // Register preparation and every guest call release the heap borrow.
+        // Check even a throw before charging or touching either workspace.
+        let (receiver, length) = match self {
+            Self::Length(input, _) => (input.object, 0),
+            Self::Prepared(sort) | Self::Compare(sort, ..) => (sort.input.object, sort.length),
+            Self::Reading(read, _) => (read.sort.input.object, read.sort.length),
+            Self::Writing(write, _) => (write.object, write.length),
+        };
+        receiver.enter(heap)?;
         budget.charge(host, Resource::Fuel, 1)?;
-        let size = jillclimb_stable_sort::slots(self.length()).ok_or(Fault::Overflow)?;
+        let size = jillclimb_stable_sort::slots(length).ok_or(Fault::Overflow)?;
         if slots != size {
             return Err(Fault::Capacity);
         }
@@ -66,9 +68,9 @@ impl Phase {
 
 #[derive(Clone, Copy, Debug)]
 struct Input {
-    object: ObjectId,
+    object: PendingGetter<ObjectId>,
     comparator: Option<ObjectId>,
-    copy: bool,
+    method: SortMethod,
 }
 
 impl Input {
@@ -82,7 +84,7 @@ impl Input {
             }
         };
         // ArrayCreate's length check is observable before any index reads.
-        if self.copy && u32::try_from(length).is_err() {
+        if self.method == SortMethod::ToSorted && u32::try_from(length).is_err() {
             return Ok(Step::Run(CallStep::Complete(BuiltinStep::Error(
                 ErrorKind::Range,
             ))));
@@ -167,7 +169,7 @@ impl Read {
 
 #[derive(Clone, Copy, Debug)]
 struct Write {
-    object: ObjectId,
+    object: PendingGetter<ObjectId>,
     length: usize,
     first: usize,
     count: usize,
@@ -217,16 +219,15 @@ impl Work {
                                 .await?;
                         Self::Merge(read.sort, step)
                     } else {
-                        let mode = if read.sort.input.copy {
-                            Mode::Dense
-                        } else {
-                            Mode::Sparse
+                        let mode = match read.sort.input.method {
+                            SortMethod::ToSorted => Mode::Dense,
+                            SortMethod::Sort => Mode::Sparse,
                         };
                         let step = pin!(jillclimb_array_read::begin(
                             host,
                             budget,
                             heap,
-                            read.sort.input.object,
+                            read.sort.input.object.enter(heap)?,
                             read.next,
                             mode
                         ))
@@ -234,14 +235,8 @@ impl Work {
                         read.received(registers, step)?
                     }
                 }
-                Self::Merge(
-                    sort,
-                    jillclimb_stable_sort::Step::Compare {
-                        left,
-                        right,
-                        resume,
-                    },
-                ) => {
+                Self::Merge(sort, jillclimb_stable_sort::Step::Compare(resume)) => {
+                    let [left, right] = resume.pair();
                     // Ask whether the incoming value precedes the earlier
                     // one. Ties still take the earlier run. Default string
                     // conversions keep their left-to-right effect order.
@@ -263,7 +258,7 @@ impl Work {
                     sort.compared(host, budget, registers, resume, step).await?
                 }
                 Self::Merge(sort, jillclimb_stable_sort::Step::Done { first, count }) => {
-                    if sort.input.copy {
+                    if sort.input.method == SortMethod::ToSorted {
                         let object =
                             pin!(copied(host, budget, heap, registers, first, count)).await?;
                         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
@@ -282,7 +277,7 @@ impl Work {
                     let index = write.next;
                     if index == write.length {
                         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
-                            write.object,
+                            write.object.enter(heap)?,
                         ))));
                     }
                     let action = write.advance(registers)?;
@@ -290,7 +285,7 @@ impl Work {
                         host,
                         budget,
                         heap,
-                        write.object,
+                        write.object.enter(heap)?,
                         index,
                         action
                     ))
@@ -330,25 +325,19 @@ where
     Ok(result)
 }
 
-pub const fn handles(method: ArrayMethod) -> bool {
-    matches!(method, ArrayMethod::Sort | ArrayMethod::ToSorted)
-}
-
 /// The comparator is validated before the receiver or its length is read.
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: ArrayMethod,
+    method: SortMethod,
     call: Call<'_>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
-    if !handles(method) {
-        return Err(Fault::Unsupported);
-    }
     if call.new_target.is_some() {
         return Ok(Step::Run(TYPE_ERROR));
     }
@@ -366,9 +355,9 @@ where
         return Ok(Step::Run(TYPE_ERROR));
     };
     let input = Input {
-        object,
+        object: heap.suspend_getter(object)?,
         comparator,
-        copy: method == ArrayMethod::ToSorted,
+        method,
     };
     let step = pin!(jillclimb_array_length::begin(host, budget, heap, object)).await?;
     input.length(step)
@@ -386,11 +375,41 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    // Rejoin the stores before the first charge, comparator or register
+    // write. An integer handle alone does not identify its decimal value.
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     let (Ok(value) | Err(value)) = result;
     resume.0.check(host, budget, heap, registers.len(), value)?;
     if result.is_err() {
         return Ok(Step::Run(CallStep::Complete(BuiltinStep::Throw(value))));
     }
+    // Unwind comparator and callback frames before resuming indexed access.
+    let work = match pin!(received(
+        host, budget, heap, integers, registers, resume, value
+    ))
+    .await?
+    {
+        Break(step) => return Ok(step),
+        Continue(work) => work,
+    };
+    pin!(work.run(host, budget, heap, integers, registers))
+        .await
+        .map(Step::Run)
+}
+
+async fn received<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    registers: &mut [Value],
+    resume: Resume,
+    value: Value,
+) -> Result<ControlFlow<Step, Work>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
     let work = match resume.0 {
         Phase::Length(input, next) => {
             let step = pin!(jillclimb_array_length::resume(
@@ -401,7 +420,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return input.length(step);
+            return input.length(step).map(Break);
         }
         Phase::Prepared(sort) => {
             if !matches!(value, Value::Undefined) {
@@ -414,9 +433,7 @@ where
             }))
         }
         Phase::Reading(read, next) => {
-            let step =
-                pin!(next.resume(host, budget, heap, read.sort.input.object, read.next, value))
-                    .await?;
+            let step = pin!(next.resume(host, budget, heap, value)).await?;
             read.received(registers, step)
         }
         Phase::Compare(sort, merge, next) => {
@@ -433,12 +450,10 @@ where
         }
         Phase::Writing(write, next) => {
             if !next.accepted(value)? {
-                return Ok(Step::Run(TYPE_ERROR));
+                return Ok(Break(Step::Run(TYPE_ERROR)));
             }
             Ok(Work::Write(write))
         }
     }?;
-    pin!(work.run(host, budget, heap, integers, registers))
-        .await
-        .map(Step::Run)
+    Ok(Continue(work))
 }

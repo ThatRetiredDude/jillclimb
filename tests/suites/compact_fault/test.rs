@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use jillclimb::bytecode::BytecodeError;
 use jillclimb::{
     BindingError, Budget, Capability, Fault, Host, Limit, Policy, Resource, SnapshotError, Stop,
+    live,
 };
 
 #[derive(Default)]
@@ -62,13 +63,13 @@ fn live_reservation_cancellation_keeps_outer_charge() {
         let host = CancelOnSecondPoll::default();
         let mut budget = Budget::new(&policy);
         {
-            let mut outer = budget.reserve(&host, memory, 7).unwrap();
+            let mut outer = budget.reserve(&host, live::MemoryBytes, 7).unwrap();
             assert_eq!(
-                outer.reserve_live(&host, memory, 0).unwrap_err(),
+                outer.reserve_live(&host, live::MemoryBytes, 0).unwrap_err(),
                 Stop::Cancelled
             );
             assert_eq!(outer.used(memory), 7);
-            assert_eq!(outer.storage_bytes(), Some(7));
+            assert_eq!(outer.storage_bytes(), 7);
         }
         assert_eq!(budget.used(memory), 0);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
@@ -87,16 +88,23 @@ fn live_reservation_boundary_and_transfer() {
             let mut budget = Budget::new(&policy);
             let first = CancelOnSecondPoll::default();
             let second = CancelOnSecondPoll::default();
-            budget.reserve_live(&first, memory, limit).unwrap().keep();
+            budget
+                .reserve_live(&first, live::MemoryBytes, limit)
+                .unwrap()
+                .keep();
             assert_eq!(
-                budget.reserve_live(&second, memory, 1).unwrap_err(),
+                budget
+                    .reserve_live(&second, live::MemoryBytes, 1)
+                    .unwrap_err(),
                 Stop::Exhausted(memory)
             );
             assert_eq!(budget.used(memory), limit);
-            budget.release::<Infallible>(memory, limit).unwrap();
+            budget
+                .release::<Infallible>(live::MemoryBytes, limit)
+                .unwrap();
             assert_eq!(budget.used(memory), 0);
             assert_eq!(
-                budget.reserve(&first, memory, 0).unwrap_err(),
+                budget.reserve(&first, live::MemoryBytes, 0).unwrap_err(),
                 Fault::Exhausted(memory)
             );
             assert_eq!(first.0.load(Ordering::Relaxed), 1);

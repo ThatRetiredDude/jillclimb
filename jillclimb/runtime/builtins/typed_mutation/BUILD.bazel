@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "typed_mutation",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/typed_mutation:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/buffers",

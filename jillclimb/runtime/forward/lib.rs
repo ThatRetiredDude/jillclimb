@@ -5,17 +5,25 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intrinsic::FunctionMethod;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
+#[derive(Clone, Copy, Debug)]
+pub enum Method {
+    Call,
+    Apply,
+}
+
 /// Continuation for `CreateListFromArrayLike`. The length is captured once.
 /// Every element lookup observes prior getters and uses the original object.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
+pub struct Resume(PendingGetter<Element>);
+
+#[derive(Clone, Copy, Debug)]
+struct Element {
     object: ObjectId,
     index: usize,
     count: usize,
@@ -27,12 +35,13 @@ pub fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    method: FunctionMethod,
+    method: Method,
     call: Call<'_>,
 ) -> Result<CallStep<()>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge(host, Resource::Fuel, 1)?;
     let Value::Object(callee) = call.receiver else {
         return Ok(CallStep::Complete(TYPE_ERROR));
@@ -40,10 +49,9 @@ where
     if call.new_target.is_some() || !heap.kind(callee)?.is_callable() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
-    let args = if method == FunctionMethod::Call {
-        Source::Skip(1)
-    } else if method == FunctionMethod::Apply {
-        match call.arg(1) {
+    let args = match method {
+        Method::Call => Source::Skip(1),
+        Method::Apply => match call.arg(1) {
             Value::Undefined | Value::Null => Source::Values(Arguments::None),
             Value::Object(object) => Source::ArrayLike(object),
             Value::Boolean(_)
@@ -53,9 +61,7 @@ where
             | Value::BigInt(_) => {
                 return Ok(CallStep::Complete(TYPE_ERROR));
             }
-        }
-    } else {
-        return Err(Fault::InvalidState);
+        },
     };
     Ok(CallStep::Forward {
         callee,
@@ -78,6 +84,7 @@ pub async fn fill<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     if heap.try_copy_dense_array(host, budget, object, window)? {
         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
     }
@@ -95,6 +102,8 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let resume = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -135,11 +144,14 @@ where
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             *window.get_mut(index).ok_or(Fault::Capacity)? = value;
         } else {
-            return Ok(step.map_resume(|()| Resume {
-                object,
-                index,
-                count,
-            }));
+            return step.try_map_resume(|()| {
+                heap.suspend_getter(Element {
+                    object,
+                    index,
+                    count,
+                })
+                .map(Resume)
+            });
         }
     }
     budget.check(host)?;

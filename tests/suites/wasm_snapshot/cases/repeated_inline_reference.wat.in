@@ -1,0 +1,5 @@
+(module
+        (type $s (struct (field eqref)))
+        (global $s (ref $s) i32.const 1 {adds} ref.i31 struct.new $s)
+        (func (export "read") (result i32)
+            global.get $s struct.get $s 0 ref.is_null))

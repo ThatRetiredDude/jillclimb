@@ -8,19 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn dispatch_requires_job_context() {
     check(
-        "use jillclimb::Activation;
-         use jillclimb_frames::{JobFrame, Stack, StackHost};
-         pub async fn dispatch<H: StackHost<Activation>>(
-             host: &H,
-             stack: &mut Stack<'_, H, Activation>,
-             job: <Activation as JobFrame>::JobContext,
-             _guest: Activation,
-         ) {
-             let _ = stack.push_job(host, job).await;
-         }",
-        "push_job(host, job)",
-        "push_job(host, _guest)",
-        "E0308",
+        include_str!("test_cases/dispatch_requires_job_context.pass.rs"),
+        include_str!("test_cases/dispatch_requires_job_context.fail.rs"),
     );
 }
 
@@ -28,17 +17,8 @@ fn dispatch_requires_job_context() {
 #[test]
 fn metadata_cannot_admit_a_job() {
     check(
-        "use jillclimb::Activation;
-         use jillclimb_frames::JobFrame;
-         pub fn dispatch(
-             admitted: <Activation as JobFrame>::JobContext,
-             _recorded: jillclimb_jobs::JobContext,
-         ) -> Activation {
-             Activation::job(admitted)
-         }",
-        "job(admitted)",
-        "job(_recorded)",
-        "E0308",
+        include_str!("test_cases/metadata_cannot_admit_a_job.pass.rs"),
+        include_str!("test_cases/metadata_cannot_admit_a_job.fail.rs"),
     );
 }
 
@@ -46,14 +26,7 @@ fn metadata_cannot_admit_a_job() {
 #[test]
 fn admission_is_consumed() {
     check(
-        "use jillclimb::Activation;
-         use jillclimb_frames::JobFrame;
-         type Admission = <Activation as JobFrame>::JobContext;
-         pub fn pair(first: Admission, second: Admission) -> [Activation; 2] {
-             [Activation::job(first), Activation::job(second)]
-         }",
-        "job(second)",
-        "job(first)",
-        "E0382",
+        include_str!("test_cases/admission_is_consumed.pass.rs"),
+        include_str!("test_cases/admission_is_consumed.fail.rs"),
     );
 }

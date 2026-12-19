@@ -1,0 +1,2 @@
+retire(b);
+!b.detached;

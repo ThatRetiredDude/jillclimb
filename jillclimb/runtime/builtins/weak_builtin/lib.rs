@@ -37,12 +37,13 @@ impl Method {
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
         let constructor = match self {
             Self::Reference => {
                 let Some(target) = heap.weak_target(call.arg(0))? else {
                     return Ok(TYPE_ERROR);
                 };
-                Constructor::Reference(target)
+                Initial::Reference(target)
             }
             Self::Registry => {
                 let Value::Object(cleanup) = call.arg(0) else {
@@ -51,7 +52,7 @@ impl Method {
                 if !heap.kind(cleanup)?.is_callable() {
                     return Ok(TYPE_ERROR);
                 }
-                Constructor::Registry(cleanup)
+                Initial::Registry(cleanup)
             }
             Self::Deref => {
                 if let Value::Object(id) = call.receiver
@@ -65,28 +66,21 @@ impl Method {
                 let Value::Object(id) = call.receiver else {
                     return Ok(TYPE_ERROR);
                 };
-                if !matches!(heap.kind(id)?, ObjectKind::FinalizationRegistry { .. }) {
-                    return Ok(TYPE_ERROR);
-                }
-                let Some(target) = heap.weak_target(call.arg(0))? else {
+                let Some(registry) = heap.registry(budget, id)? else {
                     return Ok(TYPE_ERROR);
                 };
                 if matches!(self, Self::Unregister) {
-                    let removed = heap.unregister_cells(host, budget, id, target)?;
-                    return Ok(returned(Value::Boolean(removed)));
+                    return Ok(match registry.unregister(host, call.arg(0))? {
+                        Some(removed) => returned(Value::Boolean(removed)),
+                        None => TYPE_ERROR,
+                    });
                 }
-                let held = call.arg(1);
-                if target.value().same_value(held) {
-                    return Ok(TYPE_ERROR);
-                }
-                let token = heap.weak_target(call.arg(2))?;
-                if token.is_none() && !matches!(call.arg(2), Value::Undefined) {
-                    return Ok(TYPE_ERROR);
-                }
-                heap.check_value(held)?;
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-                heap.register_cell(host, budget, id, target, held, token)?;
-                return Ok(returned(Value::Undefined));
+                let result =
+                    pin!(registry.register(host, call.arg(0), call.arg(1), call.arg(2))).await?;
+                return Ok(match result {
+                    Some(()) => returned(Value::Undefined),
+                    None => TYPE_ERROR,
+                });
             }
         };
         let Some(new_target) = call.new_target else {
@@ -99,31 +93,26 @@ impl Method {
         .await?;
         match step {
             Step::Ready(proto) => pin!(constructor.create(host, budget, heap, proto)).await,
-            Step::Invoke(step) => Ok(step.map_resume(|()| constructor)),
+            Step::Invoke(step) => Ok(step.map_resume(|lookup| Constructor {
+                initial: constructor,
+                lookup,
+            })),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Constructor {
-    Reference(Target),
-    Registry(ObjectId),
+pub struct Constructor {
+    initial: Initial,
+    lookup: jillclimb_constructor_prototype::Lookup,
 }
 
 impl Constructor {
-    const fn default_prototype(self) -> Intrinsic {
-        match self {
-            Self::Reference(_) => Intrinsic::WeakRefPrototype,
-            Self::Registry(_) => Intrinsic::FinalizationRegistryPrototype,
-        }
-    }
-
     pub async fn resume<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
@@ -131,21 +120,32 @@ impl Constructor {
     {
         let value = match result {
             Ok(proto) => proto,
-            Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
+            Err(error) => {
+                self.lookup.check_heap(heap)?;
+                heap.check_payer(budget)?;
+                heap.check_value(error)?;
+                return Ok(CallStep::Complete(BuiltinStep::Throw(error)));
+            }
         };
-        let target = call.new_target.ok_or(Fault::InvalidState)?;
-        let Some(proto) = jillclimb_constructor_prototype::finish(
-            host,
-            budget,
-            heap,
-            target,
-            value,
-            self.default_prototype(),
-        )?
-        else {
+        let Some(proto) = self.lookup.finish(host, budget, heap, value)? else {
             return Ok(TYPE_ERROR);
         };
-        pin!(self.create(host, budget, heap, proto)).await
+        pin!(self.initial.create(host, budget, heap, proto)).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Initial {
+    Reference(Target),
+    Registry(ObjectId),
+}
+
+impl Initial {
+    const fn default_prototype(self) -> Intrinsic {
+        match self {
+            Self::Reference(_) => Intrinsic::WeakRefPrototype,
+            Self::Registry(_) => Intrinsic::FinalizationRegistryPrototype,
+        }
     }
 
     async fn create<H>(
@@ -154,16 +154,13 @@ impl Constructor {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         prototype: ObjectId,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    ) -> Result<CallStep<Constructor>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let kind = match self {
             Self::Reference(target) => ObjectKind::WeakRef(target),
-            Self::Registry(cleanup) => ObjectKind::FinalizationRegistry {
-                cleanup,
-                last: None,
-            },
+            Self::Registry(cleanup) => ObjectKind::FinalizationRegistry { cleanup },
         };
         pin!(heap.reserve(host, budget, 1, 0)).await?;
         let object = heap.create_object(host, budget, kind, Some(prototype))?;

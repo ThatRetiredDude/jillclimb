@@ -4,8 +4,8 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    BinaryOp, Condition, Constant, Declaration, Emitter, Exit, Forward, Handler, Instruction, Jump,
-    Pass, PatternMode, Register, Slot, Target, Task,
+    BinaryOp, Condition, Constant, Declaration, Emitter, Forward, Handler, Instruction, Jump, Pass,
+    PatternMode, Register, ScopeEntry, Slot, Target, Task,
 };
 use jillclimb_lower_resource::Records;
 use jillclimb_policy::Fault;
@@ -15,6 +15,44 @@ pub use jillclimb_lower_resource::Resources;
 
 #[derive(Clone, Copy)]
 pub struct Step(Stage);
+
+impl Step {
+    /// Preserve an outward transfer across one enclosing finalizer.
+    pub fn unwind<W, F>(
+        &mut self,
+        pass: &mut Pass<'_, W, F>,
+        outer: Register,
+        dst: Register,
+    ) -> Result<Register, Fault<Infallible>>
+    where
+        W: Emitter,
+        F: Slot<Task>,
+    {
+        match &mut self.0 {
+            Stage::Catch { .. } | Stage::Register { .. } => Ok(dst),
+            Stage::Resume { .. } => {
+                // An abrupt exit from the finalizer overrides the pending value.
+                pass.emit(Instruction::Move {
+                    dst: outer,
+                    src: dst,
+                })?;
+                Ok(outer)
+            }
+            Stage::Finally { exits, .. } => {
+                // A generator may return from a higher expression register.
+                if outer != dst {
+                    pass.emit(Instruction::Move {
+                        dst: outer,
+                        src: dst,
+                    })?;
+                }
+                let tag = pass.after(outer)?;
+                *exits = Some(route(pass, tag, exits.map(Entry::Linked))?);
+                Ok(outer)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Stage {
@@ -43,10 +81,61 @@ enum Finalizer {
 
 /// The first abrupt exit provides a forward jump to the finalizer. Each
 /// further exit links its continuation to the preceding one for dispatch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Exits {
     enter: Jump,
     dispatch: Target,
+}
+
+/// An iteration has an entry even before its first outward transfer.
+#[derive(Clone, Copy, Debug)]
+pub struct Cleanup {
+    entry: Entry,
+    path: Register,
+}
+
+impl Cleanup {
+    pub const fn new(entry: Jump, path: Register) -> Self {
+        Self {
+            entry: Entry::Reserved(entry),
+            path,
+        }
+    }
+
+    pub const fn entry(self) -> Jump {
+        self.entry.jump()
+    }
+
+    pub const fn continuation(self) -> Option<(Register, Target)> {
+        match self.entry {
+            Entry::Reserved(_) => None,
+            Entry::Linked(exits) => Some((self.path, exits.dispatch)),
+        }
+    }
+
+    pub fn route<W, F>(&mut self, pass: &mut Pass<'_, W, F>) -> Result<(), Fault<Infallible>>
+    where
+        W: Emitter,
+        F: Slot<Task>,
+    {
+        self.entry = Entry::Linked(route(pass, self.path, Some(self.entry))?);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Reserved(Jump),
+    Linked(Exits),
+}
+
+impl Entry {
+    const fn jump(self) -> Jump {
+        match self {
+            Self::Reserved(jump) => jump,
+            Self::Linked(exits) => exits.enter,
+        }
+    }
 }
 
 pub fn start<W, F>(
@@ -141,14 +230,22 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     for index in (0..pass.depth()).rev() {
-        if let Some((outer, mut step)) = pass.frame::<Step>(index)?
-            && let Stage::Finally {
-                body: Finalizer::Dispose(ref mut records),
-                ..
-            } = step.0
-        {
-            records.acquire(pass, src, asynchronous)?;
-            return pass.replace(index, outer, step);
+        let acquired = pass.edit(index, |pass, mut frame| {
+            if let Some((
+                _,
+                Step(Stage::Finally {
+                    body: Finalizer::Dispose(records),
+                    ..
+                }),
+            )) = frame.step::<Step>()
+            {
+                records.acquire(pass, src, asynchronous)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        if acquired {
+            return Ok(());
         }
     }
     Err(Fault::InvalidState)
@@ -178,9 +275,9 @@ where
                 return pass.push(dst, Task::Node(first));
             }
             let body = binding.next.ok_or(Fault::InvalidState)?;
-            pass.emit(Instruction::EnterCatchScope)?;
+            let exit = pass.enter_scope(ScopeEntry::Catch)?;
             jillclimb_lower_pattern::declare(pass, first, Declaration::Let)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            pass.push(dst, Task::Leave(exit))?;
             pass.push(dst, Task::Node(body))?;
             if !pass.in_function() {
                 let constant = pass.constant(Constant::Undefined)?;
@@ -237,107 +334,10 @@ where
     }
 }
 
-/// Compile a return, break or continue from the innermost statement out.
-/// Guest throws instead follow the enclosing regions at execution time.
-pub fn unwind<W, F>(
-    pass: &mut Pass<'_, W, F>,
-    mut dst: Register,
-    exit: Exit,
-) -> Result<(), Fault<Infallible>>
-where
-    W: Emitter,
-    F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_pattern::Step>,
-{
-    let start = match exit {
-        Exit::Return => 0,
-        Exit::Jump { destination, .. } => {
-            if destination >= pass.depth() {
-                return Err(Fault::InvalidState);
-            }
-            destination.checked_add(1).ok_or(Fault::Overflow)?
-        }
-    };
-    for index in (start..pass.depth()).rev() {
-        if let Some((outer, task)) = pass.frame::<Task>(index)? {
-            if matches!(task, Task::Emit(Instruction::LeaveScope)) {
-                pass.emit(Instruction::LeaveScope)?;
-            } else if let Task::Iteration(mut cleanup) = task {
-                // Preserve the exit's value below the loop's temporaries.
-                pass.emit(Instruction::Move {
-                    dst: outer,
-                    src: dst,
-                })?;
-                dst = outer;
-                let exits = route(pass, cleanup.path, Some(cleanup.entry), cleanup.dispatch)?;
-                cleanup.dispatch = Some(exits.dispatch);
-                pass.replace(index, dst, Task::Iteration(cleanup))?;
-            }
-            continue;
-        }
-        if matches!(exit, Exit::Return)
-            && let Some((_, pattern)) = pass.frame::<jillclimb_lower_pattern::Step>(index)?
-        {
-            pattern.close_on_return(pass, dst)?;
-            continue;
-        }
-        let Some((outer, step)) = pass.frame::<Step>(index)? else {
-            continue;
-        };
-        match step.0 {
-            Stage::Catch { .. } | Stage::Register { .. } => {}
-            Stage::Resume { .. } => {
-                // An abrupt exit from the finalizer overrides the pending value.
-                pass.emit(Instruction::Move {
-                    dst: outer,
-                    src: dst,
-                })?;
-                dst = outer;
-            }
-            Stage::Finally {
-                handler,
-                body,
-                exits,
-            } => {
-                // A generator may return from an expression whose result
-                // register is above the statement completion register.
-                if outer != dst {
-                    pass.emit(Instruction::Move {
-                        dst: outer,
-                        src: dst,
-                    })?;
-                    dst = outer;
-                }
-                let tag = pass.after(dst)?;
-                let exits = Some(route(
-                    pass,
-                    tag,
-                    exits.map(|e| e.enter),
-                    exits.map(|e| e.dispatch),
-                )?);
-                pass.replace(
-                    index,
-                    dst,
-                    Step(Stage::Finally {
-                        handler,
-                        body,
-                        exits,
-                    }),
-                )?;
-            }
-        }
-    }
-    pass.emit(match exit {
-        Exit::Return => Instruction::Return { src: dst },
-        Exit::Jump { target, .. } => Instruction::Jump { target },
-    })?;
-    Ok(())
-}
-
 fn route<W, F>(
     pass: &mut Pass<'_, W, F>,
     tag: Register,
-    entry: Option<Jump>,
-    previous: Option<Target>,
+    entry: Option<Entry>,
 ) -> Result<Exits, Fault<Infallible>>
 where
     W: Emitter,
@@ -346,17 +346,19 @@ where
     // Each instruction ordinal is distinct and exactly representable.
     let path = Constant::Number(f64::from(pass.current().0));
     pass.load(tag, path)?;
-    let enter = if let Some(entry) = entry {
-        pass.emit(Instruction::Jump {
-            target: entry.target(),
-        })?;
-        entry
-    } else {
-        pass.jump()?
+    let enter = match entry {
+        Some(entry) => {
+            let enter = entry.jump();
+            pass.emit(Instruction::Jump {
+                target: enter.target(),
+            })?;
+            enter
+        }
+        None => pass.jump()?,
     };
     let dispatch = pass.current();
-    if let Some(target) = previous {
-        jump_unless(pass, tag, path, target)?;
+    if let Some(Entry::Linked(previous)) = entry {
+        jump_unless(pass, tag, path, previous.dispatch)?;
     }
     Ok(Exits { enter, dispatch })
 }

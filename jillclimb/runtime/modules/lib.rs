@@ -13,9 +13,8 @@ use jillclimb_environment::{
 };
 use jillclimb_functions::Closure;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::Intrinsic;
 use jillclimb_lexical::intern_name;
-use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Resource, live};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
 use jillclimb_value::Value;
@@ -36,16 +35,22 @@ impl Instance {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         environments: &mut Environments<H>,
-        programs: &Programs<H>,
+        programs: &mut Programs<H>,
         code: CodeId,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
     {
-        let program = &programs.borrowed(code)?;
-        if program.options().goal != Goal::Module {
-            return Err(Fault::InvalidState);
-        }
+        let installed = {
+            let destination = heap.module_heap(budget)?;
+            let mut link = environments.prepare_module_heap(budget, destination)?;
+            let installed = programs.install_module(host, link.budget(), heap, code)?;
+            let owner = heap.scope_owner(link.budget())?;
+            link.commit(owner)?;
+            installed
+        };
+        let program = installed.program();
+        let programs = installed.programs();
         let has_tla = has_top_level_await(
             program,
             || budget.charge(host, Resource::Fuel, 1),
@@ -86,18 +91,13 @@ impl Instance {
                 }
             } else if let ModuleEntry::Function { name, function } = entry {
                 let id = pin!(intern_name(host, budget, heap, program, name)).await?;
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let display = if let Some(name) = meta.name {
+                let closure = Closure::capture(programs, budget, code, function, scope)?;
+                let display = if let Some(name) = closure.meta().name {
                     Some(pin!(intern_name(host, budget, heap, program, name)).await?)
                 } else {
                     None
                 };
-                let closure = Closure {
-                    code,
-                    function,
-                    environment: scope,
-                };
-                let object = pin!(closure.create(host, budget, heap, meta, display)).await?;
+                let object = pin!(closure.create(host, budget, heap, display)).await?;
                 batch
                     .create(
                         host,
@@ -123,13 +123,18 @@ impl Instance {
     pub fn existing<H>(
         host: &H,
         budget: &mut Budget,
+        heap: &Heap<H>,
         env: &Environments<H>,
         programs: &Programs<H>,
         code: CodeId,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: ProgramHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+        H: ProgramHost + HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
     {
+        heap.check_payer(budget)?;
+        programs.check_module_heap(heap)?;
+        heap.check_module_heap(env.module_heap(budget)?)?;
+        heap.check_programs(programs.registry(budget)?)?;
         let (scope, _) = env.module_scope(code.0, || budget.charge(host, Resource::Fuel, 1))?;
         let has_tla = has_top_level_await(
             &programs.module(code)?.program,
@@ -166,68 +171,6 @@ impl Instance {
     }
 }
 
-/// The default `HostGetImportMetaProperties` and `HostFinalizeImportMeta`
-/// supply no properties or authority. Nested calls share this identity.
-pub async fn import_meta<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    programs: &mut Programs<H>,
-    code: CodeId,
-) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost + ProgramHost,
-{
-    let slot = programs.import_meta(code)?;
-    budget.check(host)?;
-    if let Some(id) = *slot {
-        return Ok(Value::Object(id));
-    }
-    pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let object = heap.create_object(host, budget, ObjectKind::Ordinary, None)?;
-    *slot = Some(object);
-    Ok(Value::Object(object))
-}
-
-/// The guest can change the object's original null prototype, properties
-/// and extensibility. Its ordinary kind and creation after bootstrap persist.
-pub fn check_meta<H, R>(
-    input: &mut Decoder<'_, H, R>,
-    programs: &Programs<H>,
-    heap: Option<&Heap<H>>,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
-where
-    H: HeapHost + ProgramHost,
-    R: Reader,
-{
-    let mut roots = None;
-    programs.check_meta(input, |input, meta| {
-        let heap = heap.ok_or(SnapshotError::Invalid)?;
-        let last = if let Some(last) = roots {
-            last
-        } else {
-            let mut last = 0;
-            for &name in Intrinsic::ALL {
-                input.check()?;
-                last = last.max(heap.intrinsic(name)?.index());
-            }
-            roots = Some(last);
-            last
-        };
-        if meta.index() <= last
-            || heap.realm_of(meta).map_err(SnapshotError::link)?
-                != jillclimb_value::RealmId::PRIMARY
-            || !matches!(
-                heap.kind(meta).map_err(SnapshotError::link)?,
-                ObjectKind::Ordinary
-            )
-        {
-            return Err(SnapshotError::Invalid);
-        }
-        Ok(())
-    })
-}
-
 /// Check the guest links of evaluated dynamic loads after all stores have
 /// been staged. Namespace identity belongs to exactly one retained module.
 pub fn check_loads<H, R>(
@@ -245,10 +188,10 @@ where
         if let Some(specifier) = specifier {
             heap.string(specifier)?;
         }
-        match load.result {
+        match load.result() {
             Ok(id) => Ok(matches!(
                 heap.kind(id)?,
-                ObjectKind::ModuleNamespace { program, .. } if program == load.code.0
+                ObjectKind::ModuleNamespace { program, .. } if program == load.code().0
             )),
             Err(reason) => valid_value(reason),
         }
@@ -336,7 +279,7 @@ where
     pin!(budget.memory(host, program.byte_len()))
         .await
         .map_err(jillclimb_policy::Stop::fault)?;
-    let mut input = budget.reserve(host, Resource::MemoryBytes, program.byte_len())?;
+    let mut input = budget.reserve(host, live::MemoryBytes, program.byte_len())?;
     pin!(programs.retain(host, &mut input, program)).await
 }
 

@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Host, Reservation};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
@@ -36,72 +36,72 @@ impl Split<'_> {
     async fn prepare<'h, H>(
         &mut self,
         host: &H,
-        guard: &mut Reservation<'_>,
+        guard: &mut Budget,
         heap: &'h mut Heap<H>,
         mut size: List,
     ) -> Result<(Batch<'h, H>, ObjectId), Fault<H::Error>>
     where
         H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
-        let mut stack = MatchStack::empty();
-        pin!(self.collect(host, guard, heap, &mut stack, &mut size, false)).await?;
-        pin!(size.reserve(host, guard, heap)).await?;
-        let mut batch = heap.batch();
-        let (mut writer, array) = size.write(host, guard, &mut batch)?;
-        pin!(self.collect(host, guard, &mut batch, &mut stack, &mut writer, true)).await?;
-        if writer.length() != size.length() {
-            return Err(Fault::InvalidState);
-        }
-        Ok((batch, array))
+        let mut stack = MatchStack::new(host, guard)?;
+        pin!(self.collect(host, &mut stack, &mut size.count(heap)?)).await?;
+        pin!(size.reserve(host, stack.budget(), heap)).await?;
+        let mut writer = size.write(host, stack.budget(), heap)?;
+        pin!(self.collect(host, &mut stack, &mut writer.pass())).await?;
+        writer.finish()
     }
 
     async fn collect<H>(
         &mut self,
         host: &H,
-        guard: &mut Reservation<'_>,
-        heap: &mut Heap<H>,
-        stack: &mut MatchStack<H::MatchBuffer>,
-        list: &mut List,
-        writing: bool,
+        stack: &mut MatchStack<'_, H::MatchBuffer>,
+        list: &mut jillclimb_regexp_result::Pass<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
-        let size = list.subject(heap)?.len();
+        let size = list.subject()?.len();
         let full_unicode = self.pattern.flags().full_unicode();
         let mut last = 0;
         let mut search = 0;
         // The empty input tests the splitter once. No other input starts a
         // search at the end, even if an empty match could succeed there.
         while search < size || size == 0 {
-            guard.charge_fuel(host, 1).await?;
-            let found =
-                pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, search,)).await?;
+            stack.budget().charge_fuel(host, 1).await?;
+            let (found, guard) =
+                pin!(stack.run(host, list.subject()?, self.pattern, search,)).await?;
             // A successful empty match is visible even when split does
             // not append a substring, including on an empty subject.
-            if writing && let Some(matched) = &found {
+            if list.measured().is_some()
+                && let Some(matched) = &found
+            {
                 self.history =
                     self.tracking
                         .matched(host, guard, self.pattern.captures(), matched)?;
             }
             if size == 0 {
                 if found.is_none() {
-                    pin!(list.push(host, guard, heap, Some(0..0))).await?;
+                    pin!(list.push(host, guard, Some(0..0))).await?;
                 }
                 return Ok(());
             }
             if let Some(found) = found {
-                let span = found.capture(0).ok_or(Fault::InvalidState)?;
+                let span = found.whole();
                 if span.start != search || span.end < search || span.end > size {
                     return Err(Fault::InvalidState);
                 }
                 if span.end != last {
-                    pin!(list.push(host, guard, heap, Some(last..search))).await?;
+                    pin!(list.push(host, guard, Some(last..search))).await?;
                     if list.length() == self.limit {
                         return Ok(());
                     }
                     for number in 1..=self.pattern.captures() {
-                        pin!(list.push(host, guard, heap, found.capture(number))).await?;
+                        pin!(list.push(
+                            host,
+                            guard,
+                            found.capture(number).map_err(|_| Fault::InvalidState)?,
+                        ))
+                        .await?;
                         if list.length() == self.limit {
                             return Ok(());
                         }
@@ -111,9 +111,9 @@ impl Split<'_> {
                     continue;
                 }
             }
-            search = advance(list.subject(heap)?, search, full_unicode).ok_or(Fault::Overflow)?;
+            search = advance(list.subject()?, search, full_unicode).ok_or(Fault::Overflow)?;
         }
-        pin!(list.push(host, guard, heap, Some(last..size))).await
+        pin!(list.push(host, stack.budget(), Some(last..size))).await
     }
 }
 
@@ -131,7 +131,7 @@ where
     let Value::Object(receiver) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
-    let Some(array) = List::primitive(call.arg(0))? else {
+    let Some(array) = List::primitive(heap, call.arg(0))? else {
         return Ok(TYPE_ERROR);
     };
     let Some(target) = species(host, budget, heap, receiver)? else {
@@ -141,7 +141,7 @@ where
         return Ok(TYPE_ERROR);
     };
     let mut flags = [0; FLAGS];
-    let sticky = sticky_flags(observed.units(heap)?, &mut flags);
+    let sticky = sticky_flags(observed.units()?, &mut flags);
     // Custom species and exec suspend through jillclimb_regexp_split_call::begin.
     let (prototype, source) = IntrinsicClone::read(host, budget, heap, receiver, target)?.parts();
     let text;
@@ -160,21 +160,19 @@ where
         budget.check(host)?;
         return Ok(SYNTAX_ERROR);
     };
-    let (pattern, mut slots, mut guard) = pin!(pattern.reserve(host, budget)).await?;
-    let parsed = match pin!(pattern.parse(host, &mut guard, slots.as_mut())).await {
-        Ok(pattern) => pattern,
-        Err(error) => return Err(error.widen()),
-    };
+    let mut slots = None;
+    let prepared = pin!(pattern.reserve(host, budget, &mut slots)).await?;
+    let (parsed, guard) = pin!(prepared.parse(host)).await.map_err(Fault::widen)?;
     let Some(pattern) = parsed else {
-        drop((slots, guard));
+        drop(slots);
         budget.check(host)?;
         return Ok(SYNTAX_ERROR);
     };
     let limit = if matches!(call.arg(1), Value::Undefined) {
         u32::MAX
     } else {
-        let Some(n) = jillclimb_coerce::to_number(host, &mut guard, heap, call.arg(1))? else {
-            drop((slots, guard));
+        let Some(n) = jillclimb_coerce::to_number(host, guard, heap, call.arg(1))? else {
+            drop(slots);
             budget.check(host)?;
             return Ok(TYPE_ERROR);
         };
@@ -182,14 +180,12 @@ where
     };
     let mut history = None;
     let (batch, id) = if limit == 0 {
-        pin!(array.reserve(host, &mut guard, heap)).await?;
-        let mut batch = heap.batch();
-        let (_, id) = array.write(host, &mut guard, &mut batch)?;
-        (batch, id)
+        pin!(array.reserve(host, guard, heap)).await?;
+        array.write(host, guard, heap)?.finish()?
     } else {
         // Only lastIndex is an own property of the fresh internal matcher.
         // If execution is intrinsic, no guest can observe this object.
-        native_exec(host, &mut guard, heap, prototype)?;
+        native_exec(host, guard, heap, prototype)?;
         let tracking = Tracking::intrinsic(call.arg(0))?;
         let mut scan = Split {
             pattern,
@@ -197,11 +193,11 @@ where
             tracking,
             history: None,
         };
-        let result = pin!(scan.prepare(host, &mut guard, heap, array)).await?;
+        let result = pin!(scan.prepare(host, guard, heap, array)).await?;
         history = scan.history;
         result
     };
-    drop((slots, guard));
+    drop(slots);
     batch.commit_regexp(host, budget, history.as_ref(), None, None)?;
     Ok(BuiltinStep::Return(Value::Object(id)))
 }

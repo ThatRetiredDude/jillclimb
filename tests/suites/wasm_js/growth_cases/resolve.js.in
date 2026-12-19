@@ -1,0 +1,7 @@
+const bytes = new Uint8Array({bytes:?});
+let reads = 0;
+Object.defineProperty(WebAssembly.Module.prototype, "then", {{
+  get() {{
+    reads++;
+  }},
+}});

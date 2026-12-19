@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
-    Realm, Resource, Value, compile,
+    Realm, Resource, ValueHandle, compile,
 };
 use jillclimb_callgrind::Profiler;
 use jillclimb_host::{TickClock, run};
@@ -340,19 +340,22 @@ fn measure(
     Ok((fuel + wasm_fuel, live + wasm_live))
 }
 
-fn checked(realm: &Realm<'_, Javascript<'_>>, value: Value) -> Result<(usize, usize), String> {
+fn checked(
+    realm: &Realm<'_, Javascript<'_>>,
+    value: ValueHandle,
+) -> Result<(usize, usize), String> {
     // Sample at the same boundary as execution time, before the host inspects
     // the result and scans the heap for unhandled rejections.
     let fuel = realm.used(Resource::Fuel).unwrap();
     let live_bytes = realm.used(Resource::MemoryBytes).unwrap();
     let completed = match value {
-        Value::Object(id) => realm.promise_result(id).map_err(|e| describe(realm, e))?,
+        ValueHandle::Object(id) => realm.promise_result(id).map_err(|e| describe(realm, e))?,
         other => Some(other),
     };
     match completed {
         None => return Err("pending promise".into()),
-        Some(Value::Boolean(true)) => {}
-        Some(Value::Boolean(false)) => return Err("failed result check".into()),
+        Some(ValueHandle::Boolean(true)) => {}
+        Some(ValueHandle::Boolean(false)) => return Err("failed result check".into()),
         Some(_) => return Err("missing completion signal".into()),
     }
     if realm.has_unhandled_rejection().map_err(execution_error)? {
@@ -378,7 +381,7 @@ fn profile_execute<'h, 'w>(
     host: &'h Javascript<'w>,
     policy: &Policy,
     program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
+) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
     execute(Realm::new(host, policy), program)
 }
 
@@ -387,7 +390,7 @@ fn profile_execute_wasm<'h, 'w>(
     host: &'h Javascript<'w>,
     policy: &Policy,
     program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
+) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
     let realm = run(jillclimb_extension_wasm::realm(host, policy, SERVICE))
         .map_err(|e| format!("Wasm setup: {e:?}"))?;
     run(realm.install(
@@ -405,17 +408,18 @@ fn profile_execute_wasm<'h, 'w>(
 fn execute<'h, 'w>(
     realm: Realm<'h, Javascript<'w>>,
     program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
-    let value = run(realm.execute(program)).map_err(|e| describe(&realm, e))?;
+) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
+    let value = run(realm.execute_value(program)).map_err(|e| describe(&realm, e))?;
     let result = realm.retain(value).map_err(execution_error)?;
     while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}
-    let value = result.get().map_err(|e| format!("{e:?}"))?;
+    let value = realm.value_handle(&result).map_err(execution_error)?;
     drop(result);
     Ok((realm, value))
 }
 
 fn describe(realm: &Realm<'_, Javascript<'_>>, error: ExecutionError<Error>) -> String {
-    if let ExecutionError::Exception(Value::String(id)) = error
+    if let ExecutionError::Exception(value) = error
+        && let ValueHandle::String(id) = value
         && let Ok(text) = realm.with_string(id, String::from_utf16_lossy)
     {
         return format!("execute: {text}").replace(['\n', '\r', '\t'], " ");

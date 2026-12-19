@@ -9,8 +9,10 @@ extension_library(
         "//extensions/wasm/interface",
         "//extensions/wasm/metadata",
         "//extensions/wasm/operands",
+        "//extensions/wasm/transfer",
         "//extensions/wasm/values",
         "//jillclimb",
         "//willclimb",
+        "//willclimb/runtime/engine",
     ],
 )

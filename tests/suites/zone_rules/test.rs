@@ -12,7 +12,11 @@ const START: i128 = 4_102_444_800 * NS;
 const CYCLE: i128 = 146_097 * DAY;
 
 fn rules(name: &str) -> Rules {
-    Rules::new(Zone::parse(&name.encode_utf16().collect::<Vec<_>>()).unwrap())
+    Rules::new(
+        Zone::parse(&name.encode_utf16().collect::<Vec<_>>())
+            .unwrap()
+            .primary(),
+    )
 }
 
 /// A repeated local time preserves the fractional instants in chronological
@@ -120,7 +124,7 @@ fn endpoints() {
         assert_eq!(fixed.offset_seconds(at), -18_000);
         assert_eq!(fixed.next_transition(at), None);
         assert_eq!(fixed.previous_transition(at), None);
-        assert_eq!(Rules::new(Zone::UTC).offset_seconds(at), 0);
+        assert_eq!(Rules::new(Zone::UTC.primary()).offset_seconds(at), 0);
     }
     let ny = rules("America/New_York");
     for at in [limit, i128::MAX] {
@@ -153,7 +157,7 @@ fn every_change() {
             break;
         };
         names += 1;
-        let rules = Rules::new(zone);
+        let rules = Rules::new(zone.primary());
         let mut previous = None;
         let mut at = i128::MIN;
         while let Some(t) = rules.next_transition(at) {

@@ -304,3 +304,30 @@ fn substituted_private_receiver() {
 fn private_method_homes() {
     expect(include_str!("cases/private_method_homes.js"));
 }
+
+/// A dynamic super write and a fresh object rest copy must fit on the
+/// same small native stack as class construction.
+#[test]
+fn dynamic_class_on_small_stack() {
+    const STACK_BYTES: usize = 64 * 1024;
+    let source = include_str!("cases/dynamic_class_on_small_stack.js");
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            for policy in &[Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, policy);
+                let result = run(std::pin::pin!(realm.execute(&code))).unwrap();
+                assert_eq!(result, Value::Number(5.0));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

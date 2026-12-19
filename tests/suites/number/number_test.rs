@@ -5,7 +5,7 @@
 use core::error::Error;
 
 use jillclimb_number::{
-    FormatError, MAX_RADIX_LEN, decimal, exact, exponential, radix, significand,
+    Finite, FormatError, MAX_RADIX_LEN, Radix, decimal, exact, exponential, radix, significand,
 };
 
 /// Exact decimal prefixes include zeros and the guard digit for rounding
@@ -14,18 +14,18 @@ use jillclimb_number::{
 fn exact_digits() {
     let mut digits = [0; 122];
     let first = b"1000000000000000055511151231257827021181583404541015625";
-    let prefix = exact(-0.1, &mut digits).unwrap();
+    let prefix = exact(Finite::new(-0.1).unwrap(), &mut digits).unwrap();
     assert_eq!(prefix.exponent(), -1);
     assert_eq!(prefix.digits(), first);
     assert!(!prefix.sticky());
     assert!(digits.starts_with(first));
     assert!(digits[first.len()..].iter().all(|&digit| digit == b'0'));
-    let prefix = exact(-0.0, &mut digits).unwrap();
+    let prefix = exact(Finite::new(-0.0).unwrap(), &mut digits).unwrap();
     assert_eq!(prefix.exponent(), 0);
     assert_eq!(prefix.digits(), b"0");
     assert!(!prefix.sticky());
     assert_eq!(digits, [b'0'; 122]);
-    let prefix = exact(f64::from_bits(1), &mut digits).unwrap();
+    let prefix = exact(Finite::new(f64::from_bits(1)).unwrap(), &mut digits).unwrap();
     assert_eq!(prefix.exponent(), -324);
     assert!(prefix.sticky());
     assert_eq!(
@@ -33,47 +33,38 @@ fn exact_digits() {
         b"4940656458412465441765687928682213723650598026143247644255856\
           8250067550727020875186529983636163599237979656469544571773092"
     );
-    let previous = digits;
-    assert_eq!(
-        exact(f64::INFINITY, &mut digits),
-        Err(FormatError::NonFinite)
-    );
-    assert_eq!(previous, digits);
 }
 
 /// Prefix length and remainder stay exact even at the buffer boundary.
 #[test]
 fn prefix_boundary() {
     let mut digits = [b'?'; 3];
-    let prefix = exact(1.25, &mut digits).unwrap();
+    let prefix = exact(Finite::new(1.25).unwrap(), &mut digits).unwrap();
     assert_eq!(prefix.digits(), b"125");
     assert!(!prefix.sticky());
-    let prefix = exact(1.25_f64.next_up(), &mut digits).unwrap();
+    let prefix = exact(Finite::new(1.25_f64.next_up()).unwrap(), &mut digits).unwrap();
     assert_eq!(prefix.digits(), b"125");
     assert!(prefix.sticky());
-    assert!(matches!(exact(1.0, &mut []), Err(FormatError::Capacity(_))));
+    assert!(matches!(
+        exact(Finite::new(1.0).unwrap(), &mut []),
+        Err(FormatError::Capacity(_))
+    ));
 }
 
-/// A failed significand extraction preserves every scratch byte for retry.
-/// Its diagnostic reveals neither the sign nor the payload of the input.
+/// Only finite values can enter digit extraction. Classification retains
+/// the sign of zero and excludes both infinities and arbitrary NaN payloads.
 #[test]
-fn nonfinite_significand() {
+fn finite_significand() {
     let mut digits = [b'?'; 17];
     for value in [
         f64::from_bits(0xfff8_0000_0000_0042),
         f64::INFINITY,
         f64::NEG_INFINITY,
     ] {
-        let error = significand(value, &mut digits).unwrap_err();
-        assert_eq!(error, FormatError::NonFinite);
-        assert!(error.source().is_none());
-        assert_eq!(
-            error.to_string(),
-            "finite Number required for digit extraction"
-        );
-        assert_eq!(digits, [b'?'; 17]);
+        assert!(Finite::new(value).is_none());
     }
-    let (coefficient, exponent) = significand(-0.0625, &mut digits).unwrap();
+    assert!(Finite::new(-0.0).unwrap().value().is_sign_negative());
+    let (coefficient, exponent) = significand(Finite::new(-0.0625).unwrap(), &mut digits).unwrap();
     assert_eq!(coefficient, b"625");
     assert_eq!(exponent, -2);
 }
@@ -102,8 +93,14 @@ fn shortest_digits() {
 #[test]
 fn shortest_fractional_radix_spellings() {
     let mut bytes = [0; 13];
-    assert_eq!(radix(0.27, 30, &mut bytes).unwrap(), b"0.83");
-    assert_eq!(radix(0.5, 29, &mut bytes).unwrap(), b"0.eeeeeeeeeef");
+    assert_eq!(
+        radix(0.27, Radix::new(30).unwrap(), &mut bytes).unwrap(),
+        b"0.83"
+    );
+    assert_eq!(
+        radix(0.5, Radix::new(29).unwrap(), &mut bytes).unwrap(),
+        b"0.eeeeeeeeeef"
+    );
 }
 
 /// The notation switch uses the rounded exponent. Both decimal methods
@@ -131,7 +128,10 @@ fn notation() {
             exponential(value).unwrap().as_bytes(),
             scientific.as_bytes()
         );
-        assert_eq!(radix(value, 10, &mut [0; 25]).unwrap(), regular.as_bytes());
+        assert_eq!(
+            radix(value, Radix::DECIMAL, &mut [0; 25]).unwrap(),
+            regular.as_bytes()
+        );
     }
 }
 
@@ -156,10 +156,10 @@ fn round_trips() {
 fn shortest_in_every_radix() {
     let mut digits = [0; 54];
     let unit = 1_u128 << 52;
-    for base in 2..=36 {
+    for base in 2_u8..=36 {
         for fraction in [0, 1, 2, 1 << 51, 0x1234_5678_9abc, (1 << 52) - 1] {
             let value = f64::from_bits(1_f64.to_bits() + fraction);
-            let bytes = radix(value, base, &mut digits).unwrap();
+            let bytes = radix(value, Radix::new(i64::from(base)).unwrap(), &mut digits).unwrap();
             assert!(bytes == b"1" || bytes.starts_with(b"1."));
             let text = std::str::from_utf8(bytes).unwrap().replace('.', "");
             let actual = u128::from_str_radix(&text, u32::from(base)).unwrap();
@@ -187,42 +187,40 @@ fn shortest_in_every_radix() {
 #[test]
 fn positional_output() {
     let mut buffer = [b'?'; MAX_RADIX_LEN];
-    for base in [0, 1, 37, 255] {
-        assert_eq!(
-            radix(f64::NAN, base, &mut buffer),
-            Err(FormatError::InvalidRadix)
-        );
+    for base in [i64::MIN, -254, 0, 1, 37, 255, 258, i64::MAX] {
+        assert_eq!(Radix::new(base), None);
     }
     let tiny = -f64::from_bits(1);
     let short = &mut buffer[..MAX_RADIX_LEN - 1];
     assert!(matches!(
-        radix(tiny, 2, short),
+        radix(tiny, Radix::new(2).unwrap(), short),
         Err(FormatError::Capacity(_))
     ));
     assert_eq!(buffer, [b'?'; MAX_RADIX_LEN]);
-    let binary = radix(tiny, 2, &mut buffer).unwrap();
+    let binary = radix(tiny, Radix::new(2).unwrap(), &mut buffer).unwrap();
     assert_eq!(binary, format!("-0.{}1", "0".repeat(1073)).as_bytes());
-    assert_eq!(radix(255.875, 16, &mut buffer).unwrap(), b"ff.e");
-    assert_eq!(radix(-1295.0, 36, &mut buffer).unwrap(), b"-zz");
-    assert_eq!(radix(-0.0, 7, &mut buffer).unwrap(), b"0");
     assert_eq!(
-        radix(f64::NEG_INFINITY, 16, &mut buffer).unwrap(),
+        radix(255.875, Radix::HEXADECIMAL, &mut buffer).unwrap(),
+        b"ff.e"
+    );
+    assert_eq!(
+        radix(-1295.0, Radix::new(36).unwrap(), &mut buffer).unwrap(),
+        b"-zz"
+    );
+    assert_eq!(
+        radix(-0.0, Radix::new(7).unwrap(), &mut buffer).unwrap(),
+        b"0"
+    );
+    assert_eq!(
+        radix(f64::NEG_INFINITY, Radix::HEXADECIMAL, &mut buffer).unwrap(),
         b"-Infinity"
     );
 }
 
-/// Invalid radices take precedence over insufficient capacity. Every short
-/// prefix preserves both the full destination and the original typed cause.
+/// Every short prefix preserves the full destination and typed capacity error.
 #[test]
 fn formatting_errors_preserve_the_destination() {
     let untouched = *b"sentinel.....";
-    let mut buffer = untouched;
-    let invalid = radix(-12.75, 37, &mut buffer[..5]).unwrap_err();
-    assert_eq!(invalid, FormatError::InvalidRadix);
-    assert!(invalid.source().is_none());
-    assert_eq!(invalid.to_string(), "radix must be between 2 and 36");
-    assert_eq!(buffer, untouched);
-
     for (value, base, spelling) in [
         (-12.75, 10, "-12.75"),
         (-1e-7, 10, "-1e-7"),
@@ -230,6 +228,7 @@ fn formatting_errors_preserve_the_destination() {
         (f64::NEG_INFINITY, 16, "-Infinity"),
     ] {
         let mut buffer = untouched;
+        let base = Radix::new(base).unwrap();
         let width = spelling.len();
         for size in 0..width {
             let short = radix(value, base, &mut buffer[..size]).unwrap_err();
@@ -255,7 +254,7 @@ fn formatting_errors_preserve_the_destination() {
 fn asymmetric_integer_interval() {
     let mut bytes = [0; 15];
     assert_eq!(
-        radix(2_f64.powi(67), 27, &mut bytes).unwrap(),
+        radix(2_f64.powi(67), Radix::new(27).unwrap(), &mut bytes).unwrap(),
         b"19b5f5f5fpid000"
     );
     assert_eq!(
@@ -268,5 +267,8 @@ fn asymmetric_integer_interval() {
 /// The even coefficient ends in the odd digit d.
 #[test]
 fn odd_radix_tie_uses_whole_coefficient() {
-    assert_eq!(radix(1.5, 27, &mut [0; 13]).unwrap(), b"1.ddddddddddd");
+    assert_eq!(
+        radix(1.5, Radix::new(27).unwrap(), &mut [0; 13]).unwrap(),
+        b"1.ddddddddddd"
+    );
 }

@@ -110,7 +110,8 @@ fn numeric_values() {
         let token = Lexer::new(source, false).scan(Goal::Div).unwrap();
         assert_eq!(token.raw, source);
         assert_eq!((token.kind, token.legacy), (kind, legacy));
-        assert_eq!(numeric_parts(source), (radix, body));
+        let (actual, digits) = numeric_parts(source);
+        assert_eq!((actual.base(), digits), (radix, body));
     }
 }
 

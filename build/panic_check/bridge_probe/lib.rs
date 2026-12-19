@@ -8,13 +8,13 @@ use core::num::NonZeroUsize;
 
 use jillclimb as js;
 use jillclimb_extension_wasm::{
-    Bridge, Checkpoint, Modules, RestoreCatalog, RestoreModules, realm,
+    Bridge, Checkpoint, Modules, RestoreCatalog, RestoreModules, SavedBinding, realm,
 };
 use jillclimb_panic_check::{Callbacks, Driver, expose, observe};
 use jillclimb_wasm_probe::{Buffer, Callbacks as WasmCallbacks, Codec};
 use willclimb as wasm;
 
-type Module = wasm::Module<Registry>;
+type Module = jillclimb_extension_wasm::CatalogEntry<Registry>;
 
 /// The bridge needs stable references to modules compiled by guest code.
 pub struct Registry {
@@ -42,6 +42,13 @@ impl wasm::Storage for Registry {
     }
 }
 
+impl wasm::module::CatalogHost for Registry {
+    const RETENTIONS: &'static wasm::module::Retentions = {
+        static IDS: wasm::module::Retentions = wasm::module::Retentions::new();
+        &IDS
+    };
+}
+
 impl wasm::Host for Registry {
     fn allow_callback(&self, pending: usize) -> Result<(), wasm::HostError> {
         self.host.allow_callback(pending)
@@ -54,12 +61,12 @@ impl wasm::Host for Registry {
         self.host.refill(request)
     }
 
-    fn call(
+    fn call<'r>(
         &self,
         key: u32,
-        arguments: &[wasm::Value],
-        results: &mut [wasm::Value],
-    ) -> impl Future<Output = Result<(), wasm::HostError>> + Send {
+        arguments: wasm::Values<'_>,
+        results: wasm::Results<'r>,
+    ) -> impl Future<Output = Result<wasm::DirectReply<'r>, wasm::HostError>> + Send {
         self.host.call(key, arguments, results)
     }
 }
@@ -123,11 +130,15 @@ pub fn bridge_snapshot_root(
     drive: Driver,
     bridge: &Bridge<'_, Registry>,
     inputs: &Inputs<'_>,
-    saved: &Checkpoint,
+    saved: &Checkpoint<SavedBinding>,
     codec: &mut Codec,
     restored: &js::Realm<'_, Callbacks>,
+    heap: &mut jillclimb_panic_check::Codec,
 ) {
-    observe(bridge.snapshot(codec));
+    if let Some(bound) = bridge.bound() {
+        observe(bound.snapshot(codec));
+        observe(bound.snapshot_pair(restored, heap, codec));
+    }
     expose(drive, async {
         let mut catalog = RestoreCatalog::new(inputs.wasm);
         if let Ok(pending) = core::pin::pin!(Bridge::restore(

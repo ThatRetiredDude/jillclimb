@@ -4,9 +4,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use jillclimb::{
-    ExtensionHost, HostArguments as Args, HostCall, HostResult, HostResume, ObjectId, OutputError,
-    Value as Js,
+    ExtensionHost, HostArguments as Args, HostResume, NativeCall, NativeResult, ObjectId,
+    OutputError, Value as Js,
 };
 use jillclimb_extension_operands::{arg, field, integer, invoke, object, output_fault};
 use willclimb::Error;
@@ -21,16 +23,19 @@ const ITEM: u32 = 5;
 const DONE: u32 = 6;
 const VALUE: u32 = 7;
 const MAPPED: u32 = 8;
-const THROW: u32 = 11;
+pub const THROW: u32 = 11;
 
-pub async fn dispatch<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<HostResult, Error>
+pub async fn dispatch<J>(call: &mut NativeCall<'_, J>, ctx: ObjectId) -> Result<NativeResult, Error>
 where
     J: ExtensionHost,
 {
     collect(call, ctx).await.map_err(output_fault)
 }
 
-async fn collect<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<HostResult, OutputError>
+async fn collect<J>(
+    call: &mut NativeCall<'_, J>,
+    ctx: ObjectId,
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -42,48 +47,48 @@ where
     };
     let Some((resume, result)) = call.resumed() else {
         if matches!(input, Js::Null | Js::Undefined) {
-            return invalid(call, realm).await;
+            return pin!(invalid(call, realm)).await;
         }
         let out = call.state(&[("length", Js::Number(0.0))]).await?;
         let empty = field(call, ctx, "empty").await?;
         let state = call
             .state(&[("out", Js::Object(out)), ("empty", Js::Object(empty))])
             .await?;
-        return invoke(
+        return pin!(invoke(
             call,
             realm,
             "Object",
             Args::One(input),
             BOXED,
             Js::Object(state),
-        )
+        ))
         .await;
     };
     if resume.step == THROW {
-        return Ok(HostResult::Throw(result.unwrap_or_else(|reason| reason)));
+        return Ok(NativeResult::Throw(result.unwrap_or_else(|reason| reason)));
     }
     let state = object(resume.state)?;
     let value = match result {
-        Err(reason) => return Ok(HostResult::Throw(reason)),
+        Err(reason) => return Ok(NativeResult::Throw(reason)),
         Ok(v) => v,
     };
     match resume.step {
         BOXED => {
             let key = call.own_data(ctx, "iterator").await?;
-            invoke(
+            pin!(invoke(
                 call,
                 realm,
                 "get",
                 Args::Three([value, key, input]),
                 METHOD,
                 resume.state,
-            )
+            ))
             .await
         }
-        METHOD => apply(call, realm, value, input, ITERATOR, state).await,
+        METHOD => pin!(apply(call, realm, value, input, ITERATOR, state)).await,
         ITERATOR | ITEM => {
             if !matches!(value, Js::Object(_)) {
-                return invalid(call, realm).await;
+                return pin!(invalid(call, realm)).await;
             }
             let (save, key, step) = if resume.step == ITERATOR {
                 ("iterator", "next", NEXT)
@@ -91,24 +96,24 @@ where
                 ("item", "done", DONE)
             };
             call.put(state, save, value).await?;
-            get(call, realm, value, key, step, state).await
+            pin!(get(call, realm, value, key, step, state)).await
         }
         NEXT => {
             call.put(state, "next", value).await?;
-            next(call, realm, state).await
+            pin!(next(call, realm, state)).await
         }
         DONE => {
             if call.truthy(value)? {
-                return Ok(HostResult::Return(call.own_data(state, "out").await?));
+                return Ok(NativeResult::Return(call.own_data(state, "out").await?));
             }
             let item = call.own_data(state, "item").await?;
-            get(call, realm, item, "value", VALUE, state).await
+            pin!(get(call, realm, item, "value", VALUE, state)).await
         }
         VALUE | MAPPED => {
             if resume.step == VALUE
                 && let Js::Object(mapper) = arg(call, 2)
             {
-                return Ok(HostResult::Call {
+                return Ok(NativeResult::Call {
                     callee: mapper,
                     receiver: Js::Undefined,
                     new_target: None,
@@ -126,13 +131,16 @@ where
             call.put(out, n, value).await?;
             call.put(out, "length", Js::Number(f64::from(length)))
                 .await?;
-            next(call, realm, state).await
+            pin!(next(call, realm, state)).await
         }
         _ => Err(OutputError),
     }
 }
 
-async fn invalid<J>(call: &mut HostCall<'_, J>, realm: ObjectId) -> Result<HostResult, OutputError>
+async fn invalid<J>(
+    call: &mut NativeCall<'_, J>,
+    realm: ObjectId,
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -149,10 +157,10 @@ where
 }
 
 async fn next<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     realm: ObjectId,
     state: ObjectId,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -162,13 +170,13 @@ where
 }
 
 async fn apply<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     realm: ObjectId,
     method: Js,
     receiver: Js,
     step: u32,
     state: ObjectId,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -185,13 +193,13 @@ where
 }
 
 async fn get<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     realm: ObjectId,
     receiver: Js,
     key: &str,
     step: u32,
     state: ObjectId,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {

@@ -58,24 +58,33 @@ impl Table {
     }
 
     /// Extend the largest available scale for arbitrarily large integers.
-    pub fn compact(&self, magnitude: i32, long: bool) -> Option<&'static Compact> {
-        let scales = if long { self.long } else { self.short };
-        scales.iter().rev().find(|scale| scale.first <= magnitude)
+    pub fn compact(&self, magnitude: i32, long: bool) -> Option<CompactScale> {
+        let rows = if long { self.long } else { self.short };
+        let initial = rows.iter().rev().find(|scale| scale.first <= magnitude)?;
+        Some(CompactScale { rows, initial })
+    }
+}
+
+/// The selected power always has at least one row in these patterns.
+#[derive(Clone, Copy)]
+pub struct CompactScale {
+    rows: &'static [Compact],
+    initial: &'static Compact,
+}
+
+impl CompactScale {
+    pub const fn power(self) -> i32 {
+        self.initial.power
     }
 
-    /// Select a label for the rounded coefficient without changing its scale.
-    /// Directed rounding can place it below the first row with this power.
-    pub fn compact_label(
-        &self,
-        power: i32,
-        magnitude: i32,
-        long: bool,
-    ) -> Option<&'static Compact> {
-        let scales = if long { self.long } else { self.short };
-        let mut selected = None;
-        for row in scales.iter().rev() {
-            if row.power == power {
-                selected = Some(row);
+    /// Directed rounding can place the coefficient below the first row
+    /// for this power. In that case retain that first row.
+    pub fn rounded(self, exponent: i32) -> &'static Compact {
+        let magnitude = exponent.saturating_add(self.power());
+        let mut selected = self.initial;
+        for row in self.rows.iter().rev() {
+            if row.power == self.power() {
+                selected = row;
                 if row.first <= magnitude {
                     break;
                 }
@@ -85,9 +94,10 @@ impl Table {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub struct Compact {
     // The first decimal magnitude selecting this row may exceed its exponent.
-    pub first: i32,
+    first: i32,
     pub power: i32,
     forms: Forms<&'static str>,
 }
@@ -186,7 +196,7 @@ impl Patterns {
 
 /// A localized value and the plural categories that override its default.
 /// Generated tables include each differing category at most once.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Forms<T: 'static> {
     pub other: T,
     pub more: &'static [(Category, T)],

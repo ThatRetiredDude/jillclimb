@@ -9,14 +9,14 @@ use std::ops::Deref;
 
 use jillclimb::bytecode::{Constant, FunctionId, Instruction, Target};
 use jillclimb::{
-    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, HandleId, ModuleError,
-    ObjectId, OwnedValue, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile,
-    parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, ModuleError,
+    ObjectHandle, OwnedObject, Policy, Pristine, Program, Realm, RootKey, UnhandledRejections,
+    Value, ValueHandle, compile, parse,
 };
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_services::{
-    AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, object_id, with_agents,
+    AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, with_agents,
 };
 
 /// Limit retained helper images across cases. A full cache still allows
@@ -102,7 +102,7 @@ impl Reply {
 
     fn execution(
         realm: &Realm<'_, Services>,
-        result: Result<Value, ExecutionError<TryReserveError>>,
+        result: Result<ValueHandle, ExecutionError<TryReserveError>>,
     ) -> Self {
         match result {
             Ok(_) => Self::Ok,
@@ -222,7 +222,7 @@ impl fmt::Display for Reply {
 /// particular, an object returned by a script is never a module result.
 enum Observation<'r> {
     Immediate(Completion),
-    Module(OwnedValue<'r>),
+    Module(OwnedObject<'r>),
 }
 
 /// Preserve an otherwise creditable subject observation while jobs drain.
@@ -250,7 +250,7 @@ impl Completion {
         realm: &Realm<'_, Services>,
         services: &Services,
         asynchronous: bool,
-        rejected_root: Option<ObjectId>,
+        rejected_root: Option<ObjectHandle>,
     ) -> Reply {
         if asynchronous {
             match services.signal() {
@@ -594,8 +594,13 @@ fn witness<'a, 'b, 'src, 'h>(
     let other = LazyCell::new(|| Realm::new(&replay, policy));
     let result = test262(&other, policy, control, parts, helpers, &replay)?;
     let reply = match result {
-        Reply::Ok => match expression(&other, &replay, policy, "globalThis.$witnesses") {
-            Ok(Value::Number(n)) if n == f64::from(count.get()) => {
+        Reply::Ok => match expression(
+            &other,
+            &replay,
+            policy,
+            include_str!("main_cases/witnesses.raw.js"),
+        ) {
+            Ok(value) if value == ValueHandle::Number(f64::from(count.get())) => {
                 Reply::WitnessedFailure(observed)
             }
             Ok(_) => raw,
@@ -656,12 +661,14 @@ fn rejection<'a, 'b, 'src, 'h>(
     })
 }
 
+// The replay probes compile under the original limits. Their source
+// lengths include neither a terminator nor a trailing newline.
 fn expression<'a, 'b>(
     realm: &Realm<'_, Services<'a, 'b>>,
     services: &Services<'a, 'b>,
     policy: &Policy,
     source: &str,
-) -> Result<Value, Reply> {
+) -> Result<ValueHandle, Reply> {
     let program = run(compile(services, source, CompileOptions::default(), policy))
         .map_err(|error| Reply::compilation(error).setup())?;
     services
@@ -674,15 +681,21 @@ fn verify_rejection<'a, 'b>(
     services: &Services<'a, 'b>,
     policy: &Policy,
     check: &str,
-    original: ObjectId,
+    original: ObjectHandle,
 ) -> Result<(), Reply> {
     let failure = |error| Reply::execution(realm, Err(error)).setup();
-    let Value::Object(id) = expression(realm, services, policy, "globalThis.$rejected")? else {
+    let Some(id) = expression(
+        realm,
+        services,
+        policy,
+        include_str!("main_cases/rejected.raw.js"),
+    )?
+    .object() else {
         return Err(Reply::Failure);
     };
     // Both preludes intern the marker. Retaining a call result must
     // preserve its allocation ordinal. Never pass a value across realms.
-    if services.collected() || id.index() != original.index() {
+    if services.collected() || id.id() != original.id() {
         return Err(Reply::Failure);
     }
     match realm.unhandled_rejections().map_err(failure)? {
@@ -699,7 +712,7 @@ fn check_rejection<'a, 'b>(
     services: &Services<'a, 'b>,
     policy: &Policy,
     check: &str,
-    id: ObjectId,
+    id: ObjectHandle,
 ) -> Result<(), Reply> {
     let failure = |error| Reply::execution(realm, Err(error)).setup();
     match realm.promise_result(id) {
@@ -707,22 +720,22 @@ fn check_rejection<'a, 'b>(
         Err(error) => return Err(failure(error)),
         Ok(_) => return Err(Reply::Failure),
     }
-    let rejected = realm.retain(Value::Object(id)).map_err(failure)?;
-    let Value::Object(observer) = expression(realm, services, policy, check)? else {
+    let rejected = realm.retain_object(id).map_err(failure)?;
+    let Some(observer) = expression(realm, services, policy, check)?.object() else {
         return Err(Reply::Failure);
     };
-    let id = object_id(&rejected).map_err(failure)?;
+    let id = realm.object_handle(&rejected).map_err(failure)?;
     let result =
-        run(realm.call(observer, Value::Undefined, &[Value::Object(id)])).map_err(failure)?;
-    let Value::Object(verified) = result else {
+        run(realm.call(observer, ValueHandle::Undefined, &[id.value()])).map_err(failure)?;
+    let Some(verified) = result.object() else {
         return Err(Reply::Failure);
     };
-    let saved = realm.retain(Value::Object(verified)).map_err(failure)?;
+    let saved = realm.retain_object(verified).map_err(failure)?;
     services.drain(realm).map_err(failure)?;
-    let verified = object_id(&saved).map_err(failure)?;
+    let verified = realm.object_handle(&saved).map_err(failure)?;
     if !matches!(
         realm.promise_result(verified).map_err(failure)?,
-        Some(Value::Boolean(true))
+        Some(ValueHandle::Boolean(true))
     ) || realm.has_unhandled_rejection().map_err(failure)?
         || services.signal() == Signal::Failed
     {
@@ -925,7 +938,7 @@ fn test262<'a, 'b, 'src, 'h>(
 fn evaluate<'a, 'b>(
     services: &Services<'a, 'b>,
     realm: &Realm<'_, Services<'a, 'b>>,
-    global: HandleId,
+    global: RootKey,
     policy: &Policy,
     helpers: &mut Helpers,
     case: Prepared<'_>,
@@ -963,7 +976,7 @@ fn evaluate<'a, 'b>(
         (Goal::Script, _) => services
             .execute(realm, &program)
             .map_err(ModuleError::Execution),
-        (Goal::Module, None) | (Goal::Eval, _) => return Ok(Reply::Terminal(Fault::InvalidState)),
+        (Goal::Module, None) => return Ok(Reply::Terminal(Fault::InvalidState)),
     };
     let capture = |error: ExecutionError<TryReserveError>| {
         // Terminal faults cannot resume. An explicit async failure is final.
@@ -973,7 +986,7 @@ fn evaluate<'a, 'b>(
         if subject.asynchronous && services.signal() == Signal::Failed {
             return Err(Reply::Failure);
         }
-        if let Value::Object(id) = value
+        if let ValueHandle::Object(id) = value
             && let Some(class) = &harness_error
         {
             match class.matches(realm, id) {
@@ -988,11 +1001,13 @@ fn evaluate<'a, 'b>(
         }
     };
     let observation = match result {
-        Ok(root @ Value::Object(_)) if subject.goal == Goal::Module => match realm.retain(root) {
-            Ok(saved) => Observation::Module(saved),
-            Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
-        },
-        Ok(Value::Undefined) => Observation::Immediate(Completion::Normal),
+        Ok(ValueHandle::Object(root)) if subject.goal == Goal::Module => {
+            match realm.retain_object(root) {
+                Ok(saved) => Observation::Module(saved),
+                Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+            }
+        }
+        Ok(ValueHandle::Undefined) => Observation::Immediate(Completion::Normal),
         Ok(_) if subject.goal == Goal::Script => Observation::Immediate(Completion::Normal),
         Ok(_) => return Ok(Reply::Terminal(Fault::InvalidState)),
         Err(ModuleError::Link(kind)) => Observation::Immediate(Completion::Resolution(kind)),
@@ -1025,12 +1040,12 @@ fn evaluate<'a, 'b>(
     let (completion, rejected_root) = match observation {
         Observation::Immediate(completion) => (completion, None),
         Observation::Module(saved) => {
-            let root = match object_id(&saved) {
+            let root = match realm.object_handle(&saved) {
                 Ok(id) => id,
                 Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
             };
             match realm.promise_result(root) {
-                Ok(Some(Value::Undefined)) => (Completion::Normal, None),
+                Ok(Some(ValueHandle::Undefined)) => (Completion::Normal, None),
                 Ok(None) => return Ok(Reply::PendingModule),
                 Ok(Some(_)) => return Ok(Reply::Terminal(Fault::InvalidState)),
                 Err(error) => match capture(error) {
@@ -1084,7 +1099,7 @@ fn script(
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
-    Reply::execution(realm, run(realm.execute(&program)))
+    Reply::execution(realm, run(realm.execute_value(&program)))
 }
 
 fn promises(
@@ -1129,7 +1144,7 @@ fn drive_timers(
 ) -> Result<bool, ExecutionError<TryReserveError>> {
     drain_jobs(realm)?;
     loop {
-        let Value::String(status) = run(realm.execute(step))? else {
+        let ValueHandle::String(status) = run(realm.execute_value(step))? else {
             return Ok(false);
         };
         let pending = realm.with_string(status, |units| {

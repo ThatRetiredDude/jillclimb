@@ -17,10 +17,7 @@ fn getter(heap: &mut Heap<Local>, budget: &mut Budget, object: ObjectId, key: &s
     let id = heap.create_object(&Local, budget, function, None).unwrap();
     let key = PropertyKey::String(heap.intern_str(&Local, budget, key).unwrap());
     let descriptor = Partial {
-        change: Change::Accessor {
-            get: Some(Some(id)),
-            set: None,
-        },
+        change: Change::Getter(Some(id)),
         ..Partial::default()
     };
     assert!(

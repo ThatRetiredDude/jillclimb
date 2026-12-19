@@ -6,7 +6,9 @@ host_test(
     size = "small",
     src = "test.rs",
     deps = [
+        "//jillclimb/runtime/builtins/typed_array",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_memory",
         "//jillclimb/runtime/shared_wait",
     ],
 )
@@ -44,6 +46,32 @@ compile_fail_test(
     src = "clients.rs",
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/builtins/atomics_wait",
+        "//jillclimb/runtime/realm_lease",
+        "//jillclimb/runtime/shared_wait",
         "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "shared_notify_test",
+    size = "small",
+    src = "notify.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/atomics",
+        "//jillclimb/runtime/builtins/atomics_wait",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_wait",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/conformance/host",
+        "//tests/suites/shared_probe",
     ],
 )

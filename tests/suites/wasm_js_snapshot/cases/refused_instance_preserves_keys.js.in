@@ -1,0 +1,3 @@
+var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+function make() {{ new W.Instance(mod, {{"": {{f() {{}}, x: {{}}}}}}); }}
+make();

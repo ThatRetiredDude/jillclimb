@@ -3,8 +3,12 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "sections",
     src = "lib.rs",
-    visibility = ["//willclimb:__subpackages__"],
+    visibility = [
+        "//tests/suites/wasm_module:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
     deps = [
+        "//lib/runtime/byte_location",
         "//willclimb/module/decode",
         "//willclimb/module/types",
         "//willclimb/module/view",

@@ -1,0 +1,2 @@
+(module {} (func (export "last") (result i32) (i32.const 42))
+          (global i32 (i32.const 0)))

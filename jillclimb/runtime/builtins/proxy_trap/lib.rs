@@ -4,9 +4,9 @@
 use core::pin::pin;
 
 use jillclimb_access::{Get, Selection};
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, OwnQuery};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, OwnQuery, Source};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
-use jillclimb_intrinsic::{Builtin, ReflectMethod};
+use jillclimb_intrinsic::{Builtin, ReflectMethod, RetainedReflect};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Cancellation, Fault};
 use jillclimb_property::{Attributes, Descriptor, Element, Kind};
@@ -21,6 +21,130 @@ pub enum Method {
     Absent,
     Trap(ObjectId),
     Invalid,
+}
+
+/// An already converted key or an exact numeric index. Forwarding either
+/// spelling cannot invoke guest conversion hooks.
+#[derive(Clone, Copy)]
+pub enum ReflectKey {
+    Property(PropertyKey),
+    Index(Length),
+}
+
+impl ReflectKey {
+    fn value(self) -> Value {
+        match self {
+            Self::Property(key) => key.value(),
+            Self::Index(index) => Value::Number(index.number()),
+        }
+    }
+}
+
+impl From<PropertyKey> for ReflectKey {
+    fn from(key: PropertyKey) -> Self {
+        Self::Property(key)
+    }
+}
+
+/// Object.defineProperty may still owe `ToPropertyKey`, but must never
+/// repeat an observable `ToPrimitive` when forwarding to Reflect.
+#[derive(Clone, Copy)]
+pub struct DefinitionKey(Value);
+
+impl DefinitionKey {
+    pub const fn from_primitive(value: Value) -> Option<Self> {
+        match value {
+            Value::Object(_) => None,
+            Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => Some(Self(value)),
+        }
+    }
+}
+
+impl From<PropertyKey> for DefinitionKey {
+    fn from(key: PropertyKey) -> Self {
+        Self(key.value())
+    }
+}
+
+/// Internal requests to the original Reflect methods. An omitted receiver
+/// defaults to the target and differs from an explicit undefined receiver.
+#[derive(Clone, Copy)]
+pub enum Reflect {
+    GetPrototypeOf,
+    SetPrototypeOf(Option<ObjectId>),
+    IsExtensible,
+    PreventExtensions,
+    OwnKeys,
+    GetOwnPropertyDescriptor(PropertyKey),
+    DefineProperty {
+        key: DefinitionKey,
+        attributes: ObjectId,
+    },
+    Has(ReflectKey),
+    DeleteProperty(ReflectKey),
+    Get {
+        key: ReflectKey,
+        receiver: Option<Value>,
+    },
+    Set {
+        key: ReflectKey,
+        value: Value,
+        receiver: Option<Value>,
+    },
+}
+
+impl Reflect {
+    /// Proxy trap lookup and forwarding use the same method and operands.
+    pub fn parts(self, target: ObjectId) -> (RetainedReflect, Arguments) {
+        let target = Value::Object(target);
+        match self {
+            Self::GetPrototypeOf => (RetainedReflect::GetPrototypeOf, Arguments::One(target)),
+            Self::SetPrototypeOf(proto) => (
+                RetainedReflect::SetPrototypeOf,
+                Arguments::Two([target, proto.map_or(Value::Null, Value::Object)]),
+            ),
+            Self::IsExtensible => (RetainedReflect::IsExtensible, Arguments::One(target)),
+            Self::PreventExtensions => (RetainedReflect::PreventExtensions, Arguments::One(target)),
+            Self::OwnKeys => (RetainedReflect::OwnKeys, Arguments::One(target)),
+            Self::GetOwnPropertyDescriptor(key) => (
+                RetainedReflect::GetOwnPropertyDescriptor,
+                Arguments::Two([target, key.value()]),
+            ),
+            Self::DefineProperty { key, attributes } => (
+                RetainedReflect::DefineProperty,
+                Arguments::Three([target, key.0, Value::Object(attributes)]),
+            ),
+            Self::Has(key) => (RetainedReflect::Has, Arguments::Two([target, key.value()])),
+            Self::DeleteProperty(key) => (
+                RetainedReflect::DeleteProperty,
+                Arguments::Two([target, key.value()]),
+            ),
+            Self::Get { key, receiver } => (
+                RetainedReflect::Get,
+                match receiver {
+                    None => Arguments::Two([target, key.value()]),
+                    Some(receiver) => Arguments::Three([target, key.value(), receiver]),
+                },
+            ),
+            Self::Set {
+                key,
+                value,
+                receiver,
+            } => (
+                RetainedReflect::Set,
+                match receiver {
+                    None => Arguments::Three([target, key.value(), value]),
+                    Some(receiver) => Arguments::Four([target, key.value(), value, receiver]),
+                },
+            ),
+        }
+    }
 }
 
 /// A configurable target imposes no value constraint. Other targets may
@@ -90,7 +214,7 @@ impl Read {
         match self {
             Self::Ordinary(step) => Ok(step),
             Self::Indexed(operation, index) => operation.indexed(heap, index),
-            Self::Proxy(operation) => operation.request(heap, key.value()),
+            Self::Proxy(operation) => operation.request(heap, key.into()),
         }
     }
 
@@ -111,7 +235,7 @@ impl Read {
                 let Some(id) = heap.find(host, budget, units)? else {
                     return Ok(Named::Unstored(operation));
                 };
-                operation.request(heap, Value::String(id))?
+                operation.request(heap, PropertyKey::String(id).into())?
             }
         };
         Ok(Named::Ready(step))
@@ -185,26 +309,24 @@ impl Operation {
         H: HeapHost,
     {
         let index = Length::new(index).ok_or(Fault::InvalidState)?;
-        self.request(heap, Value::Number(index.number()))
+        self.request(heap, ReflectKey::Index(index))
     }
 
-    fn request<H>(self, heap: &Heap<H>, name: Value) -> Result<CallStep<()>, Fault<H::Error>>
+    fn request<H>(self, heap: &Heap<H>, name: ReflectKey) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         match self {
             Self::Get(owner, receiver) => reflect(
                 heap,
-                ReflectMethod::Get,
-                Arguments::Three([Value::Object(owner), name, receiver]),
+                owner,
+                Reflect::Get {
+                    key: name,
+                    receiver: Some(receiver),
+                },
                 (),
             ),
-            Self::Has(owner) => reflect(
-                heap,
-                ReflectMethod::Has,
-                Arguments::Two([Value::Object(owner), name]),
-                (),
-            ),
+            Self::Has(owner) => reflect(heap, owner, Reflect::Has(name), ()),
         }
     }
 }
@@ -431,21 +553,17 @@ where
 /// changed. Nested proxies always return to the VM's dispatch loop.
 pub fn reflect<H, R>(
     heap: &Heap<H>,
-    method: ReflectMethod,
-    args: Arguments,
+    target: ObjectId,
+    request: Reflect,
     resume: R,
 ) -> Result<CallStep<R>, Fault<H::Error>>
 where
     H: HeapHost,
     R: Copy,
 {
-    let builtin = Builtin::Reflect(method);
-    let callee = heap.intrinsic(builtin.original().ok_or(Fault::InvalidState)?)?;
-    if heap.kind(callee)? != ObjectKind::Builtin(builtin) {
-        return Err(Fault::InvalidState);
-    }
+    let (method, args) = request.parts(target);
     Ok(CallStep::Call {
-        callee,
+        callee: retained(heap, method)?,
         receiver: Value::Undefined,
         args,
         resume,
@@ -467,7 +585,6 @@ where
 }
 
 /// The original Reflect function supplies the realm and the metered frame.
-/// `Arguments::Own` is private to native dispatch, even across nested proxies.
 pub fn query<H, R>(
     heap: &Heap<H>,
     query: OwnQuery,
@@ -479,12 +596,24 @@ where
     H: HeapHost,
     R: Copy,
 {
-    reflect(
-        heap,
-        ReflectMethod::GetOwnPropertyDescriptor,
-        Arguments::Own(query, [Value::Object(target), key.value()]),
+    Ok(CallStep::Forward {
+        callee: retained(heap, RetainedReflect::GetOwnPropertyDescriptor)?,
+        receiver: Value::Undefined,
+        new_target: None,
+        args: Source::Own(query, target, key),
         resume,
-    )
+    })
+}
+
+fn retained<H>(heap: &Heap<H>, method: RetainedReflect) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let callee = heap.intrinsic(method.intrinsic())?;
+    if heap.kind(callee)? != ObjectKind::Builtin(Builtin::Reflect(method.method())) {
+        return Err(Fault::InvalidState);
+    }
+    Ok(callee)
 }
 
 pub fn current<H>(

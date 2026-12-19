@@ -45,7 +45,7 @@ impl FrozenRealm {
     /// # Panics
     ///
     /// Panics if the frozen header is internally inconsistent.
-    pub fn open(&self) -> (Checkpoint, Input<'static>) {
+    pub fn open(&self) -> (jillclimb::StoredCheckpoint, Input<'static>) {
         let mut budget = Budget::new(&Policy::permissive());
         budget.spend(&Local, Resource::Fuel, self.fuel).unwrap();
         budget

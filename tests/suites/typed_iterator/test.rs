@@ -13,12 +13,12 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_binary::ElementType;
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic, TypedArrayMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_typed_array::{Buffer, TypedArray};
+use jillclimb_typed_array::Buffer;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 use jillclimb_view_access::Views;
 
@@ -75,8 +75,8 @@ impl BigIntHost for Controller {
 
 struct Realm {
     host: Controller,
-    budget: Budget,
-    heap: Heap<Controller>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Controller>,
     buffers: Buffers<Controller>,
     integers: BigInts<Controller>,
     id: BufferId,
@@ -103,23 +103,31 @@ impl Realm {
         }
         let mut buffers = Buffers::new();
         let shape = Buffer::new(8, Some(16)).unwrap();
-        let id = ready(buffers.prepare(&host, &mut budget, shape))
+        let prepared = ready(buffers.prepare(&host, &mut budget, shape)).unwrap();
+        let buffer = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+        let ObjectKind::ArrayBuffer(id) = heap.kind(buffer).unwrap() else {
+            unreachable!()
+        };
+        buffers
+            .get_mut(&host, &mut budget, id)
             .unwrap()
-            .commit()
-            .unwrap();
-        buffers.get_mut(id).unwrap().1.fill(0xff);
-        let buffer = heap
-            .create_object(&host, &mut budget, ObjectKind::ArrayBuffer(id), None)
-            .unwrap();
-        let view = TypedArray::new(element, shape, 0, length).unwrap();
-        let source = heap
-            .create_object(
-                &host,
-                &mut budget,
-                ObjectKind::TypedArray { buffer, view },
-                None,
-            )
-            .unwrap();
+            .1
+            .fill(0xff);
+
+        let source = ready(heap.create_buffer_alias(
+            &host,
+            &mut budget,
+            &buffers,
+            buffer,
+            jillclimb_heap::BufferAlias::Elements {
+                element,
+                byte_offset: 0,
+                length,
+            },
+            None,
+        ))
+        .unwrap()
+        .unwrap();
         Self {
             host,
             budget,
@@ -379,4 +387,37 @@ fn suspended_integer() {
         panic!()
     };
     assert!(r.integers.get(id).unwrap().negative());
+}
+
+/// A rejected cursor write preserves replacement charges, unused index
+/// buckets and previously interned identities in both table layouts.
+#[test]
+fn interrupted_integer_publication() {
+    for (count, existing) in [(1, true), (1, false), (u32::BITS + 1, false)] {
+        let bits = |id| if existing { u64::MAX } else { u64::from(id) };
+        let prepare = || {
+            let mut r = Realm::new(&Policy::permissive(), ElementType::BigUint64, None);
+            for i in 1..=count {
+                ready(r.integers.intern64(&r.host, &mut r.budget, bits(i), false)).unwrap();
+            }
+            let iter = object(r.create(TypedArrayMethod::Entries));
+            (r, iter)
+        };
+        let (mut r, iter) = prepare();
+        r.step(iter).unwrap();
+        let final_poll = r.host.checks.load(Relaxed);
+        let (mut r, iter) = prepare();
+        let cursor = r.heap.kind(iter).unwrap();
+        let slots = r.heap.slot_count().unwrap();
+        let memory = r.budget.used(Resource::MemoryBytes);
+        *r.host.cancel_at.lock().unwrap() = Some(final_poll);
+        assert!(matches!(r.step(iter), Err(Fault::Cancelled)));
+        assert_eq!(r.heap.kind(iter).unwrap(), cursor);
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
+        assert!(!r.integers.contains(BigIntId::new(count + 1)));
+        for i in 1..=count {
+            assert_eq!(r.integers.bits64(BigIntId::new(i)).unwrap(), bits(i));
+        }
+    }
 }

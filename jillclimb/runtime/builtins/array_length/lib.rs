@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
@@ -20,14 +20,33 @@ pub enum Step {
 
 /// A length getter returns to the start of numeric conversion.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Option<jillclimb_primitive::Resume>);
+pub struct Resume(Phase);
 
 impl Resume {
-    /// Convert the result of an external [[Get]] of the length,
-    /// including a read intercepted by a proxy.
-    pub const fn getter() -> Self {
-        Self(None)
+    /// A proxy may intercept the read before numeric conversion begins.
+    pub fn getter<H>(heap: &mut Heap<H>) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Self(Phase::Getter(heap.suspend_getter(())?)))
     }
+
+    /// Check the owner even if an outer operation propagates a throw directly.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Phase::Getter(next) => next.enter(heap),
+            Phase::Convert(next) => next.check_heap(heap),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Getter(PendingGetter<()>),
+    Convert(jillclimb_primitive::Resume),
 }
 
 pub async fn begin<H>(
@@ -52,12 +71,15 @@ pub async fn of<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     let name = b"length".map(u16::from);
     let step = pin!(receiver.get(host, budget, heap, &name)).await?;
     if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-        pin!(resume(host, budget, heap, Resume::getter(), Ok(value))).await
+        pin!(convert(host, budget, heap, None, Ok(value))).await
     } else {
-        Ok(Step::Invoke(step.map_resume(|()| Resume::getter())))
+        Ok(Step::Invoke(
+            step.try_map_resume(|()| Resume::getter(heap))?,
+        ))
     }
 }
 
@@ -66,6 +88,25 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    resume.check_heap(heap)?;
+    heap.check_payer(budget)?;
+    let method = match resume.0 {
+        Phase::Getter(_) => None,
+        Phase::Convert(next) => Some(next),
+    };
+    pin!(convert(host, budget, heap, method, result)).await
+}
+
+async fn convert<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: Option<jillclimb_primitive::Resume>,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -80,7 +121,7 @@ where
         }
     };
     heap.check_value(value)?;
-    let step = if let Some(next) = resume.0 {
+    let step = if let Some(next) = method {
         pin!(jillclimb_primitive::resume(
             host,
             budget,
@@ -100,7 +141,9 @@ where
         .await?
     };
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(Step::Invoke(step.map_resume(|next| Resume(Some(next)))));
+        return Ok(Step::Invoke(
+            step.map_resume(|next| Resume(Phase::Convert(next))),
+        ));
     };
     let Some(number) = jillclimb_coerce::to_number(host, budget, heap, value)? else {
         return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Error(

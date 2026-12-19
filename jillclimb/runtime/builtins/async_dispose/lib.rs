@@ -5,31 +5,35 @@
 use core::pin::pin;
 
 use jillclimb_async_step::AsyncStep;
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_disposal::{Action, Mode, ResourceId, Stack};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_jobs::Callbacks;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Request};
+use jillclimb_disposal::{Action, Method};
+use jillclimb_heap::{Heap, HeapHost, ResourceCursor, Resources};
+use jillclimb_jobs::AwaitOutput;
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_objects::AsyncOutput;
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::Value;
 
-type Step = AsyncStep<Resume>;
+pub type Step = AsyncStep<Resume>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    root: ObjectId,
+    // Cleanup can still await, suppress an error or settle the Promise
+    // after the last resource cursor has released its heap identity.
     output: AsyncOutput,
     error: Option<Value>,
     stage: Stage,
 }
 
 impl Resume {
-    pub const fn callbacks(&self) -> Callbacks {
-        self.output.capability().callbacks
+    pub const fn callbacks(&self) -> AwaitOutput {
+        self.output.callbacks()
     }
 
-    pub const fn take_output(&mut self) -> Value {
-        self.output.take_output()
+    pub fn take_output<H>(&mut self, heap: &Heap<H>) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.output.take_output(heap)
     }
 
     fn advance<H>(
@@ -37,33 +41,38 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut next: Option<ResourceId>,
+        mut next: Option<ResourceCursor<Action>>,
         mut wait: Wait,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
         while let Some(current) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let (action, previous) = heap.resource(self.root, current)?;
+            let (action, previous) = current.enter(host, budget, heap)?;
             next = previous;
-            let fallback = matches!(action, Action::Use { fallback: true, .. });
-            // TODO(anp) Persist the registering realm before enabling
-            // synchronous wrappers in instances with multiple globals.
-            if fallback && heap.has_secondary() {
-                return Err(Fault::Unsupported);
-            }
-            self.stage = Stage::Method {
-                previous,
-                wait,
-                fallback,
+            let method = match action {
+                Action::Empty => {
+                    if matches!(wait, Wait::None) {
+                        wait = Wait::Needed;
+                    }
+                    continue;
+                }
+                Action::Call(method) => {
+                    self.stage = Stage::Method { previous, wait };
+                    method
+                }
+                Action::Fallback { method, receiver } => {
+                    // TODO(anp) Persist the registering realm before enabling
+                    // synchronous wrappers in instances with multiple globals.
+                    if heap.has_secondary() {
+                        return Err(Fault::Unsupported);
+                    }
+                    self.stage = Stage::Fallback(previous);
+                    Method::Use { method, receiver }
+                }
             };
-            if let Some(call) = jillclimb_disposable_builtin::invoke(heap, action, self)? {
-                return Ok(Step::Run(call));
-            }
-            if matches!(wait, Wait::None) {
-                wait = Wait::Needed;
-            }
+            let call = jillclimb_disposable_builtin::invoke(method, self);
+            return Ok(Step::Run(call));
         }
         if let Wait::Needed = wait {
             return Ok(self.awaiting(None, Value::Undefined));
@@ -74,7 +83,7 @@ impl Resume {
         ))
     }
 
-    const fn awaiting(mut self, next: Option<ResourceId>, value: Value) -> Step {
+    const fn awaiting(mut self, next: Option<ResourceCursor<Action>>, value: Value) -> Step {
         self.stage = Stage::Waiting(next);
         Step::Await(value, self)
     }
@@ -92,23 +101,21 @@ impl Resume {
         H: HeapHost,
     {
         let (Ok(value) | Err(value)) = result;
+        heap.await_callbacks(self.output.callbacks())?;
         heap.check_value(value)?;
+        budget.check(host)?;
         let (next, wait) = match self.stage {
-            Stage::Method {
-                previous,
-                wait,
-                fallback,
-            } => {
-                if fallback {
-                    let id = pin!(jillclimb_promise_objects::completed(
-                        host,
-                        budget,
-                        heap,
-                        result.map(|_| ())
-                    ))
-                    .await?;
-                    return Ok(self.awaiting(previous, Value::Object(id)));
-                }
+            Stage::Fallback(previous) => {
+                let id = pin!(jillclimb_promise_objects::completed(
+                    host,
+                    budget,
+                    heap,
+                    result.map(|_| ())
+                ))
+                .await?;
+                return Ok(self.awaiting(previous, Value::Object(id)));
+            }
+            Stage::Method { previous, wait } => {
                 if let Ok(value) = result {
                     return Ok(self.awaiting(previous, value));
                 }
@@ -131,11 +138,11 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Method {
-        previous: Option<ResourceId>,
+        previous: Option<ResourceCursor<Action>>,
         wait: Wait,
-        fallback: bool,
     },
-    Waiting(Option<ResourceId>),
+    Fallback(Option<ResourceCursor<Action>>),
+    Waiting(Option<ResourceCursor<Action>>),
 }
 
 /// Every record has async-dispose kind. Empty entries require one
@@ -151,26 +158,29 @@ pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
-    next: Option<(Resume, Result<Value, Value>)>,
+    request: Request<'_, Resume>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
-    if let Some((next, result)) = next {
-        return pin!(next.resume(host, budget, heap, result)).await;
-    }
+    let call = match request {
+        Request::Begin(call) => call,
+        Request::Resume(next, result) => {
+            return pin!(next.resume(host, budget, heap, result)).await;
+        }
+    };
     if call.new_target.is_some() {
         return Ok(Step::Run(CallStep::Complete(BuiltinStep::Error(
             ErrorKind::Type,
         ))));
     }
     if let Value::Object(receiver) = call.receiver
-        && let Some((root, list)) = heap.disposable_stack(receiver)?
-        && list.mode() == Mode::Async
+        && let Some(stack) = heap.disposable_stack(receiver)?
+        && let Resources::Async(_) = stack.resources()
     {
-        if list.owner(root) != Some(receiver) {
+        if stack.owner() != Some(receiver) {
             let id = pin!(jillclimb_promise_objects::completed(
                 host,
                 budget,
@@ -183,15 +193,13 @@ where
         pin!(heap.reserve(host, budget, 10, 10)).await?;
         let mut batch = heap.batch();
         let capability = jillclimb_promise_objects::new_capability(host, budget, &mut batch)?;
-        let kind = ObjectKind::DisposableStack(Stack::Original(list.disposed()));
-        batch.commit_kind(host, budget, root, kind)?;
+        let cursor = batch.commit_async_disposal(host, budget, receiver)?;
         return Resume {
-            root,
-            output: AsyncOutput::Initial(capability),
+            output: AsyncOutput::initial(heap, capability)?,
             error: None,
             stage: Stage::Waiting(None),
         }
-        .advance(host, budget, heap, list.head(), Wait::None);
+        .advance(host, budget, heap, cursor, Wait::None);
     }
     // A brand error rejects a fresh promise. Publish both objects in
     // one batch even when host storage fails or cancellation arrives.

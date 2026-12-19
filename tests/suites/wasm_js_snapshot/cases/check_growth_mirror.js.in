@@ -1,0 +1,5 @@
+var W = WebAssembly;
+var e = new W.Instance(new W.Module(new Uint8Array({bytes:?}))).exports;
+var old = new Uint8Array(e.mem.buffer);
+old[0] = 11;
+e.read()

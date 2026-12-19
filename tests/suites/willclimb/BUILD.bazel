@@ -17,7 +17,10 @@ host_test(
 host_test(
     name = "willclimb",
     src = "example.rs",
-    compile_data = glob(["example_cases/*.wat"]),
+    compile_data = glob([
+        "example_cases/*.wat",
+        "example_cases/*.wat.in",
+    ]),
     deps = [
         "//tests/suites/wasm_host",
         "//willclimb",

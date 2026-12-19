@@ -23,7 +23,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Length(Value, jillclimb_array_length::Resume),
+    Length(Input, jillclimb_array_length::Resume),
     Bound(Bounds, jillclimb_primitive::Resume),
     Species(Slice, jillclimb_array_species::Resume),
     Copy(jillclimb_array_copy::Resume),
@@ -31,8 +31,16 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct Input {
+    receiver: Value,
+    start: Value,
+    end: Value,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Bounds {
     receiver: Value,
+    end: Value,
     length: Length,
     start: Option<usize>,
 }
@@ -43,7 +51,6 @@ impl Bounds {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<Step, Fault<H::Error>>
     where
@@ -60,7 +67,7 @@ impl Bounds {
             if let Some(start) = self.start {
                 break (start, index);
             }
-            let end = call.arg(1);
+            let end = self.end;
             if matches!(end, Value::Undefined) {
                 break (index, self.length.get());
             }
@@ -198,7 +205,12 @@ where
         &mut receiver
     ))
     .await?;
-    pin!(bounds(host, budget, heap, receiver.value(), call, step)).await
+    let input = Input {
+        receiver: receiver.value(),
+        start: call.arg(0),
+        end: call.arg(1),
+    };
+    pin!(bounds(host, budget, heap, input, step)).await
 }
 
 pub async fn resume<H>(
@@ -206,14 +218,13 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     value: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
     match resume.0 {
-        Phase::Length(object, next) => {
+        Phase::Length(input, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
                 budget,
@@ -222,7 +233,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(bounds(host, budget, heap, object, call, step)).await
+            pin!(bounds(host, budget, heap, input, step)).await
         }
         Phase::Bound(bounds, next) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -233,7 +244,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(bounds.convert(host, budget, heap, call, step)).await
+            pin!(bounds.convert(host, budget, heap, step)).await
         }
         Phase::Species(slice, next) => {
             let step = pin!(jillclimb_array_species::resume(
@@ -248,7 +259,8 @@ where
         }
         Phase::Copy(copy) => {
             let pending = pin!(copy.resume(host, budget, heap, value)).await?;
-            pin!(copied(host, budget, heap, copy.range(), pending)).await
+            let range = copy.range(heap)?;
+            pin!(copied(host, budget, heap, range, pending)).await
         }
         Phase::Setter(target, write) => {
             if !write.accepted(value)? {
@@ -263,8 +275,7 @@ async fn bounds<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    receiver: Value,
-    call: Call<'_>,
+    input: Input,
     step: jillclimb_array_length::Step,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -273,11 +284,12 @@ where
     let length = match step {
         jillclimb_array_length::Step::Length(n) => n,
         jillclimb_array_length::Step::Invoke(next) => {
-            return Ok(next.map_resume(|r| Resume(Phase::Length(receiver, r))));
+            return Ok(next.map_resume(|r| Resume(Phase::Length(input, r))));
         }
     };
     let bounds = Bounds {
-        receiver,
+        receiver: input.receiver,
+        end: input.end,
         length,
         start: None,
     };
@@ -285,9 +297,9 @@ where
         host,
         budget,
         heap,
-        call.arg(0),
+        input.start,
         Hint::Number
     ))
     .await?;
-    pin!(bounds.convert(host, budget, heap, call, step)).await
+    pin!(bounds.convert(host, budget, heap, step)).await
 }

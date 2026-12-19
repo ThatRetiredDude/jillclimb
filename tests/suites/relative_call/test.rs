@@ -98,7 +98,7 @@ fn abrupt_inputs() {
         (include_str!("cases/abrupt_inputs_21.js"), true),
     ] {
         assert!(
-            matches!(eval(source),Err(ExecutionError::Exception(Value::Boolean(value))) if value == expected),
+            matches!(eval(source),Err(ExecutionError::Exception(value)) if value.raw() == Value::Boolean(expected)),
             "{source}"
         );
     }

@@ -4,17 +4,57 @@
 use core::cmp::Ordering;
 use core::error::Error;
 use core::fmt;
+use core::num::NonZeroU64;
 
 use jillclimb_decimal::{Capacity, Notation};
+
+pub use jillclimb_character::Radix;
 
 /// Longest positional spelling, attained by -(2^-1074) in base 2.
 pub const MAX_RADIX_LEN: usize = 1077;
 
+const DECIMAL_LEN: usize = 25;
 const HIDDEN_BIT: u64 = 1 << 52;
 const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// At most a sign, `0.`, five zeros and seventeen significant digits.
-pub type Decimal = jillclimb_decimal::Decimal<25>;
+pub type Decimal = jillclimb_decimal::Decimal<DECIMAL_LEN>;
+
+/// A Number with an exact real value. Construction preserves negative zero.
+#[derive(Clone, Copy, Debug)]
+pub struct Finite(f64);
+
+impl Finite {
+    pub const fn new(value: f64) -> Option<Self> {
+        if value.is_finite() {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+
+    /// Format a JSON number without a nonfinite spelling.
+    pub fn decimal(self) -> Result<Decimal, FormatError> {
+        let mut bytes = [0; DECIMAL_LEN];
+        Ok(Decimal::new(format_finite(
+            self,
+            Style::Radix(Radix::DECIMAL),
+            &mut bytes,
+        )?)?)
+    }
+
+    fn magnitude(self) -> Option<Positive> {
+        NonZeroU64::new(self.0.abs().to_bits()).map(Positive)
+    }
+}
+
+/// Both zeros must bypass interval normalization.
+#[derive(Clone, Copy)]
+struct Positive(NonZeroU64);
 
 /// Significant digits of an exact, finite binary64 magnitude. A sticky
 /// bit distinguishes a nonzero omitted remainder from an exact tie.
@@ -52,8 +92,8 @@ struct Interval {
 }
 
 impl Interval {
-    fn new(value: f64, radix: u8) -> Result<Self, FormatError> {
-        let bits = value.abs().to_bits();
+    fn new(value: Positive, radix: Radix) -> Result<Self, FormatError> {
+        let bits = value.0.get();
         let biased = i32::try_from(bits >> 52).map_err(|_| FormatError::Representation)?;
         let fraction = bits & (HIDDEN_BIT - 1);
         let coefficient = if biased == 0 {
@@ -66,20 +106,26 @@ impl Interval {
         let power = biased.max(1).saturating_sub(1075);
         let shift = power.max(0).unsigned_abs();
         let mut interval = Self {
-            numerator: Wide::shifted(coefficient << 1, shift)?,
-            denominator: Wide::shifted(2, power.min(0).unsigned_abs())?,
-            margin: Wide::shifted(1, shift)?,
+            numerator: Wide::new(coefficient << 1),
+            denominator: Wide::new(2),
+            margin: Wide::new(1),
             exponent: 0,
             asymmetric: fraction == 0 && biased > 1,
             inclusive: coefficient & 1 == 0,
         };
-        interval.normalize(u64::from(radix))?;
+        // Shift the limbs in place: number formatting can run deep inside
+        // a replacement callback on a small interpreter stack.
+        interval.numerator.shift(shift)?;
+        interval.denominator.shift(power.min(0).unsigned_abs())?;
+        interval.margin.shift(shift)?;
+        interval.normalize(radix)?;
         Ok(interval)
     }
 
     /// Place the leading digit at the units position. At most 1074
     /// multiplications by the radix are needed for a nonzero binary64.
-    fn normalize(&mut self, radix: u64) -> Result<(), FormatError> {
+    fn normalize(&mut self, radix: Radix) -> Result<(), FormatError> {
+        let radix = u64::from(radix.base());
         if self.numerator < self.denominator {
             while self.numerator < self.denominator {
                 self.numerator.scale(radix)?;
@@ -142,15 +188,20 @@ impl Interval {
 struct Wide([u64; 17]);
 
 impl Wide {
-    fn shifted(value: u64, mut bits: u32) -> Result<Self, FormatError> {
-        let mut wide = Self([0; 17]);
-        *wide.0.last_mut().ok_or(FormatError::Representation)? = value;
+    const fn new(value: u64) -> Self {
+        let mut limbs = [0; 17];
+        let [.., last] = &mut limbs;
+        *last = value;
+        Self(limbs)
+    }
+
+    fn shift(&mut self, mut bits: u32) -> Result<(), FormatError> {
         while bits != 0 {
             let shift = bits.min(63);
-            wide.scale(1_u64.unbounded_shl(shift))?;
+            self.scale(1_u64.unbounded_shl(shift))?;
             bits = bits.saturating_sub(shift);
         }
-        Ok(wide)
+        Ok(())
     }
 
     fn scale(&mut self, factor: u64) -> Result<(), FormatError> {
@@ -178,8 +229,6 @@ impl Wide {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FormatError {
-    InvalidRadix,
-    NonFinite,
     Capacity(Capacity),
     Representation,
 }
@@ -187,8 +236,6 @@ pub enum FormatError {
 impl fmt::Display for FormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidRadix => "radix must be between 2 and 36",
-            Self::NonFinite => "finite Number required for digit extraction",
             Self::Capacity(_) => "Number output buffer too small",
             Self::Representation => "Number digit representation failure",
         })
@@ -205,49 +252,53 @@ impl Error for FormatError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Capacity(source) => Some(source),
-            Self::InvalidRadix | Self::NonFinite | Self::Representation => None,
+            Self::Representation => None,
         }
     }
 }
 
+/// An explicit exponential spelling always uses decimal digits.
+#[derive(Clone, Copy)]
+enum Style {
+    Radix(Radix),
+    Exponential,
+}
+
 /// ECMAScript `Number::toString` in base ten.
 pub fn decimal(value: f64) -> Result<Decimal, FormatError> {
-    let mut bytes = [0; 25];
-    Ok(Decimal::new(format_into(value, 10, false, &mut bytes)?)?)
+    let mut bytes = [0; DECIMAL_LEN];
+    Ok(Decimal::new(format_into(
+        value,
+        Style::Radix(Radix::DECIMAL),
+        &mut bytes,
+    )?)?)
 }
 
 /// `Number.prototype.toExponential` with omitted fraction digits.
 pub fn exponential(value: f64) -> Result<Decimal, FormatError> {
-    let mut bytes = [0; 25];
-    Ok(Decimal::new(format_into(value, 10, true, &mut bytes)?)?)
+    let mut bytes = [0; DECIMAL_LEN];
+    Ok(Decimal::new(format_into(
+        value,
+        Style::Exponential,
+        &mut bytes,
+    )?)?)
 }
 
 /// Significant digits of the absolute value's shortest decimal spelling,
 /// together with the power of ten of its first digit. ECMA-402 uses this
 /// decimal value for rounding in `ToIntlMathematicalValue`.
-pub fn significand(value: f64, digits: &mut [u8; 17]) -> Result<(&[u8], i32), FormatError> {
-    if !value.is_finite() {
-        return Err(FormatError::NonFinite);
-    }
-    shortest(value, 10, digits)
+pub fn significand(value: Finite, digits: &mut [u8; 17]) -> Result<(&[u8], i32), FormatError> {
+    shortest(value, Radix::DECIMAL, digits)
 }
 
 /// ECMAScript `Number::toString` in bases 2 through 36. Returns the used
 /// part of the destination. A short destination remains unchanged.
-pub fn radix(value: f64, radix: u8, destination: &mut [u8]) -> Result<&[u8], FormatError> {
-    if !(2..=36).contains(&radix) {
-        return Err(FormatError::InvalidRadix);
-    }
-    format_into(value, radix, false, destination)
+pub fn radix(value: f64, radix: Radix, destination: &mut [u8]) -> Result<&[u8], FormatError> {
+    format_into(value, Style::Radix(radix), destination)
 }
 
-fn format_into(
-    value: f64,
-    radix: u8,
-    scientific: bool,
-    destination: &mut [u8],
-) -> Result<&[u8], FormatError> {
-    if !value.is_finite() {
+fn format_into(value: f64, style: Style, destination: &mut [u8]) -> Result<&[u8], FormatError> {
+    let Some(finite) = Finite::new(value) else {
         let text: &[u8] = if value.is_nan() {
             b"NaN"
         } else if value.is_sign_negative() {
@@ -258,16 +309,33 @@ fn format_into(
         let output = destination.get_mut(..text.len()).ok_or(Capacity)?;
         output.copy_from_slice(text);
         return Ok(output);
-    }
-    let mut digits = [0; 54];
-    let (digits, exponent) = shortest(value, radix, &mut digits)?;
-    let notation = if scientific || (radix == 10 && !(-6..=20).contains(&exponent)) {
-        Notation::Scientific
-    } else {
-        Notation::Fixed
     };
-    let written =
-        jillclimb_decimal::write_into(destination, value < 0.0, digits, exponent, notation)?;
+    format_finite(finite, style, destination)
+}
+
+fn format_finite(
+    finite: Finite,
+    style: Style,
+    destination: &mut [u8],
+) -> Result<&[u8], FormatError> {
+    let mut digits = [0; 54];
+    let radix = match style {
+        Style::Radix(base) => base,
+        Style::Exponential => Radix::DECIMAL,
+    };
+    let (digits, exponent) = shortest(finite, radix, &mut digits)?;
+    let notation = match style {
+        Style::Exponential => Notation::Scientific,
+        Style::Radix(Radix::DECIMAL) if !(-6..=20).contains(&exponent) => Notation::Scientific,
+        Style::Radix(_) => Notation::Fixed,
+    };
+    let written = jillclimb_decimal::write_into(
+        destination,
+        finite.value() < 0.0,
+        digits,
+        exponent,
+        notation,
+    )?;
     destination
         .get(..written)
         .ok_or(FormatError::Representation)
@@ -275,27 +343,27 @@ fn format_into(
 
 /// Extract at most `N` significant decimal digits. If the expansion
 /// terminates earlier, zero-fill the rest of the caller's buffer.
-pub fn exact<const N: usize>(value: f64, digits: &mut [u8; N]) -> Result<Prefix<'_>, FormatError> {
-    if !value.is_finite() {
-        return Err(FormatError::NonFinite);
-    }
+pub fn exact<const N: usize>(
+    value: Finite,
+    digits: &mut [u8; N],
+) -> Result<Prefix<'_>, FormatError> {
     if N == 0 {
         return Err(FormatError::Capacity(Capacity));
     }
     digits.fill(b'0');
-    if value == 0.0 {
+    let Some(value) = value.magnitude() else {
         return Ok(Prefix {
             digits: b"0",
             exponent: 0,
             sticky: false,
         });
-    }
-    let mut interval = Interval::new(value, 10)?;
+    };
+    let mut interval = Interval::new(value, Radix::DECIMAL)?;
     for (index, byte) in digits.iter_mut().enumerate() {
         *byte = b'0'
             .checked_add(interval.digit()?)
             .ok_or(FormatError::Representation)?;
-        if interval.numerator == Wide([0; 17]) {
+        if interval.numerator == Wide::new(0) {
             return Ok(Prefix {
                 digits: digits.get(..=index).ok_or(FormatError::Representation)?,
                 exponent: interval.exponent,
@@ -314,11 +382,12 @@ pub fn exact<const N: usize>(value: f64, digits: &mut [u8; N]) -> Result<Prefix<
 /// For base 2, 53 significant digits suffice exactly. For larger bases
 /// a grid with 54 digits has relative spacing <= 3^-53, smaller than
 /// either binary64 rounding margin.
-fn shortest(value: f64, radix: u8, digits: &mut [u8]) -> Result<(&[u8], i32), FormatError> {
-    if value == 0.0 {
+fn shortest(value: Finite, radix: Radix, digits: &mut [u8]) -> Result<(&[u8], i32), FormatError> {
+    let Some(value) = value.magnitude() else {
         return Ok((b"0", 0));
-    }
+    };
     let mut interval = Interval::new(value, radix)?;
+    let radix = radix.base();
     let mut odd = false;
     for (index, byte) in digits.iter_mut().enumerate() {
         let mut digit = interval.digit()?;

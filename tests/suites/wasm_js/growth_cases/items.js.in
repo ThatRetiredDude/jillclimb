@@ -1,0 +1,20 @@
+const bytes = new Uint8Array({bytes:?});
+let reads = 0;
+const options = {{
+  builtins: {{
+    get [Symbol.iterator]() {{
+      ++reads;
+      return function* () {{ yield "js-string"; }};
+    }},
+  }},
+}};
+let expected = 1;
+try {{
+  if (!WebAssembly.validate(bytes, options)) throw 1;
+}} catch (error) {{
+  if (error !== null) throw error;
+  expected = 0;
+}}
+reads === expected && WebAssembly.validate(bytes, options) && reads === expected + 1
+  ? reads
+  : -1;

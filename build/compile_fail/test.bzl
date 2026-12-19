@@ -42,6 +42,7 @@ def compile_fail_test(name, src, deps):
     host_test(
         name = name,
         src = src,
+        compile_data = native.glob([src.removesuffix(".rs") + "_cases/*.rs"], allow_empty = False),
         deps = ["//build/compile_fail"],
         data = [":" + compiler],
         env = {"RUST_CLIENT_ARGS": "$(rootpath :%s)" % compiler},

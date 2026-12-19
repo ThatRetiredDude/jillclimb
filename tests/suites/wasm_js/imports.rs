@@ -4,21 +4,12 @@
 
 use jillclimb_compile_fail::check;
 
-const CLIENT: &str = "
-use willclimb::{Error, Host, ImportBuilder};
-pub async fn instantiate<H: Host>(builder: ImportBuilder<'_, '_, H>) -> Result<(), Error> {
-    let imports = builder.finish()?; imports.link().await?;
-    Ok(())
-}";
-
 /// A partially collected list cannot start an instance.
 #[test]
 fn require_complete_imports() {
     check(
-        CLIENT,
-        "let imports = builder.finish()?; imports.link()",
-        "builder.link()",
-        "E0599",
+        include_str!("imports_cases/require_complete_imports.pass.rs"),
+        include_str!("imports_cases/require_complete_imports.fail.rs"),
     );
 }
 
@@ -26,10 +17,8 @@ fn require_complete_imports() {
 #[test]
 fn cannot_append_after_collection() {
     check(
-        CLIENT,
-        "imports.link()",
-        "let mut builder = builder; builder.immutable(willclimb::Value::I32(0))?; imports.link()",
-        "E0382",
+        include_str!("imports_cases/require_complete_imports.pass.rs"),
+        include_str!("imports_cases/cannot_append_after_collection.fail.rs"),
     );
 }
 
@@ -37,9 +26,7 @@ fn cannot_append_after_collection() {
 #[test]
 fn cannot_reuse_imports() {
     check(
-        CLIENT,
-        "imports.link().await?",
-        "imports.link().await?; imports.link().await?",
-        "E0382",
+        include_str!("imports_cases/require_complete_imports.pass.rs"),
+        include_str!("imports_cases/cannot_reuse_imports.fail.rs"),
     );
 }

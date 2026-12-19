@@ -1,11 +1,22 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "temporal_parse_test",
     size = "small",
     src = "test.rs",
     deps = [
+        "//jillclimb/runtime/builtins/civil_time",
         "//jillclimb/runtime/builtins/gregorian",
+        "//jillclimb/runtime/builtins/temporal_parse",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/civil_time",
         "//jillclimb/runtime/builtins/temporal_parse",
     ],
 )

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Value, compile,
+    HostBinding, HostDispatch, HostResult, Policy, Realm, RealmSetup, Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -36,6 +36,7 @@ macro_rules! storage {
     };
 }
 
+const INITIALIZER: ExtensionId = ExtensionId::new(2);
 const CREATE: HostBinding = HostBinding::Function {
     arity: 0,
     service: ExtensionId::new(0),
@@ -160,17 +161,22 @@ impl jillclimb::ImportHost for Services {
 jillclimb_host::implement_storage!(Services => storage; imports, realms, scripts);
 
 impl ExtensionHost for Services {
+    fn native_service(&self, service: ExtensionId) -> bool {
+        service == INITIALIZER
+    }
+
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, call) = request.into_parts();
         Ok(match service.index() {
             0 => Some(HostResult::CreateRealm(&GROUP)),
-            1 => match call.arguments().first() {
-                Some(Value::String(source)) => Some(HostResult::EvaluateScript(*source)),
-                _ => Some(HostResult::Error(ErrorKind::Type)),
-            },
+            1 => Some(call.evaluate_script()),
+            _ if service == INITIALIZER => {
+                let mut call = call.native().unwrap();
+                let api = call.record(&[]).await.unwrap();
+                Some(call.finish(jillclimb::NativeResult::Return(Value::Object(api))))
+            }
             _ => None,
         })
     }
@@ -186,6 +192,13 @@ fn execute(
     realm: &Realm<'_, Services>,
     source: &str,
 ) -> Result<Value, ExecutionError<TryReserveError>> {
+    execute_value(realm, source).map(ValueHandle::raw)
+}
+
+fn execute_value(
+    realm: &Realm<'_, Services>,
+    source: &str,
+) -> Result<ValueHandle, ExecutionError<TryReserveError>> {
     let program = run(compile(
         &Local,
         source,
@@ -193,7 +206,7 @@ fn execute(
         &Policy::default(),
     ))
     .unwrap();
-    run(realm.execute(&program))
+    run(realm.execute_value(&program))
 }
 
 fn check(realm: &Realm<'_, Services>, source: &str) {
@@ -374,14 +387,16 @@ fn crossed_throws_and_host_calls() {
             ),
         );
     }
-    let Value::Object(id) = execute(
+    let Some(id) = execute_value(
         &realm,
         include_str!("cases/crossed_throws_and_host_calls_5.js"),
     )
-    .unwrap() else {
+    .unwrap()
+    .object() else {
         panic!("missing foreign function")
     };
-    let Err(ExecutionError::Exception(thrown)) = run(realm.call(id, Value::Undefined, &[])) else {
+    let Err(ExecutionError::Exception(thrown)) = run(realm.call(id, ValueHandle::Undefined, &[]))
+    else {
         panic!("missing foreign throw")
     };
     assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
@@ -439,7 +454,7 @@ fn import_grant_stays_in_the_primary_realm() {
     for policy in [Policy::default(), Policy::permissive()] {
         let primary = fresh(&host, &policy);
         let source = include_str!("cases/import_grant_stays_in_the_primary_realm.js");
-        let Value::Object(promise) = execute(&primary, source).unwrap() else {
+        let ValueHandle::Object(promise) = execute_value(&primary, source).unwrap() else {
             panic!("missing import promise");
         };
         assert_eq!(primary.promise_result(promise).unwrap(), None);
@@ -469,4 +484,67 @@ fn import_grant_stays_in_the_primary_realm() {
             ));
         }
     }
+}
+
+/// Failure to own the revocation grant must precede publishing the extension.
+#[test]
+fn an_exhausted_root_table_cannot_install_a_namespace() {
+    #[derive(Default)]
+    struct Exhausted {
+        atoms: std::collections::VecDeque<jillclimb::Atom>,
+        next_id: bool,
+    }
+
+    impl jillclimb::SnapshotWriter for Exhausted {
+        type Error = core::convert::Infallible;
+
+        const STRUCTURE: Option<jillclimb::SnapshotStructureCallback<Self, Self::Error>> =
+            Some(|out, field| {
+                out.next_id = matches!(field, jillclimb::SnapshotStructure::Field("next_id", _));
+                Ok(())
+            });
+
+        fn write(&mut self, atom: jillclimb::Atom) -> Result<(), Self::Error> {
+            self.atoms.push_back(if self.next_id {
+                jillclimb::Atom::U64(u64::MAX)
+            } else {
+                atom
+            });
+            Ok(())
+        }
+    }
+
+    impl jillclimb::SnapshotReader for Exhausted {
+        type Error = core::convert::Infallible;
+
+        fn read(&mut self) -> Result<Option<jillclimb::Atom>, Self::Error> {
+            Ok(self.atoms.pop_front())
+        }
+    }
+
+    let policy = Policy::permissive();
+    let host = Services::enabled();
+    let mut image = Exhausted::default();
+    let original = Realm::new(&host, &policy);
+    let checkpoint = original.snapshot(&mut image).unwrap();
+    let realm = run(Realm::restore(&host, &policy, &checkpoint, &mut image)).unwrap();
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: INITIALIZER,
+    };
+    let installed = include_str!("cases/installed_extension.js");
+    let _grant = run(original.install_extension("testExtension", binding)).unwrap();
+    check(&original, installed);
+    for _ in 0..2 {
+        let result = run(realm.install_extension("testExtension", binding));
+        assert!(matches!(
+            result,
+            Err(ExecutionError::Fault(Fault::Overflow))
+        ));
+        assert_eq!(execute(&realm, installed).unwrap(), Value::Boolean(false));
+    }
+    assert_eq!(
+        run(realm.parse_json(b"false")).unwrap().raw(),
+        Value::Boolean(false)
+    );
 }

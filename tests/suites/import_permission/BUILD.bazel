@@ -4,7 +4,12 @@ compile_fail_test(
     name = "clients_test",
     src = "clients.rs",
     deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/heap",
         "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_jobs",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
     ],
 )

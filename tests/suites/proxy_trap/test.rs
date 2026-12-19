@@ -9,14 +9,14 @@ use jillclimb_buffers::Buffers;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
+use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, ReflectMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_proxy_trap::{
-    Method, descriptor, has_key, has_named, has_staged, lookup, method, read_key, read_key_v,
-    read_named, read_named_as, read_named_v, reflect, try_read_named,
+    Method, Reflect, descriptor, has_key, has_named, has_staged, lookup, method, read_key,
+    read_key_v, read_named, read_named_as, read_named_v, reflect, try_read_named,
 };
-use jillclimb_typed_array::{Buffer, TypedArray};
+use jillclimb_typed_array::Buffer;
 use jillclimb_value::{BigIntId, PropertyKey, Value};
 
 struct Signal {
@@ -42,6 +42,43 @@ impl HeapHost for Signal {
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
         Local.string_units(count).await
+    }
+}
+
+/// Simulate an unvalidated native root without modifying a published function.
+fn wrong_reflect_root(
+    heap: &mut jillclimb_heap::Heap<Local>,
+    budget: &mut Budget,
+    name: Intrinsic,
+) {
+    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    let original = heap.intrinsic(name).unwrap();
+    assert_eq!(
+        heap.replace_kind(&Local, budget, original, kind),
+        Err(Fault::InvalidState)
+    );
+    ready(heap.reserve(&Local, budget, Intrinsic::ALL.len() + 3, 0)).unwrap();
+    let mut batch = heap.batch();
+    batch
+        .append_roots(&Local, budget, std::num::NonZeroU32::MIN)
+        .unwrap();
+    let wrong = batch.create_object(&Local, budget, kind, None).unwrap();
+    batch.install_intrinsic(name, wrong).unwrap();
+    batch.commit();
+}
+
+fn proxy_kind<H>(heap: &jillclimb_heap::Heap<H>) -> ObjectKind
+where
+    H: HeapHost,
+    H::Error: core::fmt::Debug,
+{
+    let target = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target,
+            handler: target,
+        }),
     }
 }
 
@@ -156,9 +193,17 @@ fn handler_lookup() {
         method(&heap, Value::Object(proxy)).unwrap(),
         Method::Invalid
     );
-    heap.set_kind(original, ObjectKind::Ordinary).unwrap();
+    wrong_reflect_root(&mut heap, &mut budget, Intrinsic::ReflectGet);
     assert!(matches!(
-        reflect(&heap, ReflectMethod::Get, Arguments::None, ()),
+        reflect(
+            &heap,
+            proxy,
+            Reflect::Get {
+                key: key.into(),
+                receiver: None
+            },
+            ()
+        ),
         Err(Fault::InvalidState)
     ));
 }
@@ -296,17 +341,8 @@ fn uninterned_name() {
         CallStep::Complete(BuiltinStep::Return(Value::Undefined))
     ));
     assert_eq!(heap.slot_count().unwrap(), count);
-    let parent = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Object,
-                slots: None,
-            },
-            None,
-        )
-        .unwrap();
+    let kind = proxy_kind(&heap);
+    let parent = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     assert!(
         heap.set_prototype(&Local, &mut budget, receiver, Some(parent))
             .unwrap()
@@ -332,17 +368,8 @@ fn intercepted_keys() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
-    let parent = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Object,
-                slots: None,
-            },
-            None,
-        )
-        .unwrap();
+    let kind = proxy_kind(&heap);
+    let parent = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     let receiver = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
         .unwrap();
@@ -375,7 +402,7 @@ fn intercepted_keys() {
         read_key(&Local, &mut budget, &heap, receiver, key, this).unwrap(),
         CallStep::Call { receiver, args: Arguments::None, .. } if receiver == this
     ));
-    heap.set_kind(callee, ObjectKind::Ordinary).unwrap();
+    wrong_reflect_root(&mut heap, &mut budget, Intrinsic::ReflectGet);
     let count = heap.slot_count().unwrap();
     let units = [0xd800, 0x30];
     assert!(matches!(
@@ -394,10 +421,7 @@ fn named_primitive_receiver() {
         let mut budget = Budget::new(&policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         ready(heap.reserve(&Local, &mut budget, 4, 2)).unwrap();
-        let kind = ObjectKind::Proxy {
-            kind: ProxyKind::Object,
-            slots: None,
-        };
+        let kind = proxy_kind(&heap);
         let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
         let proto = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
@@ -458,17 +482,8 @@ fn temporary_wrapper() {
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 6, 8)).unwrap();
     let prototype = heap.intrinsic(Intrinsic::StringPrototype).unwrap();
-    let proxy = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Object,
-                slots: None,
-            },
-            None,
-        )
-        .unwrap();
+    let kind = proxy_kind(&heap);
+    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     assert!(
         heap.set_prototype(&Local, &mut budget, prototype, Some(proxy))
             .unwrap()
@@ -508,19 +523,15 @@ fn temporary_wrapper() {
     for fuel in 0..=spent {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
-        let result = ready(read_key_v(
-            &Local,
-            &mut Budget::new(&policy),
-            &mut heap,
-            text,
-            key,
-        ));
+        let mut budget = Budget::new(&policy);
+        let mut copy = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+        let result = ready(read_key_v(&Local, &mut budget, &mut copy, text, key));
         if fuel == spent {
             assert!(matches!(result, Ok(CallStep::Call { .. })));
         } else {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
         }
-        assert_eq!(heap.slot_count().unwrap(), count);
+        assert_eq!(copy.slot_count().unwrap(), count);
     }
     let name = [0xdc00, 0xd800];
     let step = ready(read_named_v(&Local, &mut budget, &mut heap, text, &name)).unwrap();
@@ -544,31 +555,26 @@ fn inherited_presence() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 8, 16)).unwrap();
-    let proxy = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Object,
-                slots: None,
-            },
-            None,
-        )
-        .unwrap();
+    let kind = proxy_kind(&heap);
+    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     let shape = Buffer::new(1, None).unwrap();
     let mut buffers = Buffers::new();
-    let id = ready(buffers.prepare(&Local, &mut budget, shape))
-        .unwrap()
-        .commit()
-        .unwrap();
-    let buffer = heap
-        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
-        .unwrap();
-    let view = TypedArray::new(ElementType::Uint8, shape, 0, None).unwrap();
-    let kind = ObjectKind::TypedArray { buffer, view };
-    let array = heap
-        .create_object(&Local, &mut budget, kind, Some(proxy))
-        .unwrap();
+    let prepared = ready(buffers.prepare(&Local, &mut budget, shape)).unwrap();
+    let buffer = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+    let array = ready(heap.create_buffer_alias(
+        &Local,
+        &mut budget,
+        &buffers,
+        buffer,
+        jillclimb_heap::BufferAlias::Elements {
+            element: ElementType::Uint8,
+            byte_offset: 0,
+            length: None,
+        },
+        Some(proxy),
+    ))
+    .unwrap()
+    .unwrap();
     let child = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(array))
         .unwrap();
@@ -694,7 +700,10 @@ fn inherited_module_binding() {
             CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))
         ));
         for value in [Value::Undefined, Value::Number(9.0)] {
-            heap.set_export(&Local, &mut budget, cell, value).unwrap();
+            heap.edit_export(cell, 1)
+                .unwrap()
+                .set(&Local, &mut budget, value)
+                .unwrap();
             assert!(matches!(
                 ready(read_named(&Local, &mut budget, &mut heap, target, &[120])).unwrap(),
                 CallStep::Complete(BuiltinStep::Return(actual)) if actual == value
@@ -712,20 +721,12 @@ fn retry_staged_has() {
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         let units = [0x123, 0xdc00, 0];
         ready(heap.reserve(&Local, &mut budget, 2, units.len())).unwrap();
-        let proxy = heap
-            .create_object(
-                &Local,
-                &mut budget,
-                ObjectKind::Proxy {
-                    kind: ProxyKind::Object,
-                    slots: None,
-                },
-                None,
-            )
-            .unwrap();
+        let kind = proxy_kind(&heap);
+        let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
         let has = heap.intrinsic(Intrinsic::ReflectHas).unwrap();
-        let original = heap.kind(has).unwrap();
-        heap.set_kind(has, ObjectKind::Ordinary).unwrap();
+        let primary = heap.realm();
+        wrong_reflect_root(&mut heap, &mut budget, Intrinsic::ReflectHas);
+        let malformed = heap.realm();
         let count = heap.slot_count().unwrap();
         assert!(
             try_read_named(&Local, &mut budget, &heap, proxy, &units)
@@ -741,7 +742,7 @@ fn retry_staged_has() {
         ));
         assert_eq!(heap.slot_count().unwrap(), count);
         assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
-        heap.set_kind(has, original).unwrap();
+        heap.enter_realm(primary).unwrap();
         let CallStep::Call { callee, args, .. } =
             ready(has_named(&Local, &mut budget, &mut heap, proxy, &units)).unwrap()
         else {
@@ -761,7 +762,7 @@ fn retry_staged_has() {
         };
         assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
         assert_eq!(args.as_ref(), [owner, Value::String(name), owner]);
-        heap.set_kind(has, ObjectKind::Ordinary).unwrap();
+        heap.enter_realm(malformed).unwrap();
         assert!(matches!(
             ready(has_named(&Local, &mut budget, &mut heap, proxy, &units)),
             Err(Fault::InvalidState)
@@ -788,17 +789,8 @@ fn cancellation_before_key_commit() {
                 let mut heap = ready(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
                 let units = [0xd801, 0x2f];
                 ready(heap.reserve(&host, &mut budget, 2, units.len())).unwrap();
-                let proxy = heap
-                    .create_object(
-                        &host,
-                        &mut budget,
-                        ObjectKind::Proxy {
-                            kind: ProxyKind::Object,
-                            slots: None,
-                        },
-                        None,
-                    )
-                    .unwrap();
+                let kind = proxy_kind(&heap);
+                let proxy = heap.create_object(&host, &mut budget, kind, None).unwrap();
                 let count = heap.slot_count().unwrap();
                 let result = if staged {
                     let mut batch = heap.batch();
@@ -821,4 +813,143 @@ fn cancellation_before_key_commit() {
             }
         }
     }
+}
+
+/// Omitting the receiver selects the target. Explicit undefined must
+/// survive dispatch, and a definition cannot repeat guest key conversion.
+#[test]
+fn protected_operands() {
+    let id = jillclimb_value::ObjectId::new(0);
+    let key = PropertyKey::String(jillclimb_value::StringId::new(1)).into();
+    assert!(matches!(
+        Reflect::Get {
+            key,
+            receiver: None
+        }
+        .parts(id),
+        (jillclimb_intrinsic::RetainedReflect::Get, Arguments::Two(_))
+    ));
+    assert!(matches!(
+        Reflect::Get {
+            key,
+            receiver: Some(Value::Undefined)
+        }
+        .parts(id),
+        (
+            jillclimb_intrinsic::RetainedReflect::Get,
+            Arguments::Three([_, _, Value::Undefined])
+        )
+    ));
+    assert!(jillclimb_proxy_trap::DefinitionKey::from_primitive(Value::Object(id)).is_none());
+    let key = jillclimb_proxy_trap::DefinitionKey::from_primitive(Value::Boolean(false)).unwrap();
+    assert!(matches!(
+        Reflect::DefineProperty {
+            key,
+            attributes: id
+        }
+        .parts(id),
+        (
+            jillclimb_intrinsic::RetainedReflect::DefineProperty,
+            Arguments::Three([_, Value::Boolean(false), _])
+        )
+    ));
+}
+
+/// Only the issuing heap may forward a suspended proxy lookup, even
+/// when both heaps have live callable objects at the saved positions.
+#[test]
+fn proxy_call_stays_on_its_heap() {
+    use jillclimb_proxy_call::{begin, resume};
+
+    let prepare = || {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 2, 2)).unwrap();
+        let target = heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+        let kind = proxy_kind(&heap);
+        let handler = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        let kind = ObjectKind::Proxy {
+            slots: Some(ProxySlots { target, handler }),
+            kind: ProxyKind::Function,
+        };
+        let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        let call = jillclimb_call::Call {
+            receiver: Value::Object(proxy),
+            new_target: None,
+            args: &[],
+        };
+        let construct = jillclimb_call::Call {
+            new_target: Some(target),
+            ..call
+        };
+        for (id, request) in [(target, call), (handler, call), (proxy, construct)] {
+            let step = ready(begin(&Local, &mut budget, &mut heap, id, request));
+            assert!(matches!(step, Err(Fault::InvalidState)));
+        }
+        let CallStep::Call { resume, .. } =
+            ready(begin(&Local, &mut budget, &mut heap, proxy, call)).unwrap()
+        else {
+            panic!("missing intercepted apply lookup")
+        };
+        (heap, budget, target, resume)
+    };
+    let (mut heap, mut budget, target, next) = prepare();
+    let (mut peer, mut other, alias, _) = prepare();
+    assert_eq!(alias, target);
+    let before = other.used(Resource::Fuel);
+    let memory = other.used(Resource::MemoryBytes);
+    for result in [
+        Ok(Value::Undefined),
+        Ok(Value::Object(alias)),
+        Err(Value::Object(alias)),
+    ] {
+        let reply = ready(resume(&Local, &mut other, &mut peer, next, &[], result));
+        assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+        assert_eq!(other.used(Resource::Fuel), before);
+        assert_eq!(other.used(Resource::MemoryBytes), memory);
+    }
+    let fuel = budget.used(Resource::Fuel);
+    let live = budget.used(Resource::MemoryBytes);
+    // Neither implicit forwarding nor a callable trap may acquire
+    // arguments that were absent at proxy dispatch.
+    for result in [Ok(Value::Undefined), Ok(Value::Object(target))] {
+        let reply = ready(resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            next,
+            &[Value::Number(12.0)],
+            result,
+        ));
+        assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        assert_eq!(budget.used(Resource::MemoryBytes), live);
+    }
+    let CallStep::Forward {
+        callee,
+        resume: done,
+        ..
+    } = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        next,
+        &[],
+        Ok(Value::Undefined),
+    ))
+    .unwrap()
+    else {
+        panic!("missing forwarded call")
+    };
+    assert_eq!(callee, target);
+    assert!(done.forwards());
+    let reply = Ok(Value::Object(target));
+    assert!(matches!(
+        ready(resume(&Local, &mut other, &mut peer, done, &[], reply)),
+        Err(Fault::InvalidState)
+    ));
+    let local = ready(resume(&Local, &mut budget, &mut heap, done, &[], reply)).unwrap();
+    assert!(
+        matches!(local, CallStep::Complete(BuiltinStep::Return(Value::Object(id))) if id == target)
+    );
 }

@@ -6,111 +6,106 @@
 use jillclimb_call::ErrorKind;
 use jillclimb_temporal::{
     Calendar, Date, DateTime, Disambiguation, Instant, Offset, OffsetMatch, Overflow, Slots, Time,
-    Zone,
+    UtcOffset, Zone,
 };
-use jillclimb_temporal_object::{Class, Instance};
-use jillclimb_temporal_parse::Offset as ParsedOffset;
+use jillclimb_temporal_object::Instance;
+use jillclimb_temporal_parse::{Goal, Offset as ParsedOffset};
 
-pub use jillclimb_temporal_parse::Goal;
-
-/// Parsed, owned fields. No reference to source units survives a guest call.
+/// The string conversion selects both the grammar and the resulting class.
 #[derive(Clone, Copy, Debug)]
-pub struct Source {
-    date: Date,
-    time: Option<Time>,
-    offset: ParsedOffset,
-    calendar: Calendar,
-    zone: Option<Zone>,
+pub enum Target {
+    Instant,
+    PlainDate,
+    PlainDateTime,
+    PlainTime,
+    PlainMonthDay,
+    PlainYearMonth,
+    ZonedDateTime,
+    RelativeTo,
 }
+
+/// Owned operands admitted before observable options. No reference to source
+/// units survives a guest call and the caller cannot change the destination.
+#[derive(Clone, Copy, Debug)]
+pub struct Source(Operands);
 
 impl Source {
     pub fn parse<E>(
         input: &[u16],
-        goal: Goal,
+        target: Target,
         charge: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
+        let goal = match target {
+            Target::Instant => Goal::Instant,
+            Target::PlainDate | Target::PlainDateTime => Goal::DateTime,
+            Target::PlainMonthDay => Goal::MonthDay,
+            Target::PlainYearMonth => Goal::YearMonth,
+            Target::PlainTime => Goal::Time,
+            Target::ZonedDateTime => Goal::Zoned,
+            Target::RelativeTo => Goal::RelativeTo,
+        };
         let Some(parsed) = jillclimb_temporal_parse::parse(input, goal, charge)? else {
             return Ok(None);
         };
-        let zone = if matches!(goal, Goal::Zoned | Goal::RelativeTo)
-            && let Some(units) = parsed.zone
-        {
-            let Some(zone) = Zone::parse(units) else {
-                return Ok(None);
-            };
-            Some(zone)
-        } else {
-            None
-        };
-        let calendar = if !matches!(goal, Goal::Instant | Goal::Time)
-            && let Some(units) = parsed.calendar
-        {
-            let Some(calendar) = Calendar::parse(units) else {
-                return Ok(None);
-            };
-            calendar
-        } else {
-            Calendar::Iso
-        };
-        let time = if let Some(ns) = parsed.time {
-            let Some(time) = Time::from_nanoseconds(ns) else {
-                return Ok(None);
-            };
-            Some(time)
-        } else {
-            None
-        };
-        Ok(Some(Self {
-            date: parsed.date,
-            time,
-            offset: parsed.offset,
-            calendar,
-            zone,
-        }))
+        Ok(Self::admit(target, parsed))
     }
 
-    /// The caller selects the relative target from the presence of a zone.
-    pub const fn relative_class(self) -> Class {
-        if self.zone.is_some() {
-            Class::ZonedDateTime
-        } else {
-            Class::PlainDate
-        }
-    }
-
-    pub fn finish(self, class: Class, settings: Settings) -> Result<Instance, ErrorKind> {
-        let Self {
-            date,
-            time,
-            offset,
-            calendar,
-            zone,
-        } = self;
-        let dt = DateTime {
-            date,
-            time: time.unwrap_or(Time::MIDNIGHT),
+    fn admit(target: Target, parsed: jillclimb_temporal_parse::Parsed<'_>) -> Option<Self> {
+        let date = parsed.date;
+        let calendar = || match parsed.calendar {
+            Some(units) => Calendar::parse(units),
+            None => Some(Calendar::Iso),
         };
-        let slots = match class {
-            Class::Instant => {
-                let ns = match offset {
-                    ParsedOffset::Z => 0,
-                    ParsedOffset::Numeric { nanoseconds, .. } => nanoseconds,
-                    ParsedOffset::Absent => return Err(ErrorKind::Range),
+        let operands = match target {
+            Target::Instant => {
+                let offset = match parsed.offset {
+                    ParsedOffset::Z => UtcOffset::ZERO,
+                    ParsedOffset::Numeric(expected) => expected.offset(),
+                    ParsedOffset::Absent => return None,
                 };
+                Operands::Instant(
+                    DateTime {
+                        date,
+                        time: parsed.time?,
+                    },
+                    offset,
+                )
+            }
+            Target::PlainTime => Operands::PlainTime(parsed.time?),
+            Target::PlainDate => Operands::PlainDate(date, calendar()?),
+            Target::PlainDateTime => {
+                let time = parsed.time.unwrap_or(Time::MIDNIGHT);
+                Operands::PlainDateTime(DateTime { date, time }, calendar()?)
+            }
+            Target::PlainMonthDay => Operands::PlainMonthDay(date, calendar()?),
+            Target::PlainYearMonth => Operands::PlainYearMonth(date, calendar()?),
+            Target::RelativeTo if parsed.zone.is_none() => Operands::PlainDate(date, calendar()?),
+            Target::RelativeTo | Target::ZonedDateTime => {
+                let zone = Zone::parse(parsed.zone?)?;
+                let clock = parsed.time.map(|time| (time, parsed.offset));
+                Operands::Zoned(date, clock, zone, calendar()?)
+            }
+        };
+        Some(Self(operands))
+    }
+
+    pub fn finish(self, settings: Settings) -> Result<Instance, ErrorKind> {
+        let slots = match self.0 {
+            Operands::Instant(dt, offset) => {
                 let epoch = dt
                     .nanoseconds()
-                    .checked_sub(i128::from(ns))
+                    .checked_sub(i128::from(offset.nanoseconds()))
                     .ok_or(ErrorKind::Range)?;
                 Slots::Instant(Instant::new(epoch).ok_or(ErrorKind::Range)?)
             }
-            Class::PlainDate => Slots::PlainDate(date, calendar),
-            Class::PlainDateTime => Slots::PlainDateTime(dt, calendar),
-            Class::PlainTime => Slots::PlainTime(time.ok_or(ErrorKind::Range)?),
-            Class::PlainYearMonth => {
+            Operands::PlainDate(date, calendar) => Slots::PlainDate(date, calendar),
+            Operands::PlainDateTime(dt, calendar) => Slots::PlainDateTime(dt, calendar),
+            Operands::PlainTime(time) => Slots::PlainTime(time),
+            Operands::PlainYearMonth(date, calendar) => {
                 Instance::new(Slots::PlainYearMonth(date, calendar))?;
                 Slots::PlainYearMonth(calendar.year_month(date).ok_or(ErrorKind::Range)?, calendar)
             }
-            Class::PlainMonthDay => {
+            Operands::PlainMonthDay(date, calendar) => {
                 if calendar != Calendar::Iso {
                     Instance::new(Slots::PlainDate(date, calendar))?;
                 }
@@ -120,9 +115,9 @@ impl Source {
                     .ok_or(ErrorKind::Range)?;
                 Slots::PlainMonthDay(reference, calendar)
             }
-            Class::ZonedDateTime => {
-                let zone = zone.ok_or(ErrorKind::Range)?;
-                let instant = if time.is_some() {
+            Operands::Zoned(date, clock, zone, calendar) => {
+                let instant = if let Some((time, offset)) = clock {
+                    let dt = DateTime { date, time };
                     zone.resolve(dt, settings.disambiguation, settings.offset.apply(offset))
                 } else {
                     zone.start_of_day(date)
@@ -130,10 +125,20 @@ impl Source {
                 .ok_or(ErrorKind::Range)?;
                 Slots::ZonedDateTime(instant, zone, calendar)
             }
-            Class::Duration => return Err(ErrorKind::Type),
         };
         Instance::new(slots)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Operands {
+    Instant(DateTime, UtcOffset),
+    PlainDate(Date, Calendar),
+    PlainDateTime(DateTime, Calendar),
+    PlainTime(Time),
+    PlainMonthDay(Date, Calendar),
+    PlainYearMonth(Date, Calendar),
+    Zoned(Date, Option<(Time, ParsedOffset)>, Zone, Calendar),
 }
 
 /// Policies for field overflow, local time ambiguity and offset mismatches.
@@ -154,12 +159,9 @@ impl Settings {
     }
 
     /// An offset supplied as a property always requests exact matching.
-    pub fn zoned(self, dt: DateTime, zone: Zone, offset: Option<i64>) -> Option<Instant> {
+    pub fn zoned(self, dt: DateTime, zone: Zone, offset: Option<UtcOffset>) -> Option<Instant> {
         let offset = match offset {
-            Some(nanoseconds) => ParsedOffset::Numeric {
-                nanoseconds,
-                has_seconds: true,
-            },
+            Some(offset) => ParsedOffset::Numeric(OffsetMatch::Exact(offset)),
             None => ParsedOffset::Absent,
         };
         zone.resolve(dt, self.disambiguation, self.offset.apply(offset))
@@ -175,23 +177,15 @@ pub enum OffsetOption {
 }
 
 impl OffsetOption {
-    const fn apply(self, offset: ParsedOffset) -> Offset {
-        let (ns, exact) = match offset {
+    fn apply(self, offset: ParsedOffset) -> Offset {
+        let expected = match offset {
             ParsedOffset::Absent => return Offset::Wall,
-            ParsedOffset::Z => return Offset::Use(0),
-            ParsedOffset::Numeric {
-                nanoseconds,
-                has_seconds,
-            } => (nanoseconds, has_seconds),
-        };
-        let expected = if exact {
-            OffsetMatch::Exact(ns)
-        } else {
-            OffsetMatch::Minutes(ns)
+            ParsedOffset::Z => return Offset::Use(UtcOffset::ZERO),
+            ParsedOffset::Numeric(expected) => expected,
         };
         match self {
             Self::Ignore => Offset::Wall,
-            Self::Use => Offset::Use(ns),
+            Self::Use => Offset::Use(expected.offset()),
             Self::Prefer => Offset::Prefer(expected),
             Self::Reject => Offset::Reject(expected),
         }

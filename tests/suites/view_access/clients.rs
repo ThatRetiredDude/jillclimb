@@ -7,21 +7,13 @@ use jillclimb_compile_fail::check;
 /// Computing element attributes needs neither bytes nor an integer store.
 #[test]
 fn bounds_cannot_materialize_an_element() {
-    let client = "pub fn query(bounds: jillclimb_view_access::Indexed,
-        index: jillclimb_typed_index::Index) {
-            let _ = bounds.attributes(index);
-        }";
     check(
-        client,
-        "bounds.attributes(index)",
-        "bounds.buffers",
-        "E0609",
+        include_str!("clients_cases/bounds_cannot_materialize_an_element.pass.rs"),
+        include_str!("clients_cases/bounds_cannot_materialize_an_element.fail.rs"),
     );
     check(
-        client,
-        "bounds.attributes(index)",
-        "bounds.integers",
-        "E0609",
+        include_str!("clients_cases/bounds_cannot_materialize_an_element.pass.rs"),
+        include_str!("clients_cases/bounds_cannot_materialize_an_element_2.fail.rs"),
     );
 }
 
@@ -29,22 +21,38 @@ fn bounds_cannot_materialize_an_element() {
 #[test]
 fn data_attributes_have_no_value() {
     check(
-        "use jillclimb_property::{Attributes, AttributeKind};
-         pub fn query(attrs: Attributes) {
-             if let AttributeKind::Data { writable, .. } = attrs.kind {
-                 let _ = writable;
-             }
-         }",
-        "writable, ..",
-        "writable, value",
-        "E0026",
+        include_str!("clients_cases/data_attributes_have_no_value.pass.rs"),
+        include_str!("clients_cases/data_attributes_have_no_value.fail.rs"),
+    );
+}
+
+/// An integer-indexed assignment must check every destination store.
+#[test]
+fn a_heap_alone_cannot_admit_a_reply() {
+    check(
+        include_str!("clients_cases/a_heap_alone_cannot_admit_a_reply.pass.rs"),
+        include_str!("clients_cases/a_heap_alone_cannot_admit_a_reply.fail.rs"),
     );
 }
 
 /// An array builder cannot overlap the output ranges or replay a cursor.
 #[test]
 fn view_keys_have_one_owner() {
-    let client = "pub fn fill(keys: jillclimb_heap::ViewKeys) { drop(keys); }";
-    check(client, "drop(keys);", "drop(keys); drop(keys);", "E0382");
-    check(client, "drop(keys);", "let _ = keys.names;", "E0616");
+    check(
+        include_str!("clients_cases/view_keys_have_one_owner.pass.rs"),
+        include_str!("clients_cases/view_keys_have_one_owner.fail.rs"),
+    );
+    check(
+        include_str!("clients_cases/view_keys_have_one_owner.pass.rs"),
+        include_str!("clients_cases/view_keys_have_one_owner_2.fail.rs"),
+    );
+}
+
+/// The last virtual key read must precede detachment of the measured buffer.
+#[test]
+fn virtual_keys_borrow_the_buffer_table() {
+    check(
+        include_str!("clients_cases/virtual_keys_borrow_the_buffer_table.pass.rs"),
+        include_str!("clients_cases/virtual_keys_borrow_the_buffer_table.fail.rs"),
+    );
 }

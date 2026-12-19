@@ -176,6 +176,11 @@ fn strict_writes() {
 /// child. A subsequent getter sees a mutation from the intervening setter.
 #[test]
 fn interleaved_effects() {
+    interleaved_effects_with_fuel(false);
+    interleaved_effects_with_fuel(true);
+}
+
+fn interleaved_effects_with_fuel(exhaust: bool) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 10, 0)).unwrap();
@@ -246,6 +251,19 @@ fn interleaved_effects() {
         assert_eq!(callee, hook);
         assert_eq!(receiver, call.receiver);
         assert_eq!(got.as_ref(), args);
+        let fuel = budget.used(Resource::Fuel);
+        assert!(matches!(
+            ready(resume(
+                &Local,
+                &mut budget,
+                &mut heap,
+                state,
+                &[Value::Number(1.0)],
+                Ok(result)
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::Fuel), fuel);
         if !args.is_empty() {
             assert!(
                 ready(jillclimb_array_write::define(
@@ -266,18 +284,37 @@ fn interleaved_effects() {
                     &mut Budget::new(&policy),
                     &mut heap,
                     state,
-                    call,
+                    call.args,
                     Ok(result)
                 )),
-                Err(Fault::Exhausted(Resource::Fuel))
+                Err(Fault::InvalidState)
             ));
+            if exhaust {
+                let Limit::Finite(limit) = budget.policy().limit(Resource::Fuel) else {
+                    panic!()
+                };
+                let spare = limit - budget.used(Resource::Fuel);
+                budget.charge(&Local, Resource::Fuel, spare).unwrap();
+                assert!(matches!(
+                    ready(resume(
+                        &Local,
+                        &mut budget,
+                        &mut heap,
+                        state,
+                        call.args,
+                        Ok(result)
+                    )),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+                return;
+            }
         }
         step = ready(resume(
             &Local,
             &mut budget,
             &mut heap,
             state,
-            call,
+            call.args,
             Ok(result),
         ))
         .unwrap();

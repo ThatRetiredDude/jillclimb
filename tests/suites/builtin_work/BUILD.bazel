@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "builtin_work_test",
@@ -23,11 +24,24 @@ host_test(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/constructors",
+        "//jillclimb/runtime/frames",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/limited_host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtin_work",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/value",
     ],
 )

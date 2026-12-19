@@ -1,0 +1,185 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 2626
+  memory_bytes: 2576
+}
+stream_sha256: "829964a689f38c61b55c4a5eb991ead00210d4dd37e7a6a788d3ad39e4922e51"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 417
+    registers: 4
+    constant_count: 47
+    instruction_count: 100
+    text_units: 142
+    function_count: 2
+    module_entry_count: 0
+    verification_work: 300
+    payload {
+      source_line: "// Only the finite take has yielded. Keep its remaining count and leave the\n"
+      source_line: "// downstream map, filter and unlimited take at their first step.\n"
+      source_line: "const prefix = [4, 5, 6, 7].values().take(3);\n"
+      source_line: "const first = prefix.next();\n"
+      source_line: "const calls = [];\n"
+      source_line: "const selected = prefix.map((v, i) => {\n"
+      source_line: "    calls.push(v);\n"
+      source_line: "    return 10 * v + i;\n"
+      source_line: "}).filter((v, i) => i !== 0).take(Infinity);\n"
+      source_line: "first.value === 4 && !first.done && calls.length === 0\n"
+      constant { id: 0 text: "prefix" }
+      constant { id: 1 text: "first" }
+      constant { id: 2 text: "calls" }
+      constant { id: 3 text: "selected" }
+      constant { id: 4 text: "prefix" }
+      constant { id: 5 number_bits: 0 }
+      constant { id: 6 number_bits: 4616189618054758400 }
+      constant { id: 7 number_bits: 4607182418800017408 }
+      constant { id: 8 number_bits: 4617315517961601024 }
+      constant { id: 9 number_bits: 4611686018427387904 }
+      constant { id: 10 number_bits: 4618441417868443648 }
+      constant { id: 11 number_bits: 4613937818241073152 }
+      constant { id: 12 number_bits: 4619567317775286272 }
+      constant { id: 13 text: "values" }
+      constant { id: 14 text: "take" }
+      constant { id: 15 number_bits: 4613937818241073152 }
+      constant { id: 16 text: "first" }
+      constant { id: 17 text: "prefix" }
+      constant { id: 18 text: "next" }
+      constant { id: 19 text: "calls" }
+      constant { id: 20 text: "selected" }
+      constant { id: 21 text: "prefix" }
+      constant { id: 22 text: "map" }
+      constant { id: 23 text: "filter" }
+      constant { id: 24 text: "take" }
+      constant { id: 25 text: "Infinity" }
+      constant { id: 26 text: "first" }
+      constant { id: 27 text: "value" }
+      constant { id: 28 number_bits: 4616189618054758400 }
+      constant { id: 29 text: "first" }
+      constant { id: 30 text: "done" }
+      constant { id: 31 text: "calls" }
+      constant { id: 32 text: "length" }
+      constant { id: 33 number_bits: 0 }
+      constant { id: 34 text: "i" }
+      constant { id: 35 text: "v" }
+      constant { id: 36 text: "calls" }
+      constant { id: 37 text: "push" }
+      constant { id: 38 text: "v" }
+      constant { id: 39 number_bits: 4621819117588971520 }
+      constant { id: 40 text: "v" }
+      constant { id: 41 text: "i" }
+      constant { id: 42 special: UNDEFINED }
+      constant { id: 43 text: "i" }
+      constant { id: 44 text: "v" }
+      constant { id: 45 text: "i" }
+      constant { id: 46 number_bits: 0 }
+      function { id: 0 kind: "Arrow" strict: false entry_pc: 69 registers: 3 length: 2 source_start: 263 source_end: 318 }
+      function { id: 1 kind: "Arrow" strict: false entry_pc: 90 registers: 2 length: 2 source_start: 327 source_end: 344 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 3 opcode: "Declare" name: 3 kind: "Const" }
+      instruction { pc: 4 opcode: "NewArray" dst: 1 }
+      instruction { pc: 5 opcode: "LoadConstant" dst: 2 constant: 5 }
+      instruction { pc: 6 opcode: "LoadConstant" dst: 3 constant: 6 }
+      instruction { pc: 7 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 2 constant: 7 }
+      instruction { pc: 9 opcode: "LoadConstant" dst: 3 constant: 8 }
+      instruction { pc: 10 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 11 opcode: "LoadConstant" dst: 2 constant: 9 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 3 constant: 10 }
+      instruction { pc: 13 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 2 constant: 11 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 3 constant: 12 }
+      instruction { pc: 16 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 17 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 18 opcode: "LoadConstant" dst: 3 constant: 13 }
+      instruction { pc: 19 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 20 opcode: "Call" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 21 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 22 opcode: "LoadConstant" dst: 3 constant: 14 }
+      instruction { pc: 23 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 24 opcode: "LoadConstant" dst: 3 constant: 15 }
+      instruction { pc: 25 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 26 opcode: "Initialize" name: 4 src: 1 }
+      instruction { pc: 27 opcode: "LoadName" dst: 1 name: 17 strict: false }
+      instruction { pc: 28 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 29 opcode: "LoadConstant" dst: 3 constant: 18 }
+      instruction { pc: 30 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 31 opcode: "Call" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 32 opcode: "Initialize" name: 16 src: 1 }
+      instruction { pc: 33 opcode: "NewArray" dst: 1 }
+      instruction { pc: 34 opcode: "Initialize" name: 19 src: 1 }
+      instruction { pc: 35 opcode: "LoadName" dst: 1 name: 21 strict: false }
+      instruction { pc: 36 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 37 opcode: "LoadConstant" dst: 3 constant: 22 }
+      instruction { pc: 38 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 39 opcode: "Closure" dst: 3 function: 0 }
+      instruction { pc: 40 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 41 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 42 opcode: "LoadConstant" dst: 3 constant: 23 }
+      instruction { pc: 43 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 44 opcode: "Closure" dst: 3 function: 1 }
+      instruction { pc: 45 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 46 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 47 opcode: "LoadConstant" dst: 3 constant: 24 }
+      instruction { pc: 48 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 49 opcode: "LoadName" dst: 3 name: 25 strict: false }
+      instruction { pc: 50 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 51 opcode: "Initialize" name: 20 src: 1 }
+      instruction { pc: 52 opcode: "LoadName" dst: 0 name: 26 strict: false }
+      instruction { pc: 53 opcode: "LoadConstant" dst: 1 constant: 27 }
+      instruction { pc: 54 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 55 opcode: "LoadConstant" dst: 1 constant: 28 }
+      instruction { pc: 56 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 57 opcode: "Branch" test: 0 target: 62 when: "Falsy" }
+      instruction { pc: 58 opcode: "LoadName" dst: 0 name: 29 strict: false }
+      instruction { pc: 59 opcode: "LoadConstant" dst: 1 constant: 30 }
+      instruction { pc: 60 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 61 opcode: "Unary" dst: 0 src: 0 op: "Not" }
+      instruction { pc: 62 opcode: "Branch" test: 0 target: 68 when: "Falsy" }
+      instruction { pc: 63 opcode: "LoadName" dst: 0 name: 31 strict: false }
+      instruction { pc: 64 opcode: "LoadConstant" dst: 1 constant: 32 }
+      instruction { pc: 65 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 66 opcode: "LoadConstant" dst: 1 constant: 33 }
+      instruction { pc: 67 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 68 opcode: "Return" src: 0 }
+      instruction { pc: 69 opcode: "Declare" name: 34 kind: "Var" }
+      instruction { pc: 70 opcode: "Declare" name: 35 kind: "Var" }
+      instruction { pc: 71 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 72 opcode: "StoreName" name: 35 src: 0 strict: false }
+      instruction { pc: 73 opcode: "Argument" dst: 0 index: 1 }
+      instruction { pc: 74 opcode: "StoreName" name: 34 src: 0 strict: false }
+      instruction { pc: 75 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 76 opcode: "LoadName" dst: 0 name: 36 strict: false }
+      instruction { pc: 77 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 78 opcode: "LoadConstant" dst: 2 constant: 37 }
+      instruction { pc: 79 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 80 opcode: "LoadName" dst: 2 name: 38 strict: false }
+      instruction { pc: 81 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 82 opcode: "LoadConstant" dst: 0 constant: 39 }
+      instruction { pc: 83 opcode: "LoadName" dst: 1 name: 40 strict: false }
+      instruction { pc: 84 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Multiply" }
+      instruction { pc: 85 opcode: "LoadName" dst: 1 name: 41 strict: false }
+      instruction { pc: 86 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 87 opcode: "Return" src: 0 }
+      instruction { pc: 88 opcode: "LoadConstant" dst: 0 constant: 42 }
+      instruction { pc: 89 opcode: "Return" src: 0 }
+      instruction { pc: 90 opcode: "Declare" name: 43 kind: "Var" }
+      instruction { pc: 91 opcode: "Declare" name: 44 kind: "Var" }
+      instruction { pc: 92 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 93 opcode: "StoreName" name: 44 src: 0 strict: false }
+      instruction { pc: 94 opcode: "Argument" dst: 0 index: 1 }
+      instruction { pc: 95 opcode: "StoreName" name: 43 src: 0 strict: false }
+      instruction { pc: 96 opcode: "LoadName" dst: 0 name: 45 strict: false }
+      instruction { pc: 97 opcode: "LoadConstant" dst: 1 constant: 46 }
+      instruction { pc: 98 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictNotEqual" }
+      instruction { pc: 99 opcode: "Return" src: 0 }
+    }
+  }
+}

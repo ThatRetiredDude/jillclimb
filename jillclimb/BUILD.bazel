@@ -19,7 +19,7 @@ interpreter_library(
     visibility = ["//visibility:public"],
     deps = [
         "//jillclimb/compiler/json_module",
-        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/parsed",
         "//jillclimb/compiler/parser",
         "//jillclimb/compiler/text_module",
         "//jillclimb/runtime/bigint_store",

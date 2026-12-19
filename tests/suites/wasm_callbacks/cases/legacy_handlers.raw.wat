@@ -23,6 +23,14 @@
           unreachable
         end
         i32.add)
+      ;; The installed catch retains the try's exit and its multi-value arity.
+      (func (export "caught_branch") (result i32)
+        try (result i32 i32)
+          call $throw unreachable
+        catch $a
+          i32.const 1 br 0
+        end
+        i32.add)
       (func (export "normal") (result i32)
         try (result i32)
           try (result i32)

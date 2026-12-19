@@ -14,6 +14,7 @@ use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
+use jillclimb_view_reference::Pending;
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
@@ -82,12 +83,9 @@ impl Method {
     }
 }
 
+/// Keep the saved element and traversal in the stores that issued them.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    scan: Scan,
-    index: Length,
-    element: Value,
-}
+pub struct Resume(Pending<Callback>);
 
 impl Resume {
     pub async fn resume<H>(
@@ -98,16 +96,17 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        let callback = self.0.enter(views)?;
         views.budget.charge_fuel(views.host, 1).await?;
         let returned = match result {
             Ok(value) => value,
             Err(value) => return Ok(CallStep::Complete(BuiltinStep::Throw(value))),
         };
-        let mut scan = self.scan;
+        let mut scan = callback.scan;
         if let Some(result) = scan.visit.returned(
             views.heap,
-            self.index,
-            self.element,
+            callback.index,
+            callback.element,
             returned,
             &mut scan.argument,
         )? {
@@ -115,6 +114,13 @@ impl Resume {
         }
         pin!(scan.next(views)).await
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Callback {
+    scan: Scan,
+    index: Length,
+    element: Value,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,11 +154,14 @@ impl Scan {
                     callee: self.callback,
                     receiver,
                     args,
-                    resume: Resume {
-                        scan: self,
-                        index,
-                        element: value,
-                    },
+                    resume: Resume(Pending::new(
+                        views,
+                        Callback {
+                            scan: self,
+                            index,
+                            element: value,
+                        },
+                    )?),
                 });
             }
         }

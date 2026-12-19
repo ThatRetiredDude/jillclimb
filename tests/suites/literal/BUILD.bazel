@@ -1,7 +1,21 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "literal_test",
     src = "test.rs",
-    deps = ["//jillclimb/compiler/literal"],
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb/compiler/literal",
+        "//jillclimb/runtime/utf16",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/compiler/literal",
+        "//jillclimb/runtime/utf16",
+    ],
 )

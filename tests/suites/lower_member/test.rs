@@ -30,7 +30,9 @@ fn lower_nodes(
     options: CompileOptions,
     nodes: &[Node],
 ) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
-    run(pin!(lower(&Local, budget, source, options, nodes)))
+    run(pin!(lower(&Local, budget, source, options.into(), nodes)))?
+        .into_top_level()
+        .ok_or(Fault::InvalidState)
 }
 
 /// Parentheses preserve a method reference. Calling the computed key

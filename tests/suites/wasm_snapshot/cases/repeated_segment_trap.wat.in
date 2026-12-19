@@ -1,0 +1,3 @@
+(module (memory 0)
+        (data (offset i32.const 0 {adds}) "X")
+        (func (export "retire") data.drop 0))

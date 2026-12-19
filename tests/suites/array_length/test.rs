@@ -1,15 +1,31 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_array_length::{Step, begin, resume};
+use jillclimb_array_length::{Resume, Step, begin, resume};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, Fault, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
+
+// Neither a return nor a throw can spend another payer's fuel or
+// consume a reply in a different heap with the same numeric ids.
+fn reject_substitutions(heap: &mut Heap<Local>, budget: &mut Budget, next: Resume) {
+    let mut peer = ready(heap.duplicate(&Local, budget)).unwrap();
+    let mut other = Budget::new(&Policy::default());
+    let fuel = budget.used(Resource::Fuel);
+    for result in [Ok(Value::Number(2.0)), Err(Value::Null)] {
+        let wrong = ready(resume(&Local, budget, &mut peer, next, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        let wrong = ready(resume(&Local, &mut other, heap, next, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        assert_eq!(other.used(Resource::Fuel), 0);
+    }
+}
 
 /// An inherited getter sees the original object. A returned object
 /// receives the number hint and its primitive result undergoes `ToLength`.
@@ -18,10 +34,10 @@ fn length_getter_and_primitive_hook() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 16;
-    ready(heap.reserve(&Local, &mut budget, slots, 32)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, 64)).unwrap();
     heap.initialize_roots(&Local, &mut budget).unwrap();
-    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-    heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+    let symbol = heap
+        .create_well_known(&Local, &mut budget, WellKnownSymbol::ToPrimitive)
         .unwrap();
     let parent = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -79,6 +95,7 @@ fn length_getter_and_primitive_hook() {
     assert_eq!(callee, hook);
     assert_eq!(receiver, Value::Object(object));
     assert!(args.as_ref().is_empty());
+    reject_substitutions(&mut heap, &mut budget, next);
     let call = ready(resume(
         &Local,
         &mut budget,
@@ -102,6 +119,7 @@ fn length_getter_and_primitive_hook() {
         panic!("missing hint")
     };
     assert_eq!(heap.string(*text).unwrap(), b"number".map(u16::from));
+    reject_substitutions(&mut heap, &mut budget, next);
     let value = Value::String(heap.intern_str(&Local, &mut budget, "3.999").unwrap());
     let length = ready(resume(&Local, &mut budget, &mut heap, next, Ok(value))).unwrap();
     assert!(matches!(length,Step::Length(n) if n.get()==3));

@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "atomics_test",
@@ -31,5 +32,18 @@ host_test(
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "atomics_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/atomics",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
     ],
 )

@@ -93,3 +93,14 @@ fn nested_traps_and_partial_assignment() {
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// A write can call the guest twice on the same key. A throw or refused
+/// proxy write preserves earlier effects and allows a fresh copy.
+#[test]
+fn strict_writes_after_suspended_length_conversion() {
+    let source = include_str!("execute_cases/strict_writes_after_suspended_length_conversion.js");
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

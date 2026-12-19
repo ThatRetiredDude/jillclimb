@@ -3,10 +3,12 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "temporal_display",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/temporal_display:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bigint_store",
-        "//jillclimb/runtime/binary",
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/duration_string",
         "//jillclimb/runtime/builtins/temporal",

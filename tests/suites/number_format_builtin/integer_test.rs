@@ -11,7 +11,7 @@ use std::task::{Context, Waker};
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_number_format_builtin::{Output, Values, format_with_integers};
 use jillclimb_number_style::{
@@ -19,12 +19,12 @@ use jillclimb_number_style::{
     RoundingMode, Style,
 };
 use jillclimb_numbering_system::System;
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_value::{SymbolId, Value};
 
 struct Fixture {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     integers: BigInts<Local>,
 }
 
@@ -465,4 +465,31 @@ fn cancelled_invalid_range() {
             }
         }
     }
+}
+
+/// A foreign integer table cannot publish a rival spelling in this heap.
+#[test]
+fn formatting_requires_the_integer_payer() {
+    let mut owner = Fixture::new();
+    let mut peer = Fixture::new();
+    let value = owner.integer("12");
+    assert_eq!(value, peer.integer("37"));
+    let fuel = owner.budget.used(Resource::Fuel);
+    let memory = owner.budget.used(Resource::MemoryBytes);
+    let slots = owner.heap.slot_count().unwrap();
+    let mixed = ready(format_with_integers(
+        &Local,
+        &mut owner.budget,
+        &mut owner.heap,
+        &peer.integers,
+        Options::default(),
+        Values::Single(value),
+        Output::Text,
+    ));
+    assert!(matches!(mixed, Err(Fault::InvalidState)), "{mixed:?}");
+    assert_eq!(owner.budget.used(Resource::Fuel), fuel);
+    assert_eq!(owner.budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(owner.heap.slot_count().unwrap(), slots);
+    let result = owner.render(Options::default(), Values::Single(value), Output::Text);
+    assert_eq!(owner.read(result), "12");
 }

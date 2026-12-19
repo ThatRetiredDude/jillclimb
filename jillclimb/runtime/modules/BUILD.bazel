@@ -10,7 +10,6 @@ interpreter_library(
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
-        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",

@@ -284,7 +284,7 @@ where
     flow.initialize(&mut work)?;
     flow.reach(0, 0)
         .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
-    for id in 0..image.sections.functions {
+    for id in 0..image.sections().functions {
         work(1)?;
         let range = image
             .function(FunctionId(id))

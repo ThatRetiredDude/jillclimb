@@ -7,18 +7,21 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Waker};
 
-use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, OwnQuery, Source};
 use jillclimb_copy_properties::{Resume, assign, begin, resume};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
+// A larger retained copy would increase the charge for every guest frame.
+const _: () = assert!(size_of::<Resume>() <= 160);
+
 struct Fixture {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     parent: ObjectId,
     source: ObjectId,
     target: ObjectId,
@@ -48,7 +51,7 @@ impl Fixture {
         test
     }
 
-    fn setup(mut heap: Heap<Local>, mut budget: Budget) -> Self {
+    fn setup(mut heap: OwnedHeap<Local>, mut budget: OwnedBudget) -> Self {
         ready(heap.reserve(&Local, &mut budget, 48, 48)).unwrap();
         let parent = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -124,6 +127,28 @@ impl Fixture {
             self.define(id, key, Descriptor::data(value));
         }
         Value::Object(id)
+    }
+
+    fn attributes(&self, step: CallStep<Resume>, name: Value) -> Resume {
+        let CallStep::Forward {
+            callee,
+            receiver: Value::Undefined,
+            new_target: None,
+            args: Source::Own(OwnQuery::Attributes, object, key),
+            resume,
+        } = step
+        else {
+            panic!("expected own attributes, got {step:?}")
+        };
+        assert_eq!(
+            callee,
+            self.heap
+                .intrinsic(Intrinsic::ReflectGetOwnPropertyDescriptor)
+                .unwrap()
+        );
+        assert_eq!(object, self.source);
+        assert_eq!(key.value(), name);
+        resume
     }
 
     fn request(&self, step: CallStep<Resume>, method: Intrinsic, expected: &[Value]) -> Resume {
@@ -606,14 +631,13 @@ fn intercepted_copy() {
             BuiltinStep::Throw(skip)
         );
         let step = f.resume(outer, Ok(list));
-        let query = Intrinsic::ReflectGetOwnPropertyDescriptor;
-        let state = f.request(step, query, &[source, hidden]);
+        let state = f.attributes(step, hidden);
         let step = f.resume(state, Ok(no));
-        let state = f.request(step, query, &[source, shown]);
+        let state = f.attributes(step, shown);
         let step = f.resume(state, Ok(yes));
         let state = f.request(step, Intrinsic::ReflectGet, &[source, shown, source]);
         let step = f.resume(state, Ok(Value::Number(3.0)));
-        let state = f.request(step, query, &[source, absent]);
+        let state = f.attributes(step, absent);
         assert_eq!(
             complete(f.resume(state, Ok(Value::Undefined))),
             BuiltinStep::Return(Value::Object(f.target))
@@ -657,11 +681,7 @@ fn intercepted_abrupt() {
         let step = f.assign();
         let state = f.request(step, Intrinsic::ReflectOwnKeys, &[source]);
         let step = f.resume(state, Ok(list));
-        let state = f.request(
-            step,
-            Intrinsic::ReflectGetOwnPropertyDescriptor,
-            &[source, key],
-        );
+        let state = f.attributes(step, key);
         drop(resume(
             &Local,
             &mut f.budget,
@@ -751,7 +771,8 @@ fn interrupted_trap_storage() {
                 assert!(!heap.has_work());
                 assert_eq!(budget.used(Resource::MemoryBytes), before);
                 let mut observer = Budget::new(&policy);
-                assert_eq!(heap.own_key_count(&host, &mut observer, target).unwrap(), 0);
+                let copy = ready(heap.duplicate(&host, observer.host_setup().budget())).unwrap();
+                assert_eq!(copy.own_key_count(&host, &mut observer, target).unwrap(), 0);
                 if matches!(reply, Reply::Cancel) {
                     assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
                     continue;
@@ -780,4 +801,54 @@ fn interrupted_trap_storage() {
             }
         }
     }
+}
+
+/// A delivered getter cannot retire or replay the setter on the same key.
+/// Reject even an unpolled stale transfer without charging either resource.
+#[test]
+fn delivered_getter_cannot_claim_setter() {
+    let mut fixture = Fixture::new();
+    let key = fixture.key("item");
+    fixture.define(fixture.parent, key, accessor(fixture.function));
+    fixture.define(fixture.source, key, accessor(fixture.function));
+    let memory = fixture.budget.used(Resource::MemoryBytes);
+    let getter = callback(fixture.assign(), fixture.function, fixture.source, &[]);
+    let value = Value::Object(fixture.source);
+    let setter = callback(
+        fixture.resume(getter, Ok(value)),
+        fixture.function,
+        fixture.target,
+        &[value],
+    );
+    let fuel = fixture.budget.used(Resource::Fuel);
+    let held = fixture.budget.used(Resource::MemoryBytes);
+    drop(resume(
+        &Local,
+        &mut fixture.budget,
+        &mut fixture.heap,
+        getter,
+        Err(value),
+    ));
+    assert!(matches!(
+        getter.abandon(&mut fixture.budget, &mut fixture.heap),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut fixture.budget,
+            &mut fixture.heap,
+            getter,
+            Ok(value)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(fixture.budget.used(Resource::Fuel), fuel);
+    assert_eq!(fixture.budget.used(Resource::MemoryBytes), held);
+    assert_eq!(
+        complete(fixture.resume(setter, Ok(Value::Null))),
+        BuiltinStep::Return(Value::Object(fixture.target))
+    );
+    assert_eq!(fixture.budget.used(Resource::MemoryBytes), memory);
+    assert!(!fixture.heap.has_work());
 }

@@ -14,8 +14,9 @@ use jillclimb_bytecode::{
     ImageHost, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections,
     Target, Text, VerificationHost,
 };
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_programs::{CodeId, Load, Pending, ProgramHost, ProgramSlot, Programs};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource, live};
+use jillclimb_programs::{AdapterSource, CodeId, Pending, ProgramHost, ProgramSlot, Programs};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
@@ -28,6 +29,7 @@ struct Storage {
     slots: Mutex<Mode>,
     short_code: Arc<AtomicBool>,
     short_slots: Arc<AtomicBool>,
+    stop_on_borrow: Arc<BorrowStop>,
     cancel_after: Mutex<Option<usize>>,
 }
 
@@ -35,6 +37,9 @@ impl Host for Storage {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
+        if self.stop_on_borrow.cancelled.load(Relaxed) {
+            return true;
+        }
         let mut countdown = self.cancel_after.lock().unwrap();
         if let Some(left) = *countdown {
             *countdown = Some(left.saturating_sub(1));
@@ -70,6 +75,7 @@ impl ImageHost for Storage {
         Ok(View(
             mode.allocate(size).await?,
             Arc::clone(&self.short_code),
+            None,
         ))
     }
 }
@@ -86,6 +92,20 @@ impl VerificationHost for Storage {
     }
 }
 
+impl HeapHost for Storage {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        let mode = *self.slots.lock().unwrap();
+        mode.allocate(count).await
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        Mode::Success.allocate(count).await
+    }
+}
+
 impl ProgramHost for Storage {
     type ProgramBuffer = View<ProgramSlot<View<u8>>>;
 
@@ -94,11 +114,12 @@ impl ProgramHost for Storage {
         Ok(View(
             mode.allocate(size).await?,
             Arc::clone(&self.short_slots),
+            Some(Arc::clone(&self.stop_on_borrow)),
         ))
     }
 }
 
-struct View<T>(Vec<T>, Arc<AtomicBool>);
+struct View<T>(Vec<T>, Arc<AtomicBool>, Option<Arc<BorrowStop>>);
 
 impl<T> View<T> {
     fn len(&self) -> usize {
@@ -110,15 +131,85 @@ impl<T> View<T> {
 
 impl<T> AsRef<[T]> for View<T> {
     fn as_ref(&self) -> &[T] {
+        if let Some(stop) = &self.2
+            && stop
+                .cancel_read
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
+        {
+            stop.cancelled.store(true, Relaxed);
+        }
         &self.0[..self.len()]
     }
 }
 
-impl<T> AsMut<[T]> for View<T> {
-    fn as_mut(&mut self) -> &mut [T] {
+impl AsMut<[u8]> for View<u8> {
+    fn as_mut(&mut self) -> &mut [u8] {
         let len = self.len();
         &mut self.0[..len]
     }
+}
+
+type Row = ProgramSlot<View<u8>>;
+
+impl AsMut<[Row]> for View<Row> {
+    fn as_mut(&mut self) -> &mut [Row] {
+        if let Some(stop) = &self.2
+            && stop.cancelled.load(Relaxed)
+            && stop.clear_on_write.swap(false, Relaxed)
+        {
+            stop.cancelled.store(false, Relaxed);
+        }
+        if let Some(stop) = &self.2
+            && stop.exchange.swap(false, Relaxed)
+        {
+            std::mem::swap(self.0.last_mut().unwrap(), &mut *stop.saved.lock().unwrap());
+        }
+        if self
+            .2
+            .as_ref()
+            .is_some_and(|stop| stop.swap.swap(false, Relaxed))
+        {
+            self.0.swap(0, 1);
+        }
+        if let Some(stop) = &self.2
+            && stop.armed.load(Relaxed)
+        {
+            stop.cancelled.store(true, Relaxed);
+        }
+        let len = self.len();
+        &mut self.0[..len]
+    }
+}
+
+impl<T> Drop for View<T> {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.2
+            && stop.cancel_drop.swap(false, Relaxed)
+        {
+            stop.cancelled.store(true, Relaxed);
+        }
+        assert!(
+            !self
+                .2
+                .as_ref()
+                .is_some_and(|stop| stop.panic_drop.swap(false, Relaxed)),
+            "failed program retirement"
+        );
+    }
+}
+
+#[derive(Default)]
+struct BorrowStop {
+    cancel_read: AtomicUsize,
+    clear_on_write: AtomicBool,
+    panic_drop: AtomicBool,
+    cancel_drop: AtomicBool,
+    exchange: AtomicBool,
+    saved: Mutex<Row>,
+    swap: AtomicBool,
+    armed: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -192,6 +283,10 @@ fn code() -> Program<View<u8>> {
 }
 
 fn code_with_goal(goal: Goal) -> Program<View<u8>> {
+    code_with_source(goal, include_str!("cases/code_with_goal_source.raw.js"))
+}
+
+fn code_with_source(goal: Goal, source: &str) -> Program<View<u8>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let layout = Layout {
@@ -206,7 +301,7 @@ fn code_with_goal(goal: Goal) -> Program<View<u8>> {
     let (mut builder, mut memory) = ready(Builder::with_sections(
         &host,
         &mut budget,
-        include_str!("cases/code_with_goal_source.raw.js"),
+        source,
         CompileOptions {
             goal,
             ..CompileOptions::default()
@@ -276,6 +371,43 @@ fn lifetimes() {
     ));
 }
 
+/// Abandoning allocation leaves the module vacant and its live charges
+/// unchanged. Retrying creates one identity shared by subsequent reads.
+#[test]
+fn abandoned_import_meta() {
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let used = budget.used(Resource::MemoryBytes);
+    *host.slots.lock().unwrap() = Mode::Pending;
+    {
+        let future = programs.import_meta(&host, &mut budget, &mut heap, id);
+        assert!(
+            pin!(future)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), used);
+    *host.slots.lock().unwrap() = Mode::Success;
+    // Abandonment must not bind this heap to a table with no published object.
+    let registry = programs.registry(&budget).unwrap();
+    assert!(matches!(
+        heap.check_programs::<Infallible>(registry),
+        Err(Fault::InvalidState)
+    ));
+    let object = ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap();
+    heap.check_programs::<Infallible>(registry).unwrap();
+    let used = budget.used(Resource::MemoryBytes);
+    assert_eq!(
+        ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap(),
+        object
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), used);
+}
+
 /// Hiding one image byte or one spare slot invalidates the entire view.
 /// A failed insertion preserves the existing IDs and live charges for retry.
 #[test]
@@ -306,7 +438,7 @@ fn incomplete_retained_storage() {
         }
         host.short_slots.store(true, Relaxed);
         assert!(matches!(
-            programs.import_meta(CodeId(1)),
+            ready(programs.import_meta(&host, &mut budget, &mut Heap::new(), CodeId(1))),
             Err(Fault::Capacity)
         ));
         assert!(matches!(
@@ -316,7 +448,6 @@ fn incomplete_retained_storage() {
         assert_eq!(budget.used(Resource::MemoryBytes), used);
         assert_eq!(budget.used(Resource::Modules), 1);
         host.short_slots.store(false, Relaxed);
-        assert_eq!(*programs.import_meta(CodeId(1)).unwrap(), None);
         assert_eq!(
             ready(programs.retain(&host, &mut budget, &module)).unwrap(),
             CodeId(3)
@@ -445,8 +576,8 @@ fn owned_code() {
     let code = code();
     let size = code.byte_len();
     let mut budget = Budget::new(&Policy::default());
-    let guard = budget.reserve(&host, Resource::MemoryBytes, size).unwrap();
-    let id = ready(programs.adopt(&host, code, guard)).unwrap();
+    let guard = budget.reserve(&host, live::MemoryBytes, size).unwrap();
+    let id = ready(programs.adopt(&host, code.with_reservation(guard).unwrap())).unwrap();
     programs.function(id, FunctionId(0)).unwrap();
     assert_eq!(
         budget.used(Resource::MemoryBytes),
@@ -461,26 +592,22 @@ fn refused_adoption() {
     let host = Storage::default();
     let mut programs = Programs::new();
     let mut policy = Policy::permissive();
-    for (resource, size) in [
-        (Resource::MemoryBytes, code().byte_len() - 1),
-        (Resource::MemoryBytes, code().byte_len() + 1),
-        (Resource::Frames, code().byte_len()),
-    ] {
+    for size in [code().byte_len() - 1, code().byte_len() + 1] {
         let mut budget = Budget::new(&policy);
-        let guard = budget.reserve(&host, resource, size).unwrap();
+        let guard = budget.reserve(&host, live::MemoryBytes, size).unwrap();
         assert!(matches!(
-            ready(programs.adopt(&host, code(), guard)),
+            code().with_reservation(guard),
             Err(Fault::InvalidState)
         ));
-        assert_eq!(budget.used(resource), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
     policy.set(Resource::VerifyWork, Limit::Finite(0));
     let mut budget = Budget::new(&policy);
     let guard = budget
-        .reserve(&host, Resource::MemoryBytes, code().byte_len())
+        .reserve(&host, live::MemoryBytes, code().byte_len())
         .unwrap();
     assert!(matches!(
-        ready(programs.adopt(&host, code(), guard)),
+        ready(programs.adopt(&host, code().with_reservation(guard).unwrap())),
         Err(Fault::Exhausted(Resource::VerifyWork))
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
@@ -504,7 +631,7 @@ fn restore(
     atoms: &[Atom],
     checkpoint: &Checkpoint,
     policy: &Policy,
-) -> Result<(Programs<Storage>, Budget), SnapshotError<TryReserveError, Infallible>> {
+) -> Result<(Programs<Storage>, OwnedBudget), SnapshotError<TryReserveError, Infallible>> {
     let mut input = Input(atoms.iter());
     let (mut decoder, mut budget) = Decoder::new(host, &mut input, checkpoint, policy, 7)?;
     let result = ready(Programs::read_snapshot(host, &mut budget, &mut decoder));
@@ -595,7 +722,7 @@ fn restored_eval_goal() {
         .unwrap();
     let program = ready(builder.finish(&host, &mut memory)).unwrap();
     let mut programs = Programs::new();
-    let id = ready(programs.adopt(&host, program, memory)).unwrap();
+    let id = ready(programs.adopt(&host, program.with_reservation(memory).unwrap())).unwrap();
     let (mut atoms, saved) = save(&programs, &budget);
     let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
     assert_eq!(restored.borrowed(id).unwrap().options(), options);
@@ -733,14 +860,28 @@ fn referrer_identity() {
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         let first = ready(programs.retain(&host, &mut budget, &script)).unwrap();
-        let (copy, guard) = ready(script.duplicate(&host, &mut budget)).unwrap();
-        let detached = ready(programs.adopt(&host, copy, guard)).unwrap();
+        // Growth and module admission preserve an earlier script's loader identity.
+        let original = programs.referrer(&budget, first).unwrap().into_parts().0;
+        let copy = ready(script.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(programs.adopt(&host, copy)).unwrap();
         let second = ready(programs.retain(&host, &mut budget, &script)).unwrap();
         let module = ready(programs.retain(&host, &mut budget, &module())).unwrap();
         assert_ne!(first, second);
         let (atoms, saved) = save(&programs, &budget);
-        let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
-        for table in [&programs, &restored] {
+        let (restored, reloaded) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(
+            programs.referrer(&budget, first).unwrap().into_parts().0,
+            original
+        );
+        assert_ne!(
+            restored.referrer(&reloaded, first).unwrap().into_parts().0,
+            original
+        );
+        for (table, payer) in [(&programs, &budget), (&restored, &reloaded)] {
+            assert!(matches!(
+                table.referrer(payer, detached),
+                Err(Fault::InvalidState)
+            ));
             for id in [first, second, module] {
                 assert_eq!(table.source_of(id).unwrap(), Some(id));
             }
@@ -765,15 +906,15 @@ fn inherited_referrers() {
         let mut programs = Programs::new();
         let module = ready(programs.retain(&host, &mut budget, &module())).unwrap();
         let eval = code_with_goal(Goal::Eval);
-        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let child = ready(programs.adopt_from(&host, code, memory, Some(module))).unwrap();
-        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let detached = ready(programs.adopt(&host, code, memory)).unwrap();
-        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let unassociated = ready(programs.adopt_from(&host, code, memory, Some(detached))).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let child = ready(programs.adopt_from(&host, code, Some(module))).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(programs.adopt(&host, code)).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let unassociated = ready(programs.adopt_from(&host, code, Some(detached))).unwrap();
         let offset = save(&programs, &budget).0.len();
-        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let nested = ready(programs.adopt_from(&host, code, memory, Some(child))).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let nested = ready(programs.adopt_from(&host, code, Some(child))).unwrap();
         let (mut atoms, checkpoint) = save(&programs, &budget);
         let (restored, _) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
         for table in [&programs, &restored] {
@@ -817,10 +958,10 @@ fn invalid_adoption_origin() {
         (code_with_goal(Goal::Eval), CodeId(1)),
     ] {
         let memory = budget
-            .reserve(&host, Resource::MemoryBytes, code.byte_len())
+            .reserve(&host, live::MemoryBytes, code.byte_len())
             .unwrap();
         assert!(matches!(
-            ready(programs.adopt_from(&host, code, memory, Some(caller))),
+            ready(programs.adopt_from(&host, code.with_reservation(memory).unwrap(), Some(caller))),
             Err(Fault::InvalidState)
         ));
         assert!(matches!(
@@ -868,20 +1009,16 @@ fn completed_imports() {
                     Err(Fault::InvalidState)
                 ));
             }
-            assert_eq!(
-                programs.loaded(&host, b, first, specifier).unwrap(),
-                Some(Load {
-                    code: good,
-                    result: Ok(namespace)
-                })
-            );
-            assert_eq!(
-                programs.loaded(&host, b, second, specifier).unwrap(),
-                Some(Load {
-                    code: bad,
-                    result: Err(reason)
-                })
-            );
+            let hit = programs
+                .loaded(&host, b, first, specifier)
+                .unwrap()
+                .unwrap();
+            assert_eq!((hit.code(), hit.result()), (good, Ok(namespace)));
+            let hit = programs
+                .loaded(&host, b, second, specifier)
+                .unwrap()
+                .unwrap();
+            assert_eq!((hit.code(), hit.result()), (bad, Err(reason)));
             assert_eq!(
                 programs.loaded(&host, b, first, StringId::new(91)).unwrap(),
                 None
@@ -904,10 +1041,10 @@ fn invalid_load_records() {
         let mut table = Programs::new();
         let source = ready(table.retain(&host, &mut budget, &code())).unwrap();
         let eval = code_with_goal(Goal::Eval);
-        let (code, guard) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let child = ready(table.adopt_from(&host, code, guard, Some(source))).unwrap();
-        let (code, guard) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-        let detached = ready(table.adopt(&host, code, guard)).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let child = ready(table.adopt_from(&host, code, Some(source))).unwrap();
+        let code = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(table.adopt(&host, code)).unwrap();
         let other = ready(table.retain(&host, &mut budget, &module())).unwrap();
         table
             .record_load(
@@ -984,7 +1121,7 @@ fn invalid_load_records() {
             Err(SnapshotError::Fault(Fault::Capacity))
         ));
         assert!(matches!(
-            restored.check_loads(&mut input, |_, load| Ok(load.result.is_err())),
+            restored.check_loads(&mut input, |_, load| Ok(load.result().is_err())),
             Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
     }
@@ -1153,21 +1290,25 @@ fn module_count() {
     let code = module();
     *host.slots.lock().unwrap() = Mode::Refuse;
     let guard = budget
-        .reserve(&host, Resource::MemoryBytes, code.byte_len())
+        .reserve(&host, live::MemoryBytes, code.byte_len())
         .unwrap();
     assert!(matches!(
-        ready(programs.adopt(&host, code, guard)),
+        ready(programs.adopt(&host, code.with_reservation(guard).unwrap())),
         Err(Fault::Host(_))
     ));
     assert_eq!(budget.used(Resource::Modules), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert!(matches!(
+        programs.registry(&budget),
+        Err(Fault::InvalidState)
+    ));
     *host.slots.lock().unwrap() = Mode::Success;
     ready(programs.retain(&host, &mut budget, &module())).unwrap();
     let code = module();
     let guard = budget
-        .reserve(&host, Resource::MemoryBytes, code.byte_len())
+        .reserve(&host, live::MemoryBytes, code.byte_len())
         .unwrap();
-    ready(programs.adopt(&host, code, guard)).unwrap();
+    ready(programs.adopt(&host, code.with_reservation(guard).unwrap())).unwrap();
     assert_eq!(budget.used(Resource::Modules), 2);
     let (atoms, saved) = save(&programs, &budget);
     *host.slots.lock().unwrap() = Mode::Refuse;
@@ -1204,6 +1345,44 @@ fn module_count() {
     ));
 }
 
+/// A pending first module cannot lend a registry to a different payer's retry.
+#[test]
+fn abandoned_module_registry() {
+    use jillclimb_value::ModuleIdentity;
+
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut programs = Programs::new();
+    let code = module();
+    *host.slots.lock().unwrap() = Mode::Pending;
+    {
+        let future = programs.retain(&host, &mut budget, &code);
+        assert!(
+            pin!(future)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(budget.used(Resource::Modules), 0);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert!(matches!(
+        programs.registry(&budget),
+        Err(Fault::InvalidState)
+    ));
+    let mut retry = Budget::new(&Policy::permissive());
+    *host.slots.lock().unwrap() = Mode::Success;
+    let id = ready(programs.retain(&host, &mut retry, &code)).unwrap();
+    let namespace = ObjectId::new(1);
+    programs
+        .share(&host, &mut retry, id, ModuleIdentity(1), namespace)
+        .unwrap();
+    let registry = programs.registry(&retry).unwrap();
+    programs
+        .evaluated(&host, &mut retry, registry, id, Ok(()))
+        .unwrap();
+    assert!(programs.owns_namespace(id, namespace).unwrap());
+}
+
 /// Suspended constructors can only retrieve their own topmost image.
 /// Returning or discarding each image releases the temporary table in full.
 #[test]
@@ -1215,36 +1394,34 @@ fn nested_pending_images() {
         let mut budget = Budget::new(&policy);
         let mut pending = Pending::new();
         let mut table = Programs::new();
-        let (wrong, memory) = ready(script.duplicate(&host, &mut budget)).unwrap();
+        let wrong = ready(script.duplicate(&host, &mut budget)).unwrap();
         assert!(matches!(
-            ready(pending.push(&host, wrong, memory)),
+            ready(pending.push(&host, wrong)),
             Err(Fault::InvalidState)
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         let mut tokens = Vec::new();
         for _ in 0..12 {
-            let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
-            tokens.push(ready(pending.push(&host, copy, memory)).unwrap());
+            let copy = ready(original.duplicate(&host, &mut budget)).unwrap();
+            tokens.push(ready(pending.push(&host, copy)).unwrap());
         }
         let before = budget.used(Resource::MemoryBytes);
-        {
-            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
-            assert!(matches!(
-                pending.pop(&host, &mut memory, tokens[0]),
-                Err(Fault::InvalidState)
-            ));
-            assert_eq!(memory.storage_bytes(), Some(0));
-        }
+        assert!(matches!(
+            pending.pop(&host, &mut budget, tokens[0]),
+            Err(Fault::InvalidState)
+        ));
         assert_eq!(budget.used(Resource::MemoryBytes), before);
         while let Some(token) = tokens.pop() {
-            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
-            let copy = pending.pop(&host, &mut memory, token).unwrap();
-            assert_eq!(copy.source(), original.source());
-            assert_eq!(memory.storage_bytes(), Some(copy.byte_len()));
+            let copy = pending.pop(&host, &mut budget, token).unwrap();
+            assert_eq!(copy.program().source(), original.source());
+            assert_eq!(copy.program().byte_len(), original.byte_len());
             if tokens.is_empty() {
-                assert_eq!(memory.used(Resource::MemoryBytes), copy.byte_len());
+                assert_eq!(
+                    copy.budget().used(Resource::MemoryBytes),
+                    copy.program().byte_len()
+                );
                 assert!(pending.is_empty());
-                let id = ready(table.adopt(&host, copy, memory)).unwrap();
+                let id = ready(table.adopt(&host, copy)).unwrap();
                 assert_eq!(id, CodeId(0));
             }
         }
@@ -1255,8 +1432,50 @@ fn nested_pending_images() {
     }
 }
 
+/// Neither a previous suspension nor another evaluation at the same depth
+/// may select a replacement image, even when its charge and shape match.
+#[test]
+fn pending_callback_identity() {
+    let host = Storage::default();
+    let first = code_with_goal(Goal::Eval);
+    let replacement = code_with_source(Goal::Eval, include_str!("cases/replacement_arrow.raw.js"));
+    let mut left = Pending::new();
+    let mut right = Pending::new();
+    let mut a = Budget::new(&Policy::permissive());
+    let mut b = Budget::new(&Policy::permissive());
+    let code = ready(first.duplicate(&host, &mut a)).unwrap();
+    let old = ready(left.push(&host, code)).unwrap();
+    let code = ready(first.duplicate(&host, &mut b)).unwrap();
+    let other = ready(right.push(&host, code)).unwrap();
+    drop(left.pop(&host, &mut a, old).unwrap());
+    let code = ready(replacement.duplicate(&host, &mut a)).unwrap();
+    let current = ready(left.push(&host, code)).unwrap();
+    let balance = (a.used(Resource::MemoryBytes), a.used(Resource::Fuel));
+    for stale in [other, old] {
+        assert!(matches!(
+            left.pop(&host, &mut a, stale),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(
+        (a.used(Resource::MemoryBytes), a.used(Resource::Fuel)),
+        balance
+    );
+    for (stack, budget, token, expected) in [
+        (left, &mut a, current, replacement.source()),
+        (right, &mut b, other, first.source()),
+    ] {
+        let mut stack = stack;
+        let copy = stack.pop(&host, budget, token).unwrap();
+        assert_eq!(copy.program().source(), expected);
+        assert!(stack.is_empty());
+    }
+    assert_eq!(a.used(Resource::MemoryBytes), 0);
+    assert_eq!(b.used(Resource::MemoryBytes), 0);
+}
+
 /// Failed growth and abandoned requests leave the prefix and its charge
-/// intact under either preset. A later successful push may reuse the ID.
+/// intact under either preset. A later successful push may reuse the slot.
 #[test]
 fn pending_growth_faults() {
     let original = code_with_goal(Goal::Eval);
@@ -1264,14 +1483,14 @@ fn pending_growth_faults() {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
         let mut pending = Pending::new();
-        let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
-        let token = ready(pending.push(&host, copy, memory)).unwrap();
+        let copy = ready(original.duplicate(&host, &mut budget)).unwrap();
+        let token = ready(pending.push(&host, copy)).unwrap();
         let before = budget.used(Resource::MemoryBytes);
         for mode in [Mode::Refuse, Mode::Short, Mode::Long, Mode::Pending] {
             *host.slots.lock().unwrap() = mode;
-            let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
+            let copy = ready(original.duplicate(&host, &mut budget)).unwrap();
             {
-                let mut task = pin!(pending.push(&host, copy, memory));
+                let mut task = pin!(pending.push(&host, copy));
                 let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
                 assert!(matches!(
                     (mode, result),
@@ -1283,11 +1502,10 @@ fn pending_growth_faults() {
             assert_eq!(budget.used(Resource::MemoryBytes), before);
         }
         *host.slots.lock().unwrap() = Mode::Success;
-        let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
-        let second = ready(pending.push(&host, copy, memory)).unwrap();
+        let copy = ready(original.duplicate(&host, &mut budget)).unwrap();
+        let second = ready(pending.push(&host, copy)).unwrap();
         for token in [second, token] {
-            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
-            drop(pending.pop(&host, &mut memory, token).unwrap());
+            drop(pending.pop(&host, &mut budget, token).unwrap());
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert!(pending.is_empty());
@@ -1365,6 +1583,887 @@ fn shared_identity_restore_work() {
     assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
 }
 
+/// An outer heap rollback must never turn a cached module identity into a
+/// reference to the next object that happens to occupy the same slot.
+#[test]
+fn import_meta_survives_batch_rollback() {
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    ready(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let memory = budget.used(Resource::MemoryBytes);
+    let fuel = budget.used(Resource::Fuel);
+    let attempted = {
+        let mut outer = heap.batch();
+        let mut inner = outer.batch();
+        let result = ready(programs.import_meta(&host, &mut budget, &mut inner, id));
+        inner.commit();
+        result
+    };
+    let after = budget.used(Resource::Fuel);
+    let other = heap
+        .create_object(
+            &host,
+            &mut budget,
+            jillclimb_heap::ObjectKind::Ordinary,
+            None,
+        )
+        .unwrap();
+    let meta = ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap();
+    assert_ne!(meta, other);
+    assert!(matches!(attempted, Err(Fault::InvalidState)));
+    assert_eq!(after, fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(
+        ready(programs.import_meta(&host, &mut budget, &mut heap.batch(), id)).unwrap(),
+        meta
+    );
+}
+
+/// A cached module identity and a fresh one must use the same published heap.
+#[test]
+fn import_meta_requires_its_heap() {
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut heap = Heap::new();
+    let mut other = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let first = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let second = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let meta = ready(programs.import_meta(&host, &mut budget, &mut heap, first)).unwrap();
+    let mut peer = Programs::new();
+    assert_eq!(
+        ready(peer.retain(&host, &mut budget, &module())).unwrap(),
+        first
+    );
+    ready(other.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let unrelated = other
+        .create_object(
+            &host,
+            &mut budget,
+            jillclimb_heap::ObjectKind::Ordinary,
+            None,
+        )
+        .unwrap();
+    assert_eq!(meta, unrelated);
+    let before = (
+        budget.used(Resource::Fuel),
+        budget.used(Resource::MemoryBytes),
+    );
+    // The heap also rejects a second table's first request.
+    assert!(matches!(
+        ready(peer.import_meta(&host, &mut budget, &mut heap, first)),
+        Err(Fault::InvalidState)
+    ));
+    for code in [first, second] {
+        assert!(matches!(
+            ready(programs.import_meta(&host, &mut budget, &mut other, code)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(
+        before,
+        (
+            budget.used(Resource::Fuel),
+            budget.used(Resource::MemoryBytes)
+        )
+    );
+    assert_eq!(
+        meta,
+        ready(programs.import_meta(&host, &mut budget, &mut heap, first)).unwrap()
+    );
+    assert_ne!(
+        meta,
+        ready(programs.import_meta(&host, &mut budget, &mut heap, second)).unwrap()
+    );
+}
+
+/// A second table's equal live balance cannot pay for a move or release a parked image.
+#[test]
+fn program_storage_has_one_payer() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let original = code_with_goal(Goal::Eval);
+        let mut a = Budget::new(&policy);
+        let mut b = Budget::new(&policy);
+        let mut pending = Pending::new();
+        let mut other = Pending::new();
+        let copy = ready(original.duplicate(&host, &mut a)).unwrap();
+        let token = ready(pending.push(&host, copy)).unwrap();
+        let copy = ready(original.duplicate(&host, &mut b)).unwrap();
+        let other_token = ready(other.push(&host, copy)).unwrap();
+        let before = (b.used(Resource::MemoryBytes), b.used(Resource::Fuel));
+        assert!(matches!(
+            pending.pop(&host, &mut b, token),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(
+            before,
+            (b.used(Resource::MemoryBytes), b.used(Resource::Fuel))
+        );
+        for (table, budget, image) in [
+            (&mut pending, &mut a, token),
+            (&mut other, &mut b, other_token),
+        ] {
+            drop(table.pop(&host, budget, image).unwrap());
+        }
+        assert_eq!(a.used(Resource::MemoryBytes), 0);
+        assert_eq!(b.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// A table replacement cannot return its old capacity to the wrong meter.
+#[test]
+fn retained_images_require_the_table_payer() {
+    let host = Storage::default();
+    let mut a = Budget::new(&Policy::permissive());
+    let mut b = Budget::new(&Policy::permissive());
+    let mut table = Programs::new();
+    let mut other = Programs::new();
+    let script = code();
+    let first = ready(table.retain(&host, &mut a, &script)).unwrap();
+    ready(other.retain(&host, &mut b, &script)).unwrap();
+    let before = (b.used(Resource::MemoryBytes), b.used(Resource::Fuel));
+    assert!(matches!(
+        ready(table.retain(&host, &mut b, &script)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(
+        before,
+        (b.used(Resource::MemoryBytes), b.used(Resource::Fuel))
+    );
+    assert_eq!(table.borrowed(first).unwrap().source(), script.source());
+    assert_eq!(
+        ready(table.retain(&host, &mut a, &script)).unwrap(),
+        CodeId(1)
+    );
+}
+
+/// A stopped payer cannot claim a fresh heap after the host clears its signal.
+#[test]
+fn a_cancelled_module_cannot_pin_a_fresh_heap() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    host.stop_on_borrow.cancelled.store(true, Relaxed);
+    assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+    host.stop_on_borrow.cancelled.store(false, Relaxed);
+    let mut heap = Heap::new();
+    assert!(matches!(
+        programs.install_module(&host, &mut budget, &mut heap, id),
+        Err(Fault::Cancelled)
+    ));
+    assert!(matches!(
+        programs.link_heap(&budget, &mut heap),
+        Err(Fault::Cancelled)
+    ));
+    assert!(!heap.has_programs());
+    let mut next = Budget::new(&policy);
+    let mut replacement = Programs::new();
+    let code = ready(replacement.retain(&host, &mut next, &module())).unwrap();
+    replacement
+        .install_module(&host, &mut next, &mut heap, code)
+        .unwrap();
+}
+
+/// Restoring a module fixes its heap even before import.meta is requested.
+#[test]
+fn restored_module_keeps_its_heap_before_import_meta() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+    let mut programs = Programs::new();
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    programs
+        .install_module(&host, &mut budget, &mut heap, id)
+        .unwrap();
+
+    let mut stream = Stream::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, 7).unwrap();
+    programs.write_snapshot(&mut out).unwrap();
+    heap.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+
+    let mut reader = Input(stream.0.iter());
+    let (mut input, mut payer) = Decoder::new(&host, &mut reader, &checkpoint, &policy, 7).unwrap();
+    let mut table = ready(Programs::read_snapshot(&host, &mut payer, &mut input)).unwrap();
+    let mut original = ready(Heap::read_snapshot(&host, &mut payer, &mut input)).unwrap();
+    table
+        .link_meta(&payer, &mut input, Some(&mut original))
+        .unwrap();
+    input.reconcile(&payer).unwrap();
+    input.finish().unwrap();
+    let mut spare = Heap::new();
+    assert!(matches!(
+        table.install_module(&host, &mut payer, &mut spare, id),
+        Err(Fault::InvalidState)
+    ));
+    assert!(!spare.has_programs());
+    ready(table.import_meta(&host, &mut payer, &mut original, id)).unwrap();
+}
+
+/// Matching metadata IDs from independent restores cannot bind the wrong heap.
+#[test]
+fn restored_import_meta_requires_both_payers() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+    let mut programs = Programs::new();
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let meta = ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap();
+
+    let mut stream = Stream::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, 7).unwrap();
+    programs.write_snapshot(&mut out).unwrap();
+    heap.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+
+    let mut reader = Input(stream.0.iter());
+    let (mut input, mut payer) = Decoder::new(&host, &mut reader, &checkpoint, &policy, 7).unwrap();
+    let mut table = ready(Programs::read_snapshot(&host, &mut payer, &mut input)).unwrap();
+    let mut original = ready(Heap::read_snapshot(&host, &mut payer, &mut input)).unwrap();
+    let mut reader = Input(stream.0.iter());
+    let (mut peer, mut other) = Decoder::new(&host, &mut reader, &checkpoint, &policy, 7).unwrap();
+    let mut second = ready(Programs::read_snapshot(&host, &mut other, &mut peer)).unwrap();
+    let mut foreign = ready(Heap::read_snapshot(&host, &mut other, &mut peer)).unwrap();
+    for budget in [&payer, &other] {
+        assert!(matches!(
+            table.link_meta(budget, &mut input, Some(&mut foreign)),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
+    }
+    // An invalid target must not acquire a code registry on failure.
+    let mut missing = Heap::new();
+    assert!(
+        table
+            .link_meta(&payer, &mut input, Some(&mut missing))
+            .is_err()
+    );
+    let registry = table.registry(&payer).unwrap();
+    assert!(matches!(
+        missing.check_programs::<Infallible>(registry),
+        Err(Fault::InvalidState)
+    ));
+    table
+        .link_meta(&payer, &mut input, Some(&mut original))
+        .unwrap();
+    second
+        .link_meta(&other, &mut peer, Some(&mut foreign))
+        .unwrap();
+    assert_eq!(
+        ready(table.import_meta(&host, &mut payer, &mut original, id)).unwrap(),
+        meta
+    );
+    assert_eq!(
+        ready(second.import_meta(&host, &mut other, &mut foreign, id)).unwrap(),
+        meta
+    );
+    // Rejecting a replay cannot claim a spare heap for the live table.
+    let mut spare = Heap::new();
+    assert!(matches!(
+        table.link_meta(&payer, &mut input, Some(&mut spare)),
+        Err(SnapshotError::Invalid)
+    ));
+    assert!(matches!(
+        table.invocation(&payer, &spare, id),
+        Err(Fault::InvalidState)
+    ));
+    second.link_heap(&other, &mut spare).unwrap();
+    input.reconcile(&payer).unwrap();
+    peer.reconcile(&other).unwrap();
+    input.finish().unwrap();
+    peer.finish().unwrap();
+}
+
+/// Cached module metadata must keep the ordinary brand required by restore.
+/// A neighboring ordinary shell can still complete its initialization.
+#[test]
+fn import_meta_keeps_its_brand() {
+    use jillclimb_heap::ObjectKind;
+
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    ready(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let shell = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let meta = ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    let memory = budget.used(Resource::MemoryBytes);
+    let proposed = ObjectKind::Error;
+    assert!(matches!(
+        heap.replace_kind(&host, &mut budget, meta, proposed),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(meta).unwrap(), ObjectKind::Ordinary);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    heap.replace_kind(&host, &mut budget, shell, proposed)
+        .unwrap();
+    assert_eq!(heap.kind(shell).unwrap(), proposed);
+    assert_eq!(
+        ready(programs.import_meta(&host, &mut budget, &mut heap, id)).unwrap(),
+        meta
+    );
+}
+
+/// A peer with the same retained modules cannot register a completion,
+/// inspect its result or pay for a search on the original table.
+#[test]
+fn module_search_requires_the_table_payer() {
+    use jillclimb_value::ModuleIdentity;
+
+    let host = Storage::default();
+    let image = module();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let prepare = || {
+            let mut table = Programs::new();
+            let mut budget = Budget::new(&policy);
+            let source = ready(table.retain(&host, &mut budget, &code())).unwrap();
+            let local = ready(table.retain(&host, &mut budget, &image)).unwrap();
+            let shared = ready(table.retain(&host, &mut budget, &image)).unwrap();
+            (table, budget, source, local, shared)
+        };
+        let (mut table, mut budget, source, local, shared) = prepare();
+        let (_peer, mut peer, ..) = prepare();
+        let name = StringId::new(0);
+        let namespace = ObjectId::new(1);
+        let identity = ModuleIdentity(1);
+        let fuel = peer.used(Resource::Fuel);
+        let load = table.record_load(&host, &mut peer, local, source, name, Err(Value::Null));
+        let grant = table.share(&host, &mut peer, shared, identity, namespace);
+        assert!(matches!(load, Err(Fault::InvalidState)));
+        assert!(matches!(grant, Err(Fault::InvalidState)));
+        table
+            .record_load(&host, &mut budget, local, source, name, Err(Value::Null))
+            .unwrap();
+        table
+            .share(&host, &mut budget, shared, identity, namespace)
+            .unwrap();
+        assert!(matches!(
+            table.loaded(&host, &mut peer, source, name),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            table.matching_module(&host, &mut peer, identity, &image),
+            Err(Fault::InvalidState)
+        ));
+        // Knowing the live registry cannot let a peer claim its only completion.
+        let registry = table.registry(&budget).unwrap();
+        assert!(matches!(
+            table.evaluated(&host, &mut peer, registry, shared, Err(Value::Null)),
+            Err(Fault::InvalidState)
+        ));
+        let spent = budget.used(Resource::Fuel);
+        table
+            .evaluated(&host, &mut budget, registry, shared, Ok(()))
+            .unwrap();
+        assert_eq!(budget.used(Resource::Fuel), spent);
+        assert_eq!(peer.used(Resource::Fuel), fuel);
+        assert!(
+            table
+                .loaded(&host, &mut budget, source, name)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            table
+                .matching_module(&host, &mut budget, identity, &image)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// A host stop during the final slot borrow cannot publish a grant or outcome.
+#[test]
+fn stop_before_module_publication() {
+    use jillclimb_value::ModuleIdentity;
+
+    for evaluate in [false, true] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut table = Programs::new();
+        let id = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        let namespace = ObjectId::new(1);
+        let identity = ModuleIdentity(1);
+        if evaluate {
+            table
+                .share(&host, &mut budget, id, identity, namespace)
+                .unwrap();
+            let registry = table.registry(&budget).unwrap();
+            host.stop_on_borrow.armed.store(true, Relaxed);
+            let result = table.evaluated(&host, &mut budget, registry, id, Err(Value::Null));
+            assert!(matches!(result, Err(Fault::Cancelled)), "{result:?}");
+            assert!(table.shared(id).unwrap().unwrap().outcome().is_none());
+        } else {
+            host.stop_on_borrow.armed.store(true, Relaxed);
+            let result = table.share(&host, &mut budget, id, identity, namespace);
+            assert!(matches!(result, Err(Fault::Cancelled)), "{result:?}");
+            assert!(table.shared(id).unwrap().is_none());
+        }
+    }
+}
+
+/// Equal host views may still report cancellation only between the calls.
+#[test]
+fn stop_between_views_leaves_the_completion_unpublished() {
+    use jillclimb_value::ModuleIdentity;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let id = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        table
+            .share(&host, &mut budget, id, ModuleIdentity(1), ObjectId::new(1))
+            .unwrap();
+        let registry = table.registry(&budget).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        let bytes = budget.used(Resource::MemoryBytes);
+        host.stop_on_borrow.cancel_read.store(1, Relaxed);
+        host.stop_on_borrow.clear_on_write.store(true, Relaxed);
+        let result = table.evaluated(&host, &mut budget, registry, id, Err(Value::Null));
+        host.stop_on_borrow.cancelled.store(false, Relaxed);
+        assert!(matches!(result, Err(Fault::Cancelled)), "{result:?}");
+        assert!(host.stop_on_borrow.clear_on_write.load(Relaxed));
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert!(table.shared(id).unwrap().unwrap().outcome().is_none());
+    }
+}
+
+/// Poll every pair of borrowed views, including both sides of a growth.
+#[test]
+fn stop_between_views_leaves_the_program_unpublished() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let image = module();
+        // A growth validates its allocation, borrows the replacement,
+        // then borrows the old bank. With room to append, only the
+        // current bank is borrowed.
+        for (prior, read) in [(0, 2), (1, 2), (1, 3), (3, 1)] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let mut table = Programs::new();
+            for i in 0..prior {
+                assert_eq!(
+                    ready(table.retain(&host, &mut budget, &image)).unwrap(),
+                    CodeId(i)
+                );
+            }
+            let bytes = budget.used(Resource::MemoryBytes);
+            host.stop_on_borrow.cancel_read.store(read, Relaxed);
+            host.stop_on_borrow.clear_on_write.store(true, Relaxed);
+            let result = ready(table.retain(&host, &mut budget, &image));
+            host.stop_on_borrow.cancelled.store(false, Relaxed);
+            assert!(
+                matches!(result, Err(Fault::Cancelled)),
+                "{prior}/{read}: {result:?}"
+            );
+            assert!(host.stop_on_borrow.clear_on_write.load(Relaxed));
+            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(
+                budget.used(Resource::Modules),
+                usize::try_from(prior).unwrap()
+            );
+            assert_eq!(table.gc_len().unwrap(), usize::try_from(prior).unwrap());
+            for i in 0..prior {
+                assert_eq!(table.borrowed(CodeId(i)).unwrap().source(), image.source());
+            }
+        }
+    }
+}
+
+/// Even a valid image cannot restore through an interrupted provider.
+#[test]
+fn stop_between_views_refunds_restored_programs() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let image = module();
+        let id = ready(table.retain(&host, &mut budget, &image)).unwrap();
+        let (atoms, saved) = save(&table, &budget);
+        host.stop_on_borrow.cancel_read.store(2, Relaxed);
+        host.stop_on_borrow.clear_on_write.store(true, Relaxed);
+        let result = restore(&host, &atoms, &saved, &policy);
+        host.stop_on_borrow.cancelled.store(false, Relaxed);
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+        assert!(host.stop_on_borrow.clear_on_write.load(Relaxed));
+        let (again, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(again.borrowed(id).unwrap().source(), image.source());
+        assert_eq!(
+            restored.used(Resource::MemoryBytes),
+            budget.used(Resource::MemoryBytes)
+        );
+    }
+}
+
+/// A cancelled borrow must not transfer a parked image or its reservation.
+#[test]
+fn stop_between_views_keeps_a_parked_image_funded() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Pending::new();
+        let eval = code_with_goal(Goal::Eval);
+        let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let ticket = ready(stack.push(&host, image)).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let fuel = budget.used(Resource::Fuel);
+        host.stop_on_borrow.cancel_read.store(1, Relaxed);
+        host.stop_on_borrow.clear_on_write.store(true, Relaxed);
+        assert!(matches!(
+            stack.pop(&host, &mut budget, ticket),
+            Err(Fault::Cancelled)
+        ));
+        host.stop_on_borrow.cancelled.store(false, Relaxed);
+        assert!(host.stop_on_borrow.clear_on_write.load(Relaxed));
+        assert!(matches!(
+            stack.pop(&host, &mut budget, ticket),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+    }
+}
+
+/// Reordering funded slots cannot substitute a different callback's executable.
+#[test]
+fn reordered_pending_images() {
+    let host = Storage::default();
+    let first = code_with_goal(Goal::Eval);
+    let second = code_with_source(Goal::Eval, include_str!("cases/replacement_arrow.raw.js"));
+    let mut pending = Pending::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let copy = ready(first.duplicate(&host, &mut budget)).unwrap();
+    let parent = ready(pending.push(&host, copy)).unwrap();
+    let copy = ready(second.duplicate(&host, &mut budget)).unwrap();
+    let child = ready(pending.push(&host, copy)).unwrap();
+    let memory = budget.used(Resource::MemoryBytes);
+    let fuel = budget.used(Resource::Fuel);
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    assert!(matches!(
+        pending.pop(&host, &mut budget, child),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    let copy = pending.pop(&host, &mut budget, child).unwrap();
+    assert_eq!(copy.program().source(), second.source());
+    drop(copy);
+
+    // A displaced parent is still funded even if it occupies the spare slot.
+    let before = budget.used(Resource::MemoryBytes);
+    let copy = ready(second.duplicate(&host, &mut budget)).unwrap();
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    assert!(matches!(
+        ready(pending.push(&host, copy)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    let copy = pending.pop(&host, &mut budget, parent).unwrap();
+    assert_eq!(copy.program().source(), first.source());
+    drop(copy);
+    assert!(pending.is_empty());
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// Equal-shaped module slots cannot exchange their cached identities.
+#[test]
+fn displaced_programs() {
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let first = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let second = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let a = ready(programs.import_meta(&host, &mut budget, &mut heap, first)).unwrap();
+    let b = ready(programs.import_meta(&host, &mut budget, &mut heap, second)).unwrap();
+    assert_ne!(a, b);
+    let memory = budget.used(Resource::MemoryBytes);
+    let fuel = budget.used(Resource::Fuel);
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    let wrong = ready(programs.import_meta(&host, &mut budget, &mut heap, first));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert!(matches!(
+        programs.borrowed(second),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    host.stop_on_borrow.swap.store(true, Relaxed);
+    assert_eq!(
+        ready(programs.import_meta(&host, &mut budget, &mut heap, first)).unwrap(),
+        a
+    );
+    assert_eq!(
+        ready(programs.import_meta(&host, &mut budget, &mut heap, second)).unwrap(),
+        b
+    );
+}
+
+/// The right index and payer cannot authorize another table's completion.
+#[test]
+fn exchanged_programs() {
+    use jillclimb_value::ModuleIdentity;
+
+    let host = Storage::default();
+    let image = module();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut first = Programs::new();
+    let mut second = Programs::new();
+    for (table, identity) in [
+        (&mut first, ModuleIdentity(1)),
+        (&mut second, ModuleIdentity(2)),
+    ] {
+        let code = ready(table.retain(&host, &mut budget, &image)).unwrap();
+        assert_eq!(code, CodeId(0));
+        table
+            .share(&host, &mut budget, code, identity, ObjectId::new(0))
+            .unwrap();
+    }
+    let memory = budget.used(Resource::MemoryBytes);
+    let fuel = budget.used(Resource::Fuel);
+    for table in [&mut first, &mut second] {
+        let registry = table.registry(&budget).unwrap();
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        assert!(matches!(
+            table.evaluated(&host, &mut budget, registry, CodeId(0), Ok(())),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            table.borrowed(CodeId(0)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    for (table, identity) in [
+        (&mut second, ModuleIdentity(2)),
+        (&mut first, ModuleIdentity(1)),
+    ] {
+        let registry = table.registry(&budget).unwrap();
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        table
+            .evaluated(&host, &mut budget, registry, CodeId(0), Ok(()))
+            .unwrap();
+        assert_eq!(
+            table.shared(CodeId(0)).unwrap().unwrap().identity(),
+            identity
+        );
+    }
+}
+
+/// An abandoned module preserves the registry of existing script closures.
+#[test]
+fn aborted_module_keeps_script_registry() {
+    let host = Storage::default();
+    let mut table = Programs::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    ready(table.retain(&host, &mut budget, &code())).unwrap();
+    let registry = table.registry(&budget).unwrap();
+    let mem = budget.used(Resource::MemoryBytes);
+    *host.slots.lock().unwrap() = Mode::Pending;
+    let module = module();
+    {
+        let mut future = pin!(table.retain(&host, &mut budget, &module));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert!(table.registry(&budget).unwrap() == registry);
+    assert_eq!(budget.used(Resource::MemoryBytes), mem);
+    assert_eq!(budget.used(Resource::Modules), 0);
+    assert_eq!(table.borrowed(CodeId(0)).unwrap().source(), code().source());
+    *host.slots.lock().unwrap() = Mode::Success;
+    assert_eq!(
+        ready(table.retain(&host, &mut budget, &module)).unwrap(),
+        CodeId(1)
+    );
+    assert!(table.registry(&budget).unwrap() == registry);
+    assert_eq!(table.borrowed(CodeId(0)).unwrap().source(), code().source());
+}
+
+/// Two restores of the same snapshot must not accept each other's rows.
+/// Growth rolls back the earlier script when the module is out of place.
+#[test]
+fn restored_program_transfer() {
+    use jillclimb_value::ModuleIdentity;
+
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut original = Programs::new();
+    let script = ready(original.retain(&host, &mut budget, &code())).unwrap();
+    let image = module();
+    let id = ready(original.retain(&host, &mut budget, &image)).unwrap();
+    let namespace = ObjectId::new(0);
+    original
+        .share(&host, &mut budget, id, ModuleIdentity(1), namespace)
+        .unwrap();
+    let (atoms, checkpoint) = save(&original, &budget);
+    let mut copies = [
+        restore(&host, &atoms, &checkpoint, &policy).unwrap(),
+        restore(&host, &atoms, &checkpoint, &policy).unwrap(),
+    ];
+    for (table, payer) in &mut copies {
+        let registry = table.registry(payer).unwrap();
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        assert!(matches!(
+            table.evaluated(&host, payer, registry, id, Err(Value::Null)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            ready(table.retain(&host, payer, &image)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(table.source_of(script).unwrap(), Some(script));
+        assert_eq!(payer.used(Resource::Modules), 1);
+        assert_eq!(
+            payer.used(Resource::MemoryBytes),
+            budget.used(Resource::MemoryBytes)
+        );
+    }
+    for (table, payer) in copies.iter_mut().rev() {
+        let registry = table.registry(payer).unwrap();
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        table.evaluated(&host, payer, registry, id, Ok(())).unwrap();
+        assert_eq!(
+            ready(table.retain(&host, payer, &image)).unwrap(),
+            CodeId(2)
+        );
+        assert!(table.owns_namespace(id, namespace).unwrap());
+    }
+}
+/// Growth cannot carry an equal-position callback from another stack.
+#[test]
+fn exchanged_pending_growth() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let image = code_with_goal(Goal::Eval);
+    let mut first = Pending::new();
+    let mut second = Pending::new();
+    let a = ready(first.push(&host, ready(image.duplicate(&host, &mut budget)).unwrap())).unwrap();
+    let b = ready(second.push(&host, ready(image.duplicate(&host, &mut budget)).unwrap())).unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    for (stack, token) in [(&mut first, a), (&mut second, b)] {
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        assert!(matches!(
+            stack.pop(&host, &mut budget, token),
+            Err(Fault::InvalidState)
+        ));
+        let copy = ready(image.duplicate(&host, &mut budget)).unwrap();
+        assert!(matches!(
+            ready(stack.push(&host, copy)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+    }
+    for (stack, token) in [(&mut second, b), (&mut first, a)] {
+        host.stop_on_borrow.exchange.store(true, Relaxed);
+        drop(stack.pop(&host, &mut budget, token).unwrap());
+        assert!(stack.is_empty());
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// Retirement can unwind after the funded prefix moved. A visible module
+/// must agree with its charge. A parked image still needs its ticket.
+#[test]
+fn recover_during_retirement() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut table = Programs::new();
+    let script = ready(table.retain(&host, &mut budget, &code())).unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    host.stop_on_borrow.panic_drop.store(true, Relaxed);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        ready(table.retain(&host, &mut budget, &module()))
+    }));
+    drop(result.unwrap_err());
+    assert_eq!(budget.used(Resource::Modules), 1);
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        bytes + size_of::<Row>() + module().byte_len()
+    );
+    assert_eq!(
+        table.borrowed(CodeId(1)).unwrap().source(),
+        module().source()
+    );
+    let (atoms, checkpoint) = save(&table, &budget);
+    let (restored, meter) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
+    assert_eq!(
+        meter.used(Resource::MemoryBytes),
+        budget.used(Resource::MemoryBytes)
+    );
+    assert_eq!(restored.borrowed(script).unwrap().source(), code().source());
+    assert_eq!(
+        ready(table.retain(&host, &mut budget, &module())).unwrap(),
+        CodeId(2)
+    );
+
+    let mut budget = Budget::new(&policy);
+    let mut pending = Pending::new();
+    let eval = code_with_goal(Goal::Eval);
+    let copy = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let parent = ready(pending.push(&host, copy)).unwrap();
+    host.stop_on_borrow.panic_drop.store(true, Relaxed);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let copy = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        ready(pending.push(&host, copy))
+    }));
+    drop(result.unwrap_err());
+    let copy = pending.pop(&host, &mut budget, parent).unwrap();
+    assert_eq!(copy.program().source(), eval.source());
+    drop(copy);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// The last callback releases its funded bank even if retirement unwinds.
+#[test]
+fn terminal_callback_retirement() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Pending::new();
+    let eval = code_with_goal(Goal::Eval);
+    let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let token = ready(stack.push(&host, image)).unwrap();
+    host.stop_on_borrow.panic_drop.store(true, Relaxed);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(stack.pop(&host, &mut budget, token).unwrap());
+    }));
+    drop(caught.unwrap_err());
+    assert!(stack.is_empty());
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let fresh = ready(stack.push(&host, image)).unwrap();
+    drop(stack.pop(&host, &mut budget, fresh).unwrap());
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
 /// Adapter provenance belongs to an installation, never to the bytecode.
 /// Reject a module marked as an adapter or a generated import identity
 /// that points at an adapter, including on restore.
@@ -1378,22 +2477,20 @@ fn adapter_identity() {
     let module = module();
     let eval = code_with_goal(Goal::Eval);
     for invalid in [&module, &eval] {
-        assert!(matches!(
-            ready(programs.retain_adapter(&host, &mut budget, invalid)),
-            Err(Fault::InvalidState)
-        ));
+        assert!(AdapterSource::new(invalid).is_none());
     }
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     let adapter_tag = save(&programs, &budget).0.len();
-    let adapter = ready(programs.retain_adapter(&host, &mut budget, &script))
-        .unwrap()
-        .code();
+    let adapter =
+        ready(programs.retain_adapter(&host, &mut budget, AdapterSource::new(&script).unwrap()))
+            .unwrap()
+            .code();
     let source = ready(programs.retain(&host, &mut budget, &script)).unwrap();
     let module_tag = save(&programs, &budget).0.len();
     ready(programs.retain(&host, &mut budget, &module)).unwrap();
     let eval_tag = save(&programs, &budget).0.len();
-    let (copy, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
-    let inherited = ready(programs.adopt_from(&host, copy, memory, Some(source))).unwrap();
+    let copy = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let inherited = ready(programs.adopt_from(&host, copy, Some(source))).unwrap();
     let (atoms, checkpoint) = save(&programs, &budget);
     let (restored, _) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
     for table in [&programs, &restored] {
@@ -1424,4 +2521,235 @@ fn adapter_identity() {
             Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
     }
+}
+
+/// A rejected retirement leaves the parked image and both charges intact.
+#[test]
+fn protected_callback_bank() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Pending::new();
+    let eval = code_with_goal(Goal::Eval);
+    let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let token = ready(stack.push(&host, image)).unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    let mut outer = budget.reserve(&host, live::MemoryBytes, 0).unwrap();
+    outer
+        .reclaim_storage::<Infallible>(before - eval.byte_len())
+        .unwrap();
+    assert!(matches!(
+        stack.pop(&host, &mut outer, token),
+        Err(Fault::InvalidState)
+    ));
+    outer.keep();
+    assert!(!stack.is_empty());
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+}
+
+/// A parent bank's destructor cannot authorize publishing the next callback.
+#[test]
+fn cancelled_callback_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Pending::new();
+        let eval = code_with_goal(Goal::Eval);
+        let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let parent = ready(stack.push(&host, image)).unwrap();
+        let before = budget.used(Resource::MemoryBytes);
+        let image = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        host.stop_on_borrow.cancel_drop.store(true, Relaxed);
+        assert!(matches!(
+            ready(stack.push(&host, image)),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            before + size_of::<Row>()
+        );
+        host.stop_on_borrow.cancelled.store(false, Relaxed);
+        assert!(matches!(
+            stack.pop(&host, &mut budget, parent),
+            Err(Fault::Cancelled)
+        ));
+    }
+}
+
+/// A code link made before the first allocation belongs to the table's payer.
+#[test]
+fn linked_empty_heap_keeps_its_payer() {
+    let host = Storage::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut peer = Budget::new(&policy);
+        let mut table = Programs::new();
+        let mut heap = Heap::new();
+        let code = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        table
+            .install_module(&host, &mut budget, &mut heap, code)
+            .unwrap();
+        let billed = budget.used(Resource::MemoryBytes);
+        let frame = jillclimb_heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+        table.link_heap(&budget, &mut heap).unwrap();
+        frame.keys().release(&mut budget, &mut heap).unwrap();
+        ready(heap.collect(&host, &mut budget)).unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), billed);
+        let wrong = ready(heap.reserve(&host, &mut peer, 1, 0));
+        let meta = ready(table.import_meta(&host, &mut budget, &mut heap, code));
+        assert!(
+            matches!(wrong, Err(Fault::InvalidState)),
+            "{wrong:?} {meta:?}"
+        );
+        assert_eq!(peer.used(Resource::MemoryBytes), 0);
+        assert_eq!(peer.used(Resource::Fuel), 0);
+        meta.unwrap();
+    }
+}
+
+/// Cancellation while lending the module must leave both destinations unbound.
+#[test]
+fn borrowing_a_module_cannot_pin_a_fresh_heap_after_cancellation() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    let id = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let mut heap = Heap::new();
+    let fuel = budget.used(Resource::Fuel);
+    let bytes = budget.used(Resource::MemoryBytes);
+    host.stop_on_borrow.cancel_read.store(1, Relaxed);
+    let result = programs.install_module(&host, &mut budget, &mut heap, id);
+    assert!(!heap.has_programs());
+    assert!(matches!(result, Err(Fault::Cancelled)));
+    programs.check_module_heap(&Heap::new()).unwrap();
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    assert_eq!(budget.used(Resource::Modules), 1);
+    host.stop_on_borrow.cancelled.store(false, Relaxed);
+    assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+    let mut next = Budget::new(&policy);
+    let mut replacement = Programs::new();
+    let code = ready(replacement.retain(&host, &mut next, &module())).unwrap();
+    replacement
+        .install_module(&host, &mut next, &mut heap, code)
+        .unwrap();
+}
+
+/// Compaction must observe an interrupted read before any script is retired.
+#[test]
+fn stop_between_views_leaves_dead_scripts_funded() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let image = code();
+        let id = ready(table.retain(&host, &mut budget, &image)).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let cancelled = || host.cancelled();
+        let mut slots = [jillclimb_gc::GcSlot::default()];
+        let mut gc =
+            jillclimb_gc::Gc::new(&mut slots, [0, 0, 1, 0, 0, 0, 0, 0], &cancelled).unwrap();
+        let trace = table.gc_roots(&mut gc).unwrap();
+        gc.plan().unwrap();
+        host.stop_on_borrow.cancel_read.store(1, Relaxed);
+        host.stop_on_borrow.clear_on_write.store(true, Relaxed);
+        let result = trace.compact(&mut gc, &mut budget);
+        host.stop_on_borrow.cancelled.store(false, Relaxed);
+        assert!(matches!(result, Err(Fault::Cancelled)), "{result:?}");
+        assert!(host.stop_on_borrow.clear_on_write.load(Relaxed));
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(table.gc_len().unwrap(), 1);
+        assert_eq!(table.borrowed(id).unwrap().source(), image.source());
+    }
+}
+
+/// A failed collection cannot expose a different script at a former index.
+#[test]
+fn interrupted_compaction_retires_program_indices() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    let first = code();
+    let second = code_with_source(Goal::Script, include_str!("cases/replacement_arrow.raw.js"));
+    let mut interrupted = false;
+    for stop in 0.. {
+        let host = Storage::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut table = Programs::new();
+        for image in [&first, &first, &second, &first] {
+            ready(table.retain(&host, &mut budget, image)).unwrap();
+        }
+        let bytes = budget.used(Resource::MemoryBytes);
+        let polls = AtomicUsize::new(stop + 1);
+        let cancelled = || polls.fetch_add(1, Relaxed) == stop;
+        let mut slots = [GcSlot::default(); 4];
+        let mut gc = Gc::new(&mut slots, [0, 0, 4, 0, 0, 0, 0, 0], &cancelled).unwrap();
+        let trace = table.gc_roots(&mut gc).unwrap();
+        for id in 1..4 {
+            gc.index(Space::Program, id).unwrap();
+        }
+        while let Some((space, id)) = gc.pop().unwrap() {
+            assert!(matches!(space, Space::Program));
+            trace.visit(id, &mut gc).unwrap();
+        }
+        gc.plan().unwrap();
+        polls.store(0, Relaxed);
+        match trace.compact(&mut gc, &mut budget) {
+            Ok(()) => {
+                assert!(interrupted);
+                assert_eq!(table.borrowed(CodeId(1)).unwrap().source(), second.source());
+                break;
+            }
+            Err(Fault::Cancelled) => {}
+            unexpected => panic!("{unexpected:?}"),
+        }
+        if budget.used(Resource::MemoryBytes) == bytes {
+            assert_eq!(table.borrowed(CodeId(1)).unwrap().source(), first.source());
+            continue;
+        }
+        interrupted = true;
+        assert!(matches!(
+            table.borrowed(CodeId(1)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(table.gc_len(), Err(Fault::InvalidState)));
+        assert!(matches!(table.registry(&budget), Err(Fault::InvalidState)));
+        let mut stream = Stream::default();
+        let mut encoder = Encoder::new(&host, &mut stream, &budget, 7).unwrap();
+        assert!(matches!(
+            table.write_snapshot(&mut encoder),
+            Err(SnapshotError::Invalid)
+        ));
+        let charged = budget.used(Resource::MemoryBytes);
+        assert!(matches!(
+            ready(table.retain(&host, &mut budget, &first)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), charged);
+    }
+}
+
+/// Equal-size retained images may have different source at the same table index.
+#[test]
+fn saved_programs_keep_their_payer() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut owner = Budget::new(&policy);
+    let mut peer = Budget::new(&policy);
+    let mut target = Programs::new();
+    let mut other = Programs::new();
+    let first = code();
+    let second = code_with_source(Goal::Script, include_str!("cases/replacement_arrow.raw.js"));
+    let id = ready(target.retain(&host, &mut owner, &first)).unwrap();
+    assert_eq!(ready(other.retain(&host, &mut peer, &second)).unwrap(), id);
+    assert_ne!(first.source(), second.source());
+    let mut stream = Stream::default();
+    let mut out = Encoder::new(&host, &mut stream, &owner, 7).unwrap();
+    assert!(matches!(
+        other.write_snapshot(&mut out),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+    target.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (restored, _) = restore(&host, &stream.0, &checkpoint, &policy).unwrap();
+    assert_eq!(restored.borrowed(id).unwrap().source(), first.source());
 }

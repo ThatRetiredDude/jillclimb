@@ -1,0 +1,3 @@
+var w = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module:?}))).exports;
+var old = new Uint8Array(w.m.buffer);
+old[0] = 42

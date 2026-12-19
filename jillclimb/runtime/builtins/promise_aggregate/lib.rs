@@ -5,12 +5,11 @@
 
 use core::pin::pin;
 
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, ElementStep, Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_jobs::{Callbacks, Function};
+use jillclimb_jobs::Callbacks;
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_promise_elements::{Element, Group, Kind, Link};
-use jillclimb_promise_objects::Functions;
+use jillclimb_promise_elements::{ClosedGroup, Element, Kind};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -18,13 +17,31 @@ use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 /// iteration leaves the group open, so late callbacks cannot complete it.
 #[derive(Clone, Copy, Debug)]
 pub struct Collector {
+    owner: PendingGetter<()>,
     kind: Kind,
     first: Option<ObjectId>,
+    callbacks: Callbacks,
 }
 
 impl Collector {
-    pub const fn new(kind: Kind) -> Self {
-        Self { kind, first: None }
+    pub fn new<H>(
+        heap: &mut Heap<H>,
+        kind: Kind,
+        callbacks: Callbacks,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Self {
+            owner: heap.suspend_getter(())?,
+            kind,
+            first: None,
+            callbacks,
+        })
+    }
+
+    pub const fn callbacks(&self) -> Callbacks {
+        self.callbacks
     }
 
     pub async fn register<H>(
@@ -32,14 +49,15 @@ impl Collector {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        pair: Callbacks,
     ) -> Result<Callbacks, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
+        self.owner.enter(heap)?;
         let slots = if self.kind == Kind::AllSettled { 9 } else { 6 };
         pin!(heap.reserve(host, budget, slots, 10)).await?;
-        self.append(host, budget, heap, pair)
+        self.append(host, budget, heap)
     }
 
     fn append<H>(
@@ -47,70 +65,26 @@ impl Collector {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        pair: Callbacks,
     ) -> Result<Callbacks, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let head = if let Some(id) = self.first {
-            let (head, group) = read_group(heap, id)?;
-            if group.closed || group.kind != self.kind {
-                return Err(Fault::InvalidState);
-            }
-            Some((head, group))
-        } else {
-            None
-        };
-        let mut batch = heap.batch();
-        let mut functions = Functions::new(host, budget, &mut batch)?;
-        let primary = functions.element(|id| match head {
-            Some((head, group)) => Link::Following {
-                first: head.id(),
-                previous: group.last,
-            },
-            None => Link::Head(Group {
-                kind: self.kind,
-                callback: self.callback(pair),
-                last: id,
-                closed: false,
-            }),
-        })?;
-        let callbacks = match self.kind {
-            Kind::All => Callbacks {
-                resolve: primary,
-                reject: pair.reject,
-            },
-            Kind::Any => Callbacks {
-                resolve: pair.resolve,
-                reject: primary,
-            },
-            Kind::AllSettled => Callbacks {
-                resolve: primary,
-                reject: functions.reaction(ObjectKind::PromiseFunction(
-                    Function::RejectElement(primary),
-                ))?,
-            },
-        };
-        if let Some((mut head, _)) = head {
-            head.extend(primary).map_err(Fault::widen)?;
-            batch.commit_kind(
-                host,
-                budget,
-                head.id(),
-                ObjectKind::PromiseFunction(Function::Element(head)),
-            )?;
-        } else {
-            budget.check(host)?;
-            batch.commit();
-            self.first = Some(primary);
+        if let Some(id) = self.first {
+            heap.promise_element(id)?
+                .open(self.kind, self.callback())
+                .map_err(Fault::widen)?;
         }
+        let (primary, callbacks) =
+            heap.batch()
+                .commit_handlers(host, budget, self.first, self.callbacks, self.kind)?;
+        self.first.get_or_insert(primary);
         Ok(callbacks)
     }
 
-    const fn callback(self, pair: Callbacks) -> ObjectId {
+    const fn callback(&self) -> ObjectId {
         match self.kind {
-            Kind::All | Kind::AllSettled => pair.resolve,
-            Kind::Any => pair.reject,
+            Kind::All | Kind::AllSettled => self.callbacks.resolve,
+            Kind::Any => self.callbacks.reject,
         }
     }
 
@@ -121,23 +95,28 @@ impl Collector {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        pair: Callbacks,
     ) -> Result<Option<Delivery>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
+        self.owner.enter(heap)?;
         let output = if let Some(id) = self.first {
-            let mut head = read_element(heap, id)?;
-            let group = head.close(self.kind).map_err(Fault::widen)?;
-            Output::new(group, head)
+            let head = heap.suspend_getter(id)?;
+            let (step, group) = heap.close_elements(head, self.kind, self.callback())?;
+            Output::new(group, step)
         } else {
-            Output {
+            Output::Empty {
                 kind: self.kind,
-                callback: self.callback(pair),
-                chain: None,
+                callback: self.callback(),
             }
         };
-        pin!(output.publish(host, budget, heap)).await
+        let Some(pending) = output.prepare(host, budget, heap)? else {
+            return Ok(None);
+        };
+        let (slots, units) = pending.output.storage(pending.count)?;
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+        Ok(Some(pending.deliver(host, budget, heap)?))
     }
 }
 
@@ -148,57 +127,55 @@ pub struct Delivery {
     pub argument: ObjectId,
 }
 
-struct Output {
-    kind: Kind,
-    callback: ObjectId,
-    chain: Option<Change>,
+enum Output {
+    Empty { kind: Kind, callback: ObjectId },
+    Chain(Change),
 }
 
 impl Output {
-    const fn new(group: Group, item: Element) -> Self {
-        Self {
-            kind: group.kind,
-            callback: group.callback,
-            chain: Some(Change {
-                last: group.last,
-                item,
-            }),
+    const fn new(closed: ClosedGroup, step: ElementStep) -> Self {
+        Self::Chain(Change { closed, step })
+    }
+
+    const fn kind(&self) -> Kind {
+        match self {
+            Self::Empty { kind, .. } => *kind,
+            Self::Chain(chain) => chain.closed.group().kind(),
         }
     }
 
-    async fn publish<H>(
-        &self,
+    const fn callback(&self) -> ObjectId {
+        match self {
+            Self::Empty { callback, .. } => *callback,
+            Self::Chain(chain) => chain.closed.group().callback(),
+        }
+    }
+
+    fn prepare<H>(
+        self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<Option<Delivery>, Fault<H::Error>>
+    ) -> Result<Option<Pending>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let mut count = 0u32;
-        if let Some(chain) = self.chain {
-            let mut at = Some(chain.last);
+        if let Self::Chain(chain) = &self {
+            let mut at = Some(chain.closed.group().last());
             while let Some(id) = at {
                 let item = chain.get(host, budget, heap, id)?;
                 if item.result().is_none() {
-                    heap.batch().commit_kind(
-                        host,
-                        budget,
-                        chain.item.id(),
-                        ObjectKind::PromiseFunction(Function::Element(chain.item)),
-                    )?;
+                    self.commit(host, budget, heap.batch())?;
                     return Ok(None);
                 }
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
                 at = item.previous();
             }
         }
-        let (slots, units) = self.storage(count)?;
-        pin!(heap.reserve(host, budget, slots, units)).await?;
-        let argument = self.materialize(host, budget, heap, count)?;
-        Ok(Some(Delivery {
-            callee: self.callback,
-            argument,
+        Ok(Some(Pending {
+            output: self,
+            count,
         }))
     }
 
@@ -206,7 +183,7 @@ impl Output {
     /// `allSettled` records share five strings and add three slots apiece.
     fn storage<E>(&self, count: u32) -> Result<(usize, usize), Fault<E>> {
         let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
-        let (per, base, text) = match self.kind {
+        let (per, base, text) = match self.kind() {
             Kind::AllSettled if count != 0 => (5, 6, 34),
             Kind::Any => (2, 4, 6),
             Kind::All | Kind::AllSettled => (2, 1, 0),
@@ -223,7 +200,7 @@ impl Output {
     }
 
     fn materialize<H>(
-        &self,
+        self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -243,12 +220,12 @@ impl Output {
             },
             Some(proto),
         )?;
-        if let Some(chain) = self.chain {
-            let mut at = Some(chain.last);
+        if let Self::Chain(chain) = &self {
+            let mut at = Some(chain.closed.group().last());
             let mut remaining = count;
             while let Some(id) = at {
                 let item = chain.get(host, budget, &batch, id)?;
-                let value = match (self.kind, item.result()) {
+                let value = match (self.kind(), item.result()) {
                     (Kind::All, Some(Ok(value))) | (Kind::Any, Some(Err(value))) => value,
                     (Kind::AllSettled, Some(result)) => {
                         Value::Object(record(host, budget, &mut batch, result)?)
@@ -271,7 +248,7 @@ impl Output {
                 return Err(Fault::InvalidState);
             }
         }
-        let result = if self.kind == Kind::Any {
+        let result = if self.kind() == Kind::Any {
             let proto = batch.intrinsic(Intrinsic::AggregateErrorPrototype)?;
             let object = batch.create_object(host, budget, ObjectKind::Error, Some(proto))?;
             let key = batch.intern_str(host, budget, "errors")?;
@@ -284,27 +261,57 @@ impl Output {
         } else {
             array
         };
-        if let Some(chain) = self.chain {
-            batch.commit_kind(
-                host,
-                budget,
-                chain.item.id(),
-                ObjectKind::PromiseFunction(Function::Element(chain.item)),
-            )?;
-        } else {
-            budget.check(host)?;
-            batch.commit();
-        }
+        self.commit(host, budget, batch)?;
         Ok(result)
+    }
+
+    fn commit<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: Batch<'_, H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Chain(chain) => batch.commit_element(host, budget, chain.step),
+            Self::Empty { .. } => {
+                budget.check(host)?;
+                batch.commit();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Carry the checked element and extent through the allocation wait once.
+struct Pending {
+    output: Output,
+    count: u32,
+}
+
+impl Pending {
+    fn deliver<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Delivery, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let callee = self.output.callback();
+        let argument = self.output.materialize(host, budget, heap, self.count)?;
+        Ok(Delivery { callee, argument })
     }
 }
 
 /// One proposed update is sufficient for both iterator exhaustion and
 /// individual callbacks. A reverse walk stops at the first pending item.
-#[derive(Clone, Copy)]
 struct Change {
-    last: ObjectId,
-    item: Element,
+    closed: ClosedGroup,
+    step: ElementStep,
 }
 
 impl Change {
@@ -319,14 +326,12 @@ impl Change {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let item = if id == self.item.id() {
-            self.item
+        let item = if id == self.step.next().id() {
+            self.step.next()
         } else {
-            read_element(heap, id)?
+            heap.promise_element(id)?
         };
-        if item.first() != self.item.first()
-            || (item.id() != item.first() && item.previous().is_none())
-        {
+        if item.first() != self.step.next().first() {
             return Err(Fault::InvalidState);
         }
         Ok(item)
@@ -339,60 +344,27 @@ pub async fn settle<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    id: ObjectId,
-    secondary: bool,
+    callee: PendingGetter<ObjectId>,
     value: Value,
 ) -> Result<Option<Delivery>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
-    let mut item = read_element(heap, id)?;
-    if item.result().is_some() {
+    let Some(step) = heap.capture_element(callee, value)? else {
         return Ok(None);
-    }
-    let (_, group) = read_group(heap, item.first())?;
-    if secondary && group.kind != Kind::AllSettled {
-        return Err(Fault::InvalidState);
-    }
-    item.capture(if secondary || group.kind == Kind::Any {
-        Err(value)
-    } else {
-        Ok(value)
-    });
-    if !group.closed {
-        heap.batch().commit_kind(
-            host,
-            budget,
-            item.id(),
-            ObjectKind::PromiseFunction(Function::Element(item)),
-        )?;
+    };
+    let Some(closed) = step.closed() else {
+        heap.batch().commit_element(host, budget, step)?;
         return Ok(None);
-    }
-    pin!(Output::new(group, item).publish(host, budget, heap)).await
-}
-
-fn read_element<H>(heap: &Heap<H>, id: ObjectId) -> Result<Element, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if let ObjectKind::PromiseFunction(Function::Element(item)) = heap.kind(id)?
-        && item.id() == id
-    {
-        return Ok(item);
-    }
-    Err(Fault::InvalidState)
-}
-
-fn read_group<H>(heap: &Heap<H>, id: ObjectId) -> Result<(Element, Group), Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let item = read_element(heap, id)?;
-    if let Some(group) = item.group() {
-        return Ok((item, group));
-    }
-    Err(Fault::InvalidState)
+    };
+    let Some(pending) = Output::new(closed, step).prepare(host, budget, heap)? else {
+        return Ok(None);
+    };
+    let (slots, units) = pending.output.storage(pending.count)?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
+    Ok(Some(pending.deliver(host, budget, heap)?))
 }
 
 fn record<H>(

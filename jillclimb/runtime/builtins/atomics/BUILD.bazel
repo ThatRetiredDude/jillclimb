@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/atomics:__pkg__",
+        "//tests/suites/shared_wait:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/bigint_store",
@@ -17,7 +18,6 @@ interpreter_library(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/shared_lane",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
     ],

@@ -1,16 +1,17 @@
 //! Resolve the collected results of an observable `RegExp` exec in order.
 #![no_std]
 
+use core::ops::ControlFlow;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_replace_names::{Names, Next};
+use jillclimb_regexp_replace_names::{Names, Next, Pending};
 use jillclimb_regexp_steps::Op;
 use jillclimb_regexp_substitute::{Capture, Replacement, Subject};
-use jillclimb_value::{ObjectId, StringId, Value};
+use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
@@ -22,7 +23,7 @@ pub struct Resume {
 enum After {
     Prepared(usize, Preparation),
     Read(Field, jillclimb_regexp_steps::Resume),
-    Named(Names),
+    Named(Pending),
     Called,
 }
 
@@ -78,17 +79,6 @@ impl Rows {
                 after: After::Called,
             },
         })
-    }
-
-    fn template<'r, E>(
-        &self,
-        registers: &'r mut [Value],
-    ) -> Result<(StringId, &'r mut Value), Fault<E>> {
-        let Replacement::Template(Value::String(source)) = self.subject.replacement else {
-            return Err(Fault::InvalidState);
-        };
-        let groups = registers.get_mut(self.groups()?).ok_or(Fault::Capacity)?;
-        Ok((source, groups))
     }
 
     fn object<E>(&self, registers: &[Value]) -> Result<ObjectId, Fault<E>> {
@@ -147,10 +137,7 @@ impl Rows {
                 capture.write(registers.get_mut(start..).ok_or(Fault::Capacity)?, index)?;
                 self.capture(registers, index.checked_add(1).ok_or(Fault::Overflow)?)
             }
-            Target::Named(mut names) => {
-                names.save(registers, capture)?;
-                Ok(Action::Names(names))
-            }
+            Target::Named(pending) => Ok(Action::Names(pending.save(registers, capture)?)),
         }
     }
 
@@ -226,9 +213,9 @@ impl Rows {
                 let tail = self.groups()?;
                 let end = tail.checked_add(1).ok_or(Fault::Overflow)?;
                 let slot = registers.get_mut(tail).ok_or(Fault::Capacity)?;
-                if named && matches!(template, Value::String(_)) {
+                if named && let Value::String(source) = template {
                     *slot = value;
-                    return Ok(Action::Names(Names::new(self.captures, end)));
+                    return Ok(Action::Names(Names::new(source, self.captures, end)));
                 }
                 *slot = Value::Boolean(named);
                 self.next(end)
@@ -257,7 +244,7 @@ enum Field {
 #[derive(Clone, Copy, Debug)]
 enum Target {
     Numbered(usize),
-    Named(Names),
+    Named(Pending),
 }
 
 enum Action {
@@ -291,14 +278,14 @@ pub fn begin<E>(subject: Subject, total: usize) -> Result<WorkStep<Resume>, Faul
     Ok(rows.prepare(slots, Preparation::Start))
 }
 
-pub async fn resume<H>(
+async fn receive<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+) -> Result<ControlFlow<WorkStep<Resume>, (Rows, Action)>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -306,7 +293,9 @@ where
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
-        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
+        return Ok(ControlFlow::Break(WorkStep::Run(CallStep::Complete(
+            BuiltinStep::Throw(value),
+        ))));
     }
     let mut rows = resume.rows;
     let action = match resume.after {
@@ -329,7 +318,9 @@ where
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(pause(rows, step, |pending| After::Read(field, pending)));
+                return Ok(ControlFlow::Break(pause(rows, step, |pending| {
+                    After::Read(field, pending)
+                })));
             };
             rows.receive(heap, registers, field, value)?
         }
@@ -338,7 +329,7 @@ where
         }
         After::Called => Action::Read(Field::Replacement, Op::Text(value)),
     };
-    pin!(drive(host, budget, heap, registers, rows, action)).await
+    Ok(ControlFlow::Continue((rows, action)))
 }
 
 fn pause<R>(rows: Rows, step: CallStep<R>, after: impl FnOnce(R) -> After) -> WorkStep<Resume>
@@ -351,17 +342,24 @@ where
     }))
 }
 
-async fn drive<H>(
+pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     registers: &mut [Value],
-    mut rows: Rows,
-    mut action: Action,
+    resume: Resume,
+    result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    // Release the reply frame before reading more results or finishing
+    // substitutions on a small native stack.
+    let (mut rows, mut action) =
+        match pin!(receive(host, budget, heap, registers, resume, result)).await? {
+            ControlFlow::Break(step) => return Ok(step),
+            ControlFlow::Continue(rows) => rows,
+        };
     let result = loop {
         budget.charge_fuel(host, 1).await?;
         action = match action {
@@ -386,20 +384,24 @@ where
                 };
                 rows.receive(heap, registers, field, value)?
             }
-            Action::Names(mut names) => {
+            Action::Names(names) => {
                 let capacity = registers.len();
-                let (source, groups) = rows.template(registers)?;
-                let next = pin!(names.next(host, budget, heap, source, groups, capacity)).await?;
+                let groups = registers.get_mut(rows.groups()?).ok_or(Fault::Capacity)?;
+                let next = pin!(names.next(host, budget, heap, groups, capacity)).await?;
                 match next {
                     Next::End(at) => {
                         *groups = Value::Boolean(true);
                         rows.next(at)?
                     }
-                    Next::Prepare(slots) => Action::Prepare(slots, Preparation::Named(names)),
-                    Next::Read(CallStep::Complete(BuiltinStep::Return(value))) => {
-                        rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
+                    Next::Prepare(slots, names) => {
+                        Action::Prepare(slots, Preparation::Named(names))
                     }
-                    Next::Read(step) => return Ok(pause(rows, step, |()| After::Named(names))),
+                    Next::Read(CallStep::Complete(BuiltinStep::Return(value)), pending) => {
+                        rows.receive(heap, registers, Field::Raw(Target::Named(pending)), value)?
+                    }
+                    Next::Read(step, pending) => {
+                        return Ok(pause(rows, step, |()| After::Named(pending)));
+                    }
                 }
             }
             Action::Call(callee, groups) => {

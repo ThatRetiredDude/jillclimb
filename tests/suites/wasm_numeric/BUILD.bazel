@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "numeric_test",
@@ -7,5 +8,15 @@ host_test(
         "//willclimb/module/opcode",
         "//willclimb/runtime/numeric",
         "//willclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "real_clients",
+    src = "real_clients.rs",
+    deps = [
+        "//willclimb/module/opcode",
+        "//willclimb/runtime/numeric",
+        "//willclimb/runtime/numeric/real",
     ],
 )

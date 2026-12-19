@@ -1,0 +1,10 @@
+(module
+            (type $sig (func (result i32)))
+            (import "" "f" (func $public (result i32)))
+            (table 1 funcref)
+            (func $hidden (result i32) i32.const 99)
+            (global $immutable funcref (ref.func $public))
+            (elem $live {initializer})
+            (func (export "call") (result i32)
+                (table.init $live (i32.const 0) (i32.const 0) (i32.const 1))
+                (call_indirect (type $sig) (i32.const 0))))

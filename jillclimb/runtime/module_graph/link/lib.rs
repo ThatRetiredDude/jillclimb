@@ -9,8 +9,7 @@ use jillclimb_environment::{BindingId, BindingKind, EnvironmentAccess, Environme
 use jillclimb_heap::{Heap, HeapHost, NamespaceTarget};
 use jillclimb_lexical::intern_name;
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_resolver::{Resolution, Search};
-use jillclimb_table::{Binding, ModuleKey, Name, Position, Table};
+use jillclimb_table::{Binding, ModuleKey, Name, Position, Resolution, Table};
 use jillclimb_value::{ExportId, ObjectId, Value};
 
 struct Linker<'a, 't, H, B>
@@ -30,9 +29,9 @@ where
     B: AsRef<[u8]>,
 {
     async fn imports(&mut self, key: ModuleKey) -> Result<(), Fault<H::Error>> {
-        let host = self.table.host;
+        let host = self.table.host();
         let node = self.table.node(key)?;
-        let scope = node.instance.ok_or(Fault::InvalidState)?.scope();
+        let scope = node.instance().ok_or(Fault::InvalidState)?.scope();
         for index in 0..node.entries {
             self.budget.charge_fuel(host, 1).await?;
             let at = Position { key, index };
@@ -70,11 +69,11 @@ where
     }
 
     async fn local(&mut self, remote: Name) -> Result<BindingId, Fault<H::Error>> {
-        let host = self.table.host;
+        let host = self.table.host();
         let scope = self
             .table
             .node(remote.key)?
-            .instance
+            .instance()
             .ok_or(Fault::InvalidState)?
             .scope();
         let source = self.table.program(remote.key)?;
@@ -87,23 +86,17 @@ where
     /// Queue each shell once. Namespace links may name a shell whose own
     /// properties are still being populated, including a self-reference.
     async fn shell(&mut self, key: ModuleKey) -> Result<ObjectId, Fault<H::Error>> {
-        let host = self.table.host;
-        let node = self.table.node_mut(key)?;
-        if let Some(object) = node.namespace {
-            return Ok(object);
-        }
-        let code = node.instance.ok_or(Fault::InvalidState)?.code();
-        let object = pin!(self.heap.create_namespace(host, self.budget, code.0)).await?;
-        node.namespace = Some(object);
-        node.pending_namespace = self.pending;
-        self.pending = Some(key);
-        Ok(object)
+        pin!(
+            self.table
+                .shell(self.budget, self.heap, self.env, key, &mut self.pending)
+        )
+        .await
     }
 
     /// All existing imports still refer to this direct binding. Promotion
     /// moves its value to exactly one cell shared by every exposing namespace.
     async fn cell(&mut self, name: Name) -> Result<ExportId, Fault<H::Error>> {
-        let host = self.table.host;
+        let host = self.table.host();
         let binding = pin!(self.local(name)).await?;
         if let Some(cell) = self.env.export(binding)? {
             if self.heap.export_owner(cell)? != binding.index() {
@@ -120,19 +113,19 @@ where
         Ok(cell)
     }
 
-    async fn populate(
-        &mut self,
-        search: &mut Search,
-        key: ModuleKey,
-    ) -> Result<(), Fault<H::Error>> {
-        let host = self.table.host;
-        let owner = self.table.node(key)?.namespace.ok_or(Fault::InvalidState)?;
-        let mut next = pin!(search.names(self.table, self.budget, key)).await?;
+    async fn populate(&mut self, key: ModuleKey) -> Result<(), Fault<H::Error>> {
+        let host = self.table.host();
+        let owner = self
+            .table
+            .node(key)?
+            .namespace()
+            .ok_or(Fault::InvalidState)?;
+        let mut next = pin!(self.table.names(self.budget, key)).await?;
         while let Some(at) = next {
             self.budget.charge_fuel(host, 1).await?;
             next = self.table.row(at)?.next_name;
             let name = self.table.exported(at)?.ok_or(Fault::InvalidState)?;
-            let resolved = pin!(search.resolve(self.table, self.budget, key, name)).await?;
+            let resolved = pin!(self.table.resolve(self.budget, key, name)).await?;
             let target = match resolved {
                 Resolution::Binding(Binding::Local(remote)) => {
                     NamespaceTarget::Cell(pin!(self.cell(remote)).await?)
@@ -160,14 +153,14 @@ pub async fn attach<H, B>(
     heap: &mut Heap<H>,
     env: &mut Environments<H>,
     first: ModuleKey,
-    mut search: Search,
     dynamic: Option<ModuleKey>,
 ) -> Result<Option<ObjectId>, Fault<H::Error>>
 where
     H: EnvironmentAccess<EnvironmentError = <H as Host>::Error> + HeapHost,
     B: AsRef<[u8]>,
 {
-    let host = table.host;
+    table.check_scopes(budget, heap, env)?;
+    let host = table.host();
     let mut linker = Linker {
         table,
         budget,
@@ -179,9 +172,9 @@ where
     while let Some(key) = next {
         linker.budget.charge_fuel(host, 1).await?;
         next = linker.table.node(key)?.next;
-        if !linker.table.node(key)?.reused {
+        if !linker.table.node(key)?.reused() {
             pin!(linker.imports(key)).await?;
-            if linker.table.node(key)?.identity.is_some() {
+            if linker.table.node(key)?.identity().is_some() {
                 pin!(linker.shell(key)).await?;
             }
         }
@@ -193,8 +186,8 @@ where
     };
     while let Some(key) = linker.pending {
         linker.budget.charge_fuel(host, 1).await?;
-        linker.pending = linker.table.node(key)?.pending_namespace;
-        pin!(linker.populate(&mut search, key)).await?;
+        linker.pending = linker.table.node(key)?.pending_namespace();
+        pin!(linker.populate(key)).await?;
     }
     linker.budget.check(host)?;
     Ok(namespace)

@@ -4,30 +4,33 @@
 use jillclimb_bigint_store::BigInts;
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
 use jillclimb_operand::{Resume, begin_binary, begin_unary, resume};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Partial;
 use jillclimb_value::{PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
+    heap: OwnedHeap<Local>,
     integers: BigInts<Local>,
-    budget: Budget,
+    budget: OwnedBudget,
 }
 
 impl Realm {
     fn new() -> Self {
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
         let mut heap = Heap::new();
-        let mut budget = Budget::new(&Policy::default());
+        let mut budget = Budget::new(policy);
         let n = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
         ready(heap.reserve(&Local, &mut budget, n + 32, 128)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
         for name in [WellKnownSymbol::ToPrimitive, WellKnownSymbol::HasInstance] {
-            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-            heap.install_symbol(name, symbol).unwrap();
+            heap.create_well_known(&Local, &mut budget, name).unwrap();
         }
         Self {
             heap,
@@ -157,7 +160,29 @@ fn addition_callbacks() {
     let big = r.integer("9007199254740993");
     let step = r.resume(first, Ok(big));
     let second = r.hook(step, right, "default");
+    // A peer table can charge the same payer and assign the same ID to 7n.
+    let mut peer = BigInts::new();
+    let alias = ready(jillclimb_bigint_ops::from_string(
+        &Local,
+        &mut r.budget,
+        &mut peer,
+        &[u16::from(b'7')],
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(big, Value::BigInt(alias));
     let suffix = r.text("!");
+    let fuel = r.budget.used(Resource::Fuel);
+    let changed = ready(resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        &mut peer,
+        second,
+        Ok(suffix),
+    ));
+    assert!(matches!(changed, Err(Fault::InvalidState)), "{changed:?}");
+    assert_eq!(r.budget.used(Resource::Fuel), fuel);
     assert_eq!(
         done(r.resume(second, Ok(suffix))),
         BuiltinStep::Return(r.text("9007199254740993!"))
@@ -402,11 +427,14 @@ fn membership_cutoffs() {
     assert!(needed > 1);
     for fuel in 0..=needed {
         let mut policy = Policy::permissive();
-        policy.set(Resource::Fuel, Limit::Finite(fuel));
-        let mut budget = Budget::new(&policy);
+        policy.set(Resource::Fuel, Limit::Finite(start + fuel));
+        let mut r = Realm::with_policy(&policy);
+        let key = r.integer("-9007199254740993");
+        let input = r.object(WellKnownSymbol::ToPrimitive);
+        assert_eq!(r.budget.used(Resource::Fuel), start);
         let step = ready(begin_binary(
             &Local,
-            &mut budget,
+            &mut r.budget,
             &mut r.heap,
             &mut r.integers,
             BinaryOp::In,
@@ -426,7 +454,14 @@ fn membership_cutoffs() {
 /// Callback throws and terminal failures remain distinct on resumption.
 #[test]
 fn intercepted_membership() {
-    let mut r = Realm::new();
+    let mut policy = Policy::permissive();
+    let limit = 1_000_000;
+    policy.set(Resource::Fuel, Limit::Finite(limit));
+    let mut r = Realm::with_policy(&policy);
+    let handler = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
     let proxy = r
         .heap
         .create_object(
@@ -434,7 +469,10 @@ fn intercepted_membership() {
             &mut r.budget,
             ObjectKind::Proxy {
                 kind: ProxyKind::Object,
-                slots: None,
+                slots: Some(jillclimb_heap::ProxySlots {
+                    target: handler,
+                    handler,
+                }),
             },
             None,
         )
@@ -493,6 +531,18 @@ fn intercepted_membership() {
         r.heap.string(key).unwrap(),
         b"-9007199254740993".map(u16::from)
     );
+    let mut peer = Realm::new();
+    let fuel = peer.budget.used(Resource::Fuel);
+    let changed = ready(resume(
+        &Local,
+        &mut peer.budget,
+        &mut peer.heap,
+        &mut peer.integers,
+        next,
+        Ok(Value::Boolean(false)),
+    ));
+    assert!(matches!(changed, Err(Fault::InvalidState)), "{changed:?}");
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
     assert_eq!(
         done(r.resume(next, Ok(Value::Boolean(false)))),
         boolean(false)
@@ -509,12 +559,13 @@ fn intercepted_membership() {
         )),
         Err(Fault::InvalidState)
     ));
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
+    // Only the original meter may pay for the final throw.
+    let remaining = limit - r.budget.used(Resource::Fuel);
+    r.budget.charge(&Local, Resource::Fuel, remaining).unwrap();
     assert!(matches!(
         ready(resume(
             &Local,
-            &mut Budget::new(&policy),
+            &mut r.budget,
             &mut r.heap,
             &mut r.integers,
             next,

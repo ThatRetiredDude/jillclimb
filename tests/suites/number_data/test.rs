@@ -153,7 +153,7 @@ fn layouts() {
     }
     let de = Table::get(Locale::German);
     assert!(de.compact(5, false).is_none());
-    assert_eq!(de.compact(5, true).unwrap().power, 3);
+    assert_eq!(de.compact(5, true).unwrap().power(), 3);
     let india = Table::get(Locale::IndianEnglish);
     assert_eq!(
         (
@@ -162,8 +162,8 @@ fn layouts() {
         ),
         (2, 3)
     );
-    assert_eq!(india.compact(11, false).unwrap().power, 10);
-    assert_eq!(india.compact(11, true).unwrap().power, 7);
+    assert_eq!(india.compact(11, false).unwrap().power(), 10);
+    assert_eq!(india.compact(11, true).unwrap().power(), 7);
     assert_eq!(Table::get(Locale::Taiwan).nan, "非數值");
 }
 
@@ -188,7 +188,7 @@ fn categories() {
     let en = Table::get(Locale::English);
     let currency = en.currency("USD").unwrap();
     let unit = &en.unit("foot").unwrap().long;
-    let scale = en.compact(3, false).unwrap();
+    let scale = en.compact(3, false).unwrap().rounded(0);
     assert!(currency.varies());
     assert!(!scale.varies());
     assert_eq!(currency.name(Category::One), "US dollar");

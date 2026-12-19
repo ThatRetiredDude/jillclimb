@@ -44,7 +44,10 @@ fn reverse_close() {
     };
     let first = make();
     let last = make();
-    let at = |index| {
+    let mut peer = Heap::new();
+    ready(peer.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let mut other = Budget::new(&Policy::default());
+    let at = |_: &Heap<Local>, index| {
         Ok(match index {
             0 | 1 => Some(first),
             2 => None,
@@ -53,7 +56,7 @@ fn reverse_close() {
         })
     };
     let close = CloseAll::new(4, BuiltinStep::Return(Value::Undefined));
-    let mut step = ready(close.run(&Local, &mut budget, &heap, at)).unwrap();
+    let mut step = ready(close.run(&Local, &mut budget, &mut heap, at)).unwrap();
     for expected in [last, first, first] {
         let CallStep::Call {
             callee,
@@ -67,10 +70,24 @@ fn reverse_close() {
         assert_eq!(callee, method);
         assert_eq!(receiver, Value::Object(expected));
         assert!(args.as_ref().is_empty());
+        // A caller can reuse the payer on another heap or substitute
+        // a fresh payer on this heap. Neither can accept the saved value.
+        let spent = budget.used(Resource::Fuel);
+        for (account, target) in [(&mut budget, &mut peer), (&mut other, &mut heap)] {
+            let result = ready(resume.resume(Err(receiver)).run(
+                &Local,
+                account,
+                target,
+                |_, _| Ok(None),
+            ));
+            assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        }
+        assert_eq!(budget.used(Resource::Fuel), spent);
+        assert_eq!(other.used(Resource::Fuel), 0);
         step = ready(
             resume
                 .resume(Err(receiver))
-                .run(&Local, &mut budget, &heap, at),
+                .run(&Local, &mut budget, &mut heap, at),
         )
         .unwrap();
     }
@@ -87,9 +104,9 @@ fn charge_skips() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(1));
     let mut budget = Budget::new(&policy);
-    let heap = Heap::new();
+    let mut heap = Heap::new();
     let close = CloseAll::new(2, BuiltinStep::Throw(Value::Null));
-    let result = ready(close.run(&Local, &mut budget, &heap, |index| {
+    let result = ready(close.run(&Local, &mut budget, &mut heap, |_, index| {
         assert_eq!(index, 1);
         Ok(None)
     }));

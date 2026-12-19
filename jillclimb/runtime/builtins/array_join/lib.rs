@@ -5,13 +5,11 @@
 
 use core::pin::pin;
 
-use jillclimb_array_read::{Mode, Step as Read};
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{ArrayMethod, TypedArrayMethod};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_join_text::empty;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
@@ -24,27 +22,63 @@ const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKi
 
 const NOT_CALLABLE: &str = "element's toLocaleString must be a function";
 
-type Step = WorkStep<Resume>;
+type Step = WorkStep<Phase>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    ToString,
+    Render(Render),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Render {
+    Join,
+    ToLocaleString,
+}
+
+impl Render {
+    fn capture(self, call: Call<'_>) -> Format {
+        match self {
+            Self::Join => Format::Separator(call.arg(0)),
+            Self::ToLocaleString => Format::Locale([call.arg(0), call.arg(1)]),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+enum Format {
+    Separator(Value),
+    Locale([Value; 2]),
+}
+
+impl Format {
+    fn separator(self) -> Value {
+        match self {
+            Self::Separator(value) => value,
+            // The embedder's deterministic English list separator is a comma.
+            Self::Locale(_) => comma(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(PendingGetter<Phase>);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     JoinGetter(Value),
     JoinMethod,
     Tag(jillclimb_object_tag::Resume),
-    Length(Receiver, bool, jillclimb_array_length::Resume),
+    Length(Receiver, Format, jillclimb_array_length::Resume),
     Separator(Receiver, usize, jillclimb_text_primitive::Resume),
-    Collect(Join, Next),
+    Collect(Join, Format, Next),
+    LocaleGetter(Join, [Value; 2], Value),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Join {
     receiver: Receiver,
     length: usize,
-    separator: Value,
-    locale: bool,
     index: usize,
     units: usize,
 }
@@ -54,13 +88,12 @@ impl Join {
         heap: &Heap<H>,
         receiver: Receiver,
         length: usize,
-        separator: Value,
-        locale: bool,
+        format: Format,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let Some(text) = Text::new(separator)? else {
+        let Some(text) = Text::new(format.separator())? else {
             return Ok(TYPE_ERROR);
         };
         // Even an empty list converts the separator.
@@ -74,14 +107,12 @@ impl Join {
         let state = Self {
             receiver,
             length,
-            separator,
-            locale,
             index: 0,
             units,
         };
         Ok(Step::Prepare {
             slots: length,
-            resume: Resume(Phase::Collect(state, Next::Ready)),
+            resume: Phase::Collect(state, format, Next::Ready),
         })
     }
 
@@ -90,7 +121,7 @@ impl Join {
     async fn collect<H>(
         mut self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
+        format: Format,
         registers: &mut [Value],
         mut input: Input,
     ) -> Result<Step, Fault<H::Error>>
@@ -102,60 +133,46 @@ impl Join {
             let budget = &mut *views.budget;
             let heap = &mut *views.heap;
             budget.charge_fuel(host, 1).await?;
-            input = match input {
-                Input::Read => {
+            input = match (input, format) {
+                (Input::Read, _) => {
                     let step = pin!(self.read(views)).await?;
                     match step {
-                        Read::Absent => return Err(Fault::InvalidState),
-                        Read::Value(value) => Input::Element(value),
-                        Read::Invoke(step) => {
+                        CallStep::Complete(BuiltinStep::Return(value)) => Input::Element(value),
+                        step @ (CallStep::Complete(_)
+                        | CallStep::Call { .. }
+                        | CallStep::Forward { .. }) => {
                             // Dense reads can suspend only for Get.
                             return Ok(Step::Run(
-                                step.map_resume(|_| Resume(Phase::Collect(self, Next::Element))),
+                                step.map_resume(|()| Phase::Collect(self, format, Next::Element)),
                             ));
                         }
                     }
                 }
                 // Nullish elements contribute no text. A locale method or
                 // coercion hook returning null or undefined does contribute text.
-                Input::Element(Value::Null | Value::Undefined) => Input::Text(empty(heap)?),
-                Input::Element(element) if self.locale => {
+                (Input::Element(Value::Null | Value::Undefined), _) => Input::Text(empty(heap)?),
+                (Input::Element(element), Format::Locale(args)) => {
                     let name = b"toLocaleString".map(u16::from);
                     let step = pin!(jillclimb_proxy_trap::read_named_v(
                         host, budget, heap, element, &name
                     ))
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                        return Ok(Step::Run(step.map_resume(|()| {
-                            Resume(Phase::Collect(self, Next::LocaleGetter(element)))
-                        })));
+                        return Ok(Step::Run(
+                            step.map_resume(|()| Phase::LocaleGetter(self, args, element)),
+                        ));
                     };
-                    Input::Locale(element, method)
+                    return pin!(self.locale(views, args, element, method)).await;
                 }
-                Input::Locale(element, method) => {
-                    let callee = if let Value::Object(id) = method
-                        && heap.kind(id)?.is_callable()
-                    {
-                        id
-                    } else {
-                        return pin!(type_error(host, budget, heap, NOT_CALLABLE)).await;
-                    };
-                    return Ok(invoke(
-                        callee,
-                        element,
-                        Arguments::Two([call.arg(0), call.arg(1)]),
-                        Phase::Collect(self, Next::LocaleResult),
-                    ));
-                }
-                Input::Element(value) | Input::Coerce(value) => {
+                (Input::Element(value) | Input::Coerce(value), _) => {
                     let step =
                         pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?;
                     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                        return Ok(self.converting(step));
+                        return Ok(self.converting(format, step));
                     };
                     Input::Text(value)
                 }
-                Input::Text(value) => {
+                (Input::Text(value), _) => {
                     let Some(text) = Text::new(value)? else {
                         return Ok(TYPE_ERROR);
                     };
@@ -173,7 +190,7 @@ impl Join {
             host,
             views.budget,
             views.heap,
-            self.separator,
+            format.separator(),
             self.units,
             registers
         ))
@@ -181,7 +198,36 @@ impl Join {
         Ok(returned(value))
     }
 
-    async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<Read, Fault<H::Error>>
+    async fn locale<H>(
+        self,
+        views: &mut Views<'_, H>,
+        args: [Value; 2],
+        element: Value,
+        method: Value,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        if let Value::Object(callee) = method
+            && views.heap.kind(callee)?.is_callable()
+        {
+            return Ok(invoke(
+                callee,
+                element,
+                Arguments::Two(args),
+                Phase::Collect(self, Format::Locale(args), Next::LocaleResult),
+            ));
+        }
+        pin!(type_error(
+            views.host,
+            views.budget,
+            views.heap,
+            NOT_CALLABLE
+        ))
+        .await
+    }
+
+    async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
@@ -191,21 +237,22 @@ impl Join {
             && matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
         {
             let value = pin!(views.get(object, Index::At(self.index))).await?;
-            return Ok(Read::Value(value.unwrap_or(Value::Undefined)));
+            return Ok(CallStep::Complete(BuiltinStep::Return(
+                value.unwrap_or(Value::Undefined),
+            )));
         }
-        pin!(jillclimb_array_read::of(
+        pin!(jillclimb_array_read::get(
             views.host,
             views.budget,
             views.heap,
             &mut self.receiver,
-            self.index,
-            Mode::Dense
+            self.index
         ))
         .await
     }
 
-    fn converting(self, step: CallStep<jillclimb_text_primitive::Resume>) -> Step {
-        Step::Run(step.map_resume(|next| Resume(Phase::Collect(self, Next::Text(next)))))
+    fn converting(self, format: Format, step: CallStep<jillclimb_text_primitive::Resume>) -> Step {
+        Step::Run(step.map_resume(|next| Phase::Collect(self, format, Next::Text(next))))
     }
 }
 
@@ -213,7 +260,6 @@ impl Join {
 enum Next {
     Ready,
     Element,
-    LocaleGetter(Value),
     LocaleResult,
     Text(jillclimb_text_primitive::Resume),
 }
@@ -221,39 +267,38 @@ enum Next {
 enum Input {
     Read,
     Element(Value),
-    Locale(Value, Value),
     Coerce(Value),
     Text(Value),
 }
 
-pub const fn handles(method: ArrayMethod) -> bool {
-    matches!(
-        method,
-        ArrayMethod::Join | ArrayMethod::ToLocaleString | ArrayMethod::ToString
-    )
-}
-
-pub const fn handles_typed(method: TypedArrayMethod) -> bool {
-    matches!(
-        method,
-        TypedArrayMethod::Join | TypedArrayMethod::ToLocaleString
-    )
+fn comma() -> Value {
+    Value::String(jillclimb_string_unit::id(u16::from(b',')))
 }
 
 /// Typed methods validate and sample the internal length before converting
 /// the separator. Generic Array methods read the public length instead.
 pub async fn begin_typed<H>(
     views: &mut Views<'_, H>,
-    method: TypedArrayMethod,
+    method: Render,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    views.heap.check_payer(views.budget)?;
+    let step = pin!(start_typed(views, method, call)).await?;
+    step.try_map_resume(|next| views.heap.suspend_getter(next).map(Resume))
+}
+
+async fn start_typed<H>(
+    views: &mut Views<'_, H>,
+    method: Render,
     call: Call<'_>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
     views.budget.charge_fuel(views.host, 1).await?;
-    if !handles_typed(method) {
-        return Err(Fault::Unsupported);
-    }
     let Value::Object(object) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
@@ -273,8 +318,7 @@ where
         views.budget,
         views.heap,
         Receiver::from(object),
-        method == TypedArrayMethod::ToLocaleString,
-        call.arg(0),
+        method.capture(call),
         jillclimb_array_length::Step::Length(count)
     ))
     .await
@@ -284,7 +328,22 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: ArrayMethod,
+    method: Method,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    let step = pin!(start(host, budget, heap, method, call)).await?;
+    step.try_map_resume(|next| heap.suspend_getter(next).map(Resume))
+}
+
+async fn start<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: Method,
     call: Call<'_>,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -294,11 +353,8 @@ where
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
-    if !handles(method) {
-        return Err(Fault::Unsupported);
-    }
     let Some(mut receiver) = Receiver::new(call.receiver) else {
-        if method == ArrayMethod::ToLocaleString {
+        if method == Method::Render(Render::ToLocaleString) {
             return pin!(type_error(
                 host,
                 budget,
@@ -309,18 +365,15 @@ where
         }
         return Ok(TYPE_ERROR);
     };
-    if method == ArrayMethod::ToString {
+    let Method::Render(render) = method else {
         let name = b"join".map(u16::from);
         let step = pin!(receiver.get(host, budget, heap, &name)).await?;
         let value = receiver.value();
         let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-            return Ok(Step::Run(
-                step.map_resume(|()| Resume(Phase::JoinGetter(value))),
-            ));
+            return Ok(Step::Run(step.map_resume(|()| Phase::JoinGetter(value))));
         };
         return pin!(string(host, budget, heap, value, method)).await;
-    }
-    let locale = method == ArrayMethod::ToLocaleString;
+    };
     let step = pin!(jillclimb_array_length::of(
         host,
         budget,
@@ -333,8 +386,7 @@ where
         budget,
         heap,
         receiver,
-        locale,
-        call.arg(0),
+        render.capture(call),
         step
     ))
     .await
@@ -342,9 +394,23 @@ where
 
 pub async fn resume<H>(
     views: &mut Views<'_, H>,
-    call: Call<'_>,
     registers: &mut [Value],
     resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    views.heap.check_payer(views.budget)?;
+    let phase = resume.0.enter(views.heap)?;
+    let step = pin!(advance(views, registers, phase, result)).await?;
+    step.try_map_resume(|next| views.heap.suspend_getter(next).map(Resume))
+}
+
+async fn advance<H>(
+    views: &mut Views<'_, H>,
+    registers: &mut [Value],
+    phase: Phase,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -354,10 +420,13 @@ where
     let budget = &mut *views.budget;
     let heap = &mut *views.heap;
     budget.charge_fuel(host, 1).await?;
-    let expected = if let Phase::Collect(state, _) = resume.0 {
-        state.length
-    } else {
-        0
+    let expected = match phase {
+        Phase::Collect(state, ..) | Phase::LocaleGetter(state, ..) => state.length,
+        Phase::JoinMethod
+        | Phase::JoinGetter(_)
+        | Phase::Tag(_)
+        | Phase::Length(..)
+        | Phase::Separator(..) => 0,
     };
     if registers.len() != expected {
         return Err(Fault::Capacity);
@@ -370,7 +439,7 @@ where
         }
     };
     heap.check_value(value)?;
-    match resume.0 {
+    match phase {
         Phase::JoinMethod => Ok(returned(value)),
         Phase::JoinGetter(object) => pin!(string(host, budget, heap, object, value)).await,
         Phase::Tag(next) => {
@@ -382,9 +451,9 @@ where
                 Ok(value)
             ))
             .await?;
-            Ok(Step::Run(step.map_resume(|next| Resume(Phase::Tag(next)))))
+            Ok(Step::Run(step.map_resume(Phase::Tag)))
         }
-        Phase::Length(receiver, locale, next) => {
+        Phase::Length(receiver, format, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
                 budget,
@@ -393,16 +462,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(length(
-                host,
-                budget,
-                heap,
-                receiver,
-                locale,
-                call.arg(0),
-                step
-            ))
-            .await
+            pin!(length(host, budget, heap, receiver, format, step)).await
         }
         Phase::Separator(receiver, length, next) => {
             let step = pin!(jillclimb_text_primitive::resume(
@@ -415,12 +475,14 @@ where
             .await?;
             separator(heap, receiver, length, step)
         }
-        Phase::Collect(state, next) => {
+        Phase::LocaleGetter(state, args, element) => {
+            pin!(state.locale(views, args, element, value)).await
+        }
+        Phase::Collect(state, format, next) => {
             let input = match next {
                 Next::Ready if matches!(value, Value::Undefined) => Input::Read,
                 Next::Ready => return Err(Fault::InvalidState),
                 Next::Element => Input::Element(value),
-                Next::LocaleGetter(element) => Input::Locale(element, value),
                 Next::LocaleResult => Input::Coerce(value),
                 Next::Text(next) => {
                     let step = pin!(jillclimb_text_primitive::resume(
@@ -432,12 +494,12 @@ where
                     ))
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                        return Ok(state.converting(step));
+                        return Ok(state.converting(format, step));
                     };
                     Input::Text(value)
                 }
             };
-            pin!(state.collect(views, call, registers, input)).await
+            pin!(state.collect(views, format, registers, input)).await
         }
     }
 }
@@ -447,8 +509,7 @@ async fn length<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     receiver: Receiver,
-    locale: bool,
-    argument: Value,
+    format: Format,
     step: jillclimb_array_length::Step,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -457,21 +518,23 @@ where
     let length = match step {
         jillclimb_array_length::Step::Invoke(step) => {
             return Ok(Step::Run(
-                step.map_resume(|next| Resume(Phase::Length(receiver, locale, next))),
+                step.map_resume(|next| Phase::Length(receiver, format, next)),
             ));
         }
         jillclimb_array_length::Step::Length(length) => length.get(),
     };
-    if locale || matches!(argument, Value::Undefined) {
-        // The embedder's deterministic English list separator is a comma.
-        let comma = Value::String(jillclimb_string_unit::id(u16::from(b',')));
-        Join::prepare(heap, receiver, length, comma, locale)
-    } else {
-        let step = pin!(jillclimb_text_primitive::begin(
-            host, budget, heap, argument
-        ))
-        .await?;
-        separator(heap, receiver, length, step)
+    match format {
+        Format::Locale(_) => Join::prepare(heap, receiver, length, format),
+        Format::Separator(Value::Undefined) => {
+            Join::prepare(heap, receiver, length, Format::Separator(comma()))
+        }
+        Format::Separator(argument) => {
+            let step = pin!(jillclimb_text_primitive::begin(
+                host, budget, heap, argument
+            ))
+            .await?;
+            separator(heap, receiver, length, step)
+        }
     }
 }
 
@@ -485,11 +548,11 @@ where
     H: HeapHost,
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(Step::Run(step.map_resume(|next| {
-            Resume(Phase::Separator(receiver, length, next))
-        })));
+        return Ok(Step::Run(
+            step.map_resume(|next| Phase::Separator(receiver, length, next)),
+        ));
     };
-    Join::prepare(heap, receiver, length, value, false)
+    Join::prepare(heap, receiver, length, Format::Separator(value))
 }
 
 async fn string<H>(
@@ -518,7 +581,7 @@ where
     // Use the original intrinsic. Guest assignments to Object.prototype.toString
     // cannot change this fallback, including its computed @@toStringTag.
     let step = pin!(jillclimb_object_tag::begin(host, budget, heap, receiver)).await?;
-    Ok(Step::Run(step.map_resume(|next| Resume(Phase::Tag(next)))))
+    Ok(Step::Run(step.map_resume(Phase::Tag)))
 }
 
 const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase) -> Step {
@@ -526,7 +589,7 @@ const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase)
         callee,
         receiver,
         args,
-        resume: Resume(next),
+        resume: next,
     })
 }
 

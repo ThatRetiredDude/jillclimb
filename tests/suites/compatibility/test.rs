@@ -10,12 +10,13 @@ use std::path::Path;
 
 use jillclimb::bytecode::{
     BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Function, Instruction, Layout, Limbs,
-    ModuleEntry, Register, Sections, Text,
+    ModuleEntry, Program as Image, Register, Sections, Text,
 };
 use jillclimb::{
     Atom, Budget, CacheHeader, CacheReader, CacheRecord, Capability, Checkpoint, CompileOptions,
     Fault, Goal, Limit, Policy, Program, Realm, Resource, SNAPSHOT_VERSION, SnapshotError,
-    SnapshotReader, SnapshotRecordError, Value, compile, export_cache, import_cache,
+    SnapshotReader, SnapshotRecordError, StoredCheckpoint, Value, ValueHandle, compile,
+    export_cache, import_cache,
 };
 use jillclimb_compatibility::{CASES, Case, HOST_CASES, fixture, record};
 use jillclimb_fixture_text::Input;
@@ -40,9 +41,11 @@ const REALMS: &[(u32, u32)] = &[
     (32, 24),
     (33, 24),
     (34, 24),
+    (35, 24),
     (35, 25),
     (36, 25),
     (37, 25),
+    (38, 25),
 ];
 
 // Mutate logical fields, not byte offsets in a particular host encoding.
@@ -74,7 +77,7 @@ fn load(name: &str) -> Vec<u8> {
     fs::read(Path::new(FIXTURES).join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
-fn fields(name: &str) -> (Checkpoint, Vec<Atom>) {
+fn fields(name: &str) -> (StoredCheckpoint, Vec<Atom>) {
     let bytes = load(name);
     let (checkpoint, data) = fixture(&bytes);
     let mut input = Input::new(data);
@@ -95,8 +98,8 @@ fn current_writer() {
         // cost. Restore still preserves the original charge. Pin both
         // totals, the complete realm body and every other header field.
         let fuel = match name {
-            "collisions/realm-37-25.textproto" => Some((181_450, 56_234)),
-            "ranked/realm-37-25.textproto" => Some((18_362_915, 1_031_331)),
+            "collisions/realm-38-25.textproto" => Some((181_450, 56_234)),
+            "ranked/realm-38-25.textproto" => Some((18_362_915, 1_031_331)),
             _ => None,
         };
         if let Some((original, indexed)) = fuel {
@@ -220,13 +223,14 @@ fn check_program(
     let mut input = Input::new(data);
     let (mut decoder, mut budget) =
         Decoder::new(&Local, &mut input, &checkpoint, &policy, 1).unwrap();
-    let (program, memory) = run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    let restored = run(Image::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
     decoder.finish().unwrap();
+    let program = &restored.keep().into_top_level().unwrap();
     assert_eq!(program.source(), Some(case.source));
     assert_eq!(program.options(), case.options);
 
     let mut out = Output::new(Encoding::Fixed);
-    let mut encoder = Encoder::new(&Local, &mut out, &memory, 1).unwrap();
+    let mut encoder = Encoder::new(&Local, &mut out, &budget, 1).unwrap();
     program.write_snapshot(&mut encoder).unwrap();
     let current = encoder.finish().unwrap();
     let mut header = out.input();
@@ -235,8 +239,9 @@ fn check_program(
 
     let mut input = out.input();
     let (mut decoder, mut budget) = Decoder::new(&Local, &mut input, &current, &policy, 1).unwrap();
-    let (again, _memory) = run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    let again = run(Image::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
     decoder.finish().unwrap();
+    let again = again.keep().into_top_level().unwrap();
     // The typed cache exports current records from an upgraded image.
     // Import them without compiling source or relying on the packed codec.
     let cached = run(import_cache(
@@ -244,7 +249,7 @@ fn check_program(
         case.source,
         case.options,
         &policy,
-        &mut export_cache(&program),
+        &mut export_cache(program),
     ))
     .unwrap();
     for other in [&imported, &again, &cached] {
@@ -261,7 +266,7 @@ fn check_program(
                 .unwrap()
         );
     }
-    for code in [&program, &imported, &again, &cached] {
+    for code in [program, &imported, &again, &cached] {
         let realm = case.execute(code);
         resume(case, &realm);
     }
@@ -347,10 +352,257 @@ fn import_frozen_cache(
     ))
 }
 
+/// Writers af4501c3 (bytecode 24) and c7ce8929 (25) installed hostGlobal,
+/// created two buffers with Reflect.construct, retained one with Reflect.set and
+/// queued a reaction with Promise.resolve and Promise.prototype.then.
+/// With no embedded program the reader needs a trusted writer identity to
+/// select the reaction field and the original allocation sizes. A single
+/// buffer would exactly offset the job slot size difference.
+fn restore_programless_v35(mut check: impl FnMut(&Realm<'_, Local>)) {
+    let owned = load("programless/realm-35-24.textproto");
+    let disposal = load("programless/realm-35-25.textproto");
+    let (header, owned_data) = fixture(&owned);
+    let (disposal, disposal_data) = fixture(&disposal);
+    let owned = StoredCheckpoint::from_owned_v35(&Local, header.budget(), header.bytes()).unwrap();
+    let memory = owned.budget().used(Resource::MemoryBytes);
+    assert_ne!(memory, disposal.budget().used(Resource::MemoryBytes));
+    // The two owned buffer slots now also store serials across compaction.
+    let memory = memory + 2 * size_of::<u64>();
+    let policy = Policy::permissive();
+    for (checkpoint, data, version) in [(owned, owned_data, 24), (disposal, disposal_data, 25)] {
+        let mut prefix = Input::new(data);
+        assert_eq!(prefix.read().unwrap(), Some(Atom::U32(35)));
+        assert_eq!(prefix.read().unwrap(), Some(Atom::U8(0)));
+        assert_eq!(prefix.read().unwrap(), Some(Atom::U32(0)));
+        // Positional codecs omit structure callbacks. Read exactly the same
+        // historical atoms through both interfaces, without saving first.
+        let (_, atoms) = fields(&format!("programless/realm-35-{version}.textproto"));
+        let named = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut Input::new(data),
+        ))
+        .unwrap();
+        let positional = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut Fields(atoms.iter()),
+        ))
+        .unwrap();
+        for realm in [named, positional] {
+            assert_eq!(realm.used(Resource::MemoryBytes).unwrap(), memory);
+            assert_eq!(
+                realm.used(Resource::Fuel).unwrap(),
+                checkpoint.budget().used(Resource::Fuel)
+            );
+            assert_eq!(realm.used(Resource::Jobs).unwrap(), 1);
+            check(&realm);
+        }
+    }
+}
+
+/// A new capture keeps the same buffer and exactly one runnable reaction.
+#[test]
+fn programless_buffer() {
+    let policy = Policy::permissive();
+    let check = run(compile(
+        &Local,
+        include_str!("cases/programless_buffer.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    restore_programless_v35(|realm| {
+        let mut out = Output::new(Encoding::Fixed);
+        let current = realm.snapshot(&mut out).unwrap();
+        let copy = run(Realm::restore(&Local, &policy, &current, &mut out.input())).unwrap();
+        for target in [realm, &copy] {
+            assert!(run(target.run_next_job()).unwrap());
+            assert!(!run(target.run_next_job()).unwrap());
+            assert_eq!(
+                run(target.execute_value(&check)).unwrap(),
+                ValueHandle::Boolean(true)
+            );
+        }
+    });
+}
+
+/// An attested layout cannot override the stream version or a program header.
+#[test]
+fn damaged_v35_writer() {
+    let policy = Policy::permissive();
+    for name in ["module/realm-35-25.textproto", "empty-34.textproto"] {
+        let bytes = load(name);
+        let (header, data) = fixture(&bytes);
+        let owned =
+            StoredCheckpoint::from_owned_v35(&Local, header.budget(), header.bytes()).unwrap();
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &owned,
+                &mut Input::new(data)
+            )),
+            Err(SnapshotError::Version)
+        ));
+    }
+    let bytes = load("bytecode-24.textproto");
+    let (header, data) = fixture(&bytes);
+    let owned = StoredCheckpoint::from_owned_v35(&Local, header.budget(), header.bytes()).unwrap();
+    assert!(matches!(
+        Decoder::new(&Local, &mut Input::new(data), &owned, &policy, 1),
+        Err(SnapshotError::Version)
+    ));
+}
+
+/// The v36 writers share a bytecode version. Selecting the wrong layout
+/// must reject the absent or unexpected host root section even when empty.
+#[test]
+fn damaged_v36_writer() {
+    let policy = Policy::permissive();
+    for name in [
+        "empty-35.textproto",
+        "empty-36.textproto",
+        "empty-37.textproto",
+    ] {
+        let bytes = load(name);
+        let (header, data) = fixture(&bytes);
+        let owned =
+            StoredCheckpoint::from_owned_v36(&Local, header.budget(), header.bytes()).unwrap();
+        assert!(
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &owned,
+                &mut Input::new(data)
+            ))
+            .is_err()
+        );
+    }
+    let (header, mut atoms) = fields("dynamic/realm-36-25-owned.textproto");
+    let owned = StoredCheckpoint::from_owned_v36(&Local, header.budget(), header.bytes()).unwrap();
+    assert_eq!(atoms[5], Atom::U32(25));
+    atoms[5] = Atom::U32(24);
+    assert!(matches!(
+        run(Realm::restore(
+            &Local,
+            &policy,
+            &owned,
+            &mut Fields(atoms.iter())
+        )),
+        Err(SnapshotError::Version)
+    ));
+    let bytes = load("empty-36-owned.textproto");
+    let (unmarked, data) = fixture(&bytes);
+    assert!(
+        run(Realm::restore(
+            &Local,
+            &policy,
+            &unmarked,
+            &mut Input::new(data)
+        ))
+        .is_err()
+    );
+}
+
+/// The storage preview shared v37 with keyed services but never saved
+/// authority to install one. No resolver may see a mislabeled grant.
+#[test]
+fn damaged_v37_writer() {
+    let (header, mut atoms) = fields("dynamic/realm-37-25-owned.textproto");
+    let owned = StoredCheckpoint::from_owned_v37(&Local, header.budget(), header.bytes()).unwrap();
+    assert_eq!(atoms[5], Atom::U32(25));
+    atoms[5] = Atom::U32(24);
+    assert!(matches!(
+        run(Realm::restore(
+            &Local,
+            &Policy::permissive(),
+            &owned,
+            &mut Fields(atoms.iter())
+        )),
+        Err(SnapshotError::Version)
+    ));
+    for name in [
+        "empty-36.textproto",
+        "empty-38.textproto",
+        "function_key/realm-37-25.textproto",
+        "host_methods/realm-37-25.textproto",
+    ] {
+        let bytes = load(name);
+        let (header, data) = fixture(&bytes);
+        let preview =
+            StoredCheckpoint::from_owned_v37(&Local, header.budget(), header.bytes()).unwrap();
+        assert!(
+            run(Realm::restore_with_functions(
+                &Local,
+                &Policy::permissive(),
+                &preview,
+                &mut Input::new(data),
+                |_| panic!("storage preview requested a grant"),
+            ))
+            .is_err()
+        );
+    }
+}
+
+/// Identical guest atoms can require different live storage charges.
+/// Refuse a swapped writer before resolving any host grants.
+#[test]
+fn damaged_v37_storage_charge() {
+    let (unmarked, owned_atoms) = fields("realm-37-25-owned.textproto");
+    let (header, main_atoms) = fields("realm-37-25.textproto");
+    assert_eq!(owned_atoms, main_atoms);
+    assert_ne!(
+        unmarked.budget().used(Resource::MemoryBytes),
+        header.budget().used(Resource::MemoryBytes)
+    );
+    let marked = StoredCheckpoint::from_owned_v37(&Local, header.budget(), header.bytes()).unwrap();
+    for (checkpoint, atoms) in [(unmarked, owned_atoms), (marked, main_atoms)] {
+        assert!(matches!(
+            run(Realm::restore_with_functions(
+                &Local,
+                &Policy::permissive(),
+                &checkpoint,
+                &mut Fields(atoms.iter()),
+                |_| panic!("inconsistent storage charges requested a grant"),
+            )),
+            Err(SnapshotError::Record(SnapshotRecordError::Usage(
+                Resource::MemoryBytes
+            )))
+        ));
+    }
+}
+
+/// A positional codec cannot detect the changed reaction field name. Even
+/// there, swapped writer identities must fail live storage reconciliation.
+#[test]
+fn damaged_programless_layout() {
+    let policy = Policy::permissive();
+    let (unmarked, owned_atoms) = fields("programless/realm-35-24.textproto");
+    let (header, disposal_atoms) = fields("programless/realm-35-25.textproto");
+    assert_eq!(owned_atoms, disposal_atoms);
+    let marked = StoredCheckpoint::from_owned_v35(&Local, header.budget(), header.bytes()).unwrap();
+    for (checkpoint, atoms) in [(unmarked, owned_atoms), (marked, disposal_atoms)] {
+        let mut input = Fields(atoms.iter());
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut input)),
+            Err(SnapshotError::Record(SnapshotRecordError::Usage(
+                Resource::MemoryBytes
+            )))
+        ));
+    }
+}
+
 /// Isolate successful reads: no compiler, guest execution, saving, rejected
 /// snapshots or re-import of already upgraded images can contribute coverage.
 #[test]
 fn restore_only() {
+    for writer in [36, 37] {
+        owned_writer(writer, true);
+    }
+    restore_programless_v35(|_| {});
     // Exercise the private adapter upgrade on actual writer output. Do
     // not grant a service, run guest code or save here.
     for pair in [
@@ -409,7 +661,7 @@ fn restore_only() {
     }
     for &(snapshot, bytecode) in REALMS {
         for case in CASES {
-            if snapshot >= case.first.0 && bytecode >= case.first.1 {
+            if has_realm(case, snapshot, bytecode) {
                 let bytes = load(&format!(
                     "{}realm-{snapshot}-{bytecode}.textproto",
                     case.prefix
@@ -435,10 +687,9 @@ fn read_packed(checkpoint: &Checkpoint, data: &[u8]) -> Program<Vec<u8>> {
     let mut input = Input::new(data);
     let (mut decoder, mut budget) =
         Decoder::new(&Local, &mut input, checkpoint, &Policy::permissive(), 1).unwrap();
-    let (program, _memory) =
-        run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    let program = run(Image::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
     decoder.finish().unwrap();
-    program
+    program.keep().into_top_level().unwrap()
 }
 
 /// The pre-index v23 writer scoped attributes to one request and skipped
@@ -578,7 +829,7 @@ fn legacy_generator_cannot_resume_in_private_scope() {
         let mut input = Input::new(data);
         let (mut decoder, mut budget) =
             Decoder::new(&Local, &mut input, &checkpoint, &policy, 1).unwrap();
-        let packed = run(Program::read_snapshot(&Local, &mut budget, &mut decoder));
+        let packed = run(Image::read_snapshot(&Local, &mut budget, &mut decoder));
         assert!(matches!(
             imported,
             Err(jillclimb::CacheError::Fault(Fault::Bytecode(
@@ -624,6 +875,86 @@ fn legacy_generator_cannot_resume_in_private_scope() {
     assert_eq!(run(copy.execute(&probe)).unwrap(), Value::Number(0.0));
 }
 
+/// A byte-aligned host image must pay the writer's actual slot price.
+/// The v37 stream is identical to Local's. Only the host ledger differs.
+#[test]
+fn inline_program_storage() {
+    const IMAGE_BYTES: usize = 633;
+    const V37_SLOT: usize = 784;
+    const V37_MEMORY: usize = 462_749;
+
+    struct Inline;
+
+    impl jillclimb::Host for Inline {
+        type Error = TryReserveError;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl jillclimb::ExtensionHost for Inline {}
+
+    macro_rules! storage {
+        (BytecodeBuffer, bytecode_buffer, u8) => {
+            type BytecodeBuffer = [u8; IMAGE_BYTES];
+
+            async fn bytecode_buffer(
+                &self,
+                count: usize,
+            ) -> Result<Self::BytecodeBuffer, Self::Error> {
+                assert_eq!(count, IMAGE_BYTES);
+                Ok([0; IMAGE_BYTES])
+            }
+        };
+        ($buffer:ident, $request:ident, $element:ty) => {
+            jillclimb_host::implement_storage!($buffer, $request, $element);
+        };
+    }
+    jillclimb_host::implement_storage!(Inline => storage);
+
+    let bytes = load("unit_argument/realm-37-25.textproto");
+    let (saved, data) = fixture(&bytes);
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    // Recorded with 40eff11b and this inline provider.
+    for &resource in Resource::ALL {
+        let used = if resource == Resource::MemoryBytes {
+            V37_MEMORY
+        } else {
+            saved.budget().used(resource)
+        };
+        budget.spend(&Inline, resource, used).unwrap();
+    }
+    let saved = Checkpoint::from_trusted_parts(&Inline, &budget, saved.bytes()).unwrap();
+    let realm = run(Realm::restore(
+        &Inline,
+        &policy,
+        &saved,
+        &mut Input::new(data),
+    ))
+    .unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let current = realm.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(&Inline, &policy, &current, &mut out.input())).unwrap();
+    let case = CASES
+        .iter()
+        .find(|case| case.prefix == "unit_argument/")
+        .unwrap();
+    let probe = run(compile(&Local, case.probes[0], case.options, &policy)).unwrap();
+    for target in [&realm, &copy] {
+        assert_eq!(
+            target.used(Resource::Fuel).unwrap(),
+            budget.used(Resource::Fuel)
+        );
+        assert_eq!(
+            target.used(Resource::MemoryBytes).unwrap(),
+            V37_MEMORY - V37_SLOT + size_of::<jillclimb::ProgramSlot<[u8; IMAGE_BYTES]>>()
+        );
+        assert_eq!(run(target.execute(&probe)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// A v34 writer can carry a bridge bootstrap from before adapter origins
 /// existed. The isolated program registries were written with ace81742b.
 #[test]
@@ -656,6 +987,12 @@ fn legacy_bridge_needs_adapter_origin() {
 
 /// A realm saved before its first script must still bootstrap on demand.
 fn check_empty(version: u32) {
+    let bytes = load(&format!("empty-{version}.textproto"));
+    let (checkpoint, data) = fixture(&bytes);
+    resume_empty(version, &checkpoint, data);
+}
+
+fn resume_empty(version: u32, checkpoint: &Checkpoint, data: &[u8]) {
     let policy = Policy::permissive();
     let probe = run(compile(
         &Local,
@@ -664,11 +1001,10 @@ fn check_empty(version: u32) {
         &policy,
     ))
     .unwrap();
-    let bytes = load(&format!("empty-{version}.textproto"));
-    let (checkpoint, data) = fixture(&bytes);
+
     let input = || Input::new(data);
     assert_eq!(input().read().unwrap(), Some(Atom::U32(version)));
-    let realm = run(Realm::restore(&Local, &policy, &checkpoint, &mut input())).unwrap();
+    let realm = run(Realm::restore(&Local, &policy, checkpoint, &mut input())).unwrap();
     assert_eq!(realm.used(Resource::Fuel).unwrap(), 0);
     let mut out = Output::new(Encoding::Fixed);
     let current = realm.snapshot(&mut out).unwrap();
@@ -697,18 +1033,19 @@ fn legacy_slot_authority() {
         &mut Input::new(data),
     ))
     .unwrap();
-    let handle = realm.trusted_legacy_object(GLOBAL).unwrap();
+    let selected = checkpoint.trusted_legacy_object(GLOBAL);
+    let handle = realm.legacy_object(selected).unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let current = realm.snapshot(&mut out).unwrap();
     let copy = run(Realm::restore(&Local, &policy, &current, &mut out.input())).unwrap();
     for target in [&realm, &copy] {
         assert!(matches!(
-            target.trusted_legacy_object(GLOBAL),
+            target.legacy_object(selected),
             Err(jillclimb::ExecutionError::Fault(Fault::InvalidState))
         ));
     }
     assert_eq!(
-        copy.trusted_restored_object(handle.id())
+        copy.restored_object(current.object(handle.key()).unwrap())
             .unwrap()
             .get()
             .unwrap(),
@@ -727,6 +1064,9 @@ fn saved_realms() {
 /// Migrate every previous pair, even when only the embedded bytecode changed.
 #[test]
 fn migrate_realms() {
+    for writer in [36, 37] {
+        owned_writer(writer, false);
+    }
     for version in (29..SNAPSHOT_VERSION).filter(|&v| v != 31) {
         check_empty(version);
     }
@@ -753,9 +1093,62 @@ fn migrate_realms() {
     );
 }
 
+fn has_realm(case: &Case, snapshot: u32, bytecode: u32) -> bool {
+    snapshot >= case.first.0
+        && bytecode >= case.first.1
+        && !(matches!(snapshot, 36 | 37)
+            && matches!(
+                case.prefix,
+                "cases/iterator_limits/" | "cases/private_counter/"
+            ))
+}
+
+// These previews share their mainline counterparts' header and bytecode
+// versions. Trusted fixture provenance selects the layout and live charges.
+fn owned_writer(writer: u32, restore_only: bool) {
+    fn load_owned(writer: u32, bytes: &[u8]) -> (StoredCheckpoint, &[u8]) {
+        let (header, data) = fixture(bytes);
+        let checkpoint = match writer {
+            36 => StoredCheckpoint::from_owned_v36(&Local, header.budget(), header.bytes()),
+            37 => StoredCheckpoint::from_owned_v37(&Local, header.budget(), header.bytes()),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        (checkpoint, data)
+    }
+
+    let bytes = load(&format!("empty-{writer}-owned.textproto"));
+    let (checkpoint, data) = load_owned(writer, &bytes);
+    if restore_only {
+        jillclimb_shared::restore_only("", &checkpoint, data);
+    } else {
+        resume_empty(writer, &checkpoint, data);
+    }
+    for case in CASES.iter().filter(|case| case.first.0 <= writer) {
+        let bytes = load(&format!("{}realm-{writer}-25-owned.textproto", case.prefix));
+        let (checkpoint, data) = load_owned(writer, &bytes);
+        if restore_only {
+            jillclimb_shared::restore_only("", &checkpoint, data);
+        } else {
+            check_versions(Input::new(data), (writer, 25));
+            resume_realm(case, &checkpoint, data);
+        }
+    }
+    for case in HOST_CASES.iter().filter(|case| case.first.0 < writer) {
+        let bytes = load(&format!("{}/realm-{writer}-25-owned.textproto", case.name));
+        let (checkpoint, data) = load_owned(writer, &bytes);
+        if restore_only {
+            jillclimb_shared::restore_only(case.name, &checkpoint, data);
+        } else {
+            check_versions(Input::new(data), (writer, 25));
+            (case.restore)(&checkpoint, data);
+        }
+    }
+}
+
 fn check_realms(snapshot: u32, bytecode: u32) {
     for case in CASES {
-        if snapshot >= case.first.0 && bytecode >= case.first.1 {
+        if has_realm(case, snapshot, bytecode) {
             check_realm(case, snapshot, bytecode);
         }
     }
@@ -774,15 +1167,19 @@ fn check_realms(snapshot: u32, bytecode: u32) {
 }
 
 fn check_realm(case: &Case, snapshot: u32, bytecode: u32) {
-    let policy = Policy::permissive();
     let bytes = load(&format!(
         "{}realm-{snapshot}-{bytecode}.textproto",
         case.prefix
     ));
     let (checkpoint, data) = fixture(&bytes);
     check_versions(Input::new(data), (snapshot, bytecode));
+    resume_realm(case, &checkpoint, data);
+}
+
+fn resume_realm(case: &Case, checkpoint: &Checkpoint, data: &[u8]) {
+    let policy = Policy::permissive();
     let mut input = Input::new(data);
-    let realm = run(Realm::restore(&Local, &policy, &checkpoint, &mut input)).unwrap();
+    let realm = run(Realm::restore(&Local, &policy, checkpoint, &mut input)).unwrap();
     let spent = checkpoint.budget().used(Resource::Fuel);
     assert!(spent > 0);
     let mut out = Output::new(Encoding::Fixed);
@@ -904,12 +1301,17 @@ fn resume(case: &Case, realm: &Realm<'_, Local>) {
             &Policy::permissive(),
         ))
         .unwrap();
-        let result = run(realm.execute(&check)).unwrap();
-        if let Value::String(id) = result {
+        let result = run(realm.execute_value(&check)).unwrap();
+        if let ValueHandle::String(id) = result {
             let message = realm.with_string(id, String::from_utf16_lossy).unwrap();
             panic!("failed compatibility probe: {message}");
         }
-        assert_eq!(result, Value::Boolean(true), "{}: {source}", case.prefix);
+        assert_eq!(
+            result,
+            ValueHandle::Boolean(true),
+            "{}: {source}",
+            case.prefix
+        );
         while run(realm.run_next_job()).unwrap() {}
     }
 }
@@ -949,7 +1351,7 @@ fn damaged_programs() {
                 Decoder::new(&Local, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
             assert!(
                 matches!(
-                    run(Program::read_snapshot(&Local, &mut budget, &mut decoder)),
+                    run(Image::read_snapshot(&Local, &mut budget, &mut decoder)),
                     Err(SnapshotError::Fault(Fault::Bytecode(error))) if error == expected
                 ),
                 "{name}: {value:?}"
@@ -1197,5 +1599,33 @@ fn damaged_framing() {
             Some(SnapshotError::Trailing)
         ));
         assert!(restore(data).is_none());
+    }
+}
+
+/// The script and its retained direct eval must come from the same v35
+/// writer. Neither interpretation can authorize a hybrid realm.
+#[test]
+fn damaged_v35_writer_pair() {
+    use Atom::{U8, U32, U64};
+
+    for (saved, other) in [(24, 25), (25, 24)] {
+        let (checkpoint, mut atoms) = fields(&format!("dynamic/realm-35-{saved}.textproto"));
+        // Strict eval with surrogate markers and a 40-byte source.
+        let eval = atoms
+            .windows(4)
+            .position(|row| row == [U32(saved), U8(130), U8(1), U64(40)])
+            .unwrap();
+        assert_eq!(atoms[5], U32(saved));
+        assert!(eval > 5);
+        atoms[eval] = U32(other);
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &Policy::permissive(),
+                &checkpoint,
+                &mut Fields(atoms.iter()),
+            )),
+            Err(SnapshotError::Version)
+        ));
     }
 }

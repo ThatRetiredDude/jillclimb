@@ -1,6 +1,17 @@
 load("//build:rust.bzl", "host_test")
 load("//build/compile_fail:test.bzl", "compile_fail_test")
 
+compile_fail_test(
+    name = "metadata_clients",
+    src = "metadata_clients.rs",
+    deps = [
+        "//extensions/wasm/charged_bytes",
+        "//extensions/wasm/metadata",
+        "//lib/runtime/buffer_bytes",
+        "//willclimb",
+    ],
+)
+
 host_test(
     name = "wasm_js",
     src = "test.rs",
@@ -16,6 +27,8 @@ host_test(
         "shared.js",
     ],
     data = ["//tests/conformance/host:behavior.js"],
+    # Reuse of a larger thread stack would mask bridge regressions.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//extensions/wasm",
         "//jillclimb",
@@ -28,20 +41,49 @@ host_test(
 
 host_test(
     name = "growth_test",
-    size = "small",
     src = "growth.rs",
     compile_data = glob([
         "growth_cases/*.js",
         "growth_cases/*.js.in",
         "growth_cases/*.wat",
         "growth_cases/*.wat.in",
-    ]),
+    ]) + [
+        "cases/callback_result_validation.wat",
+        "cases/characters.wat",
+        "cases/promise_method_prototypes.wat",
+        "cases/shared_import.wat",
+    ],
     deps = [
         "//extensions/wasm",
         "//jillclimb",
         "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
         "//tests/suites/wasm_host",
         "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)
+
+compile_fail_test(
+    name = "transfer_clients",
+    src = "transfer_clients.rs",
+    deps = [
+        "//extensions/wasm/transfer",
+        "//jillclimb",
+        "//willclimb",
+    ],
+)
+
+host_test(
+    name = "metadata_test",
+    size = "small",
+    src = "metadata.rs",
+    compile_data = glob(["metadata_cases/*.wat"]),
+    deps = [
+        "//extensions/wasm/charged_bytes",
+        "//extensions/wasm/metadata",
+        "//lib/runtime/buffer_bytes",
+        "//tests/suites/wasm_host",
         "//willclimb",
     ],
 )

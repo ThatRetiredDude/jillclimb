@@ -9,6 +9,7 @@ use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use climb_identity::{Identity, Issuer};
 use jillclimb_policy::{Budget, Cancellation, Capability, Fault, Stop};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_wait::{Place, WaitBlock, WaitQueue};
@@ -16,38 +17,52 @@ use jillclimb_typed_array::Buffer;
 
 pub use jillclimb_shared_binding::{BindingError, SharedId};
 
+/// Host-owned source of non-recycled shared block identities. A grant can
+/// outlive the block, so the issuer's address must remain reserved.
+#[derive(Default)]
+pub struct SharedBlocks(Issuer);
+
+impl SharedBlocks {
+    pub const fn new() -> Self {
+        Self(Issuer::new())
+    }
+}
+
 /// The host creates a block once, before distributing references to agents.
 /// The host owns the storage. Each binding also charges its full size to the
 /// receiving instance, including the header and all currently inactive bytes.
 pub struct SharedMemory<'a> {
+    identity: Identity,
     initial: Buffer,
     length: AtomicUsize,
-    words: &'a [AtomicU64],
-    waiters: Option<WaitBlock<'a>>,
+    backing: Backing<'a>,
 }
 
 impl<'a> SharedMemory<'a> {
     /// Supply exactly ceil(maximum / 8) words, or ceil(length / 8) for a
     /// fixed block. Failed validation leaves the storage untouched.
     pub fn new(
+        issuer: &'static SharedBlocks,
         words: &'a mut [AtomicU64],
         length: usize,
         maximum: Option<usize>,
     ) -> Result<Self, SharedError> {
-        Self::initialize(words, length, maximum, &[])
+        Self::initialize(issuer, words, length, maximum, &[])
     }
 
     /// Initialize a fresh block from private data before granting access.
     /// The exclusive borrow prevents publication into a live shared block.
     pub fn from_bytes(
+        issuer: &'static SharedBlocks,
         words: &'a mut [AtomicU64],
         data: &[u8],
         maximum: Option<usize>,
     ) -> Result<Self, SharedError> {
-        Self::initialize(words, data.len(), maximum, data)
+        Self::initialize(issuer, words, data.len(), maximum, data)
     }
 
     fn initialize(
+        issuer: &'static SharedBlocks,
         words: &'a mut [AtomicU64],
         length: usize,
         maximum: Option<usize>,
@@ -57,6 +72,7 @@ impl<'a> SharedMemory<'a> {
         if words.len() != Self::word_count(initial) {
             return Err(SharedError::Capacity);
         }
+        let identity = issuer.0.issue().ok_or(SharedError::IdentityExhausted)?;
         // Zero inactive bytes as well. Growth must never overwrite bytes
         // published by a competing agent, including a partial final word.
         let mut chunks = data.chunks(8);
@@ -64,23 +80,28 @@ impl<'a> SharedMemory<'a> {
             *word.get_mut() = chunks.next().map_or(0, bits);
         }
         Ok(Self {
+            identity,
             initial,
             length: AtomicUsize::new(length),
-            words,
-            waiters: None,
+            backing: Backing::Plain(words),
         })
     }
 
     /// Attach one waiter list service before distributing references.
-    /// The block's queue and identity cannot change while it is shared.
+    /// Earlier grants did not pay for this service and must cease to resolve.
     pub fn with_waiters(mut self, queue: &'a WaitQueue<'a>) -> Result<Self, SharedError> {
-        self.waiters =
-            Some(WaitBlock::new(queue, self.words).ok_or(SharedError::IdentityExhausted)?);
+        self.identity = self
+            .identity
+            .renew()
+            .ok_or(SharedError::IdentityExhausted)?;
+        let service =
+            WaitBlock::new(queue, self.backing.words()).ok_or(SharedError::IdentityExhausted)?;
+        self.backing = Backing::Waitable(service);
         Ok(self)
     }
 
     pub fn waiters(&self) -> Option<&'a WaitQueue<'a>> {
-        self.waiters.as_ref().map(WaitBlock::queue)
+        self.backing.service().map(WaitBlock::queue)
     }
 
     /// An attached empty queue still occupies a header and has an identity.
@@ -123,11 +144,34 @@ impl<'a> SharedMemory<'a> {
     }
 }
 
-/// Resolve this grant through the host on every access. The address is used
-/// only for equality. It is never dereferenced or exposed to the guest.
+/// A wait registration and ordinary access must use the same words.
+/// Keep one slice even when the host supplies a wait service.
+enum Backing<'a> {
+    Plain(&'a [AtomicU64]),
+    Waitable(WaitBlock<'a>),
+}
+
+impl<'a> Backing<'a> {
+    const fn words(&self) -> &'a [AtomicU64] {
+        match self {
+            Self::Plain(words) => words,
+            Self::Waitable(block) => block.words(),
+        }
+    }
+
+    const fn service(&self) -> Option<&WaitBlock<'a>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Waitable(block) => Some(block),
+        }
+    }
+}
+
+/// Resolve this grant through the host on every access. Only the block
+/// and waiter service charged at binding may satisfy the grant.
 pub struct Grant {
     key: SharedId,
-    identity: usize,
+    identity: Identity,
     bytes: usize,
 }
 
@@ -152,7 +196,7 @@ impl Grant {
         };
         let grant = Self {
             key,
-            identity: ptr::from_ref(memory).addr(),
+            identity: memory.identity,
             bytes,
         };
         Ok((grant, bytes))
@@ -174,7 +218,7 @@ impl Grant {
         let Some(memory) = memory else {
             return Err(Fault::MissingCapability(Capability::SharedMemory));
         };
-        if ptr::from_ref(memory).addr() != self.identity {
+        if memory.identity != self.identity {
             return Err(Fault::MissingCapability(Capability::SharedMemory));
         }
         Ok(Block(memory))
@@ -196,8 +240,8 @@ impl<'h> Block<'h> {
             return Err(Fault::InvalidState);
         }
         self.0
-            .waiters
-            .as_ref()
+            .backing
+            .service()
             .ok_or(Fault::MissingCapability(Capability::AtomicWait))?
             .at(range)
             .ok_or(Fault::InvalidState)
@@ -248,7 +292,7 @@ impl<'h> Block<'h> {
         {
             return Err(Fault::InvalidState);
         }
-        Lane::at(self.0.words, range).ok_or(Fault::Capacity)
+        Lane::at(self.0.backing.words(), range).ok_or(Fault::Capacity)
     }
 
     pub fn read<E>(self, range: Range<usize>, out: &mut [u8]) -> Result<(), Fault<E>> {
@@ -301,9 +345,9 @@ impl<'h> Block<'h> {
         let boundary = (range.start | 7).checked_add(1).ok_or(Fault::Overflow)?;
         let mid = boundary.min(range.end);
         let count = mid.checked_sub(range.start).ok_or(Fault::Overflow)?;
-        let first = Lane::at(self.0.words, range.start..mid).ok_or(Fault::Capacity)?;
+        let first = Lane::at(self.0.backing.words(), range.start..mid).ok_or(Fault::Capacity)?;
         let second = if mid < range.end {
-            Some(Lane::at(self.0.words, mid..range.end).ok_or(Fault::Capacity)?)
+            Some(Lane::at(self.0.backing.words(), mid..range.end).ok_or(Fault::Capacity)?)
         } else {
             None
         };

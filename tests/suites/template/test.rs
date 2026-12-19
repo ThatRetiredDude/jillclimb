@@ -5,19 +5,20 @@
 use std::error::Error as _;
 
 use jillclimb::{
-    CompileError, CompileOptions, Goal, LiteralSyntax, Policy, Realm, SyntaxCause, compile, parse,
+    CompileError, CompileOptions, Goal, LiteralSyntax, Policy, Realm, SyntaxCause, ValueHandle,
+    compile, parse,
 };
 use jillclimb_bytecode::{Instruction, Program, Target};
-use jillclimb_heap::{Heap, Integrity, ObjectKind, TemplateSite};
+use jillclimb_heap::{Heap, Integrity, ObjectKind, OwnedHeap, TemplateSite};
 use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Resource};
-use jillclimb_programs::CodeId;
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Resource};
+use jillclimb_programs::Programs;
 use jillclimb_property::Kind;
 use jillclimb_template::get;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-fn setup(policy: &Policy) -> (Heap<Local>, Budget) {
+fn setup(policy: &Policy) -> (OwnedHeap<Local>, OwnedBudget) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 1;
@@ -51,7 +52,7 @@ fn program(source: &str) -> (Program<Vec<u8>>, Vec<Target>) {
         .map(Target)
         .filter(|&target| matches!(code.instruction(target), Some(Instruction::Template { .. })))
         .collect();
-    (code, sites)
+    (code.into_program(), sites)
 }
 
 fn own(heap: &Heap<Local>, budget: &mut Budget, object: ObjectId, name: &str) -> Value {
@@ -82,7 +83,18 @@ fn identity_and_properties() {
         panic!("expected two sites")
     };
     let (mut heap, mut budget) = setup(&Policy::default());
-    let cooked = run(get(&Local, &mut budget, &mut heap, &code, CodeId(0), first)).unwrap();
+    let mut programs = Programs::new();
+    let script = run(programs.retain(&Local, &mut budget, &code)).unwrap();
+    programs.link_heap(&budget, &mut heap).unwrap();
+    let cooked = run(get(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &programs,
+        script,
+        first,
+    ))
+    .unwrap();
     let Value::Object(raw) = own(&heap, &mut budget, cooked, "raw") else {
         panic!("missing raw array")
     };
@@ -125,26 +137,35 @@ fn identity_and_properties() {
         &Local,
         &mut budget,
         &mut heap,
-        &code,
-        CodeId(0),
+        &programs,
+        script,
         second,
     ))
     .unwrap();
-    let separate = run(get(&Local, &mut budget, &mut heap, &code, CodeId(1), first)).unwrap();
+    let next = run(programs.retain(&Local, &mut budget, &code)).unwrap();
+    let separate = run(get(&Local, &mut budget, &mut heap, &programs, next, first)).unwrap();
     assert_ne!(other, cooked);
     assert_ne!(separate, cooked);
     assert_ne!(separate, other);
     assert_eq!(
         cooked,
-        run(get(&Local, &mut budget, &mut heap, &code, CodeId(0), first)).unwrap()
+        run(get(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &programs,
+            script,
+            first
+        ))
+        .unwrap()
     );
     assert!(matches!(
         run(get(
             &Local,
             &mut budget,
             &mut heap,
-            &code,
-            CodeId(0),
+            &programs,
+            script,
             Target(u32::MAX)
         )),
         Err(Fault::InvalidState)
@@ -160,12 +181,15 @@ fn decimal_indices() {
     );
     let (code, sites) = program(&source);
     let (mut heap, mut budget) = setup(&Policy::default());
+    let mut programs = Programs::new();
+    let script = run(programs.retain(&Local, &mut budget, &code)).unwrap();
+    programs.link_heap(&budget, &mut heap).unwrap();
     let cooked = run(get(
         &Local,
         &mut budget,
         &mut heap,
-        &code,
-        CodeId(0),
+        &programs,
+        script,
         sites[0],
     ))
     .unwrap();
@@ -193,14 +217,17 @@ fn fuel_rollback() {
     };
     for mut policy in [Policy::default(), Policy::permissive()] {
         let (mut heap, mut budget) = setup(&policy);
+        let mut programs = Programs::new();
+        let script = run(programs.retain(&Local, &mut budget, &code)).unwrap();
+        programs.link_heap(&budget, &mut heap).unwrap();
         run(heap.reserve(&Local, &mut budget, 20, 30)).unwrap();
         let before = budget.used(Resource::Fuel);
         run(get(
             &Local,
             &mut budget,
             &mut heap,
-            &code,
-            CodeId(0),
+            &programs,
+            script,
             target,
         ))
         .unwrap();
@@ -208,27 +235,32 @@ fn fuel_rollback() {
         for limit in before..=total {
             policy.set(Resource::Fuel, Limit::Finite(limit));
             let (mut heap, mut budget) = setup(&policy);
+            let mut programs = Programs::new();
+            let script = run(programs.retain(&Local, &mut budget, &code)).unwrap();
+            programs.link_heap(&budget, &mut heap).unwrap();
             run(heap.reserve(&Local, &mut budget, 20, 30)).unwrap();
+            let slots = heap.slot_count().unwrap();
             let result = run(get(
                 &Local,
                 &mut budget,
                 &mut heap,
-                &code,
-                CodeId(0),
+                &programs,
+                script,
                 target,
             ));
-            let mut inspection = Budget::new(&Policy::default());
-            let published = run(heap.template(&Local, &mut inspection, site)).unwrap();
             if limit == total {
+                let mut inspection = budget.host_setup();
+                let published = run(heap.template(&Local, inspection.budget(), site)).unwrap();
                 assert_eq!(published, Some(result.unwrap()));
             } else {
                 assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-                assert!(published.is_none());
-                assert!(
-                    heap.find(&Local, &mut inspection, &[110, 101, 119])
-                        .unwrap()
-                        .is_none()
-                );
+                // Site registration and each new string need a fresh slot.
+                assert_eq!(heap.slot_count().unwrap(), slots);
+                assert!(!heap.has_work());
+                assert!(matches!(
+                    run(heap.template(&Local, &mut budget, site)),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
             }
         }
     }
@@ -269,14 +301,14 @@ fn retained_site() {
     let mut functions = Vec::new();
     for _ in 0..2 {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-        let Value::Object(f) = run(realm.execute(&code)).unwrap() else {
+        let Some(f) = run(realm.execute_object(&code)).unwrap() else {
             panic!("expected closure");
         };
         functions.push(f);
     }
-    let call = |f| run(realm.call(f, Value::Undefined, &[])).unwrap();
+    let call = |f| run(realm.call(f, ValueHandle::Undefined, &[])).unwrap();
     let first = call(functions[0]);
-    assert!(matches!(first, Value::Object(_)));
+    assert!(first.object().is_some());
     assert_ne!(first, call(functions[1]));
     assert_eq!(first, call(functions[0]));
 }
@@ -352,5 +384,66 @@ fn guest_literal_errors() {
     assert_eq!(
         run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
         Value::Boolean(true)
+    );
+}
+
+/// Neither a second payer nor another table sharing the payer can claim a site,
+/// even before its first access.
+#[test]
+fn same_site_in_foreign_code() {
+    let (left, sites) = program(include_str!("cases/same_site_in_foreign_code.js"));
+    let (peer, targets) = program(include_str!("cases/same_site_in_foreign_code_2.js"));
+    assert_eq!(sites, targets);
+    let target = sites[0];
+    let (mut heap, mut budget) = setup(&Policy::default());
+    let mut programs = Programs::new();
+    let id = run(programs.retain(&Local, &mut budget, &left)).unwrap();
+    let mut other = Budget::new(&Policy::default());
+    let mut foreign = Programs::new();
+    assert_eq!(run(foreign.retain(&Local, &mut other, &peer)).unwrap(), id);
+    let mut second = Programs::new();
+    assert_eq!(run(second.retain(&Local, &mut budget, &peer)).unwrap(), id);
+    let before = budget.used(Resource::Fuel);
+    assert!(matches!(
+        run(get(&Local, &mut budget, &mut heap, &second, id, target)),
+        Err(Fault::InvalidState)
+    ));
+    programs.link_heap(&budget, &mut heap).unwrap();
+    assert_eq!(
+        second.link_heap(&budget, &mut heap),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(
+        run(get(&Local, &mut budget, &mut heap, &second, id, target)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        run(get(&Local, &mut budget, &mut heap, &foreign, id, target)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), before);
+    let cooked = run(get(&Local, &mut budget, &mut heap, &programs, id, target)).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    assert!(matches!(
+        run(get(&Local, &mut budget, &mut heap, &second, id, target)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(
+        run(get(&Local, &mut budget, &mut heap, &programs, id, target)),
+        Ok(cooked)
+    );
+    let before = other.used(Resource::Fuel);
+    assert!(matches!(
+        run(get(&Local, &mut other, &mut heap, &foreign, id, target)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), before);
+    let Value::String(text) = own(&heap, &mut budget, cooked, "0") else {
+        panic!("missing template text")
+    };
+    assert_eq!(
+        String::from_utf16(heap.string(text).unwrap()).unwrap(),
+        "left"
     );
 }

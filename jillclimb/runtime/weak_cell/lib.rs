@@ -56,13 +56,37 @@ impl Target {
     }
 }
 
+/// A registration cannot strongly retain its own target as its held value.
+/// Membership and symbol eligibility are checked separately by the heap.
+#[derive(Clone, Copy)]
+pub struct Holding {
+    target: Target,
+    held: Value,
+}
+
+impl Holding {
+    pub fn new(target: Target, held: Value) -> Option<Self> {
+        if target.value().same_value(held) {
+            return None;
+        }
+        Some(Self { target, held })
+    }
+
+    pub const fn target(self) -> Target {
+        self.target
+    }
+
+    pub const fn held(self) -> Value {
+        self.held
+    }
+}
+
 /// `Removed` invalidates all earlier registrations with this token
 /// in the same registry. One write suffices even for a repeated token.
 #[derive(Clone, Copy)]
 pub enum Cell {
     Registered {
-        target: Target,
-        held: Value,
+        holding: Holding,
         token: Option<Target>,
     },
     Removed(Target),
@@ -86,8 +110,7 @@ impl Cell {
     {
         match self {
             Self::Registered {
-                target,
-                held,
+                holding: Holding { target, held },
                 token,
             } => {
                 out.named_flag("registered", true)?;
@@ -118,18 +141,12 @@ impl Cell {
         }
         let target = Target::read(input, "target")?;
         let held = input.named_value("held")?;
-        if target.value().same_value(held) {
-            return Err(SnapshotError::Invalid);
-        }
+        let holding = Holding::new(target, held).ok_or(SnapshotError::Invalid)?;
         let token = if input.named_flag("has_token")? {
             Some(Target::read(input, "token")?)
         } else {
             None
         };
-        Ok(Self::Registered {
-            target,
-            held,
-            token,
-        })
+        Ok(Self::Registered { holding, token })
     }
 }

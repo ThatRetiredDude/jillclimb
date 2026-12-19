@@ -9,7 +9,6 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/bigint_store",
-        "//jillclimb/runtime/binary",
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/buffer_builtin",
         "//jillclimb/runtime/builtins/buffer_span",

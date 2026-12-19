@@ -4,17 +4,17 @@
 use core::pin::pin;
 
 use jillclimb_activation_site::{Site, site};
-use jillclimb_await_pair::Handlers;
 use jillclimb_bytecode::{Register, Target};
-use jillclimb_cursor::{AsyncBody, Cursor};
+use jillclimb_cursor::{AsyncBody, AsyncCaller, Cursor, FrameReturn};
+use jillclimb_environment::EvaluationTarget;
 use jillclimb_frames::{Stack, StackHost};
-use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
-use jillclimb_jobs::{JobHost, Jobs, Reactions, Resumption, Settlement};
+use jillclimb_heap::{AsyncGenerator, AwaitHandlers, Heap, HeapHost, ObjectKind};
+use jillclimb_jobs::{JobHost, Jobs, Reactions, Resumption};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{ObjectId, Value};
-use jillclimb_vm_call::{Activation, AfterAsync, Async, AwaitPoint, Flow};
+use jillclimb_vm_call::{Activation, AfterAsync, Async, AwaitPoint, AwaitReaction, Flow};
 use jillclimb_vm_flow::write;
 
 pub struct Functions<'a, H>
@@ -31,7 +31,7 @@ where
 impl<H> Functions<'_, H>
 where
     H: HeapHost
-        + JobHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
         + ProgramHost
         + StackHost<Activation, StackError = <H as Host>::Error>
         + SuspensionAccess<Activation>,
@@ -96,12 +96,14 @@ where
                     Ok(Value::Object(output.promise())),
                 ))
             }
-            Async::Resume(handler, sent) => pin!(self.resume(stack, handler, sent)).await,
+            Async::Resume(reaction) => pin!(self.resume(stack, reaction)).await,
             Async::Finish(result) => {
                 let Activation::Guest(cursor) = stack.pop()? else {
                     return Err(Fault::InvalidState);
                 };
-                let body = cursor.async_body.ok_or(Fault::InvalidState)?;
+                let FrameReturn::Async(body) = cursor.returns else {
+                    return Err(Fault::InvalidState);
+                };
                 // A module discards its normal completion, including any
                 // object in the return register of imported bytecode.
                 let result = if cursor.function.is_none() && result.is_ok() {
@@ -109,12 +111,13 @@ where
                 } else {
                     result
                 };
-                let step = AfterAsync::Return(body.promise).settle(body.callbacks, result);
+                let step = AfterAsync::Return(body.caller.map(|caller| caller.promise))
+                    .settle(self.heap.await_callbacks(body.callbacks)?, result);
                 pin!(jillclimb_vm_call::suspend(
                     self.host,
                     stack,
                     self.heap.realm(),
-                    cursor.destination,
+                    body.caller.and_then(|caller| caller.destination),
                     step
                 ))
                 .await
@@ -127,8 +130,24 @@ where
     async fn start(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        top: Option<ObjectId>,
+        top: Option<EvaluationTarget>,
     ) -> Result<Flow, Fault<H::Error>> {
+        let view = stack.top()?;
+        let Activation::Guest(cursor) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        match (&top, cursor.function) {
+            (None, Some(_)) => {}
+            (Some(start), None) => start.check(
+                view.budget,
+                self.heap.current_results(view.budget)?,
+                cursor.base,
+                cursor.code.ok_or(Fault::InvalidState)?,
+            )?,
+            _ => return Err(Fault::InvalidState),
+        }
+        let frame = (cursor.base, cursor.code, cursor.function);
+        self.heap.suspend_getter(())?;
         let cap = pin!(jillclimb_promise_objects::Capability::intrinsic(
             self.host,
             stack.budget(),
@@ -137,26 +156,12 @@ where
         .await?;
         // ExecuteAsyncModule settles the top-level capability in a
         // separate reaction, even when no await expression is reached.
-        let module = matches!(
-            stack.top()?.context,
-            Activation::Guest(cursor) if cursor.function.is_none()
-        );
-        let promise = if module {
+        let promise = if let Some(start) = top {
             let budget = stack.budget();
-            let top = match top {
-                Some(promise) => {
-                    pin!(jillclimb_promise_objects::Capability::module(
-                        self.host, budget, self.heap, promise
-                    ))
-                    .await?
-                }
-                None => {
-                    pin!(jillclimb_promise_objects::Capability::intrinsic(
-                        self.host, budget, self.heap
-                    ))
-                    .await?
-                }
-            };
+            let top = pin!(jillclimb_promise_objects::Capability::module(
+                self.host, budget, self.heap, start
+            ))
+            .await?;
             pin!(self.jobs.reserve(self.host, budget)).await?;
             pin!(jillclimb_promise_objects::attach(
                 self.host,
@@ -179,13 +184,19 @@ where
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
         };
-        if cursor.async_body.is_some() || cursor.generator.is_some() || cursor.construct.is_some() {
+        if (cursor.base, cursor.code, cursor.function) != frame {
             return Err(Fault::InvalidState);
         }
+        let FrameReturn::Ordinary(destination) = cursor.returns else {
+            return Err(Fault::InvalidState);
+        };
         view.budget.check(self.host)?;
-        cursor.async_body = Some(AsyncBody {
-            promise: Some(promise),
-            callbacks: cap.callbacks,
+        cursor.returns = FrameReturn::Async(AsyncBody {
+            caller: Some(AsyncCaller {
+                promise,
+                destination,
+            }),
+            callbacks: self.heap.await_output(cap.callbacks)?,
         });
         Ok(Flow::Run)
     }
@@ -203,51 +214,32 @@ where
         // Two anonymous functions and their length and name properties.
         pin!(self.heap.reserve(host, budget, 9, 10)).await?;
         let view = stack.top()?;
+        // Refuse a foreign continuation before taking the caller.
+        let output = view.context.await_output();
+        if let Some(pair) = output {
+            self.heap.await_callbacks(pair)?;
+        }
         let (dst, result) = match view.context {
-            Activation::Native(native) => native.park_output()?,
-            Activation::Guest(cursor) if cursor.generator.is_some() => {
+            Activation::Native(native) => native.park_output(self.heap)?,
+            Activation::Guest(cursor)
+                if matches!(cursor.returns, FrameReturn::AsyncGenerator(_)) =>
+            {
                 self.destination(*cursor, view.registers.len())?;
                 (None, Value::Undefined)
             }
             Activation::Guest(cursor) => {
-                let body = cursor.async_body.as_mut().ok_or(Fault::InvalidState)?;
-                let value = body.promise.take().map_or(Value::Undefined, Value::Object);
-                (cursor.destination.take(), value)
+                let FrameReturn::Async(body) = &mut cursor.returns else {
+                    return Err(Fault::InvalidState);
+                };
+                match body.caller.take() {
+                    Some(caller) => (caller.destination, Value::Object(caller.promise)),
+                    None => (None, Value::Undefined),
+                }
             }
         };
-        let output = view.context.callbacks();
         let mut batch = self.heap.batch();
-        let mut functions =
-            jillclimb_promise_objects::Functions::new(host, view.budget, &mut batch)?;
-        // Link the two slots inside the batch before either can run.
-        let owner = functions.reaction(ObjectKind::Await {
-            source,
-            peer: source,
-            rejected: false,
-            linked: true,
-            output,
-        })?;
-        let reject = functions.reaction(ObjectKind::Await {
-            source,
-            peer: owner,
-            rejected: true,
-            linked: true,
-            output: None,
-        })?;
-        batch.set_kind(
-            owner,
-            ObjectKind::Await {
-                source,
-                peer: reject,
-                rejected: false,
-                linked: true,
-                output,
-            },
-        )?;
-        let reactions = Reactions::Await {
-            fulfilled: owner,
-            rejected: reject,
-        };
+        let functions = jillclimb_promise_objects::Functions::new(host, view.budget, &mut batch)?;
+        let (owner, reactions) = functions.await_pair(source, output)?;
         pin!(jillclimb_promise_objects::attach(
             host,
             view.budget,
@@ -264,37 +256,13 @@ where
     async fn resume(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        handler: ObjectId,
-        sent: Value,
+        reaction: AwaitReaction,
     ) -> Result<Flow, Fault<H::Error>> {
-        let Handlers {
-            realm,
-            source,
-            owner,
-            reject,
-            output,
-        } = Handlers::active(self.heap, handler)?;
-        let rejected = handler == reject;
-        let ObjectKind::Promise(promise) = self.heap.kind(source)? else {
-            return Err(Fault::InvalidState);
-        };
-        let matches = match promise.result() {
-            Some(Settlement::Fulfilled(value)) => !rejected && sent.same_value(value),
-            Some(Settlement::Rejected(value)) => rejected && sent.same_value(value),
-            None => false,
-        };
-        if !matches || realm != self.heap.realm() {
-            return Err(Fault::InvalidState);
-        }
-        pin!(self.suspensions.resume(self.host, stack, owner)).await?;
+        let (handler, sent) = reaction.into_parts();
+        let handlers = AwaitHandlers::resume(self.host, stack.budget(), self.heap, handler, sent)?;
+        pin!(self.suspensions.resume(self.host, stack, handlers.owner())).await?;
         let view = stack.top()?;
-        if view.context.callbacks() != output {
-            return Err(Fault::InvalidState);
-        }
-        for id in [owner, reject] {
-            self.heap
-                .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;
-        }
+        let rejected = handlers.complete(view.budget, view.context.await_output())?;
         let Activation::Guest(cursor) = view.context else {
             let result = if rejected { Err(sent) } else { Ok(sent) };
             return Ok(Flow::Complete(None, result));
@@ -320,31 +288,23 @@ where
         cursor: Cursor,
         registers: usize,
     ) -> Result<(Register, Option<Target>), Fault<H::Error>> {
-        if cursor.destination.is_some() {
-            return Err(Fault::InvalidState);
-        }
         let instruction = site(self.heap, self.programs, cursor, registers)?;
-        if let Some(body) = cursor.async_body {
-            if cursor.generator.is_none()
-                && body.promise.is_none()
-                && let Site::Await {
+        let owner = match (cursor.returns, instruction) {
+            (
+                FrameReturn::Async(AsyncBody { caller: None, .. }),
+                Site::Await {
                     generator: false,
                     dst,
-                } = instruction
-            {
-                return Ok((dst, None));
-            }
-            return Err(Fault::InvalidState);
-        }
-        let owner = cursor.generator.ok_or(Fault::InvalidState)?;
+                },
+            ) => return Ok((dst, None)),
+            (FrameReturn::AsyncGenerator(owner), _) => owner,
+            _ => return Err(Fault::InvalidState),
+        };
         let ObjectKind::AsyncGenerator(AsyncGenerator::Executing(queue)) = self.heap.kind(owner)?
         else {
             return Err(Fault::InvalidState);
         };
-        let request = self
-            .jobs
-            .first_request(owner, queue)?
-            .ok_or(Fault::InvalidState)?;
+        let request = queue.first(self.jobs, owner)?.ok_or(Fault::InvalidState)?;
         instruction
             .generator_await(matches!(request.completion, Resumption::Return(_)))
             .ok_or(Fault::InvalidState)

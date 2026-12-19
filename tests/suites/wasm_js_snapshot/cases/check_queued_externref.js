@@ -1,0 +1,1 @@
+pending.value.trace === "nr";

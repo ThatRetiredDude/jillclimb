@@ -81,7 +81,7 @@ fn undeclared_operand() {
         &Local,
         &mut budget,
         "",
-        CompileOptions::default(),
+        jillclimb_bytecode::CompileOptions::default(),
         Layout {
             registers: 1,
             constants: 1,
@@ -104,7 +104,10 @@ fn undeclared_operand() {
     })
     .unwrap();
     code.emit(Instruction::Return { src: dst }).unwrap();
-    let program = run(code.finish(&Local, &mut memory)).unwrap();
+    let program = run(code.finish(&Local, &mut memory))
+        .unwrap()
+        .into_top_level()
+        .unwrap();
     let realm = Realm::new(&Local, &policy);
     assert!(matches!(
         run(realm.execute(&program)),
@@ -166,7 +169,7 @@ fn private_method_authority() {
             &Local,
             &mut budget,
             "",
-            options,
+            options.into(),
             Layout {
                 registers: 1,
                 constants: 1,
@@ -215,7 +218,10 @@ fn private_method_authority() {
             .unwrap();
             code.emit(Instruction::Return { src: dst }).unwrap();
         }
-        let image = run(code.finish(&Local, &mut memory)).unwrap();
+        let image = run(code.finish(&Local, &mut memory))
+            .unwrap()
+            .into_top_level()
+            .unwrap();
         for policy in [Policy::default(), Policy::permissive()] {
             let imported = run(import_cache(
                 &Local,

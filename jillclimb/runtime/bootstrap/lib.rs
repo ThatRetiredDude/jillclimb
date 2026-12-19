@@ -6,13 +6,13 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_call::ErrorKind;
-use jillclimb_heap::{Batch, Heap, HeapHost, INTL_FALLBACK, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, INTL_FALLBACK, ObjectKind, OwnedHeap};
 use jillclimb_intrinsic::{
     ArrayMethod, Builtin, CollectionMethod, DateMethod, DisposableMethod, FunctionMethod,
     Intrinsic, IteratorField, Key, NumberMethod, Role, StringMethod, TypedArrayMethod,
     WellKnownSymbol,
 };
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, HostSetup, Policy, Resource, live};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
@@ -248,7 +248,7 @@ const UNSCOPABLES: &[&str] = &[
 /// Construction and each independent copy require storage credit and
 /// honor cancellation. Neither spends guest execution fuel.
 pub struct Pristine<H: HeapHost> {
-    heap: Heap<H>,
+    heap: OwnedHeap<H>,
 }
 
 impl<H: HeapHost> Pristine<H> {
@@ -264,9 +264,8 @@ impl<H: HeapHost> Pristine<H> {
     pub async fn instantiate(
         &self,
         host: &H,
-        budget: &mut Budget,
-    ) -> Result<Heap<H>, Fault<H::Error>> {
-        let mut setup = budget.host_setup();
+        mut setup: HostSetup<'_>,
+    ) -> Result<OwnedHeap<H>, Fault<H::Error>> {
         pin!(self.heap.duplicate(host, setup.budget())).await
     }
 }
@@ -320,11 +319,20 @@ impl<'a, H: HeapHost> Installer<'a, H> {
 
     fn populate(&mut self) -> Result<(), Fault<H::Error>> {
         for &root in Intrinsic::ALL {
+            if root == Intrinsic::Intl {
+                self.heap.install_intl(self.host, self.budget)?;
+                continue;
+            }
             let parent = if let Some(id) = root.parent() {
                 Some(self.heap.intrinsic(id)?)
             } else {
                 None
             };
+            if let Some(function) = root.function() {
+                self.heap
+                    .install_builtin(self.host, self.budget, function, parent)?;
+                continue;
+            }
             let kind = if root == Intrinsic::ArrayPrototype {
                 ObjectKind::Array {
                     length: 0,
@@ -336,14 +344,6 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 ObjectKind::Boolean(false)
             } else if root == Intrinsic::NumberPrototype {
                 ObjectKind::Number(0.0)
-            } else if root == Intrinsic::Intl {
-                let name = self
-                    .heap
-                    .intern_str(self.host, self.budget, INTL_FALLBACK)?;
-                let fallback = self
-                    .heap
-                    .create_symbol(self.host, self.budget, Some(name))?;
-                ObjectKind::Intl { fallback }
             } else {
                 ObjectKind::Ordinary
             };
@@ -351,19 +351,10 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 .heap
                 .create_object(self.host, self.budget, kind, parent)?;
             self.heap.install_intrinsic(root, object)?;
-            if root == Intrinsic::RegExp {
-                self.heap.initialize_regexp(self.host, self.budget)?;
-            }
         }
         for &key in WellKnownSymbol::ALL {
             if self.heap.realm() == RealmId::PRIMARY {
-                let description =
-                    self.heap
-                        .intern_str(self.host, self.budget, key.description())?;
-                let symbol = self
-                    .heap
-                    .create_symbol(self.host, self.budget, Some(description))?;
-                self.heap.install_symbol(key, symbol)?;
+                self.heap.create_well_known(self.host, self.budget, key)?;
             }
             let symbol = self.heap.well_known(key)?;
             self.data(
@@ -431,7 +422,9 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         let def = builtin.definition();
         let id = if let Some(root) = builtin.original() {
             let id = self.heap.intrinsic(root)?;
-            self.heap.set_kind(id, ObjectKind::Builtin(builtin))?;
+            if self.heap.kind(id)? != ObjectKind::Builtin(builtin) {
+                return Err(Fault::InvalidState);
+            }
             id
         } else {
             let proto = self.heap.intrinsic(Intrinsic::FunctionPrototype)?;
@@ -497,18 +490,12 @@ impl<'a, H: HeapHost> Installer<'a, H> {
             Role::Getter => Partial {
                 configurable: Some(true),
                 enumerable: Some(false),
-                change: Change::Accessor {
-                    get: Some(Some(id)),
-                    set: None,
-                },
+                change: Change::Getter(Some(id)),
             },
             Role::Setter => Partial {
                 configurable: Some(true),
                 enumerable: Some(false),
-                change: Change::Accessor {
-                    get: None,
-                    set: Some(Some(id)),
-                },
+                change: Change::Setter(Some(id)),
             },
         };
         let owner = self.heap.intrinsic(def.owner)?;
@@ -693,23 +680,24 @@ pub fn additional_capacity() -> Option<(usize, usize)> {
 
 /// Install a pristine realm in an unpublished batch. The caller can add
 /// explicit bindings before restoring the caller realm and committing.
-pub fn populate<H>(
+/// An interrupted installation cannot publish an incomplete intrinsic table.
+pub fn populate<'a, H>(
     host: &H,
     budget: &mut Budget,
-    batch: &mut Batch<'_, H>,
+    mut batch: Batch<'a, H>,
     scope: NonZeroU32,
-) -> Result<RealmId, Fault<H::Error>>
+) -> Result<Batch<'a, H>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let realm = batch.append_roots(host, budget, scope)?;
-    Installer::new(host, budget, batch)?.populate()?;
+    batch.append_roots(host, budget, scope)?;
+    Installer::new(host, budget, &mut batch)?.populate()?;
     budget.check(host)?;
-    Ok(realm)
+    Ok(batch)
 }
 
 /// Return the entire populated heap or release both buffers and their charges.
-pub async fn initialize<H>(host: &H, budget: &mut Budget) -> Result<Heap<H>, Fault<H::Error>>
+pub async fn initialize<H>(host: &H, budget: &mut Budget) -> Result<OwnedHeap<H>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -726,7 +714,7 @@ where
             .used(Resource::MemoryBytes)
             .checked_sub(before)
             .ok_or(Fault::InvalidState)?;
-        budget.release(Resource::MemoryBytes, reserved)?;
+        budget.release(live::MemoryBytes, reserved)?;
         return Err(error);
     }
     Ok(heap)

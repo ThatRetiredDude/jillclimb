@@ -1,0 +1,9 @@
+(module
+        (type $s (struct (field i8) (field (mut i32)) (field funcref)))
+        (func $f)
+        (elem declare func $f)
+        {root}
+        (func (export "write") {read} i32.const 23 struct.set $s 1)
+        (func (export "read") (result i32 i32)
+            {read} struct.get_u $s 0
+            {read} struct.get $s 1))

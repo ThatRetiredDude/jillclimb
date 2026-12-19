@@ -10,13 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Host, HostArguments, HostAttributes, HostBinding, HostCall, HostResult, HostResume,
-    Limit, ObjectId, ObjectPreview, OwnValue, Policy, Pristine, Realm, Resource, StringId,
-    SymbolId, Value, compile, export_cache, import_cache,
+    BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostArguments, HostAttributes, HostBinding, HostDispatch, HostResult, HostResume, Immediate,
+    Limit, NativeResult, ObjectPreview, OwnValue, Policy, Pristine, Realm, Resource, Value,
+    ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+const NATIVE: u32 = 100;
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
@@ -28,10 +30,20 @@ const SCRIPT: HostBinding = HostBinding::Function {
     service: ExtensionId::new(7),
 };
 
+#[derive(Clone, Copy, Default)]
+enum Delivery {
+    #[default]
+    Normal,
+    Replace,
+    SkipResume,
+}
+
 #[derive(Default)]
 struct Services {
+    delivery: Delivery,
     offset: i32,
     receiver: Mutex<Option<Value>>,
+    root: Mutex<Option<jillclimb::RootKey>>,
     requests: AtomicUsize,
     waiting: AtomicBool,
     allow_scripts: AtomicBool,
@@ -57,15 +69,201 @@ impl Host for Services {
 jillclimb_host::implement_storage!(Services; scripts);
 
 impl ExtensionHost for Services {
+    fn native_service(&self, service: ExtensionId) -> bool {
+        (NATIVE + 9..=NATIVE + 22).contains(&service.index())
+    }
+
     async fn extension(
-        &self,
-        service: ExtensionId,
-        mut call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
-        self.requests.fetch_add(1, Relaxed);
-        *self.receiver.lock().unwrap() = Some(call.receiver());
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        // Script requests must not reserve the poll frame used for native output.
+        async fn native<'a>(
+            host: &'a Services,
+            service: ExtensionId,
+            call: jillclimb::HostCall<'a, Services>,
+            value: Value,
+        ) -> Result<Option<HostResult<'a, Services>>, TryReserveError> {
+            if matches!(host.delivery, Delivery::SkipResume) && call.resumed().is_some() {
+                return Ok(Some(HostResult::Return(Immediate::Undefined)));
+            }
+            let operation = service.index() - NATIVE;
+            let mut call = call.native().unwrap();
+            let result = match (operation, value) {
+                (9, Value::Object(object)) => {
+                    assert!(call.owns_index(object, 0).await.unwrap());
+                    assert!(!call.owns_index(object, 1).await.unwrap());
+                    assert_eq!(call.own_data(object, 0u32).await.unwrap(), Value::Undefined);
+                    assert_eq!(call.own_data(object, 1u32).await.unwrap(), Value::Undefined);
+                    let array = call.array().await.unwrap();
+                    let text = call.intern_str("a\0🪁").await.unwrap();
+                    // Identity tables bypass replaced constructors and methods.
+                    for weak in [false, true] {
+                        let map = call.private_map(weak).await.unwrap();
+                        assert_eq!(call.map_get(map, value).unwrap(), Value::Undefined);
+                        call.map_set(map, value, Value::String(text)).await.unwrap();
+                        assert_eq!(call.map_get(map, value).unwrap(), Value::String(text));
+                    }
+                    let buffer = call.array_buffer(&[0, 128, 255]).await.unwrap();
+                    let fields = [
+                        ("__proto__", value),
+                        ("text", Value::String(text)),
+                        ("bytes", Value::Object(buffer)),
+                    ];
+                    let record = call.record(&fields).await.unwrap();
+                    let child = call.object(None).await.unwrap();
+                    call.set_prototype(child, object).await.unwrap();
+                    call.define_data(child, 0u32, value, HostAttributes::DATA)
+                        .await
+                        .unwrap();
+                    assert_eq!(call.own_data(child, "0").await.unwrap(), value);
+                    call.define_data(record, "child", Value::Object(child), HostAttributes::FIXED)
+                        .await
+                        .unwrap();
+                    call.push(&array, Value::Object(record)).await.unwrap();
+                    let array = array.finish(&mut call).unwrap();
+                    Some(NativeResult::Return(Value::Object(array)))
+                }
+                (10, Value::Object(array)) => {
+                    assert_eq!(
+                        call.define_data(array, 0u32, Value::Null, HostAttributes::DATA)
+                            .await,
+                        Err(jillclimb::OutputError)
+                    );
+                    assert!(matches!(call.array().await, Err(jillclimb::OutputError)));
+                    return Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err());
+                }
+                (11, _) => {
+                    const BYTES: &[u8] = &[1; 65_536];
+                    call.array_buffer(BYTES)
+                        .await
+                        .ok()
+                        .map(|id| NativeResult::Return(Value::Object(id)))
+                }
+                (12, _) => {
+                    let invalid = Value::BigInt(BigIntId::new(u32::MAX));
+                    assert_eq!(
+                        call.record(&[("bad", invalid)]).await,
+                        Err(jillclimb::OutputError)
+                    );
+                    Some(NativeResult::Return(value))
+                }
+                (13, _) if call.method_id().is_none() => {
+                    let context = call.record(&[]).await.unwrap();
+                    let callback = call.method("invoke", 2, context, 1, true).await.unwrap();
+                    Some(NativeResult::Return(Value::Object(callback)))
+                }
+                (13, Value::Object(callee)) => {
+                    assert_eq!(call.method_id(), Some(1));
+                    let context = call.context().unwrap();
+                    let state = HostResume {
+                        step: u32::from(call.new_target().is_some()),
+                        state: Value::Object(context),
+                    };
+                    if let Some((saved, result)) = call.resumed() {
+                        assert_eq!(state, saved);
+                        Some(match result {
+                            Ok(value) => NativeResult::Return(value),
+                            Err(value) => NativeResult::Throw(value),
+                        })
+                    } else {
+                        let args = match call.arguments().get(1) {
+                            Some(&Value::Object(id)) => HostArguments::ArrayLike(id),
+                            Some(&arg) => HostArguments::One(arg),
+                            None => HostArguments::None,
+                        };
+                        Some(NativeResult::Call {
+                            callee,
+                            receiver: call.receiver(),
+                            new_target: match call.arguments().get(2) {
+                                Some(&Value::Object(id)) => Some(id),
+                                _ => None,
+                            },
+                            args,
+                            resume: state,
+                        })
+                    }
+                }
+                (14, Value::Object(callee)) => Some(NativeResult::Call {
+                    callee,
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: HostArguments::None,
+                    resume: HostResume {
+                        step: 0,
+                        state: Value::BigInt(BigIntId::new(u32::MAX)),
+                    },
+                }),
+                (15 | 16, Value::Object(old)) => {
+                    let fresh = call.object(None).await.unwrap();
+                    let result = if operation == 15 {
+                        call.set_prototype(old, fresh).await
+                    } else {
+                        call.define_data(old, "key", Value::Null, HostAttributes::DATA)
+                            .await
+                    };
+                    assert_eq!(result, Err(jillclimb::OutputError));
+                    assert_eq!(
+                        call.set_prototype(fresh, old).await,
+                        Err(jillclimb::OutputError)
+                    );
+                    None
+                }
+                // Persistent writes accept only writable data on ordinary
+                // null-prototype records. The first rejection blocks new output.
+                (17..=20, Value::Object(old)) => {
+                    let state = call.state(&[("entry", Value::Null)]).await.unwrap();
+                    let result = match operation {
+                        17 => call.put(old, "entry", value).await,
+                        18 => {
+                            call.freeze(state).await.unwrap();
+                            call.put(state, "entry", value).await
+                        }
+                        19 => {
+                            let get = call.method("get", 0, state, 0, false).await.unwrap();
+                            call.define_accessor(state, "entry", get, None)
+                                .await
+                                .unwrap();
+                            call.put(state, "entry", value).await
+                        }
+                        _ => call.freeze(old).await,
+                    };
+                    assert_eq!(result, Err(jillclimb::OutputError));
+                    assert_eq!(
+                        call.put(state, "later", value).await,
+                        Err(jillclimb::OutputError)
+                    );
+                    Some(NativeResult::Return(value))
+                }
+                // Reject ordinary objects as maps and primitives as weak keys.
+                (21, Value::Object(array)) => {
+                    assert_eq!(call.map_get(array, value), Err(jillclimb::OutputError));
+                    None
+                }
+                (22, _) => {
+                    let map = call.private_map(true).await.unwrap();
+                    assert_eq!(
+                        call.map_set(map, Value::Null, value).await,
+                        Err(jillclimb::OutputError)
+                    );
+                    None
+                }
+                _ => None,
+            };
+            Ok(result.map(|value| {
+                let result = call.finish(value);
+                if matches!(host.delivery, Delivery::Replace) {
+                    HostResult::Return(Immediate::Undefined)
+                } else {
+                    result
+                }
+            }))
+        }
+
+        let (host, service, call) = request.into_parts();
+        host.requests.fetch_add(1, Relaxed);
+        *host.receiver.lock().unwrap() = Some(call.receiver());
         poll_fn(|_| {
-            if self.waiting.load(Relaxed) {
+            if host.waiting.load(Relaxed) {
                 Poll::Pending
             } else {
                 Poll::Ready(())
@@ -77,187 +275,73 @@ impl ExtensionHost for Services {
             .first()
             .copied()
             .unwrap_or(Value::Undefined);
+        if host.native_service(service) {
+            return pin!(native(host, service, call, value)).await;
+        }
         Ok(match (service.index(), value) {
-            (1, Value::Number(n)) => Some(HostResult::Return(Value::Number(
-                n + f64::from(self.offset),
+            (1, Value::Number(n)) => Some(HostResult::Return(Immediate::Number(
+                n + f64::from(host.offset),
             ))),
-            (2, _) => Some(HostResult::Throw(value)),
-            (3, Value::BigInt(id)) => {
-                let n = call.bigint(id).unwrap();
+            (2, _) => Some(
+                call.throw_argument(0)
+                    .unwrap_or(HostResult::Throw(Immediate::Undefined)),
+            ),
+            (3, Value::BigInt(_)) => {
+                let n = call.bigint(jillclimb::HostInput::Argument(0)).unwrap();
                 match n.limbs() {
                     [] => assert!(!n.negative()),
                     [1, 0, 1] => assert!(n.negative()),
                     other => panic!("unexpected magnitude {other:?}"),
                 }
-                Some(HostResult::Return(value))
+                call.return_argument(0)
             }
-            (4, _) => Some(HostResult::Return(Value::BigInt(BigIntId::new(u32::MAX)))),
-            (5, buffer) => Some(HostResult::DetachArrayBuffer {
-                buffer,
-                key: call.arguments().get(1).copied(),
-            }),
-            (6, buffer) => Some(HostResult::DetachArrayBuffer {
-                buffer,
-                key: Some(Value::BigInt(BigIntId::new(u32::MAX))),
-            }),
-            (7, Value::String(id)) => Some(HostResult::EvaluateScript(id)),
-            (7, _) => Some(HostResult::Error(ErrorKind::Type)),
-            (8, _) => Some(HostResult::EvaluateScript(StringId::new(1_000_000))),
-            (9, Value::Object(object)) => {
-                assert!(call.owns_index(object, 0).await.unwrap());
-                assert!(!call.owns_index(object, 1).await.unwrap());
-                assert_eq!(call.own_data(object, 0u32).await.unwrap(), Value::Undefined);
-                assert_eq!(call.own_data(object, 1u32).await.unwrap(), Value::Undefined);
-                let array = call.array().await.unwrap();
-                let text = call.intern_str("a\0🪁").await.unwrap();
-                // Identity tables bypass replaced constructors and methods.
-                for weak in [false, true] {
-                    let map = call.private_map(weak).await.unwrap();
-                    assert_eq!(call.map_get(map, value).unwrap(), Value::Undefined);
-                    call.map_set(map, value, Value::String(text)).await.unwrap();
-                    assert_eq!(call.map_get(map, value).unwrap(), Value::String(text));
+            (4, _) => Some(
+                call.return_argument(usize::MAX)
+                    .unwrap_or(HostResult::Return(Immediate::Undefined)),
+            ),
+            (5, _) => Some(call.detach_array_buffer()),
+            (7, _) => Some(call.evaluate_script()),
+            (9, _) => {
+                let mut call = call;
+                call.mirror(0, false, 1).unwrap().write(&[7]).unwrap();
+                let _ = call.detach_mirror(0);
+                Some(HostResult::Return(Immediate::Undefined))
+            }
+            (10, _) => {
+                let _ = call.alias_local_shared(Some(0), 1);
+                Some(HostResult::Return(Immediate::Undefined))
+            }
+            (11, _) => match call.arguments() {
+                [_] => Some(call.alias_local_shared(None, 0)),
+                [_, _] => Some(call.alias_local_shared(Some(0), 1)),
+                _ => None,
+            },
+            (12, _) => Some(
+                call.function_intrinsic(0, jillclimb::RealmIntrinsic::Proxy)
+                    .unwrap_or(HostResult::Error(jillclimb::ErrorKind::Type)),
+            ),
+            (13, _) => Some(
+                call.return_argument(0)
+                    .unwrap_or(HostResult::Return(Immediate::Undefined)),
+            ),
+            (14, _) => Some(call.return_receiver()),
+            (15, _) => Some(call.throw_receiver()),
+            (17, _) => Some(HostResult::Return(Immediate::Boolean(
+                call.native().is_none(),
+            ))),
+            (16, Value::Object(_)) => {
+                let mut call = call;
+                let key = call.persist(jillclimb::HostInput::Argument(0)).unwrap();
+                *host.root.lock().unwrap() = Some(key);
+                Some(HostResult::Return(Immediate::Undefined))
+            }
+            (16, _) => {
+                let key = host.root.lock().unwrap().unwrap();
+                match call.return_root(key) {
+                    Ok(result) => Some(result),
+                    Err(Fault::InvalidState) => Some(HostResult::Return(Immediate::Boolean(false))),
+                    Err(error) => panic!("unexpected root failure: {error:?}"),
                 }
-                let buffer = call.array_buffer(&[0, 128, 255]).await.unwrap();
-                let fields = [
-                    ("__proto__", value),
-                    ("text", Value::String(text)),
-                    ("bytes", Value::Object(buffer)),
-                ];
-                let record = call.record(&fields).await.unwrap();
-                let child = call.object(None).await.unwrap();
-                call.set_prototype(child, object).await.unwrap();
-                call.define_data(child, 0u32, value, HostAttributes::DATA)
-                    .await
-                    .unwrap();
-                assert_eq!(call.own_data(child, "0").await.unwrap(), value);
-                call.define_data(record, "child", Value::Object(child), HostAttributes::FIXED)
-                    .await
-                    .unwrap();
-                call.push(array, Value::Object(record)).await.unwrap();
-                Some(HostResult::Return(Value::Object(array)))
-            }
-            (10, Value::Object(array)) => {
-                assert_eq!(
-                    call.push(array, Value::Null).await,
-                    Err(jillclimb::OutputError)
-                );
-                assert_eq!(call.array().await, Err(jillclimb::OutputError));
-                return Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err());
-            }
-            (11, _) => {
-                const BYTES: &[u8] = &[1; 65_536];
-                call.array_buffer(BYTES)
-                    .await
-                    .ok()
-                    .map(|id| HostResult::Return(Value::Object(id)))
-            }
-            (12, _) => {
-                let invalid = Value::BigInt(BigIntId::new(u32::MAX));
-                assert_eq!(
-                    call.record(&[("bad", invalid)]).await,
-                    Err(jillclimb::OutputError)
-                );
-                Some(HostResult::Return(value))
-            }
-            (13, _) if call.method_id().is_none() => {
-                let context = call.record(&[]).await.unwrap();
-                let callback = call.method("invoke", 2, context, 1, true).await.unwrap();
-                Some(HostResult::Return(Value::Object(callback)))
-            }
-            (13, Value::Object(callee)) => {
-                assert_eq!(call.method_id(), Some(1));
-                let context = call.context().unwrap();
-                let state = HostResume {
-                    step: u32::from(call.new_target().is_some()),
-                    state: Value::Object(context),
-                };
-                if let Some((saved, result)) = call.resumed() {
-                    assert_eq!(state, saved);
-                    Some(match result {
-                        Ok(value) => HostResult::Return(value),
-                        Err(value) => HostResult::Throw(value),
-                    })
-                } else {
-                    let args = match call.arguments().get(1) {
-                        Some(&Value::Object(id)) => HostArguments::ArrayLike(id),
-                        Some(&arg) => HostArguments::One(arg),
-                        None => HostArguments::None,
-                    };
-                    Some(HostResult::Call {
-                        callee,
-                        receiver: call.receiver(),
-                        new_target: match call.arguments().get(2) {
-                            Some(&Value::Object(id)) => Some(id),
-                            _ => None,
-                        },
-                        args,
-                        resume: state,
-                    })
-                }
-            }
-            (14, Value::Object(callee)) => Some(HostResult::Call {
-                callee,
-                receiver: Value::Undefined,
-                new_target: None,
-                args: HostArguments::None,
-                resume: HostResume {
-                    step: 0,
-                    state: Value::BigInt(BigIntId::new(u32::MAX)),
-                },
-            }),
-            (15 | 16, Value::Object(old)) => {
-                let fresh = call.object(None).await.unwrap();
-                let result = if service.index() == 15 {
-                    call.set_prototype(old, fresh).await
-                } else {
-                    call.define_data(old, "key", Value::Null, HostAttributes::DATA)
-                        .await
-                };
-                assert_eq!(result, Err(jillclimb::OutputError));
-                assert_eq!(
-                    call.set_prototype(fresh, old).await,
-                    Err(jillclimb::OutputError)
-                );
-                None
-            }
-            // Persistent writes accept only writable data on ordinary
-            // null-prototype records. The first rejection blocks new output.
-            (17..=20, Value::Object(old)) => {
-                let state = call.state(&[("entry", Value::Null)]).await.unwrap();
-                let result = match service.index() {
-                    17 => call.put(old, "entry", value).await,
-                    18 => {
-                        call.freeze(state).await.unwrap();
-                        call.put(state, "entry", value).await
-                    }
-                    19 => {
-                        let get = call.method("get", 0, state, 0, false).await.unwrap();
-                        call.define_accessor(state, "entry", get, None)
-                            .await
-                            .unwrap();
-                        call.put(state, "entry", value).await
-                    }
-                    _ => call.freeze(old).await,
-                };
-                assert_eq!(result, Err(jillclimb::OutputError));
-                assert_eq!(
-                    call.put(state, "later", value).await,
-                    Err(jillclimb::OutputError)
-                );
-                Some(HostResult::Return(value))
-            }
-            // Reject ordinary objects as maps and primitives as weak keys.
-            (21, Value::Object(array)) => {
-                assert_eq!(call.map_get(array, value), Err(jillclimb::OutputError));
-                None
-            }
-            (22, _) => {
-                let map = call.private_map(true).await.unwrap();
-                assert_eq!(
-                    call.map_set(map, Value::Null, value).await,
-                    Err(jillclimb::OutputError)
-                );
-                None
             }
             _ => None,
         })
@@ -271,6 +355,44 @@ enum Finish {
     Drop,
 }
 
+/// Equal live root IDs on two realms sharing a host cannot authorize a
+/// callback to publish the other realm's argument.
+#[test]
+fn callback_root_keeps_its_issuer() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let a = Realm::new(&host, &policy);
+    let b = Realm::new(&host, &policy);
+    let [(first, key_a), (second, key_b)] = [&a, &b].map(|realm| {
+        let method = run(realm.install(
+            None,
+            "keep",
+            HostBinding::Function {
+                service: ExtensionId::new(16),
+                arity: 1,
+            },
+        ))
+        .unwrap();
+        run(realm.call(method, ValueHandle::Undefined, &[method.value()])).unwrap();
+        (method, host.root.lock().unwrap().unwrap())
+    });
+    assert_eq!(key_a.id(), key_b.id());
+    for (realm, method, local, foreign) in [(&a, first, key_a, key_b), (&b, second, key_b, key_a)] {
+        *host.root.lock().unwrap() = Some(foreign);
+        assert_eq!(
+            run(realm.call(method, ValueHandle::Undefined, &[])).unwrap(),
+            ValueHandle::Boolean(false)
+        );
+        *host.root.lock().unwrap() = Some(local);
+        assert_eq!(
+            run(realm.call(method, ValueHandle::Undefined, &[])).unwrap(),
+            method.value()
+        );
+    }
+    drop(a.claim(key_a).unwrap());
+    drop(b.claim(key_b).unwrap());
+}
+
 /// Installation grants one realm a host function on an ordinary object.
 /// Revocation and rebinding never replace the original guest identity.
 #[test]
@@ -278,7 +400,7 @@ fn realm_local_bindings() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let object = run(realm.install(None, "service", HostBinding::Object)).unwrap();
-    let global = run(realm.install(Some(&object), "global", HostBinding::Global)).unwrap();
+    let global = run(realm.install(Some(object), "global", HostBinding::Global)).unwrap();
     let binding = HostBinding::Function {
         arity: 0,
         service: ExtensionId::new(0),
@@ -293,10 +415,10 @@ fn realm_local_bindings() {
     ))
     .unwrap();
     for grant in [None, Some(ExtensionId::new(1))] {
-        realm.bind_function(&id, grant).unwrap();
+        realm.bind_function(id, grant).unwrap();
         assert_eq!(
             run(realm.execute(&program)).unwrap(),
-            Value::Object(id.get().unwrap())
+            Value::Object(id.id())
         );
     }
     let alias = run(compile(
@@ -308,123 +430,17 @@ fn realm_local_bindings() {
     .unwrap();
     assert_eq!(
         run(realm.execute(&alias)).unwrap(),
-        Value::Object(global.get().unwrap())
+        Value::Object(global.id())
     );
     let other = Realm::new(&Local, &policy);
     assert!(matches!(
-        other.bind_function(&id, Some(ExtensionId::new(0))),
+        other.bind_function(id, Some(ExtensionId::new(0))),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
         run(other.execute(&program)),
         Err(ExecutionError::Exception(_))
     ));
-}
-
-/// Guest callbacks preserve independent, private native continuations and
-/// propagate exceptions from both argument collection and the callee.
-#[test]
-fn guest_callback() {
-    let host = Services::default();
-    let policy = Policy::default();
-    let realm = Realm::new(&host, &policy);
-    let binding = HostBinding::Function {
-        arity: 0,
-        service: ExtensionId::new(13),
-    };
-    run(realm.install(None, "method", binding)).unwrap();
-    let program = run(compile(
-        &Local,
-        include_str!("cases/guest_callback.js"),
-        CompileOptions::default(),
-        &policy,
-    ))
-    .unwrap();
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-}
-
-/// Results use the realm's intrinsics and own data properties even when
-/// guest code replaces global constructors and adds inherited setters.
-#[test]
-fn host_output() {
-    let host = Services::default();
-    let policy = Policy::default();
-    let realm = Realm::new(&host, &policy);
-    let binding = HostBinding::Function {
-        arity: 1,
-        service: ExtensionId::new(9),
-    };
-    run(realm.install(None, "emit", binding)).unwrap();
-    let program = run(compile(
-        &Local,
-        include_str!("cases/host_output.js"),
-        CompileOptions::default(),
-        &policy,
-    ))
-    .unwrap();
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-    assert_eq!(host.requests.load(Relaxed), 1);
-}
-
-/// Invalid output retains the interpreter fault even if the host returns
-/// its own error or claims success. The guest cannot catch that fault.
-#[test]
-fn invalid_output() {
-    let policy = Policy::default();
-    let program = run(compile(
-        &Local,
-        include_str!("cases/emit_array.js"),
-        CompileOptions::default(),
-        &policy,
-    ))
-    .unwrap();
-    for service in [10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22] {
-        let host = Services::default();
-        let realm = Realm::new(&host, &policy);
-        let binding = HostBinding::Function {
-            arity: 1,
-            service: ExtensionId::new(service),
-        };
-        run(realm.install(None, "emit", binding)).unwrap();
-        assert!(matches!(
-            run(realm.execute(&program)),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
-        assert_eq!(host.requests.load(Relaxed), 1);
-    }
-}
-
-/// Exhaustion while building a host result parks the original call and
-/// cancellation ends the wait without issuing a second request.
-#[test]
-fn suspended_output() {
-    let host = Services::default();
-    let mut policy = Policy::permissive();
-    let program = run(compile(
-        &Local,
-        include_str!("cases/emit_array.js"),
-        CompileOptions::default(),
-        &policy,
-    ))
-    .unwrap();
-    policy.set(Resource::Fuel, Limit::Finite(32_768));
-    let realm = Realm::new(&host, &policy);
-    let binding = HostBinding::Function {
-        arity: 1,
-        service: ExtensionId::new(11),
-    };
-    run(realm.install(None, "emit", binding)).unwrap();
-    let mut request = pin!(realm.execute(&program));
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(request.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(host.requests.load(Relaxed), 1);
-    assert!(request.as_mut().poll(&mut cx).is_pending());
-    host.cancelled.store(true, Relaxed);
-    assert!(matches!(
-        request.as_mut().poll(&mut cx),
-        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
-    ));
-    assert_eq!(host.requests.load(Relaxed), 1);
 }
 
 /// Fresh and copied primary heaps admit host setup with zero guest CPU.
@@ -446,7 +462,7 @@ fn startup_without_execution_credit() {
         Realm::from_template(&Local, &policy, &pristine),
     ] {
         let parent = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-        run(realm.install(Some(&parent), "method", METHOD)).unwrap();
+        run(realm.install(Some(parent), "method", METHOD)).unwrap();
         let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
         assert_eq!(saved.budget().used(Resource::Fuel), 0);
         assert!(saved.budget().used(Resource::MemoryBytes) > 0);
@@ -468,30 +484,26 @@ fn colliding_slots_do_not_share_authority() {
     let b = Realm::new(&host, &policy);
     let [(parent, method), (other, target)] = [&a, &b].map(|realm| {
         let parent = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-        let method = run(realm.install(Some(&parent), "read", METHOD)).unwrap();
+        let method = run(realm.install(Some(parent), "read", METHOD)).unwrap();
         (parent, method)
     });
     assert_eq!(parent.id(), other.id());
     assert_eq!(method.id(), target.id());
     assert_ne!(method, target);
     assert!(matches!(
-        run(b.call_object(&method, Value::Undefined, &[])),
+        run(b.call(method, ValueHandle::Undefined, &[])),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        b.inspect_object(&parent, &[]),
+        b.inspect_object(parent, &[]),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        run(b.install(Some(&parent), "leak", METHOD)),
+        run(b.install(Some(parent), "leak", METHOD)),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        b.bind_function(&method, None),
-        Err(ExecutionError::Fault(Fault::InvalidState))
-    ));
-    assert!(matches!(
-        b.trusted_restored_object(method.id()),
+        b.bind_function(method, None),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     let code = run(compile(
@@ -501,12 +513,11 @@ fn colliding_slots_do_not_share_authority() {
         &policy,
     ))
     .unwrap();
-    assert_eq!(
-        run(b.execute_object(&code)).unwrap().as_ref(),
-        Some(&target)
-    );
+    assert_eq!(run(b.execute_object(&code)).unwrap(), Some(target));
 
     let mut saved = Output::new(Encoding::Fixed);
+    let own = b.retain_object(target).unwrap();
+    let stranger = a.retain_object(method).unwrap();
     let checkpoint = b.snapshot(&mut saved).unwrap();
     let resumed = run(Realm::restore(
         &host,
@@ -517,17 +528,25 @@ fn colliding_slots_do_not_share_authority() {
     .unwrap();
     let grant = Some(ExtensionId::new(1));
     assert!(matches!(
-        resumed.bind_function(&target, grant),
+        resumed.bind_function(target, grant),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
-    let imported = resumed.trusted_restored_object(target.id()).unwrap();
-    resumed.bind_function(&imported, grant).unwrap();
+    assert!(checkpoint.object(stranger.key()).is_none());
+    let saved_method = checkpoint.object(own.key()).unwrap();
+    assert!(matches!(
+        b.restored_object(saved_method),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let imported = resumed.restored_object(saved_method).unwrap();
+    let imported = resumed.object_handle(&imported).unwrap();
+    resumed.bind_function(imported, grant).unwrap();
     assert_eq!(run(resumed.execute_object(&code)).unwrap(), Some(imported));
     let fresh = run(resumed.install(None, "later", METHOD)).unwrap();
-    assert!(matches!(
-        resumed.trusted_restored_object(fresh.id()),
-        Err(ExecutionError::Fault(Fault::InvalidState))
-    ));
+    assert!(
+        checkpoint
+            .object(resumed.retain_object(fresh).unwrap().key())
+            .is_none()
+    );
     let primitive = run(compile(
         &Local,
         include_str!("cases/startup_without_execution_credit.js"),
@@ -591,17 +610,17 @@ fn rejected_binding_never_publishes() {
         let [Some(fixed), Some(wrapper)] = parents else {
             panic!("expected objects");
         };
-        for parent in [&fixed, &wrapper] {
+        for parent in [fixed, wrapper] {
             assert!(matches!(
                 run(realm.install(Some(parent), "read", METHOD)),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
         }
         let key = b"read".map(u16::from);
-        let property = realm.inspect_object(&fixed, &key).unwrap().unwrap();
+        let property = realm.inspect_object(fixed, &key).unwrap().unwrap();
         assert_eq!(property.value(), OwnValue::Absent);
         assert_eq!(property.prototype(), None);
-        assert!(realm.inspect_object(&wrapper, &key).unwrap().is_none());
+        assert!(realm.inspect_object(wrapper, &key).unwrap().is_none());
         run(realm.install(None, "read", METHOD)).unwrap();
         assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
     }
@@ -632,23 +651,23 @@ fn execute_across_services() {
             };
             let realm = Realm::new(&host, &policy);
             let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
-            let method = run(realm.install(Some(&sensor), "read", METHOD)).unwrap();
+            let method = run(realm.install(Some(sensor), "read", METHOD)).unwrap();
             assert_eq!(
                 run(realm.execute(program)).unwrap(),
                 Value::Number(f64::from(40 + offset))
             );
             assert_eq!(
                 *host.receiver.lock().unwrap(),
-                Some(Value::Object(sensor.get().unwrap()))
+                Some(Value::Object(sensor.id()))
             );
             realm
-                .bind_function(&method, Some(ExtensionId::new(2)))
+                .bind_function(method, Some(ExtensionId::new(2)))
                 .unwrap();
             assert!(matches!(
                 run(realm.execute(program)),
-                Err(ExecutionError::Exception(Value::Number(40.0)))
+                Err(ExecutionError::Exception(v)) if v.raw() == Value::Number(40.0)
             ));
-            realm.bind_function(&method, None).unwrap();
+            realm.bind_function(method, None).unwrap();
             assert!(matches!(
                 run(realm.execute(program)),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
@@ -662,7 +681,7 @@ fn execute_across_services() {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
         let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
-        run(realm.install(Some(&sensor), "read", METHOD)).unwrap();
+        run(realm.install(Some(sensor), "read", METHOD)).unwrap();
         assert!(matches!(
             run(realm.execute(program)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
@@ -678,15 +697,12 @@ fn abstract_module_source() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let target = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-    let a = run(realm.install(Some(&target), "source", HostBinding::AbstractModuleSource)).unwrap();
-    let b = run(realm.install(Some(&target), "alias", HostBinding::AbstractModuleSource)).unwrap();
+    let a = run(realm.install(Some(target), "source", HostBinding::AbstractModuleSource)).unwrap();
+    let b = run(realm.install(Some(target), "alias", HostBinding::AbstractModuleSource)).unwrap();
     assert_eq!(a, b);
     let source = include_str!("cases/abstract_module_source.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    assert_eq!(
-        run(realm.execute(&program)).unwrap(),
-        Value::Object(a.get().unwrap())
-    );
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Object(a.id()));
 }
 
 /// Annex B changes only truthiness, loose nullish equality and typeof.
@@ -703,7 +719,7 @@ fn web_callable() {
     };
     let id = run(realm.install(None, "legacy", binding)).unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
-    realm.bind_function(&id, None).unwrap();
+    realm.bind_function(id, None).unwrap();
     let call = run(compile(
         &Local,
         include_str!("cases/web_callable_2.js"),
@@ -743,11 +759,11 @@ fn suspended_call_excludes_reentry() {
                 assert!(request.as_mut().poll(&mut cx).is_pending());
                 assert!(request.as_mut().poll(&mut cx).is_pending());
                 assert!(matches!(
-                    realm.bind_function(&id, None),
+                    realm.bind_function(id, None),
                     Err(ExecutionError::Busy)
                 ));
                 assert!(matches!(
-                    realm.inspect_object(&id, &[]),
+                    realm.inspect_object(id, &[]),
                     Err(ExecutionError::Busy)
                 ));
                 assert!(matches!(
@@ -774,14 +790,14 @@ fn suspended_call_excludes_reentry() {
             }
             assert_eq!(host.requests.load(Relaxed), 1);
             match finish {
-                Finish::Resume => realm.bind_function(&id, None).unwrap(),
+                Finish::Resume => realm.bind_function(id, None).unwrap(),
                 Finish::Cancel | Finish::Drop => {
                     assert!(matches!(
-                        realm.inspect_object(&id, &[]),
+                        realm.inspect_object(id, &[]),
                         Err(ExecutionError::Fault(Fault::InvalidState))
                     ));
                     assert!(matches!(
-                        realm.bind_function(&id, None),
+                        realm.bind_function(id, None),
                         Err(ExecutionError::Fault(Fault::InvalidState))
                     ));
                 }
@@ -791,7 +807,7 @@ fn suspended_call_excludes_reentry() {
 }
 
 /// Callbacks borrow exact `BigInt` values and may return or throw them.
-/// A missing result handle is a host fault outside guest catch blocks.
+/// The host can supply a fallback for an absent operand and keep running.
 #[test]
 fn integer_callbacks() {
     let code = |text| {
@@ -814,18 +830,13 @@ fn integer_callbacks() {
         };
         let id = run(realm.install(None, "read", method)).unwrap();
         assert_eq!(run(realm.execute(&echo)).unwrap(), Value::Boolean(true));
-        realm.bind_function(&id, Some(ExtensionId::new(2))).unwrap();
+        realm.bind_function(id, Some(ExtensionId::new(2))).unwrap();
         assert_eq!(run(realm.execute(&caught)).unwrap(), Value::Boolean(true));
-        realm.bind_function(&id, Some(ExtensionId::new(4))).unwrap();
-        assert!(matches!(
-            run(realm.execute(&caught)),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
+        realm.bind_function(id, Some(ExtensionId::new(4))).unwrap();
+        assert_eq!(run(realm.execute(&caught)).unwrap(), Value::Undefined);
         assert_eq!(host.requests.load(Relaxed), 4);
-        assert!(matches!(
-            realm.bind_function(&id, None),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
+        realm.bind_function(id, Some(ExtensionId::new(2))).unwrap();
+        assert_eq!(run(realm.execute(&caught)).unwrap(), Value::Boolean(true));
     }
 }
 
@@ -836,13 +847,6 @@ fn detach_buffer_from_callback() {
     let source = include_str!("cases/detach_buffer_from_callback.js");
     let options = CompileOptions::default();
     let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
-    let invalid = run(compile(
-        &Local,
-        include_str!("cases/detach_buffer_from_callback_2.js"),
-        options,
-        &Policy::default(),
-    ))
-    .unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
@@ -850,14 +854,37 @@ fn detach_buffer_from_callback() {
             arity: 1,
             service: ExtensionId::new(5),
         };
-        let id = run(realm.install(None, "detach", binding)).unwrap();
+        run(realm.install(None, "detach", binding)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
         assert_eq!(host.requests.load(Relaxed), 6);
-        realm.bind_function(&id, Some(ExtensionId::new(6))).unwrap();
-        assert!(matches!(
-            run(realm.execute(&invalid)),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
+    }
+}
+
+/// An empty argument list must not detach an unpassed buffer at
+/// the same object index in another realm.
+#[test]
+fn foreign_buffer_detach() {
+    let policy = Policy::default();
+    let script = |s| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!("cases/foreign_buffer_detach.js"));
+    let original = script(include_str!("cases/foreign_buffer_detach_2.js"));
+    let foreign = script(include_str!("cases/foreign_buffer_detach_3.js"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let left = Realm::new(&host, &policy);
+        let right = Realm::new(&host, &policy);
+        let binding = |i| HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(i),
+        };
+        run(left.install(None, "detach", binding(5))).unwrap();
+        run(right.install(None, "detach", binding(5))).unwrap();
+        assert_eq!(
+            run(left.execute(&setup)).unwrap(),
+            run(right.execute(&setup)).unwrap()
+        );
+        assert_eq!(run(left.execute(&original)).unwrap(), Value::Boolean(true));
+        assert_eq!(run(right.execute(&foreign)).unwrap(), Value::Boolean(true));
     }
 }
 
@@ -922,9 +949,12 @@ fn script_from_callback() {
         assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(42.0));
         assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
         let value =
-            run(realm.execute(&code(include_str!("cases/script_from_callback_4.js")))).unwrap();
+            run(realm.execute_value(&code(include_str!("cases/script_from_callback_4.js"))))
+                .unwrap();
         assert_eq!(
-            run(realm.call_object(&id, Value::Undefined, &[value])).unwrap(),
+            run(realm.call(id, ValueHandle::Undefined, &[value]))
+                .unwrap()
+                .raw(),
             Value::Number(41.0)
         );
         run(realm.execute(&pending)).unwrap();
@@ -983,16 +1013,6 @@ fn requested_script_requires_current_authority() {
         }
 
         host.allow_scripts.store(true, Relaxed);
-        let invalid = Realm::new(&host, &policy);
-        let id = run(invalid.install(None, "script", SCRIPT)).unwrap();
-        invalid
-            .bind_function(&id, Some(ExtensionId::new(8)))
-            .unwrap();
-        assert!(matches!(
-            run(invalid.execute(&code)),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
-
         policy.set(Resource::ParseWork, Limit::Finite(0));
         let bounded = Realm::new(&host, &policy);
         run(bounded.install(None, "script", SCRIPT)).unwrap();
@@ -1018,29 +1038,30 @@ fn inspect_properties() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let Value::Object(id) = run(realm.execute(&code)).unwrap() else {
+        let Some(id) = run(realm.execute_object(&code)).unwrap() else {
             panic!()
         };
         let inspect = |id, name: &str| {
             let key: Vec<_> = name.encode_utf16().collect();
-            realm.inspect_ordinary(id, &key).unwrap().unwrap()
+            realm.inspect_object(id, &key).unwrap().unwrap()
         };
         let child = inspect(id, "constructor");
         assert_eq!(child.value(), OwnValue::Absent);
         assert!(!child.is_function());
         let parent = child.prototype().unwrap();
-        let OwnValue::Data(Value::Object(ctor)) = inspect(parent, "constructor").value() else {
+        let OwnValue::Data(ValueHandle::Object(ctor)) = inspect(parent, "constructor").value()
+        else {
             panic!()
         };
         let fun = inspect(ctor, "prototype");
         assert!(fun.is_function());
-        assert_eq!(fun.value(), OwnValue::Data(Value::Object(parent)));
+        assert_eq!(fun.value(), OwnValue::Data(ValueHandle::Object(parent)));
         assert_eq!(
             inspect(id, "empty").value(),
-            OwnValue::Data(Value::Undefined)
+            OwnValue::Data(ValueHandle::Undefined)
         );
         assert_eq!(inspect(id, "effect").value(), OwnValue::Accessor);
-        let OwnValue::Data(Value::BigInt(large)) = inspect(id, "large").value() else {
+        let OwnValue::Data(ValueHandle::BigInt(large)) = inspect(id, "large").value() else {
             panic!()
         };
         assert!(
@@ -1048,17 +1069,13 @@ fn inspect_properties() {
                 .with_bigint(large, |sign, words| !sign && words == [42])
                 .unwrap()
         );
-        let OwnValue::Data(Value::Object(proxy)) = inspect(id, "proxy").value() else {
+        let OwnValue::Data(ValueHandle::Object(proxy)) = inspect(id, "proxy").value() else {
             panic!()
         };
-        assert!(realm.inspect_ordinary(proxy, &[]).unwrap().is_none());
-        assert!(matches!(
-            realm.inspect_ordinary(ObjectId::new(u32::MAX), &[]),
-            Err(ExecutionError::Fault(Fault::InvalidState))
-        ));
+        assert!(realm.inspect_object(proxy, &[]).unwrap().is_none());
         host.cancelled.store(true, Relaxed);
         assert!(matches!(
-            realm.inspect_ordinary(id, &[]),
+            realm.inspect_object(id, &[]),
             Err(ExecutionError::Fault(Fault::Cancelled))
         ));
     }
@@ -1081,7 +1098,7 @@ fn inspection_limits() {
         &policy,
     ))
     .unwrap();
-    let Value::Object(id) = run(realm.execute(&code)).unwrap() else {
+    let Some(id) = run(realm.execute_object(&code)).unwrap() else {
         panic!();
     };
     for limit in [0, 1] {
@@ -1156,34 +1173,45 @@ fn nested_scripts_use_guest_frames() {
         .unwrap();
 }
 
-/// Invalid handles in any input stop before dispatch. A rejected input
-/// consumes fuel through that position and leaves the realm usable.
+fn collision_bigint(number: u32) -> String {
+    format!(
+        include_str!("cases/collision_bigint.js.in"),
+        number = number
+    )
+}
+
+fn collision_string(text: &str) -> String {
+    format!(include_str!("cases/collision_string.js.in"), text = text)
+}
+
+/// A foreign handle at any position stops before charging or dispatching.
+/// The caller can retry the same service with local arguments.
 #[test]
 fn call_checks_receiver_then_arguments() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let function = run(realm.install(None, "read", METHOD)).unwrap();
-        let fuel = || {
-            realm
-                .snapshot(&mut Output::new(Encoding::Fixed))
-                .unwrap()
-                .budget()
-                .used(Resource::Fuel)
+        let peer = Realm::new(&host, &policy);
+        let id = run(realm.install(None, "read", METHOD)).unwrap();
+        let peer_id = run(peer.install(None, "read", METHOD)).unwrap();
+        assert_eq!(id.id(), peer_id.id());
+        let program =
+            |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let retain = |realm: &Realm<'_, Services>, source| {
+            run(realm.execute_value(&program(source))).unwrap()
         };
-        let mut expected = fuel();
-        let id = function.get().unwrap();
-        let valid = [
-            Value::BigInt(BigIntId::new(0)),
-            Value::Number(42.0),
-            Value::Object(id),
-        ];
+        let zero = collision_bigint(0);
+        let valid = [retain(&realm, &zero), ValueHandle::Number(42.0), id.value()];
         let invalid = [
-            Value::Object(ObjectId::new(u32::MAX)),
-            Value::String(StringId::new(id.index())),
-            Value::Symbol(SymbolId::new(id.index())),
-            Value::BigInt(BigIntId::new(1)),
+            peer_id.value(),
+            retain(&peer, &collision_string("text")),
+            retain(
+                &peer,
+                include_str!("cases/call_checks_receiver_then_arguments.js"),
+            ),
+            retain(&peer, &zero),
         ];
+        let fuel = realm.used(Resource::Fuel).unwrap();
         for position in 0..valid.len() {
             for value in invalid {
                 let mut inputs = valid;
@@ -1193,8 +1221,7 @@ fn call_checks_receiver_then_arguments() {
                     Err(ExecutionError::Fault(Fault::InvalidState))
                 ));
             }
-            expected += invalid.len() * (position + 1);
-            assert_eq!(fuel(), expected);
+            assert_eq!(realm.used(Resource::Fuel).unwrap(), fuel);
         }
         assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(
@@ -1202,6 +1229,525 @@ fn call_checks_receiver_then_arguments() {
             valid[1]
         );
         assert_eq!(host.requests.load(Relaxed), 1);
-        assert_eq!(*host.receiver.lock().unwrap(), Some(valid[0]));
+        assert_eq!(*host.receiver.lock().unwrap(), Some(valid[0].raw()));
     }
+}
+
+/// Same-shaped realms can contain different private data in identical slots.
+#[test]
+fn identical_slots_do_not_authorize_a_call() {
+    let policy = Policy::default();
+    let left = Realm::new(&Local, &policy);
+    let right = Realm::new(&Local, &policy);
+    let code = |s| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let first = run(left.execute_value(&code(include_str!(
+        "cases/identical_slots_do_not_authorize_a_call.js"
+    ))))
+    .unwrap();
+    let second = run(right.execute_value(&code(include_str!(
+        "cases/identical_slots_do_not_authorize_a_call_2.js"
+    ))))
+    .unwrap();
+    assert_eq!(first.raw(), second.raw());
+    assert_ne!(first, second);
+    let source = code(include_str!(
+        "cases/identical_slots_do_not_authorize_a_call_3.js"
+    ));
+    let a = run(left.execute_object(&source)).unwrap().unwrap();
+    let b = run(right.execute_object(&source)).unwrap().unwrap();
+    assert_eq!(a.id(), b.id());
+    assert_ne!(a, b);
+    assert_eq!(
+        run(left.call(a, first, &[])).unwrap(),
+        ValueHandle::Number(17.0)
+    );
+    let before = right.used(Resource::Fuel).unwrap();
+    for result in [
+        run(right.call(b, first, &[])),
+        run(right.call(b, ValueHandle::Undefined, &[first])),
+        run(right.call(a, second, &[])),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+    assert_eq!(before, right.used(Resource::Fuel).unwrap());
+    assert_eq!(
+        run(right.call(b, second, &[])).unwrap(),
+        ValueHandle::Number(99.0)
+    );
+}
+
+/// A peer's matching slots must not expose the local data or mint a
+/// callable handle from a promise's rejection reason.
+#[test]
+fn inspection_slot_collisions() {
+    let policy = Policy::default();
+    let left = Realm::new(&Local, &policy);
+    let right = Realm::new(&Local, &policy);
+    let read = |realm: &Realm<'_, Local>, source: &str| {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute_value(&code)).unwrap()
+    };
+    let (ValueHandle::String(text), ValueHandle::String(other_text)) = (
+        read(&left, &collision_string("17")),
+        read(&right, &collision_string("99")),
+    ) else {
+        panic!("expected strings")
+    };
+    let (ValueHandle::BigInt(n), ValueHandle::BigInt(other_n)) = (
+        read(&left, &collision_bigint(17)),
+        read(&right, &collision_bigint(99)),
+    ) else {
+        panic!("expected integers")
+    };
+    let promise = read(&left, include_str!("cases/inspection_slot_collisions.js"))
+        .object()
+        .unwrap();
+    let other = read(
+        &right,
+        include_str!("cases/inspection_slot_collisions_2.js"),
+    )
+    .object()
+    .unwrap();
+    assert_eq!(text.id(), other_text.id());
+    assert_eq!(n.id(), other_n.id());
+    assert_eq!(promise.id(), other.id());
+
+    let before = right.used(Resource::Fuel).unwrap();
+    assert!(matches!(
+        right.with_string(text, |_| unreachable!()),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        right.with_bigint(n, |_, _| unreachable!()),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        right.promise_result(promise),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        right.preview_object(promise, 1, |_, _| unreachable!()),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert_eq!(before, right.used(Resource::Fuel).unwrap());
+    assert_eq!(
+        right
+            .with_string(other_text, String::from_utf16_lossy)
+            .unwrap(),
+        "99"
+    );
+    right
+        .with_bigint(other_n, |negative, words| {
+            assert!(!negative);
+            assert_eq!(words, [99]);
+        })
+        .unwrap();
+    let Err(ExecutionError::Exception(ValueHandle::Object(f))) = right.promise_result(other) else {
+        panic!("expected a local function")
+    };
+    assert_eq!(
+        run(right.call(f, ValueHandle::Undefined, &[])).unwrap(),
+        ValueHandle::Number(99.0)
+    );
+    assert!(matches!(
+        run(left.call(f, ValueHandle::Undefined, &[])),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+}
+
+/// An abandoned mirror request preserves its key through the next call.
+#[test]
+fn abandoned_mirror_detach() {
+    let source = include_str!("cases/abandoned_mirror_detach.js");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(9),
+        };
+        run(realm.install(None, "retire", binding)).unwrap();
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        let again = run(compile(
+            &Local,
+            include_str!("cases/abandoned_mirror_detach_2.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(run(realm.execute(&again)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A discarded alias proposal must not join buffers from a later call
+/// with the same argument positions.
+#[test]
+fn abandoned_local_alias() {
+    let source = include_str!("cases/abandoned_local_alias.js");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::Function {
+            arity: 2,
+            service: ExtensionId::new(11),
+        };
+        let id = run(realm.install(None, "alias", binding)).unwrap();
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+        realm.bind_function(id, Some(ExtensionId::new(10))).unwrap();
+        let replay = run(compile(
+            &Local,
+            include_str!("cases/abandoned_local_alias_2.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(run(realm.execute(&replay)).unwrap(), Value::Number(42.0));
+    }
+}
+
+/// A missing script argument must not evaluate text from the same
+/// slot in another realm.
+#[test]
+fn foreign_script() {
+    let policy = Policy::default();
+    let code = |s| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let one = code(include_str!("cases/foreign_script.js"));
+    let two = code(include_str!("cases/foreign_script_2.js"));
+    let run_one = code(include_str!("cases/foreign_script_3.js"));
+    let run_two = code(include_str!("cases/foreign_script_4.js"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        host.allow_scripts.store(true, Relaxed);
+        let left = Realm::new(&host, &policy);
+        let right = Realm::new(&host, &policy);
+        run(left.install(None, "script", SCRIPT)).unwrap();
+        run(right.install(None, "script", SCRIPT)).unwrap();
+        assert_eq!(
+            run(left.execute(&one)).unwrap(),
+            run(right.execute(&two)).unwrap()
+        );
+        assert_eq!(run(left.execute(&run_one)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(right.execute(&run_two)).unwrap(), Value::Number(0.0));
+    }
+}
+
+/// An intrinsic lookup cannot recover an argument from another invocation.
+#[test]
+fn foreign_intrinsic() {
+    let policy = Policy::default();
+    let code = |s| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let one = code(include_str!("cases/foreign_intrinsic.js"));
+    let two = code(include_str!("cases/foreign_intrinsic_2.js"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let left = Realm::new(&host, &policy);
+        let right = Realm::new(&host, &policy);
+        let binding = |i| HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(i),
+        };
+        let first = run(left.install(None, "probe", binding(12))).unwrap();
+        let second = run(right.install(None, "probe", binding(12))).unwrap();
+        assert_eq!(first.id(), second.id());
+        assert_ne!(first, second);
+        assert_eq!(run(left.execute(&one)).unwrap(), Value::Boolean(true));
+        assert_eq!(run(right.execute(&two)).unwrap(), Value::Boolean(false));
+    }
+}
+
+/// An echoed handle cannot disclose unpassed text in another realm.
+#[test]
+fn raw_value_replay() {
+    let policy = Policy::default();
+    let code = |s| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let one = code(include_str!("cases/raw_value_replay.js"));
+    let two = code(include_str!("cases/raw_value_replay_2.js"));
+    let echo = code(include_str!("cases/raw_value_replay_3.js"));
+    let stale = code(include_str!("cases/raw_value_replay_4.js"));
+    let host = Services::default();
+    let left = Realm::new(&host, &policy);
+    let right = Realm::new(&host, &policy);
+    run(left.install(
+        None,
+        "probe",
+        HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(13),
+        },
+    ))
+    .unwrap();
+    run(right.install(
+        None,
+        "probe",
+        HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(13),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        run(left.execute(&one)).unwrap(),
+        run(right.execute(&two)).unwrap()
+    );
+    assert_eq!(run(left.execute(&echo)).unwrap(), Value::Boolean(true));
+    assert_eq!(run(right.execute(&stale)).unwrap(), Value::Boolean(false));
+    assert_eq!(run(right.execute(&echo)).unwrap(), Value::Boolean(true));
+}
+
+/// The current binding selects the input and whether to throw it.
+#[test]
+fn forwarded_receiver() {
+    let policy = Policy::default();
+    let host = Services::default();
+    let realm = Realm::new(&host, &policy);
+    for (name, service) in [("echo", 13), ("give", 14), ("raise", 15)] {
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(service),
+        };
+        run(realm.install(None, name, binding)).unwrap();
+    }
+    let source = include_str!("cases/forwarded_receiver.js");
+    let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+/// A saved function in one realm must not select the same slot in a peer.
+#[test]
+fn checkpoint_selects_its_own_objects() {
+    let policy = Policy::default();
+    let host = Services::default();
+    let a = Realm::new(&host, &policy);
+    let b = Realm::new(&host, &policy);
+    let [left, right] = [
+        (
+            &a,
+            include_str!("cases/checkpoint_selects_its_own_objects.js"),
+        ),
+        (
+            &b,
+            include_str!("cases/checkpoint_selects_its_own_objects_2.js"),
+        ),
+    ]
+    .map(|(realm, source)| {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute_object(&code)).unwrap().unwrap()
+    });
+    assert_eq!(left.id(), right.id());
+    let mut data = Output::new(Encoding::Fixed);
+    let left = a.retain_object(left).unwrap();
+    let right = b.retain_object(right).unwrap();
+    let saved = b.snapshot(&mut data).unwrap();
+    let copy = run(Realm::restore(&host, &policy, &saved, &mut data.input())).unwrap();
+    let spent = copy.used(Resource::Fuel).unwrap();
+    assert!(saved.object(left.key()).is_none());
+    let token = saved.object(right.key()).unwrap();
+    assert_eq!(token.id(), right.key().id());
+    let second = b.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    let wrong = second.object(right.key()).unwrap();
+    assert!(matches!(
+        copy.restored_object(wrong),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let newer = run(b.install(None, "later", METHOD)).unwrap();
+    assert!(
+        saved
+            .object(b.retain_object(newer).unwrap().key())
+            .is_none()
+    );
+    assert_eq!(copy.used(Resource::Fuel).unwrap(), spent);
+    let live = copy.restored_object(token).unwrap();
+    assert_eq!(
+        run(copy.call(
+            copy.object_handle(&live).unwrap(),
+            ValueHandle::Undefined,
+            &[]
+        ))
+        .unwrap(),
+        ValueHandle::Number(99.0)
+    );
+}
+
+/// Only the host's paired decoder can recover a persisted slot. A later
+/// allocation must not bring an out-of-range slot into scope.
+#[test]
+fn persisted_objects_use_the_restored_extent() {
+    let policy = Policy::default();
+    let host = Services::default();
+    let original = Realm::new(&host, &policy);
+    let method = run(original.install(None, "read", METHOD)).unwrap();
+    let mut data = Output::new(Encoding::Fixed);
+    let method = original.retain_object(method).unwrap();
+    let metadata = original.snapshot(&mut data).unwrap();
+    let checkpoint =
+        jillclimb::Checkpoint::from_trusted_parts(&host, metadata.budget(), metadata.bytes())
+            .unwrap();
+    let restored = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut data.input(),
+    ))
+    .unwrap();
+    let attached = checkpoint.trusted_object(method.key().id());
+    let read = restored.restored_object(attached).unwrap();
+    assert_eq!(read.key().id(), method.key().id());
+    assert_ne!(read.key(), method.key());
+    let read = restored.object_handle(&read).unwrap();
+    restored
+        .bind_function(read, Some(ExtensionId::new(1)))
+        .unwrap();
+    let later = run(restored.install(None, "later", METHOD)).unwrap();
+    let later = restored.retain_object(later).unwrap();
+    for id in [jillclimb::HandleId::new(u64::MAX), later.key().id()] {
+        let missing = checkpoint.trusted_object(id);
+        assert!(matches!(
+            restored.restored_object(missing),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+}
+
+/// Guest callbacks preserve independent, private native continuations and
+/// propagate exceptions from both argument collection and the callee.
+#[test]
+fn guest_callback() {
+    let policy = Policy::default();
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: ExtensionId::new(NATIVE + 13),
+    };
+    let program = run(compile(
+        &Local,
+        include_str!("cases/guest_callback.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    // An invented reply cannot advance a parked callback. Once the
+    // native action is committed, ordinary replacement leaves it intact.
+    for delivery in [Delivery::SkipResume, Delivery::Replace, Delivery::Normal] {
+        let host = Services {
+            delivery,
+            ..Services::default()
+        };
+        let realm = Realm::new(&host, &policy);
+        run(realm.install(None, "method", binding)).unwrap();
+        let result = run(realm.execute(&program));
+        if matches!(delivery, Delivery::SkipResume) {
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+        } else {
+            assert_eq!(result.unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
+/// The same host can grant native output to one service and reject it
+/// for all of the other functions installed on the same heap.
+#[test]
+fn native_api_is_binding_specific() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: ExtensionId::new(17),
+    };
+    let method = run(realm.install(None, "ordinary", binding)).unwrap();
+    assert_eq!(
+        run(realm.call(method, ValueHandle::Undefined, &[])).unwrap(),
+        ValueHandle::Boolean(true)
+    );
+}
+
+/// Results use the realm's intrinsics and own data properties even when
+/// guest code replaces global constructors and adds inherited setters.
+#[test]
+fn host_output() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(NATIVE + 9),
+    };
+    run(realm.install(None, "emit", binding)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/host_output.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    assert_eq!(host.requests.load(Relaxed), 1);
+}
+
+/// Invalid output retains the interpreter fault even if the host returns
+/// its own error or claims success. The guest cannot catch that fault.
+#[test]
+fn invalid_output() {
+    let policy = Policy::default();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/emit_array.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for service in [10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(NATIVE + service),
+        };
+        run(realm.install(None, "emit", binding)).unwrap();
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert_eq!(host.requests.load(Relaxed), 1);
+    }
+}
+
+/// Exhaustion while building a host result parks the original call and
+/// cancellation ends the wait without issuing a second request.
+#[test]
+fn suspended_output() {
+    let host = Services::default();
+    let mut policy = Policy::permissive();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/emit_array.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    policy.set(Resource::Fuel, Limit::Finite(32_768));
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(NATIVE + 11),
+    };
+    run(realm.install(None, "emit", binding)).unwrap();
+    let mut request = pin!(realm.execute(&program));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(host.requests.load(Relaxed), 1);
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    host.cancelled.store(true, Relaxed);
+    assert!(matches!(
+        request.as_mut().poll(&mut cx),
+        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+    ));
+    assert_eq!(host.requests.load(Relaxed), 1);
 }

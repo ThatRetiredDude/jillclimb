@@ -1,0 +1,8 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+let refused = false;
+try {{
+  WebAssembly.Module.exports(module);
+}} catch (error) {{
+  refused = error === null;
+}}
+refused && WebAssembly.Module.exports(module).length === 0;

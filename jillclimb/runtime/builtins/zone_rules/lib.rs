@@ -3,7 +3,7 @@
 
 #![no_std]
 
-use jillclimb_time_zone::Zone;
+use jillclimb_time_zone::Primary;
 
 const SECOND: i128 = 1_000_000_000;
 const DAY: i128 = 86_400 * SECOND;
@@ -18,19 +18,11 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// Every valid token has an entry. The generator enumerates tokens from
+    /// Each primary zone has an entry. The generator enumerates tokens from
     /// the same version of `time_zone` and checks coverage before emission.
-    pub fn new(zone: Zone) -> Self {
+    pub fn new(zone: Primary) -> Self {
         Self {
-            data: TABLES
-                .zones
-                .get(usize::from(zone.token()))
-                .unwrap_or(&Offsets {
-                    initial: 0,
-                    standard: &[],
-                    history: &[],
-                    cycle: &[],
-                }),
+            data: zone.select(TABLES.zones),
         }
     }
 
@@ -181,7 +173,7 @@ type Row = [u8; 12];
 
 struct Tables {
     start: i128,
-    zones: &'static [Offsets],
+    zones: &'static [Offsets; Primary::COUNT],
 }
 
 struct Offsets {

@@ -1,0 +1,10 @@
+(module
+        (type $f (func (result i32)))
+        (func $hidden (type $f) i32.const {n})
+        (table (export "t") 1 2 funcref)
+        (global (export "slot") (mut funcref) (ref.null func))
+        (tag (export "event") (param funcref))
+        (elem (i32.const 0) $hidden)
+        (func (export "make") (result (ref $f)) ref.func $hidden)
+        (func (export "apply") (param (ref $f)) (result i32)
+            local.get 0 call_ref $f))

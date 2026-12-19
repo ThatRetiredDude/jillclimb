@@ -3,9 +3,10 @@
 
 use core::pin::pin;
 
-use jillclimb_array_read::{Mode, Step};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{ArrayIteration, Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{
+    ArrayCursor, ArrayIteration, ArrayStep, Batch, Heap, HeapHost, ObjectKind, PendingGetter,
+};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
@@ -19,17 +20,12 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Length(Cursor, jillclimb_array_length::Resume),
-    Element(Item),
+    Element(PendingGetter<Item>),
 }
 
 /// The source and position are captured before reading the length.
 #[derive(Clone, Copy, Debug)]
-struct Cursor {
-    iterator: ObjectId,
-    source: ObjectId,
-    position: Length,
-    kind: ArrayIteration,
-}
+struct Cursor(ArrayCursor);
 
 impl Cursor {
     async fn read<H>(
@@ -48,16 +44,8 @@ impl Cursor {
                 return Ok(step.map_resume(|resume| Resume(Phase::Length(self, resume))));
             }
         };
-        // A nested next call while reading the length can change the
-        // index or clear the source. Change only the slot the spec sets.
-        let mut advanced = heap.kind(self.iterator)?;
-        let ObjectKind::ArrayIterator { array, kind, .. } = advanced else {
-            return Err(Fault::InvalidState);
-        };
-        if kind != self.kind || array.is_some_and(|id| id != self.source) {
-            return Err(Fault::InvalidState);
-        }
-        let item = Item::advance(&mut advanced, self.position, length)?;
+        let advanced = self.0.advance(heap, length)?;
+        let item = Item::for_step(&advanced);
         let value = if let Some(index) = item.element() {
             // An intercepted Get may intern this name. Make room
             // before opening the batch so it can be published with
@@ -69,38 +57,31 @@ impl Cursor {
                     .len();
                 pin!(heap.reserve(host, budget, 1, units)).await?;
             }
+            let pending = heap.suspend_getter(item)?;
             let mut batch = heap.batch();
-            let got = pin!(jillclimb_array_read::begin(
+            let got = pin!(jillclimb_array_read::get(
                 host,
                 budget,
                 &mut batch,
-                self.source,
-                index,
-                Mode::Dense
+                &mut self.0.source().into(),
+                index
             ))
             .await?;
             match got {
-                Step::Absent => return Err(Fault::InvalidState),
-                Step::Value(value) => value,
-                Step::Invoke(step) => {
+                CallStep::Complete(BuiltinStep::Return(value)) => value,
+                step @ (CallStep::Complete(_)
+                | CallStep::Call { .. }
+                | CallStep::Forward { .. }) => {
                     // Dense Get never tests presence. Advance before any
                     // trap or getter, including one that re-enters or throws.
-                    batch.commit_kind(host, budget, self.iterator, advanced)?;
-                    return Ok(step.map_resume(|_| Resume(Phase::Element(item))));
+                    batch.commit_array_step(host, budget, advanced)?;
+                    return Ok(step.map_resume(|()| Resume(Phase::Element(pending))));
                 }
             }
         } else {
             Value::Undefined
         };
-        pin!(publish(
-            host,
-            budget,
-            heap,
-            item,
-            value,
-            Some((self.iterator, advanced))
-        ))
-        .await
+        pin!(publish(host, budget, heap, item, value, Some(advanced))).await
     }
 }
 
@@ -115,26 +96,13 @@ pub enum Item {
 }
 
 impl Item {
-    /// Update a copy of the current slots using the previously captured
-    /// position. The caller publishes the slots with the result or getter.
-    pub fn advance<E>(
-        slots: &mut ObjectKind,
-        position: Length,
-        length: Length,
-    ) -> Result<Self, Fault<E>> {
-        let ObjectKind::ArrayIterator { array, index, kind } = slots else {
-            return Err(Fault::InvalidState);
-        };
-        if position.get() >= length.get() {
-            *array = None;
-            return Ok(Self::Done);
+    pub fn for_step(step: &ArrayStep) -> Self {
+        match step.item() {
+            None => Self::Done,
+            Some((ArrayIteration::Key, position)) => Self::Key(position),
+            Some((ArrayIteration::Value, position)) => Self::Value(position),
+            Some((ArrayIteration::Entry, position)) => Self::Entry(position),
         }
-        *index = position.get().checked_add(1).ok_or(Fault::Overflow)?;
-        Ok(match kind {
-            ArrayIteration::Key => Self::Key(position),
-            ArrayIteration::Value => Self::Value(position),
-            ArrayIteration::Entry => Self::Entry(position),
-        })
     }
 
     pub const fn element(self) -> Option<usize> {
@@ -210,6 +178,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() || matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
@@ -218,7 +187,7 @@ where
         let Value::Object(iterator) = call.receiver else {
             return Ok(TYPE_ERROR);
         };
-        let ObjectKind::ArrayIterator { array, index, kind } = heap.kind(iterator)? else {
+        let ObjectKind::ArrayIterator { array, .. } = heap.kind(iterator)? else {
             return Ok(TYPE_ERROR);
         };
         let Some(source) = array else {
@@ -232,12 +201,10 @@ where
             ))
             .await;
         };
-        let cursor = Cursor {
-            iterator,
-            source,
-            position: Length::new(index).ok_or(Fault::InvalidState)?,
-            kind,
-        };
+        let cursor = Cursor(heap.array_cursor(iterator)?);
+        if cursor.0.source() != source {
+            return Err(Fault::InvalidState);
+        }
         // Typed array iteration requires a current buffer witness. Never
         // substitute the user-visible length property for this check.
         if matches!(heap.kind(source)?, ObjectKind::TypedArray { .. }) {
@@ -268,16 +235,7 @@ where
     let mut batch = heap.batch();
     let array = jillclimb_to_object::to_object_in(host, budget, &mut batch, call.receiver)?
         .ok_or(Fault::InvalidState)?;
-    let iterator = batch.create_object(
-        host,
-        budget,
-        ObjectKind::ArrayIterator {
-            array: Some(array),
-            index: 0,
-            kind,
-        },
-        Some(prototype),
-    )?;
+    let iterator = batch.array_iterator(host, budget, array, kind, Some(prototype))?;
     budget.check(host)?;
     batch.commit();
     Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
@@ -297,15 +255,18 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     match resume.0 {
         Phase::Length(cursor, resume) => {
+            cursor.0.check(heap)?;
             let length = pin!(jillclimb_array_length::resume(
                 host, budget, heap, resume, result
             ))
             .await?;
             pin!(cursor.read(host, budget, heap, length)).await
         }
-        Phase::Element(item) => {
+        Phase::Element(pending) => {
+            let item = pending.enter(heap)?;
             budget.charge_fuel(host, 1).await?;
             let value = match result {
                 Ok(value) => value,
@@ -326,7 +287,7 @@ async fn publish<H>(
     heap: &mut Heap<H>,
     item: Item,
     value: Value,
-    update: Option<(ObjectId, ObjectKind)>,
+    update: Option<ArrayStep>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
@@ -334,8 +295,8 @@ where
     pin!(item.reserve(host, budget, heap)).await?;
     let mut batch = heap.batch();
     let result = item.create(host, budget, &mut batch, value)?;
-    if let Some((iterator, kind)) = update {
-        batch.commit_kind(host, budget, iterator, kind)?;
+    if let Some(step) = update {
+        batch.commit_array_step(host, budget, step)?;
     } else {
         budget.check(host)?;
         batch.commit();

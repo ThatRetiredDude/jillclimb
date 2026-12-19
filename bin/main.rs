@@ -8,9 +8,9 @@ use std::pin::pin;
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 use jillclimb::{
-    BigInt, BigIntId, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, StringId,
-    Value, compile,
+    BigInt, BigIntHandle, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
+    Fault, Goal, Host, HostBinding, HostDispatch, HostResult, Limit, Policy, Realm, Resource,
+    StringHandle, ValueHandle, compile,
 };
 use jillclimb_local_storage::implement_storage;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -181,7 +181,7 @@ impl Shell {
         };
         realm.install(None, "print", print).await?;
         let console = realm.install(None, "console", HostBinding::Object).await?;
-        realm.install(Some(&console), "log", print).await?;
+        realm.install(Some(console), "log", print).await?;
 
         let source = match input {
             Input::Code(source) => {
@@ -280,7 +280,7 @@ impl Shell {
                         return Err(error);
                     }
                     eprintln!("{error}");
-                    Value::Undefined
+                    ValueHandle::Undefined
                 }
             };
             if realm.has_unhandled_rejection()? {
@@ -291,7 +291,7 @@ impl Shell {
         Ok(())
     }
 
-    async fn evaluate(&self, realm: &Realm<'_, Self>, source: &str) -> Result<Value> {
+    async fn evaluate(&self, realm: &Realm<'_, Self>, source: &str) -> Result<ValueHandle> {
         let program = pin!(compile(self, source, self.options, &self.policy)).await?;
         let (result, thrown) = match pin!(realm.execute_owned(&program)).await {
             Ok(value) => (value, false),
@@ -303,7 +303,7 @@ impl Shell {
             Err(ExecutionError::Fault(error)) => return Err(error.into()),
         };
         while pin!(realm.run_next_job()).await? {}
-        let value = result.get()?;
+        let value = realm.value_handle(&result)?;
         if thrown {
             let error = ExecutionError::<io::Error>::Exception(value);
             if let Some(kind) = realm.error_kind(value)? {
@@ -312,15 +312,15 @@ impl Shell {
             return Err(error.into());
         }
         match (self.options.goal, value) {
-            (Goal::Module, Value::Object(promise)) => realm
+            (Goal::Module, ValueHandle::Object(promise)) => realm
                 .promise_result(promise)?
                 .context("module evaluation is still pending"),
             _ => Ok(value),
         }
     }
 
-    async fn show(&self, realm: &Realm<'_, Self>, value: Value) -> io::Result<()> {
-        if !self.quiet && value != Value::Undefined {
+    async fn show(&self, realm: &Realm<'_, Self>, value: ValueHandle) -> io::Result<()> {
+        if !self.quiet && value != ValueHandle::Undefined {
             let text = display(
                 value,
                 |id| {
@@ -352,7 +352,7 @@ impl Host for Shell {
         &self,
         request: jillclimb::Request,
     ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb::PumpError>> + Send {
-        self.exhausted.get_or_init(|| request.resource);
+        self.exhausted.get_or_init(|| request.resource());
         std::future::pending()
     }
 }
@@ -375,24 +375,26 @@ implement_storage!(Shell => shell_storage, jillclimb_local_storage::ADDRESSABLE_
 
 impl ExtensionHost for Shell {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> io::Result<Option<HostResult>> {
+        request: HostDispatch<'_, Self>,
+    ) -> io::Result<Option<HostResult<'_, Self>>> {
+        let (_, service, call) = request.into_parts();
         if service != PRINT {
             return Ok(None);
         }
         let mut out = BufWriter::new(tokio::io::stdout());
-        for (index, &value) in call.arguments().iter().enumerate() {
+        for (index, value) in call.values().enumerate() {
             let text = display(
                 value,
-                |id| {
+                |_| {
                     Ok(String::from_utf16_lossy(
-                        call.string(id).map_err(io::Error::other)?,
+                        call.string(jillclimb::HostInput::Argument(index))
+                            .map_err(io::Error::other)?,
                     ))
                 },
-                |id| {
-                    let n = call.bigint(id).map_err(io::Error::other)?;
+                |_| {
+                    let n = call
+                        .bigint(jillclimb::HostInput::Argument(index))
+                        .map_err(io::Error::other)?;
                     Ok(bigint(n.negative(), n.limbs()))
                 },
             )?;
@@ -403,7 +405,7 @@ impl ExtensionHost for Shell {
         }
         out.write_all(b"\n").await?;
         out.flush().await?;
-        Ok(Some(HostResult::Return(Value::Undefined)))
+        Ok(Some(HostResult::Return(jillclimb::Immediate::Undefined)))
     }
 }
 
@@ -439,21 +441,21 @@ fn parse_limit(s: &str) -> Result<Limit, &'static str> {
 }
 
 fn display(
-    value: Value,
-    string: impl FnOnce(StringId) -> io::Result<String>,
-    integer: impl FnOnce(BigIntId) -> io::Result<String>,
+    value: ValueHandle,
+    string: impl FnOnce(StringHandle) -> io::Result<String>,
+    integer: impl FnOnce(BigIntHandle) -> io::Result<String>,
 ) -> io::Result<String> {
     Ok(match value {
-        Value::Undefined => "undefined".into(),
-        Value::Null => "null".into(),
-        Value::Boolean(b) => b.to_string(),
-        Value::Number(f64::INFINITY) => "Infinity".into(),
-        Value::Number(f64::NEG_INFINITY) => "-Infinity".into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(id) => return string(id),
-        Value::BigInt(id) => return integer(id),
-        Value::Object(_) => "[object]".into(),
-        Value::Symbol(_) => "[symbol]".into(),
+        ValueHandle::Undefined => "undefined".into(),
+        ValueHandle::Null => "null".into(),
+        ValueHandle::Boolean(b) => b.to_string(),
+        ValueHandle::Number(f64::INFINITY) => "Infinity".into(),
+        ValueHandle::Number(f64::NEG_INFINITY) => "-Infinity".into(),
+        ValueHandle::Number(n) => n.to_string(),
+        ValueHandle::String(id) => return string(id),
+        ValueHandle::BigInt(id) => return integer(id),
+        ValueHandle::Object(_) => "[object]".into(),
+        ValueHandle::Symbol(_) => "[symbol]".into(),
     })
 }
 

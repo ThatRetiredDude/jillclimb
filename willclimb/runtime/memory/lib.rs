@@ -2,33 +2,301 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+// Keep even the instruction handlers outside the module with raw mutable
+// access. Borrowing a destination records its exact bounds before any write.
+#[expect(
+    clippy::inline_modules,
+    reason = "enforce privacy in a single-source crate"
+)]
+mod writes {
+    use super::{Range, Trap, Value, range};
+
+    /// Contiguous envelope of writes and compare-exchanges since the last host synchronization.
+    #[derive(Default)]
+    pub struct Modified(Range<usize>);
+
+    impl Modified {
+        pub const fn restored(pending: Range<usize>) -> Self {
+            Self(pending)
+        }
+
+        fn include(&mut self, range: Range<usize>) {
+            if self.0.is_empty() {
+                self.0 = range;
+            } else if !range.is_empty() {
+                self.0.start = self.0.start.min(range.start);
+                self.0.end = self.0.end.max(range.end);
+            }
+        }
+
+        pub const fn range(&self) -> Range<usize> {
+            self.0.start..self.0.end
+        }
+    }
+
+    /// Memory and table copies share overlap handling. Only linear memory
+    /// has a write log, and its destination must always borrow that log.
+    pub trait Element: Copy {
+        type Log<'a>: Send;
+        const BOUNDS: Trap;
+        fn record(log: &mut Self::Log<'_>, to: Range<usize>);
+    }
+
+    impl Element for u8 {
+        type Log<'a> = &'a mut Modified;
+        const BOUNDS: Trap = Trap::MemoryBounds;
+
+        fn record(log: &mut Self::Log<'_>, to: Range<usize>) {
+            log.include(to);
+        }
+    }
+
+    impl Element for Value {
+        type Log<'a> = ();
+        const BOUNDS: Trap = Trap::TableBounds;
+
+        fn record(_: &mut (), _: Range<usize>) {}
+    }
+
+    pub struct Writes<'a, T: Element> {
+        slice: &'a mut [T],
+        modified: T::Log<'a>,
+    }
+
+    impl<'a> Writes<'a, u8> {
+        pub const fn memory(slice: &'a mut [u8], modified: &'a mut Modified) -> Self {
+            Self { slice, modified }
+        }
+
+        pub fn into_mut(self) -> &'a mut [u8] {
+            self.modified.include(0..self.slice.len());
+            self.slice
+        }
+
+        pub(super) fn store(&mut self, addr: usize, src: &[u8], n: usize) -> Result<(), Trap> {
+            let src = src.get(..n).ok_or(Trap::MemoryBounds)?;
+            let to = range(addr, n, self.slice.len(), Trap::MemoryBounds)?;
+            self.get_mut(to)
+                .ok_or(Trap::MemoryBounds)?
+                .copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    impl<'a> Writes<'a, Value> {
+        pub const fn table(slice: &'a mut [Value]) -> Self {
+            Self {
+                slice,
+                modified: (),
+            }
+        }
+    }
+
+    impl<T: Element> Writes<'_, T> {
+        pub const fn read(&self) -> &[T] {
+            self.slice
+        }
+
+        pub fn get_mut(&mut self, to: Range<usize>) -> Option<&mut [T]> {
+            let dst = self.slice.get_mut(to.clone())?;
+            T::record(&mut self.modified, to);
+            Some(dst)
+        }
+
+        pub fn copy_within(&mut self, from: Range<usize>, offset: usize) -> Result<(), Trap> {
+            let len = self
+                .slice
+                .get(from.clone())
+                .ok_or(Trap::InvalidState)?
+                .len();
+            let to = range(offset, len, self.slice.len(), Trap::InvalidState)?;
+            let window = self
+                .slice
+                .get_mut(from.start.min(offset)..from.end.max(to.end))
+                .ok_or(Trap::InvalidState)?;
+            T::record(&mut self.modified, to);
+            copy_within(window, len, offset > from.start)
+        }
+    }
+
+    // One range begins at zero and the other ends at the window boundary.
+    // Keep the bounds proof with the copy outside the async state machine.
+    #[inline(never)]
+    fn copy_within<T>(window: &mut [T], len: usize, right: bool) -> Result<(), Trap>
+    where
+        T: Copy,
+    {
+        let gap = window.len().checked_sub(len).ok_or(Trap::InvalidState)?;
+        if right {
+            window.copy_within(..len, gap);
+        } else {
+            window.copy_within(gap.., 0);
+        }
+        Ok(())
+    }
+}
+
 use core::ops::Range;
 
 use willclimb_types::{
-    Access, Atomic, AtomicKind, MemArg, NaturalAlign, Opcode, Packed, V128_BYTES, ValType,
-    opcode as op,
+    Access, Atomic, AtomicKind, AtomicUpdate, AtomicWidth, Load, MemArg, MemoryLane, NOTIFY_WIDTH,
+    Store, V128_BYTES, ValType,
 };
 use willclimb_value::{Trap, Value};
 
 pub use willclimb_types::PAGE_BYTES as PAGE;
 
-/// Contiguous envelope of writes and compare-exchanges since the last host synchronization.
-#[derive(Default)]
-pub struct Modified(Range<usize>);
+pub use writes::{Element, Modified, Writes};
 
-impl Modified {
-    pub fn include(&mut self, range: Range<usize>) {
-        if self.0.is_empty() {
-            self.0 = range;
-        } else if !range.is_empty() {
-            self.0.start = self.0.start.min(range.start);
-            self.0.end = self.0.end.max(range.end);
+/// Finish reading host stack storage before admitting writable memory.
+/// Execution consumes the selected instruction and cannot ask for more operands.
+pub enum Pending {
+    Read(Reading),
+    Write(Writing),
+}
+
+impl Pending {
+    pub fn pop(
+        access: Access,
+        arg: MemArg,
+        mut pop: impl FnMut() -> Result<Value, Trap>,
+    ) -> Result<Self, Trap> {
+        let read = |operation, base| {
+            Self::Read(Reading {
+                base,
+                arg,
+                operation,
+            })
+        };
+        let operation = match access {
+            Access::Load(op) => return Ok(read(Source::Load(op), pop()?)),
+            Access::LoadLane(lane) => return Ok(read(Source::Lane(lane, pop()?), pop()?)),
+            Access::Store(op) => Operation::Store(op, pop()?),
+            Access::StoreLane(lane) => Operation::StoreLane(lane, pop()?),
+            Access::Atomic(spec) => {
+                let width = spec.width();
+                let bits = |value: Value| -> Result<u64, Trap> {
+                    if width.ty() == ValType::I32 {
+                        Ok(u64::from(value.i32()?.cast_unsigned()))
+                    } else {
+                        Ok(value.i64()?.cast_unsigned())
+                    }
+                };
+                let action = match spec {
+                    Atomic::Wait32 | Atomic::Wait64 => {
+                        pop()?.i64()?;
+                        bits(pop()?)?;
+                        return Ok(read(Source::Wait(width), pop()?));
+                    }
+                    Atomic::Integer(kind, _) => match kind {
+                        AtomicKind::Load => return Ok(read(Source::Atomic(width), pop()?)),
+                        AtomicKind::Store => AtomicAction::Store(bits(pop()?)?),
+                        AtomicKind::Update(op) => AtomicAction::Update(op, bits(pop()?)?),
+                        AtomicKind::CompareExchange => AtomicAction::CompareExchange {
+                            replacement: bits(pop()?)?,
+                            expected: bits(pop()?)?,
+                        },
+                    },
+                };
+                Operation::Atomic(width, action)
+            }
+        };
+        Ok(Self::Write(Writing {
+            base: pop()?,
+            arg,
+            operation,
+        }))
+    }
+}
+
+/// A load holds no destination or write log.
+pub struct Reading {
+    base: Value,
+    arg: MemArg,
+    operation: Source,
+}
+
+impl Reading {
+    pub fn execute(self, memory: &[u8]) -> Result<Value, Trap> {
+        let (addr, bytes) = location(memory, self.base, self.arg)?;
+        match self.operation {
+            Source::Load(op) => load(op, bytes),
+            Source::Lane(index, rhs) => {
+                let mut vec = rhs.v128()?;
+                let lane = index.select(&mut vec).ok_or(Trap::InvalidState)?;
+                let n = lane.len();
+                copy(lane, bytes, n)?;
+                Ok(Value::V128(vec))
+            }
+            Source::Atomic(width) => Ok(atomic_read(width, addr, bytes)?.1),
+            Source::Wait(width) => {
+                atomic_read(width, addr, bytes)?;
+                Err(Trap::BlockingWait)
+            }
         }
     }
+}
 
-    pub const fn range(&self) -> Range<usize> {
-        self.0.start..self.0.end
+enum Source {
+    Load(Load),
+    Lane(MemoryLane, Value),
+    Atomic(AtomicWidth),
+    Wait(AtomicWidth),
+}
+
+/// All mutations, including failed compare-exchanges, require tracked storage.
+pub struct Writing {
+    base: Value,
+    arg: MemArg,
+    operation: Operation,
+}
+
+impl Writing {
+    pub fn execute(self, mut memory: Writes<'_, u8>) -> Result<Option<Value>, Trap> {
+        let (addr, _) = location(memory.read(), self.base, self.arg)?;
+        match self.operation {
+            Operation::Atomic(width, action) => atomic(width, action, memory, addr),
+            Operation::Store(op, rhs) => {
+                let n = op.shape().1.bytes();
+                match (op.shape().0, rhs) {
+                    (ValType::I32, Value::I32(v)) => memory.store(addr, &v.to_le_bytes(), n)?,
+                    (ValType::I64, Value::I64(v)) => memory.store(addr, &v.to_le_bytes(), n)?,
+                    (ValType::F32, Value::F32(v)) => memory.store(addr, &v.to_le_bytes(), n)?,
+                    (ValType::F64, Value::F64(v)) => memory.store(addr, &v.to_le_bytes(), n)?,
+                    (ValType::V128, Value::V128(v)) => memory.store(addr, &v, n)?,
+                    _ => return Err(Trap::InvalidState),
+                }
+                Ok(None)
+            }
+            Operation::StoreLane(index, rhs) => {
+                let mut vec = rhs.v128()?;
+                let lane = index.select(&mut vec).ok_or(Trap::InvalidState)?;
+                memory.store(addr, lane, lane.len())?;
+                Ok(None)
+            }
+        }
     }
+}
+
+enum Operation {
+    Store(Store, Value),
+    StoreLane(MemoryLane, Value),
+    Atomic(AtomicWidth, AtomicAction),
+}
+
+/// Every write carries its operands before touching memory.
+#[derive(Clone, Copy)]
+enum AtomicAction {
+    Store(u64),
+    Update(AtomicUpdate, u64),
+    CompareExchange { expected: u64, replacement: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Widen {
+    Byte,
+    Half,
+    Word,
 }
 
 /// Addition here must not wrap, even if the guest uses 32-bit addresses.
@@ -82,15 +350,15 @@ fn effective_address(base: Value, arg: MemArg) -> Result<usize, Trap> {
     address(base)?.checked_add(offset).ok_or(Trap::MemoryBounds)
 }
 
-fn location(bytes: &mut [u8], base: Value, arg: MemArg) -> Result<(usize, &mut [u8]), Trap> {
+fn location(bytes: &[u8], base: Value, arg: MemArg) -> Result<(usize, &[u8]), Trap> {
     let addr = effective_address(base, arg)?;
-    let memory = bytes.get_mut(addr..).ok_or(Trap::MemoryBounds)?;
+    let memory = bytes.get(addr..).ok_or(Trap::MemoryBounds)?;
     Ok((addr, memory))
 }
 
 pub fn notify_address(base: Value, arg: MemArg, len: usize) -> Result<usize, Trap> {
     let addr = effective_address(base, arg)?;
-    let n = NaturalAlign::Bits32.bytes();
+    let n = NOTIFY_WIDTH.align().bytes();
     if !addr.is_multiple_of(n) {
         return Err(Trap::UnalignedAtomic);
     }
@@ -98,98 +366,34 @@ pub fn notify_address(base: Value, arg: MemArg, len: usize) -> Result<usize, Tra
     Ok(addr)
 }
 
-pub fn access(
-    bytes: &mut [u8],
-    modified: &mut Modified,
-    op: Opcode,
-    arg: MemArg,
-    mut pop: impl FnMut() -> Result<Value, Trap>,
-) -> Result<Option<Value>, Trap> {
-    if let Some(spec) = Atomic::decode(op) {
-        return atomic(&spec, bytes, modified, arg, pop);
-    }
-    let (access, natural) = Access::decode(op).map_err(|_| Trap::InvalidState)?;
-    let n = natural.bytes();
-    let result = match access {
-        Access::Load(_) => {
-            let (_, m) = location(bytes, pop()?, arg)?;
-            load(op, m, natural)?
-        }
-        Access::Store(_) => {
-            let rhs = pop()?;
-            let (addr, m) = location(bytes, pop()?, arg)?;
-            match rhs {
-                Value::I32(v) => copy(m, &v.to_le_bytes(), n)?,
-                Value::I64(v) => copy(m, &v.to_le_bytes(), n)?,
-                Value::F32(v) => copy(m, &v.to_le_bytes(), n)?,
-                Value::F64(v) => copy(m, &v.to_le_bytes(), n)?,
-                Value::V128(v) => copy(m, &v, n)?,
-                Value::Ref(_) => return Err(Trap::InvalidState),
-            }
-            modified.include(addr..addr.saturating_add(n));
-            return Ok(None);
-        }
-        Access::LoadLane | Access::StoreLane => {
-            let rhs = pop()?;
-            let (addr, m) = location(bytes, pop()?, arg)?;
-            let mut vec = rhs.v128()?;
-            let lane = vec
-                .chunks_exact_mut(n)
-                .nth(usize::from(arg.lane))
-                .ok_or(Trap::InvalidState)?;
-            if access == Access::StoreLane {
-                copy(m, lane, n)?;
-                modified.include(addr..addr.saturating_add(n));
-                return Ok(None);
-            }
-            copy(lane, m, n)?;
-            Value::V128(vec)
-        }
-    };
-    Ok(Some(result))
-}
-
-fn load(op: Opcode, m: &[u8], natural: NaturalAlign) -> Result<Value, Trap> {
+fn load(op: Load, m: &[u8]) -> Result<Value, Trap> {
+    let natural = op.shape().1;
     Ok(match op {
-        op::I32_LOAD => Value::I32(i32::from_le_bytes(read(m)?)),
-        op::I64_LOAD => Value::I64(i64::from_le_bytes(read(m)?)),
-        op::F32_LOAD => Value::F32(u32::from_le_bytes(read(m)?)),
-        op::F64_LOAD => Value::F64(u64::from_le_bytes(read(m)?)),
-        op::I32_LOAD8_S => Value::I32(i32::from(i8::from_le_bytes(read(m)?))),
-        op::I32_LOAD8_U => Value::I32(i32::from(u8::from_le_bytes(read(m)?))),
-        op::I32_LOAD16_S => Value::I32(i32::from(i16::from_le_bytes(read(m)?))),
-        op::I32_LOAD16_U => Value::I32(i32::from(u16::from_le_bytes(read(m)?))),
-        op::I64_LOAD8_S => Value::I64(i64::from(i8::from_le_bytes(read(m)?))),
-        op::I64_LOAD8_U => Value::I64(i64::from(u8::from_le_bytes(read(m)?))),
-        op::I64_LOAD16_S => Value::I64(i64::from(i16::from_le_bytes(read(m)?))),
-        op::I64_LOAD16_U => Value::I64(i64::from(u16::from_le_bytes(read(m)?))),
-        op::I64_LOAD32_S => Value::I64(i64::from(i32::from_le_bytes(read(m)?))),
-        op::I64_LOAD32_U => Value::I64(i64::from(u32::from_le_bytes(read(m)?))),
-        op::V128_LOAD => Value::V128(read(m)?),
-        _ if op.between(op::V128_LOAD8X8_S, op::V128_LOAD32X2_U) => {
-            let (input, output) = match op {
-                op::V128_LOAD8X8_S | op::V128_LOAD8X8_U => (size_of::<u8>(), size_of::<u16>()),
-                op::V128_LOAD16X4_S | op::V128_LOAD16X4_U => (size_of::<u16>(), size_of::<u32>()),
-                _ => (size_of::<u32>(), size_of::<u64>()),
-            };
-            let signed = matches!(
-                op,
-                op::V128_LOAD8X8_S | op::V128_LOAD16X4_S | op::V128_LOAD32X2_S
-            );
-            let mut vec = [0; V128_BYTES];
-            for (dst, src) in vec.chunks_exact_mut(output).zip(
-                m.get(..natural.bytes())
-                    .ok_or(Trap::MemoryBounds)?
-                    .chunks_exact(input),
-            ) {
-                if signed && src.last().is_some_and(|b| b.cast_signed().is_negative()) {
-                    dst.fill(u8::MAX);
-                }
-                copy(dst, src, input)?;
-            }
-            Value::V128(vec)
-        }
-        _ if op.between(op::V128_LOAD8_SPLAT, op::V128_LOAD64_SPLAT) => {
+        Load::I32 => Value::I32(i32::from_le_bytes(read(m)?)),
+        Load::I64 => Value::I64(i64::from_le_bytes(read(m)?)),
+        Load::F32 => Value::F32(u32::from_le_bytes(read(m)?)),
+        Load::F64 => Value::F64(u64::from_le_bytes(read(m)?)),
+        Load::I32Bits8S => Value::I32(i32::from(i8::from_le_bytes(read(m)?))),
+        Load::I32Bits8U => Value::I32(i32::from(u8::from_le_bytes(read(m)?))),
+        Load::I32Bits16S => Value::I32(i32::from(i16::from_le_bytes(read(m)?))),
+        Load::I32Bits16U => Value::I32(i32::from(u16::from_le_bytes(read(m)?))),
+        Load::I64Bits8S => Value::I64(i64::from(i8::from_le_bytes(read(m)?))),
+        Load::I64Bits8U => Value::I64(i64::from(u8::from_le_bytes(read(m)?))),
+        Load::I64Bits16S => Value::I64(i64::from(i16::from_le_bytes(read(m)?))),
+        Load::I64Bits16U => Value::I64(i64::from(u16::from_le_bytes(read(m)?))),
+        Load::I64Bits32S => Value::I64(i64::from(i32::from_le_bytes(read(m)?))),
+        Load::I64Bits32U => Value::I64(i64::from(u32::from_le_bytes(read(m)?))),
+        Load::V128 => Value::V128(read(m)?),
+        Load::V128Bits8x8S => widen(m, Widen::Byte, true)?,
+        Load::V128Bits8x8U => widen(m, Widen::Byte, false)?,
+        Load::V128Bits16x4S => widen(m, Widen::Half, true)?,
+        Load::V128Bits16x4U => widen(m, Widen::Half, false)?,
+        Load::V128Bits32x2S => widen(m, Widen::Word, true)?,
+        Load::V128Bits32x2U => widen(m, Widen::Word, false)?,
+        Load::V128Bits8Splat
+        | Load::V128Bits16Splat
+        | Load::V128Bits32Splat
+        | Load::V128Bits64Splat => {
             let n = natural.bytes();
             let mut vec = [0; V128_BYTES];
             for dst in vec.chunks_exact_mut(n) {
@@ -197,101 +401,88 @@ fn load(op: Opcode, m: &[u8], natural: NaturalAlign) -> Result<Value, Trap> {
             }
             Value::V128(vec)
         }
-        op::V128_LOAD32_ZERO | op::V128_LOAD64_ZERO => {
+        Load::V128Bits32Zero | Load::V128Bits64Zero => {
             let mut vec = [0; V128_BYTES];
             copy(&mut vec, m, natural.bytes())?;
             Value::V128(vec)
         }
-        _ => return Err(Trap::InvalidState),
     })
+}
+
+fn widen(m: &[u8], width: Widen, signed: bool) -> Result<Value, Trap> {
+    let (input, output) = match width {
+        Widen::Byte => (size_of::<u8>(), size_of::<u16>()),
+        Widen::Half => (size_of::<u16>(), size_of::<u32>()),
+        Widen::Word => (size_of::<u32>(), size_of::<u64>()),
+    };
+    let mut vec = [0; V128_BYTES];
+    for (dst, src) in vec.chunks_exact_mut(output).zip(
+        m.get(..size_of::<u64>())
+            .ok_or(Trap::MemoryBounds)?
+            .chunks_exact(input),
+    ) {
+        if signed && src.last().is_some_and(|b| b.cast_signed().is_negative()) {
+            dst.fill(u8::MAX);
+        }
+        copy(dst, src, input)?;
+    }
+    Ok(Value::V128(vec))
 }
 
 // The store is exclusively borrowed for the entire operation. There are no
 // other agents sharing storage. The embedder handles local notifications
 // and this agent has no permission to block.
-fn atomic(
-    spec: &Atomic,
-    bytes: &mut [u8],
-    modified: &mut Modified,
-    arg: MemArg,
-    mut pop: impl FnMut() -> Result<Value, Trap>,
-) -> Result<Option<Value>, Trap> {
-    let (rhs, expected) = match spec.kind {
-        AtomicKind::Load | AtomicKind::Notify => (None, None),
-        AtomicKind::Wait | AtomicKind::CompareExchange => (Some(pop()?), Some(pop()?)),
-        AtomicKind::Store
-        | AtomicKind::Exchange
-        | AtomicKind::Add
-        | AtomicKind::Sub
-        | AtomicKind::And
-        | AtomicKind::Or
-        | AtomicKind::Xor => (Some(pop()?), None),
-    };
-    let (addr, bytes) = location(bytes, pop()?, arg)?;
-    let n = spec.align.bytes();
+fn atomic_read(width: AtomicWidth, addr: usize, bytes: &[u8]) -> Result<(u64, Value), Trap> {
+    let n = width.align().bytes();
     if !addr.is_multiple_of(n) {
         return Err(Trap::UnalignedAtomic);
     }
     let mut old = [0; size_of::<u64>()];
     copy(&mut old, bytes, n)?;
     let lhs = u64::from_le_bytes(old);
-    let bits = |value: Value| match value {
-        Value::I32(x) => Ok(u64::from(x.cast_unsigned())),
-        Value::I64(x) => Ok(x.cast_unsigned()),
-        Value::V128(_) | Value::F32(_) | Value::F64(_) | Value::Ref(_) => Err(Trap::InvalidState),
-    };
-    let result = if spec.ty == ValType::I32 {
+    let result = if width.ty() == ValType::I32 {
         Value::I32(i32::from_le_bytes(read(&old)?))
     } else {
         Value::I64(lhs.cast_signed())
     };
-    let replacement = match (spec.kind, rhs.map(bits).transpose()?) {
-        (AtomicKind::Load, _) => return Ok(Some(result)),
-        (AtomicKind::Notify, _) | (_, None) => return Err(Trap::InvalidState),
-        (AtomicKind::Wait, Some(_)) => return Err(Trap::BlockingWait),
-        (AtomicKind::Store | AtomicKind::Exchange, Some(rhs)) => Some(rhs),
-        (AtomicKind::Add, Some(rhs)) => Some(lhs.wrapping_add(rhs)),
-        (AtomicKind::Sub, Some(rhs)) => Some(lhs.wrapping_sub(rhs)),
-        (AtomicKind::And, Some(rhs)) => Some(lhs & rhs),
-        (AtomicKind::Or, Some(rhs)) => Some(lhs | rhs),
-        (AtomicKind::Xor, Some(rhs)) => Some(lhs ^ rhs),
-        (AtomicKind::CompareExchange, Some(rhs)) => {
-            let expected = bits(expected.ok_or(Trap::InvalidState)?)?;
-            (old.get(..n) == expected.to_le_bytes().get(..n)).then_some(rhs)
+    Ok((lhs, result))
+}
+
+fn atomic(
+    width: AtomicWidth,
+    action: AtomicAction,
+    mut memory: Writes<'_, u8>,
+    addr: usize,
+) -> Result<Option<Value>, Trap> {
+    let bytes = memory.read().get(addr..).ok_or(Trap::MemoryBounds)?;
+    let (lhs, result) = atomic_read(width, addr, bytes)?;
+    let n = width.align().bytes();
+    let value = match action {
+        AtomicAction::Store(rhs) => rhs,
+        AtomicAction::Update(op, rhs) => match op {
+            AtomicUpdate::Exchange => rhs,
+            AtomicUpdate::Add => lhs.wrapping_add(rhs),
+            AtomicUpdate::Sub => lhs.wrapping_sub(rhs),
+            AtomicUpdate::And => lhs & rhs,
+            AtomicUpdate::Or => lhs | rhs,
+            AtomicUpdate::Xor => lhs ^ rhs,
+        },
+        AtomicAction::CompareExchange {
+            expected,
+            replacement,
+        } => {
+            if lhs.to_le_bytes().get(..n) != expected.to_le_bytes().get(..n) {
+                // Refresh the same lane on both outcomes without storing on a miss.
+                memory
+                    .get_mut(range(addr, n, memory.read().len(), Trap::MemoryBounds)?)
+                    .ok_or(Trap::MemoryBounds)?;
+                return Ok(Some(result));
+            }
+            replacement
         }
     };
-    if let Some(value) = replacement {
-        copy(bytes, &value.to_le_bytes(), n)?;
-    }
-    // A comparison's outcome must not change how much the host mirror refreshes.
-    modified.include(addr..addr.saturating_add(n));
-    Ok((spec.kind != AtomicKind::Store).then_some(result))
-}
-
-pub const fn width(ty: Packed) -> Result<usize, Trap> {
-    Ok(match ty {
-        Packed::I8 => size_of::<u8>(),
-        Packed::I16 => size_of::<u16>(),
-        Packed::Value(ValType::I32 | ValType::F32) => size_of::<u32>(),
-        Packed::Value(ValType::I64 | ValType::F64) => size_of::<u64>(),
-        Packed::Value(ValType::V128) => V128_BYTES,
-        Packed::Value(ValType::Ref(_)) => return Err(Trap::InvalidState),
-    })
-}
-
-pub fn unpack(bytes: &[u8], ty: Packed) -> Result<Value, Trap> {
-    Ok(match ty {
-        Packed::I8 => Value::I32(i32::from(u8::from_le_bytes(read(bytes)?))),
-        Packed::I16 => Value::I32(i32::from(u16::from_le_bytes(read(bytes)?))),
-        Packed::Value(t) => match t {
-            ValType::I32 => Value::I32(i32::from_le_bytes(read(bytes)?)),
-            ValType::I64 => Value::I64(i64::from_le_bytes(read(bytes)?)),
-            ValType::F32 => Value::F32(u32::from_le_bytes(read(bytes)?)),
-            ValType::F64 => Value::F64(u64::from_le_bytes(read(bytes)?)),
-            ValType::V128 => Value::V128(read(bytes)?),
-            ValType::Ref(_) => return Err(Trap::InvalidState),
-        },
-    })
+    memory.store(addr, &value.to_le_bytes(), n)?;
+    Ok((!matches!(action, AtomicAction::Store(_))).then_some(result))
 }
 
 pub const fn zero(ty: ValType) -> Value {

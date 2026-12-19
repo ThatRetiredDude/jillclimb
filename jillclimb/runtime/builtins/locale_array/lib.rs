@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intl_option::{Kind, Options, Step};
 use jillclimb_intrinsic::{
     Builtin, CollatorMethod, DateTimeFormatMethod, DisplayNamesMethod, DurationFormatMethod,
@@ -79,6 +79,7 @@ impl Service {
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
         budget.charge_fuel(host, 1).await?;
         if call.new_target.is_some() {
             return Ok(TYPE);
@@ -90,15 +91,28 @@ impl Service {
             call.arg(0)
         ))
         .await?;
-        pin!(self.advance(host, budget, heap, call.arg(1), &[], step)).await
+        let request = match self {
+            Self::Canonical => Request::Canonical,
+            Self::Supported(service) => Request::Supported(service, call.arg(1)),
+        };
+        pin!(request.advance(host, budget, heap, &[], step)).await
     }
+}
 
+/// Read the options only after the last locale conversion. Save their
+/// original identity across both guest calls and work window growth.
+#[derive(Clone, Copy, Debug)]
+enum Request {
+    Canonical,
+    Supported(Available, Value),
+}
+
+impl Request {
     async fn advance<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        options: Value,
         tags: &[Value],
         mut step: ListStep,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
@@ -119,23 +133,25 @@ impl Service {
                     // Both matchers use the same pure availability predicate.
                     let selected = match self {
                         Self::Canonical => true,
-                        Self::Supported(service) => service.supports(language),
+                        Self::Supported(service, _) => service.supports(language),
                     };
                     if selected {
                         let slots = tags.len().checked_add(1).ok_or(Fault::Overflow)?;
                         let resume = Resume {
                             count: slots,
-                            stage: Stage::Append(self, tag, cursor),
+                            stage: heap.suspend_getter(Stage::Append(self, tag, cursor))?,
                         };
                         return Ok(WorkStep::Prepare { slots, resume });
                     }
                     cursor
                 }
                 ListStep::Invoke(call) => {
-                    return Ok(WorkStep::Run(call.map_resume(|next| Resume {
-                        count: tags.len(),
-                        stage: Stage::Read(self, next),
-                    })));
+                    return Ok(WorkStep::Run(call.try_map_resume(|next| {
+                        Ok(Resume {
+                            count: tags.len(),
+                            stage: heap.suspend_getter(Stage::Read(self, next))?,
+                        })
+                    })?));
                 }
                 ListStep::End => break,
             };
@@ -143,7 +159,7 @@ impl Service {
         }
         let matcher = match self {
             Self::Canonical => Step::Ready(None),
-            Self::Supported(_) => {
+            Self::Supported(_, options) => {
                 let Some(mut options) = Options::coerce(options) else {
                     return Ok(TYPE);
                 };
@@ -164,7 +180,7 @@ impl Service {
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     count: usize,
-    stage: Stage,
+    stage: PendingGetter<Stage>,
 }
 
 impl Resume {
@@ -173,26 +189,27 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         tags: &mut [Value],
         result: Result<Value, Value>,
     ) -> Result<WorkStep<Self>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        heap.check_payer(budget)?;
+        let stage = self.stage.enter(heap)?;
         budget.charge_fuel(host, 1).await?;
         if tags.len() != self.count {
             return Err(Fault::Capacity);
         }
-        let (service, step, prior) = match self.stage {
-            Stage::Read(service, pending) => {
+        let (request, step, prior) = match stage {
+            Stage::Read(request, pending) => {
                 let step = pin!(jillclimb_locale_request::reply(
                     host, budget, heap, pending, result
                 ))
                 .await?;
-                (service, step, None)
+                (request, step, None)
             }
-            Stage::Append(service, value, cursor) => {
+            Stage::Append(request, value, cursor) => {
                 if !matches!(result, Ok(Value::Undefined)) {
                     return Err(Fault::InvalidState);
                 }
@@ -200,7 +217,7 @@ impl Resume {
                 budget.check(host)?;
                 let last = tags.last_mut().ok_or(Fault::Capacity)?;
                 let prior = core::mem::replace(last, value);
-                (service, step, Some(prior))
+                (request, step, Some(prior))
             }
             Stage::Matcher(pending) => {
                 let matcher = pin!(jillclimb_intl_option::resume(
@@ -211,8 +228,7 @@ impl Resume {
             }
         };
         let mut window = Window { tags, prior };
-        let next =
-            pin!(service.advance(host, budget, heap, call.arg(1), window.tags, step)).await?;
+        let next = pin!(request.advance(host, budget, heap, window.tags, step)).await?;
         window.prior = None;
         Ok(next)
     }
@@ -220,8 +236,8 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Read(Service, ListResume),
-    Append(Service, Value, Cursor),
+    Read(Request, ListResume),
+    Append(Request, Value, Cursor),
     Matcher(jillclimb_intl_option::Resume),
 }
 
@@ -254,10 +270,12 @@ where
 {
     match matcher {
         Step::Invoke(call) => {
-            return Ok(WorkStep::Run(call.map_resume(|pending| Resume {
-                count: tags.len(),
-                stage: Stage::Matcher(pending),
-            })));
+            return Ok(WorkStep::Run(call.try_map_resume(|pending| {
+                Ok(Resume {
+                    count: tags.len(),
+                    stage: heap.suspend_getter(Stage::Matcher(pending))?,
+                })
+            })?));
         }
         Step::Ready(value) => {
             if let Err(error) = jillclimb_locale_list::parse_matcher(host, budget, heap, value)? {

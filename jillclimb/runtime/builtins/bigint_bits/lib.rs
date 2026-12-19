@@ -1,6 +1,8 @@
 //! Infinite two's complement operations on signed integer magnitudes.
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_bigint::{BigInt, Error, Work};
 
 #[derive(Clone, Copy, Debug)]
@@ -11,20 +13,22 @@ pub enum Bitwise {
 }
 
 impl Bitwise {
-    pub fn capacity(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error> {
-        self.required(left, right).ok_or(Error::SizeOverflow)
+    pub fn plan<'a>(self, left: BigInt<'a>, right: BigInt<'a>) -> Result<BitPlan<'a>, Error> {
+        let capacity = self.required(left, right).ok_or(Error::SizeOverflow)?;
+        Ok(BitPlan {
+            method: Method::Bitwise(self, left, right),
+            capacity,
+            minimum: 0,
+        })
     }
 
-    pub async fn apply<'a, E>(
+    async fn apply<'a, E>(
         self,
         left: BigInt<'_>,
         right: BigInt<'_>,
         buffer: &'a mut [u32],
         tick: &mut impl Work<E>,
     ) -> Result<BigInt<'a>, Error<E>> {
-        tick.step().await.map_err(Error::Interrupted)?;
-        let size = self.required(left, right).ok_or(Error::SizeOverflow)?;
-        let buffer = buffer.get_mut(..size).ok_or(Error::Capacity)?;
         let mut lhs = Complement::new(left.negative());
         let mut rhs = Complement::new(right.negative());
         let negative = self.negative(left, right);
@@ -68,12 +72,21 @@ pub enum Width {
 }
 
 impl Width {
-    pub fn capacity(self, value: BigInt<'_>) -> usize {
+    pub fn plan(self, value: BigInt<'_>) -> BitPlan<'_> {
         let words = self.bits().div_ceil(32);
-        if matches!(self, Self::Unsigned(_)) && value.negative() {
+        let capacity = if matches!(self, Self::Unsigned(_)) && value.negative() {
             words
         } else {
             words.min(value.limbs().len())
+        };
+        BitPlan {
+            method: Method::Truncate(self, value),
+            capacity,
+            minimum: if capacity > value.limbs().len() {
+                capacity
+            } else {
+                0
+            },
         }
     }
 
@@ -83,21 +96,19 @@ impl Width {
         }
     }
 
-    pub async fn apply<'a, E>(
+    async fn apply<'a, E>(
         self,
         value: BigInt<'_>,
         buffer: &'a mut [u32],
         tick: &mut impl Work<E>,
     ) -> Result<BigInt<'a>, Error<E>> {
-        tick.step().await.map_err(Error::Interrupted)?;
-        let words = self.capacity(value);
+        let words = buffer.len();
         if words == 0 {
             return Ok(BigInt::ZERO);
         }
         if words < self.bits().div_ceil(32) {
             return value.copy_into(buffer, tick).await;
         }
-        let buffer = buffer.get_mut(..words).ok_or(Error::Capacity)?;
         let mut input = Complement::new(value.negative());
         for (index, word) in (0..buffer.len()).zip(buffer.iter_mut()) {
             tick.step().await.map_err(Error::Interrupted)?;
@@ -130,34 +141,7 @@ pub enum Shift {
 }
 
 impl Shift {
-    pub fn capacity(self, value: BigInt<'_>, amount: BigInt<'_>) -> Result<usize, Error> {
-        Ok(self.plan(value, amount)?.size)
-    }
-
-    pub async fn apply<'a, E>(
-        self,
-        value: BigInt<'_>,
-        amount: BigInt<'_>,
-        buffer: &'a mut [u32],
-        tick: &mut impl Work<E>,
-    ) -> Result<BigInt<'a>, Error<E>> {
-        tick.step().await.map_err(Error::Interrupted)?;
-        let plan = self.plan(value, amount)?;
-        let buffer = buffer.get_mut(..plan.size).ok_or(Error::Capacity)?;
-        if plan.size == 0 {
-            return Ok(BigInt::ZERO);
-        }
-        if plan.left {
-            plan.up(value, buffer, tick).await?;
-        } else if plan.words >= value.limbs().len() {
-            return BigInt::NEG_ONE.copy_into(buffer, tick).await;
-        } else {
-            plan.down(value, buffer, tick).await?;
-        }
-        BigInt::normalize(value.negative(), buffer, tick).await
-    }
-
-    fn plan<E>(self, value: BigInt<'_>, amount: BigInt<'_>) -> Result<ShiftPlan, Error<E>> {
+    pub fn plan<'a>(self, value: BigInt<'a>, amount: BigInt<'_>) -> Result<BitPlan<'a>, Error> {
         let left = matches!(self, Self::Left) != amount.negative();
         let bits = amount.limbs().first().copied().unwrap_or(0) & 31;
         // At most three limbs can describe a count whose whole-word
@@ -172,83 +156,127 @@ impl Shift {
             usize::try_from(count >> 5).unwrap_or(usize::MAX)
         };
         let len = value.limbs().len();
-        let size = if len == 0 {
-            0
-        } else if left {
-            let high = value.limbs().last().ok_or(Error::Capacity)?;
-            let extra = bits > high.leading_zeros();
-            len.checked_add(words)
-                .and_then(|size| size.checked_add(usize::from(extra)))
-                .ok_or(Error::SizeOverflow)?
-        } else if words >= len {
-            usize::from(value.negative())
+        let (method, capacity) = if let Some(high) = value.limbs().last() {
+            if left {
+                let extra = bits > high.leading_zeros();
+                let size = len
+                    .checked_add(words)
+                    .and_then(|size| size.checked_add(usize::from(extra)))
+                    .ok_or(Error::SizeOverflow)?;
+                (Method::Up { value, words, bits }, size)
+            } else if let Some((dropped, kept)) = value.limbs().split_at_checked(words)
+                && let Some((&first, rest)) = kept.split_first()
+            {
+                // Rounding a negative integer down can carry into one more
+                // word when the shift has no fractional word portion.
+                let negative = value.negative();
+                let extra = negative && words != 0 && bits == 0;
+                let size = kept
+                    .len()
+                    .checked_add(usize::from(extra))
+                    .ok_or(Error::SizeOverflow)?;
+                (
+                    Method::Down(Down {
+                        dropped,
+                        first,
+                        rest,
+                        negative,
+                        bits,
+                    }),
+                    size,
+                )
+            } else if value.negative() {
+                (Method::MinusOne, 1)
+            } else {
+                (Method::Zero, 0)
+            }
         } else {
-            // Rounding a negative integer down can carry into one more
-            // word when the shift has no fractional word portion.
-            let extra = value.negative() && words != 0 && bits == 0;
-            len.saturating_sub(words)
-                .checked_add(usize::from(extra))
-                .ok_or(Error::SizeOverflow)?
+            (Method::Zero, 0)
         };
-        Ok(ShiftPlan {
-            left,
-            words,
-            bits,
-            size,
+        // Only left shifts can grow the magnitude and their sizes are exact.
+        let minimum = if capacity > len { capacity } else { 0 };
+        Ok(BitPlan {
+            method,
+            capacity,
+            minimum,
         })
     }
 }
 
-struct ShiftPlan {
-    left: bool,
-    words: usize,
-    bits: u32,
-    size: usize,
+/// Bit operation with its borrowed input and checked storage requirements.
+pub struct BitPlan<'a> {
+    method: Method<'a>,
+    capacity: usize,
+    minimum: usize,
 }
 
-impl ShiftPlan {
-    async fn up<E>(
-        &self,
-        value: BigInt<'_>,
-        buffer: &mut [u32],
-        tick: &mut impl Work<E>,
-    ) -> Result<(), Error<E>> {
-        let (prefix, output) = buffer
-            .split_at_mut_checked(self.words)
-            .ok_or(Error::Capacity)?;
-        for word in prefix {
-            tick.step().await.map_err(Error::Interrupted)?;
-            *word = 0;
-        }
-        let mut input = value.limbs().iter();
-        let mut carry = 0;
-        for dest in output {
-            tick.step().await.map_err(Error::Interrupted)?;
-            let word = input.next().copied().unwrap_or(0);
-            *dest = word.unbounded_shl(self.bits) | carry;
-            carry = word.unbounded_shr(32_u32.saturating_sub(self.bits));
-        }
-        Ok(())
+impl BitPlan<'_> {
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    async fn down<E>(
+    pub const fn minimum(&self) -> usize {
+        self.minimum
+    }
+
+    pub async fn apply<'a, E>(
         &self,
-        value: BigInt<'_>,
-        buffer: &mut [u32],
+        buffer: &'a mut [u32],
         tick: &mut impl Work<E>,
-    ) -> Result<(), Error<E>> {
-        let (dropped, kept) = value
-            .limbs()
-            .split_at_checked(self.words)
-            .ok_or(Error::Capacity)?;
-        let mut input = kept.iter();
-        let mut word = input.next().copied().ok_or(Error::Capacity)?;
+    ) -> Result<BigInt<'a>, Error<E>> {
+        tick.step().await.map_err(Error::Interrupted)?;
+        let buffer = buffer.get_mut(..self.capacity).ok_or(Error::Capacity)?;
+        let negative = match self.method {
+            Method::Bitwise(op, left, right) => {
+                return pin!(op.apply(left, right, buffer, tick)).await;
+            }
+            Method::Truncate(width, value) => return pin!(width.apply(value, buffer, tick)).await,
+            Method::Zero => return Ok(BigInt::ZERO),
+            Method::MinusOne => return BigInt::NEG_ONE.copy_into(buffer, tick).await,
+            Method::Up { value, words, bits } => {
+                pin!(up(words, bits, value, buffer, tick)).await?;
+                value.negative()
+            }
+            Method::Down(ref down) => {
+                pin!(down.apply(buffer, tick)).await?;
+                down.negative
+            }
+        };
+        BigInt::normalize(negative, buffer, tick).await
+    }
+}
+
+enum Method<'a> {
+    Bitwise(Bitwise, BigInt<'a>, BigInt<'a>),
+    Truncate(Width, BigInt<'a>),
+    Zero,
+    MinusOne,
+    Up {
+        value: BigInt<'a>,
+        words: usize,
+        bits: u32,
+    },
+    Down(Down<'a>),
+}
+
+struct Down<'a> {
+    dropped: &'a [u32],
+    first: u32,
+    rest: &'a [u32],
+    negative: bool,
+    bits: u32,
+}
+
+impl Down<'_> {
+    async fn apply<E>(&self, buffer: &mut [u32], tick: &mut impl Work<E>) -> Result<(), Error<E>> {
+        let mut input = self.rest.iter();
+        let mut word = self.first;
         let mut carry = false;
-        if value.negative() {
+        if self.negative {
             // A nonzero discarded part rounds a negative result toward
             // minus infinity, increasing its truncated magnitude by one.
             carry = word.trailing_zeros() < self.bits;
-            for &lost in dropped {
+            for &lost in self.dropped {
                 tick.step().await.map_err(Error::Interrupted)?;
                 carry |= lost != 0;
             }
@@ -289,4 +317,27 @@ impl Complement {
             word
         }
     }
+}
+
+async fn up<E>(
+    words: usize,
+    bits: u32,
+    value: BigInt<'_>,
+    buffer: &mut [u32],
+    tick: &mut impl Work<E>,
+) -> Result<(), Error<E>> {
+    let (prefix, output) = buffer.split_at_mut_checked(words).ok_or(Error::Capacity)?;
+    for word in prefix {
+        tick.step().await.map_err(Error::Interrupted)?;
+        *word = 0;
+    }
+    let mut input = value.limbs().iter();
+    let mut carry = 0;
+    for dest in output {
+        tick.step().await.map_err(Error::Interrupted)?;
+        let word = input.next().copied().unwrap_or(0);
+        *dest = word.unbounded_shl(bits) | carry;
+        carry = word.unbounded_shr(32_u32.saturating_sub(bits));
+    }
+    Ok(())
 }

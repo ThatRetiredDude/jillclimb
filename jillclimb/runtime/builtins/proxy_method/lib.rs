@@ -5,18 +5,17 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, CallStep, ErrorKind, OwnQuery};
+use jillclimb_call::{CallStep, ErrorKind, OwnQuery};
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
-use jillclimb_intrinsic::ReflectMethod;
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, ProxySlots};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Element, Kind};
-use jillclimb_proxy_trap::{Current, Method, reflect};
+use jillclimb_proxy_trap::{Current, Method, Reflect, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 use Decision::{Ready, Reject};
 
-const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
+const TYPE_ERROR: CallStep<Phase> = Complete(Error(ErrorKind::Type));
 const TRUE: Decision = Ready(Complete(Return(Value::Boolean(true))));
 const FALSE: Decision = Ready(Complete(Return(Value::Boolean(false))));
 
@@ -42,35 +41,27 @@ pub enum Request {
 }
 
 impl Request {
-    const fn method(self) -> ReflectMethod {
+    fn reflect(self) -> Reflect {
         match self {
-            Self::GetPrototypeOf => ReflectMethod::GetPrototypeOf,
-            Self::SetPrototypeOf(_) => ReflectMethod::SetPrototypeOf,
-            Self::IsExtensible => ReflectMethod::IsExtensible,
-            Self::PreventExtensions => ReflectMethod::PreventExtensions,
-            Self::Has(_) => ReflectMethod::Has,
-            Self::Get { .. } => ReflectMethod::Get,
-            Self::Set { .. } => ReflectMethod::Set,
-            Self::Delete(_) => ReflectMethod::DeleteProperty,
-        }
-    }
-
-    fn args(self, target: ObjectId) -> Arguments {
-        let target = Value::Object(target);
-        match self {
-            Self::GetPrototypeOf | Self::IsExtensible | Self::PreventExtensions => {
-                Arguments::One(target)
-            }
-            Self::SetPrototypeOf(proto) => {
-                Arguments::Two([target, proto.map_or(Value::Null, Value::Object)])
-            }
-            Self::Has(key) | Self::Delete(key) => Arguments::Two([target, key.value()]),
-            Self::Get { key, receiver } => Arguments::Three([target, key.value(), receiver]),
+            Self::GetPrototypeOf => Reflect::GetPrototypeOf,
+            Self::SetPrototypeOf(proto) => Reflect::SetPrototypeOf(proto),
+            Self::IsExtensible => Reflect::IsExtensible,
+            Self::PreventExtensions => Reflect::PreventExtensions,
+            Self::Has(key) => Reflect::Has(key.into()),
+            Self::Delete(key) => Reflect::DeleteProperty(key.into()),
+            Self::Get { key, receiver } => Reflect::Get {
+                key: key.into(),
+                receiver: Some(receiver),
+            },
             Self::Set {
                 key,
                 value,
                 receiver,
-            } => Arguments::Four([target, key.value(), value, receiver]),
+            } => Reflect::Set {
+                key: key.into(),
+                value,
+                receiver: Some(receiver),
+            },
         }
     }
 
@@ -85,7 +76,7 @@ impl Request {
         H: HeapHost,
         R: Copy,
     {
-        reflect(heap, self.method(), self.args(target), next)
+        reflect(heap, target, self.reflect(), next)
     }
 
     fn invoke<H>(
@@ -93,18 +84,18 @@ impl Request {
         heap: &Heap<H>,
         slots: ProxySlots,
         trap: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         match jillclimb_proxy_trap::method(heap, trap)? {
             Method::Invalid => Ok(TYPE_ERROR),
-            Method::Absent => self.forward(heap, slots.target, Resume(Phase::Return)),
+            Method::Absent => self.forward(heap, slots.target, Phase::Return),
             Method::Trap(callee) => Ok(CallStep::Call {
                 callee,
                 receiver: Value::Object(slots.handler),
-                args: self.args(slots.target),
-                resume: Resume(Phase::Result(slots.target, self)),
+                args: self.reflect().parts(slots.target).1,
+                resume: Phase::Result(slots.target, self),
             }),
         }
     }
@@ -189,7 +180,7 @@ impl Request {
                 query,
                 target,
                 key,
-                Resume(Phase::Own(target, check)),
+                Phase::Own(target, check),
             )?));
         }
         check.finish(
@@ -202,7 +193,35 @@ impl Request {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
+
+impl Resume {
+    /// Retain the heap identity, but read the target's live invariants after the trap.
+    fn suspend<H>(
+        heap: &mut Heap<H>,
+        step: CallStep<Phase>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match step {
+            Complete(outcome) => Ok(Complete(outcome)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => {
+                let pending = heap.suspend_getter(resume)?;
+                Ok(step.map_resume(|_| Self(pending)))
+            }
+        }
+    }
+
+    /// A caller that propagates throws directly must still admit the reply.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0.enter(heap)?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -289,9 +308,9 @@ impl Extensible {
         if matches!(heap.kind(target)?, ObjectKind::Proxy { .. }) {
             return Ok(Ready(reflect(
                 heap,
-                ReflectMethod::IsExtensible,
-                Arguments::One(Value::Object(target)),
-                Resume(Phase::Extensible(target, self)),
+                target,
+                Reflect::IsExtensible,
+                Phase::Extensible(target, self),
             )?));
         }
         self.finish(heap, target, heap.extensible(target)?)
@@ -323,9 +342,9 @@ impl Extensible {
                 } else if matches!(heap.kind(target)?, ObjectKind::Proxy { .. }) {
                     Ready(reflect(
                         heap,
-                        ReflectMethod::GetPrototypeOf,
-                        Arguments::One(Value::Object(target)),
-                        Resume(Phase::Prototype(check)),
+                        target,
+                        Reflect::GetPrototypeOf,
+                        Phase::Prototype(check),
                     )?)
                 } else {
                     check.finish(heap.prototype(target)?.map_or(Value::Null, Value::Object))
@@ -383,7 +402,7 @@ impl Omission {
 }
 
 enum Decision {
-    Ready(CallStep<Resume>),
+    Ready(CallStep<Phase>),
     Reject(Violation),
 }
 
@@ -466,6 +485,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
         return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
@@ -475,14 +495,15 @@ where
         budget,
         heap,
         slots,
-        request.method()
+        request.reflect().parts(slots.target).0.method()
     ))
     .await?;
-    if let Complete(Return(value)) = step {
-        request.invoke(heap, slots, value)
+    let step = if let Complete(Return(value)) = step {
+        request.invoke(heap, slots, value)?
     } else {
-        Ok(step.map_resume(|()| Resume(Phase::Lookup(slots, request))))
-    }
+        step.map_resume(|()| Phase::Lookup(slots, request))
+    };
+    Resume::suspend(heap, step)
 }
 
 pub async fn resume<H>(
@@ -495,13 +516,15 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    let phase = next.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
         return Ok(Complete(Throw(value)));
     }
-    let decision = match next.0 {
+    let decision = match phase {
         Phase::Lookup(slots, request) => Ready(request.invoke(heap, slots, value)?),
         Phase::Return => Ready(Complete(Return(value))),
         Phase::Result(target, request) => request.check(host, budget, heap, target, value)?,
@@ -520,7 +543,7 @@ where
     };
     budget.check(host)?;
     match decision {
-        Ready(step) => Ok(step),
+        Ready(step) => Resume::suspend(heap, step),
         Reject(reason) => {
             let object = pin!(reason.diagnostic().create(host, budget, heap)).await?;
             Ok(Complete(Throw(Value::Object(object))))

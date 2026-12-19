@@ -241,7 +241,10 @@ fn object_dispatch() {
         ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
         for (kind, equal) in [
             (ObjectKind::Ordinary, false),
-            (ObjectKind::HtmlDda(None), true),
+            (
+                ObjectKind::host_function(jillclimb_heap::HostCallable::HtmlDda),
+                true,
+            ),
         ] {
             let object =
                 Value::Object(heap.create_object(&Local, &mut budget, kind, None).unwrap());

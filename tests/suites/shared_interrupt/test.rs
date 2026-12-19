@@ -35,6 +35,8 @@ macro_rules! storage {
     };
 }
 
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Cancel,
@@ -88,8 +90,8 @@ impl Trace {
     ) -> (usize, Value) {
         let mut words = [const { AtomicU64::new(0) }; 2];
         let mut others = [const { AtomicU64::new(0) }; 2];
-        let shared = SharedMemory::new(&mut words, 16, None).unwrap();
-        let other = SharedMemory::new(&mut others, 16, None).unwrap();
+        let shared = SharedMemory::new(&BLOCKS, &mut words, 16, None).unwrap();
+        let other = SharedMemory::new(&BLOCKS, &mut others, 16, None).unwrap();
         let host = Schedule {
             shared: &shared,
             other: &other,
@@ -141,7 +143,7 @@ fn bind(realm: &Realm<'_, Schedule<'_>>, init: &Program<Vec<u8>>, key: u64) {
     let Some(buffer) = run(realm.execute_object(init)).unwrap() else {
         panic!("expected buffer")
     };
-    jillclimb_host::run(realm.bind_shared(&buffer, SharedId::new(key))).unwrap();
+    jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(key))).unwrap();
 }
 
 /// Only a prefix in the specified event order survives an interruption.

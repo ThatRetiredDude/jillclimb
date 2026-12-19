@@ -3,12 +3,24 @@
 #![forbid(unsafe_code)]
 
 use willclimb_types::{
-    Block, Bounds, Catch, EMPTY_BLOCK_TYPE, Error, Field, HeapType, Immediate, Instruction, MemArg,
-    Packed, RefType, Span, ValType,
+    Block, Catch, EMPTY_BLOCK_TYPE, Error, Field, HeapType, Immediate, Instruction, MemArg,
+    MemoryBounds, Packed, RefType, Span, TableBounds, ValType,
     opcode::{self as op, Operand},
     size,
 };
 
+macro_rules! leb {
+    ($($ty:ty),+) => {
+        $(impl Leb for $ty {
+            const BITS: u32 = <$ty>::BITS;
+            const SIGNED: bool = <$ty>::MIN != 0;
+        })+
+    };
+}
+
+const MAXIMUM: u8 = 1;
+const SHARED: u8 = 1 << 1;
+const WIDE: u8 = 1 << 2;
 const LEB_MORE: u8 = 0x80;
 const LEB_SIGN: u8 = 0x40;
 const LEB_PAYLOAD: u8 = 0x7f;
@@ -39,75 +51,103 @@ const EXN: u8 = 0x69;
 
 /// Section readers share absolute program counters but cannot overrun a section.
 pub struct Reader<'a> {
-    pub bytes: &'a [u8],
-    pub pos: usize,
+    remaining: &'a [u8],
+    end: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub const fn new(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, pos }
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            remaining: bytes,
+            end: bytes.len(),
+        }
+    }
+
+    pub fn at(bytes: &'a [u8], pc: usize) -> Result<Self, Error> {
+        let remaining = bytes.get(pc..).ok_or(Error::Malformed)?;
+        Ok(Self {
+            remaining,
+            end: bytes.len(),
+        })
+    }
+
+    pub const fn position(&self) -> usize {
+        // Only a suffix of the original region remains.
+        self.end.saturating_sub(self.remaining.len())
+    }
+
+    pub const fn remaining(&self) -> &'a [u8] {
+        self.remaining
     }
 
     pub const fn done(&self) -> bool {
-        self.pos == self.bytes.len()
+        self.remaining.is_empty()
     }
+
     pub fn peek(&self) -> Result<u8, Error> {
-        self.bytes.get(self.pos).copied().ok_or(Error::Malformed)
+        self.remaining.first().copied().ok_or(Error::Malformed)
     }
+
     pub fn byte(&mut self) -> Result<u8, Error> {
-        let b = self.peek()?;
-        self.pos = self.pos.checked_add(1).ok_or(Error::Malformed)?;
-        Ok(b)
+        let (&byte, tail) = self.remaining.split_first().ok_or(Error::Malformed)?;
+        self.remaining = tail;
+        Ok(byte)
     }
-    pub fn take(&mut self, len: usize) -> Result<Span, Error> {
-        let start = self.pos;
-        self.pos = self
-            .pos
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
+
+    fn split(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let (bytes, tail) = self
+            .remaining
+            .split_at_checked(len)
             .ok_or(Error::Malformed)?;
+        self.remaining = tail;
+        Ok(bytes)
+    }
+
+    pub fn take(&mut self, len: usize) -> Result<Span, Error> {
+        let start = self.position();
+        self.split(len)?;
         Ok(Span { start, len })
     }
+
     pub fn section(&mut self) -> Result<Self, Error> {
-        let len = self.length()?;
-        let span = self.take(len)?;
-        Ok(Self::new(
-            self.bytes.get(..self.pos).ok_or(Error::Malformed)?,
-            span.start,
-        ))
+        let remaining = self.byte_string()?;
+        Ok(Self {
+            remaining,
+            end: self.position(),
+        })
     }
+
     pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        self.take(N)?
-            .slice(self.bytes)?
-            .try_into()
-            .map_err(|_| Error::Malformed)
+        let (bytes, tail) = self.remaining.split_first_chunk().ok_or(Error::Malformed)?;
+        self.remaining = tail;
+        Ok(*bytes)
     }
+
     pub fn u32(&mut self) -> Result<u32, Error> {
-        u32::try_from(self.leb(Leb::U32)?).map_err(|_| Error::Malformed)
+        self.leb()
     }
     fn u64(&mut self) -> Result<u64, Error> {
-        u64::try_from(self.leb(Leb::U64)?).map_err(|_| Error::Malformed)
+        self.leb()
     }
-    fn typeidx(&mut self) -> Result<u32, Error> {
-        // A type index in a block or heap type is a non-negative signed s33.
-        u32::try_from(self.leb(Leb::S33)?).map_err(|_| Error::Malformed)
-    }
-    fn leb(&mut self, encoding: Leb) -> Result<i128, Error> {
+    fn leb<T>(&mut self) -> Result<T, Error>
+    where
+        T: Leb,
+    {
         // The wide accumulator preserves all padding bits in the last group.
-        // The caller checks the decoded range, including sign extension.
+        // One destination type selects the width, sign extension and final range.
         let mut bits = 0;
         let mut shift = 0u32;
-        for _ in 0..encoding.bits().div_ceil(LEB_BITS) {
+        for _ in 0..T::BITS.div_ceil(LEB_BITS) {
             let b = self.byte()?;
             bits |= i128::from(b & LEB_PAYLOAD)
                 .checked_shl(shift)
                 .ok_or(Error::Malformed)?;
             shift = shift.checked_add(LEB_BITS).ok_or(Error::Malformed)?;
             if b & LEB_MORE == 0 {
-                if encoding.signed() && b & LEB_SIGN != 0 {
+                if T::SIGNED && b & LEB_SIGN != 0 {
                     bits |= (-1i128).checked_shl(shift).ok_or(Error::Malformed)?;
                 }
-                return Ok(bits);
+                return T::try_from(bits).map_err(|_| Error::Malformed);
             }
         }
         Err(Error::Malformed)
@@ -116,19 +156,24 @@ impl<'a> Reader<'a> {
     /// before walking the vector or requesting scratch storage.
     pub fn length(&mut self) -> Result<usize, Error> {
         let count = size(self.u32()?)?;
-        if count > self.bytes.len().saturating_sub(self.pos) {
+        if count > self.remaining.len() {
             return Err(Error::Malformed);
         }
         Ok(count)
+    }
+    pub fn byte_string(&mut self) -> Result<&'a [u8], Error> {
+        let len = self.length()?;
+        self.split(len)
     }
     pub fn string(&mut self) -> Result<Span, Error> {
         let n = self.length()?;
         self.take(n)
     }
     pub fn name(&mut self) -> Result<Span, Error> {
-        let span = self.string()?;
-        core::str::from_utf8(span.slice(self.bytes)?).map_err(|_| Error::Malformed)?;
-        Ok(span)
+        let len = self.length()?;
+        let start = self.position();
+        core::str::from_utf8(self.split(len)?).map_err(|_| Error::Malformed)?;
+        Ok(Span { start, len })
     }
     pub fn flag(&mut self) -> Result<bool, Error> {
         match self.byte()? {
@@ -137,12 +182,24 @@ impl<'a> Reader<'a> {
             _ => Err(Error::Malformed),
         }
     }
-    pub fn bounds(&mut self) -> Result<Bounds, Error> {
-        const MAXIMUM: u8 = 1;
-        const SHARED: u8 = 1 << 1;
-        const WIDE: u8 = 1 << 2;
+    pub fn memory_bounds(&mut self) -> Result<MemoryBounds, Error> {
         let flags = self.byte()?;
-        if flags & !(MAXIMUM | SHARED | WIDE) != 0 || flags & (MAXIMUM | SHARED) == SHARED {
+        if flags & SHARED != 0 {
+            if flags != (MAXIMUM | SHARED) && flags != (MAXIMUM | SHARED | WIDE) {
+                return Err(Error::Malformed);
+            }
+            return MemoryBounds::new_shared(flags & WIDE != 0, self.u64()?, self.u64()?);
+        }
+        let (min, max) = self.limits(flags)?;
+        MemoryBounds::new(flags & WIDE != 0, min, max)
+    }
+    pub fn table_bounds(&mut self) -> Result<TableBounds, Error> {
+        let flags = self.byte()?;
+        let (min, max) = self.limits(flags)?;
+        TableBounds::new(flags & WIDE != 0, min, max)
+    }
+    fn limits(&mut self, flags: u8) -> Result<(u64, Option<u64>), Error> {
+        if flags & !(MAXIMUM | WIDE) != 0 {
             return Err(Error::Malformed);
         }
         let min = self.u64()?;
@@ -151,12 +208,7 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
-        Ok(Bounds {
-            shared: flags & SHARED != 0,
-            wide: flags & WIDE != 0,
-            min,
-            max,
-        })
+        Ok((min, max))
     }
     pub fn valtype(&mut self) -> Result<ValType, Error> {
         let ty = match self.peek()? {
@@ -212,7 +264,7 @@ impl<'a> Reader<'a> {
             STRUCT => HeapType::Struct,
             ARRAY => HeapType::Array,
             EXN => HeapType::Exn,
-            _ => return self.typeidx().map(HeapType::Type),
+            _ => return self.leb().map(|TypeIndex(index)| HeapType::Type(index)),
         };
         self.byte()?;
         Ok(ty)
@@ -226,7 +278,7 @@ impl<'a> Reader<'a> {
             byte if byte > EMPTY_BLOCK_TYPE && byte <= LEB_PAYLOAD => {
                 self.valtype().map(Block::Value)
             }
-            _ => self.typeidx().map(Block::Type),
+            _ => self.leb().map(|TypeIndex(index)| Block::Type(index)),
         }
     }
     pub fn catch(&mut self) -> Result<Catch, Error> {
@@ -247,7 +299,7 @@ impl<'a> Reader<'a> {
             reference: flags & WITH_REFERENCE != 0,
         })
     }
-    fn memarg(&mut self) -> Result<MemArg, Error> {
+    fn memarg(&mut self, op: op::Opcode) -> Result<MemoryEncoding, Error> {
         const ALIGNMENT: u32 = 0x3f;
         const EXPLICIT_MEMORY: u32 = 1 << 6;
         let flags = self.u32()?;
@@ -260,21 +312,49 @@ impl<'a> Reader<'a> {
             0
         };
         let offset = self.u64()?;
-        Ok(MemArg {
-            memory,
-            align: flags & ALIGNMENT,
-            offset,
-            lane: 0,
+        let address = MemArg { memory, offset };
+        let align = flags & ALIGNMENT;
+        let lane = if matches!(op.operand(), Operand::MemoryLane) {
+            Some(self.byte()?)
+        } else {
+            None
+        };
+        Ok(MemoryEncoding {
+            op,
+            address,
+            align,
+            lane,
         })
     }
+
+    /// Scan syntax for section indexing. Memory operations cannot affect
+    /// expression structure. Their alignment and lane are static semantics:
+    /// checking them here could hide a later malformed byte or missing end.
+    pub fn scan(&mut self) -> Result<Scanned, Error> {
+        let op = self.opcode()?;
+        if matches!(op.operand(), Operand::Memory | Operand::MemoryLane) {
+            self.memarg(op)?;
+            return Ok(Scanned::Memory);
+        }
+        self.operands(op).map(Scanned::Other)
+    }
+
     pub fn instruction(&mut self) -> Result<Instruction, Error> {
+        let op = self.opcode()?;
+        self.operands(op)
+    }
+
+    fn opcode(&mut self) -> Result<op::Opcode, Error> {
         let byte = self.byte()?;
-        let op = if op::is_prefix(byte) {
+        if op::is_prefix(byte) {
             op::prefixed(byte, self.u32()?)
         } else {
             op::single(byte)
         }
-        .ok_or(Error::Malformed)?;
+        .ok_or(Error::Malformed)
+    }
+
+    fn operands(&mut self, op: op::Opcode) -> Result<Instruction, Error> {
         let arg = match op.operand() {
             Operand::None => Immediate::None,
             Operand::Block => Immediate::Block(self.block()?),
@@ -282,7 +362,7 @@ impl<'a> Reader<'a> {
             Operand::Pair => Immediate::Pair(self.u32()?, self.u32()?),
             Operand::Branches => {
                 let count = self.u32()?.checked_add(1).ok_or(Error::Malformed)?;
-                let start = self.pos;
+                let start = self.position();
                 for _ in 0..count {
                     self.u32()?;
                 }
@@ -290,7 +370,7 @@ impl<'a> Reader<'a> {
             }
             Operand::Types => {
                 let count = self.u32()?;
-                let start = self.pos;
+                let start = self.position();
                 for _ in 0..count {
                     self.valtype()?;
                 }
@@ -299,18 +379,13 @@ impl<'a> Reader<'a> {
             Operand::TryTable => {
                 let bt = self.block()?;
                 let count = self.u32()?;
-                let start = self.pos;
+                let start = self.position();
                 for _ in 0..count {
                     self.catch()?;
                 }
                 Immediate::Try(bt, start, count)
             }
-            Operand::Memory => Immediate::Mem(self.memarg()?),
-            Operand::MemoryLane => {
-                let mut arg = self.memarg()?;
-                arg.lane = self.byte()?;
-                Immediate::Mem(arg)
-            }
+            Operand::Memory | Operand::MemoryLane => self.memarg(op)?.decode()?,
             Operand::Fence => {
                 const RESERVED: u8 = 0;
                 if self.byte()? != RESERVED {
@@ -318,12 +393,8 @@ impl<'a> Reader<'a> {
                 }
                 Immediate::None
             }
-            Operand::I32 => {
-                Immediate::I32(i32::try_from(self.leb(Leb::S32)?).map_err(|_| Error::Malformed)?)
-            }
-            Operand::I64 => {
-                Immediate::I64(i64::try_from(self.leb(Leb::S64)?).map_err(|_| Error::Malformed)?)
-            }
+            Operand::I32 => Immediate::I32(self.leb()?),
+            Operand::I64 => Immediate::I64(self.leb()?),
             Operand::F32 => Immediate::F32(u32::from_le_bytes(self.fixed()?)),
             Operand::F64 => Immediate::F64(u64::from_le_bytes(self.fixed()?)),
             Operand::Heap => Immediate::Heap(self.heap()?),
@@ -347,39 +418,73 @@ impl<'a> Reader<'a> {
                 }
             }
             Operand::V128 => Immediate::V128(self.fixed()?),
-            Operand::Lane => Immediate::U32(u32::from(self.byte()?)),
+            Operand::Lane(_) => Immediate::U32(u32::from(self.byte()?)),
         };
         Ok(Instruction {
             op,
             arg,
-            next: self.pos,
+            next: self.position(),
         })
     }
 }
 
-#[derive(Clone, Copy)]
-enum Leb {
-    U32,
-    U64,
-    S32,
-    S33,
-    S64,
+/// Section indexing needs no semantic memory descriptor.
+pub enum Scanned {
+    Memory,
+    Other(Instruction),
 }
 
-impl Leb {
-    const fn bits(self) -> u32 {
-        match self {
-            Self::U32 | Self::S32 => u32::BITS,
-            Self::U64 | Self::S64 => u64::BITS,
-            Self::S33 => 33,
-        }
-    }
+struct MemoryEncoding {
+    op: op::Opcode,
+    address: MemArg,
+    align: u32,
+    lane: Option<u8>,
+}
 
-    const fn signed(self) -> bool {
-        matches!(self, Self::S32 | Self::S33 | Self::S64)
+impl MemoryEncoding {
+    fn decode(self) -> Result<Immediate, Error> {
+        let Self {
+            op,
+            address,
+            align,
+            lane,
+        } = self;
+        if op == op::MEMORY_ATOMIC_NOTIFY {
+            if align != willclimb_types::NOTIFY_WIDTH.align().exponent() {
+                return Err(Error::Invalid);
+            }
+            return Ok(Immediate::Notify(address));
+        }
+        Ok(Immediate::Mem(
+            address,
+            willclimb_types::Access::decode(op, align, lane)?,
+        ))
+    }
+}
+
+trait Leb: TryFrom<i128> {
+    const BITS: u32;
+    const SIGNED: bool;
+}
+
+leb!(u32, u64, i32, i64);
+
+/// The binary spelling uses s33, but negative indices are never valid.
+struct TypeIndex(u32);
+
+impl Leb for TypeIndex {
+    const BITS: u32 = 33;
+    const SIGNED: bool = true;
+}
+
+impl TryFrom<i128> for TypeIndex {
+    type Error = core::num::TryFromIntError;
+
+    fn try_from(bits: i128) -> Result<Self, Self::Error> {
+        u32::try_from(bits).map(Self)
     }
 }
 
 pub fn decode(bytes: &[u8], pc: usize) -> Result<Instruction, Error> {
-    Reader::new(bytes, pc).instruction()
+    Reader::at(bytes, pc)?.instruction()
 }

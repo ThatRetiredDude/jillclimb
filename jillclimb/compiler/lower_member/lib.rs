@@ -94,19 +94,12 @@ impl Arguments {
             if node.kind != Kind::TemplatePart {
                 return Err(Fault::InvalidState);
             }
-            let token = pass.token(node)?;
-            pass.charge(token.len())?;
-            let literal = jillclimb_literal::scan(token).map_err(|_| Fault::InvalidState)?;
+            let literal = pass.literal(node)?;
             let cooked = match literal.cooked() {
-                Some(units) => pass.string(units.with_encoding(pass.encoding()))?,
+                Some(units) => pass.string(units)?,
                 None => pass.constant(Constant::Undefined)?,
             };
-            pass.string(
-                literal
-                    .template_raw()
-                    .ok_or(Fault::InvalidState)?
-                    .with_encoding(pass.encoding()),
-            )?;
+            pass.string(literal.template_raw().ok_or(Fault::InvalidState)?)?;
             if first.is_none() {
                 first = Some(cooked);
                 self.next = node.next;

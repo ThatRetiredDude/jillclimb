@@ -9,8 +9,9 @@ use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, OwnQuery, Source};
 use jillclimb_coerce::PropertyName;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, PropertyRead, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
+use jillclimb_key_scope::{KeyOwner, Retained};
 use jillclimb_own_properties::{Properties, own_properties};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
@@ -20,12 +21,19 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Saved);
 
 impl Resume {
+    fn guest<H>(heap: &mut Heap<H>, phase: Phase) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Self(Saved::Guest(heap.suspend_getter(())?, phase)))
+    }
+
     /// Reflect.apply only passes through the target's completion.
     pub const fn forwards(&self) -> bool {
-        matches!(self.0, Phase::Apply)
+        matches!(self.0, Saved::Guest(_, Phase::Apply))
     }
 
     /// An abandoned ownKeys call must release its metered temporary list.
@@ -33,11 +41,25 @@ impl Resume {
     where
         H: HeapHost,
     {
-        if let Phase::Keys(next) = self.0 {
-            next.abandon(budget, heap)?;
-        }
-        Ok(())
+        self.retained().abandon(budget, heap)
     }
+}
+
+impl KeyOwner for Resume {
+    fn retained(&self) -> Retained {
+        match &self.0 {
+            Saved::Keys(next) => next.retained(),
+            Saved::Guest(owner, _) => Retained::pending(*owner),
+        }
+    }
+}
+
+/// Key collection acquires its own cleanup guard before first poll. Other
+/// guest calls retain only the heap that owns the requested operation.
+#[derive(Clone, Copy, Debug)]
+enum Saved {
+    Keys(jillclimb_proxy_keys::Resume),
+    Guest(PendingGetter<()>, Phase),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +75,6 @@ enum Phase {
     Definition(jillclimb_property_definition::Resume),
     Describe(jillclimb_proxy_descriptor::Resume),
     Proxy(jillclimb_proxy_method::Resume),
-    Keys(jillclimb_proxy_keys::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +127,7 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     if let Err(stop) = budget.poll(host) {
         return Err(stop.fault());
     }
@@ -131,7 +153,7 @@ where
                 receiver: call.arg(1),
                 new_target: None,
                 args: Source::ArrayLike(list),
-                resume: Resume(Phase::Apply),
+                resume: Resume::guest(heap, Phase::Apply)?,
             });
         }
         ReflectMethod::Construct => {
@@ -181,7 +203,7 @@ where
                 };
                 return pin!(jillclimb_proxy_keys::begin(host, budget, heap, slots))
                     .await
-                    .map(|step| step.map_resume(|next| Resume(Phase::Keys(next))));
+                    .map(|step| step.map_resume(|next| Resume(Saved::Keys(next))));
             }
             return pin!(own_properties(
                 host,
@@ -235,90 +257,102 @@ where
     H: HeapHost,
 {
     // Acquire the list guard even if this future is dropped before its first poll.
-    let pending = if let Phase::Keys(next) = resume.0 {
-        Ok(jillclimb_proxy_keys::resume(
+    let pending = match resume.0 {
+        Saved::Keys(next) => Ok(jillclimb_proxy_keys::prepare(
             host, budget, heap, next, result,
-        ))
-    } else {
-        Err((budget, heap))
+        )),
+        Saved::Guest(owner, phase) => Err((budget, heap, owner, phase)),
     };
+    // Fresh descriptor keys and proxy forwarding run on the same bounded
+    // native stack as the suspended module job. Poll each branch into one
+    // result slot without keeping another continuation frame on that stack.
     async move {
-        match pending {
-            Ok(keys) => Ok(pin!(keys)
-                .await?
-                .map_resume(|next| Resume(Phase::Keys(next)))),
-            Err((budget, heap)) => pin!(advance(host, budget, heap, resume, result)).await,
+        let mut output = Err(Fault::InvalidState);
+        let (budget, heap, owner, phase) = match pending {
+            Ok(keys) => {
+                pin!(jillclimb_call::wrap(
+                    pin!(keys.run()),
+                    |next| Resume(Saved::Keys(next)),
+                    &mut output
+                ))
+                .await;
+                return output;
+            }
+            Err(owners) => owners,
+        };
+        owner.enter(heap)?;
+        heap.check_payer(budget)?;
+        let (Ok(value) | Err(value)) = result;
+        heap.check_value(value)?;
+        if let Err(stop) = budget.fuel(host, 1).await {
+            return Err(stop.fault());
         }
-    }
-}
-
-async fn advance<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    resume: Resume,
-    result: Result<Value, Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if let Err(stop) = budget.fuel(host, 1).await {
-        return Err(stop.fault());
-    }
-    let value = match result {
-        Ok(value) => value,
-        Err(value) => return Ok(Complete(Throw(value))),
-    };
-    match resume.0 {
-        Phase::Keys(_) => Err(Fault::InvalidState),
-        Phase::Proxy(next) => pin!(jillclimb_proxy_method::resume(
-            host,
-            budget,
-            heap,
-            next,
-            Ok(value)
-        ))
-        .await
-        .map(|step| step.map_resume(|next| Resume(Phase::Proxy(next)))),
-        Phase::Describe(next) => {
-            let step = pin!(jillclimb_proxy_descriptor::resume(
-                host,
-                budget,
-                heap,
+        let value = match result {
+            Ok(value) => value,
+            Err(value) => return Ok(Complete(Throw(value))),
+        };
+        match phase {
+            Phase::Apply | Phase::Return => return Ok(Complete(Return(value))),
+            Phase::Setter => return Ok(boolean(true)),
+            Phase::Key {
+                target,
+                property,
                 next,
-                Ok(value)
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Phase::Describe(next))))
+            } => {
+                let step = pin!(jillclimb_text_primitive::resume(
+                    host,
+                    budget,
+                    heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?;
+                return pin!(apply(host, budget, heap, target, property, step)).await;
+            }
+            Phase::Proxy(next) => {
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_proxy_method::resume(
+                        host,
+                        budget,
+                        heap,
+                        next,
+                        Ok(value)
+                    )),
+                    |next| Resume(Saved::Guest(owner, Phase::Proxy(next))),
+                    &mut output,
+                ))
+                .await;
+            }
+            Phase::Describe(next) => {
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_proxy_descriptor::resume(
+                        host,
+                        budget,
+                        heap,
+                        next,
+                        Ok(value)
+                    )),
+                    |next| Resume(Saved::Guest(owner, Phase::Describe(next))),
+                    &mut output,
+                ))
+                .await;
+            }
+            Phase::Definition(next) => {
+                pin!(jillclimb_call::wrap(
+                    pin!(jillclimb_property_definition::resume(
+                        host,
+                        budget,
+                        heap,
+                        next,
+                        Ok(value)
+                    )),
+                    |next| Resume(Saved::Guest(owner, Phase::Definition(next))),
+                    &mut output,
+                ))
+                .await;
+            }
         }
-        Phase::Apply | Phase::Return => Ok(Complete(Return(value))),
-        Phase::Setter => Ok(boolean(true)),
-        Phase::Key {
-            target,
-            property,
-            next,
-        } => {
-            let step = pin!(jillclimb_text_primitive::resume(
-                host,
-                budget,
-                heap,
-                next,
-                Ok(value)
-            ))
-            .await?;
-            pin!(apply(host, budget, heap, target, property, step)).await
-        }
-        Phase::Definition(next) => {
-            let step = pin!(jillclimb_property_definition::resume(
-                host,
-                budget,
-                heap,
-                next,
-                Ok(value)
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Phase::Definition(next))))
-        }
+        output
     }
 }
 
@@ -334,13 +368,16 @@ where
     H: HeapHost,
 {
     let Complete(Return(primitive)) = step else {
-        return Ok(step.map_resume(|next| {
-            Resume(Phase::Key {
-                target,
-                property,
-                next,
-            })
-        }));
+        return step.try_map_resume(|next| {
+            Resume::guest(
+                heap,
+                Phase::Key {
+                    target,
+                    property,
+                    next,
+                },
+            )
+        });
     };
     let mut text = None;
     match property {
@@ -353,12 +390,13 @@ where
             pin!(own(host, budget, heap, target, name, query)).await
         }
         Property::Define(attributes) => {
+            let owner = heap.suspend_getter(())?;
             let mut output = Err(Fault::InvalidState);
             pin!(jillclimb_call::wrap(
                 pin!(jillclimb_property_definition::define(
                     host, budget, heap, target, primitive, attributes
                 )),
-                |next| Resume(Phase::Definition(next)),
+                |next| Resume(Saved::Guest(owner, Phase::Definition(next))),
                 &mut output,
             ))
             .await;
@@ -399,8 +437,7 @@ where
             host,
             budget,
             heap,
-            desc.into(),
-            jillclimb_descriptor_value::Exposure::Guest
+            desc.into()
         ))
         .await
         .map(|id| Complete(Return(Value::Object(id))));
@@ -430,8 +467,9 @@ pub async fn own_query<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
-        return pin!(jillclimb_proxy_descriptor::begin(
+        let step = pin!(jillclimb_proxy_descriptor::begin(
             host,
             budget,
             heap,
@@ -439,8 +477,8 @@ where
             key,
             jillclimb_proxy_descriptor::Action::Get(query),
         ))
-        .await
-        .map(|step| step.map_resume(|next| Resume(Phase::Describe(next))));
+        .await?;
+        return step.try_map_resume(|next| Resume::guest(heap, Phase::Describe(next)));
     }
     pin!(jillclimb_descriptor_value::get_own(
         host, budget, heap, target, key
@@ -463,7 +501,7 @@ where
         host, budget, heap, slots, request
     ))
     .await?;
-    Ok(step.map_resume(|next| Resume(Phase::Proxy(next))))
+    step.try_map_resume(|next| Resume::guest(heap, Phase::Proxy(next)))
 }
 
 async fn lookup<H>(
@@ -515,16 +553,16 @@ where
                 return Err(Fault::Unsupported);
             }
             let key = pin!(name.retain(host, budget, heap)).await?;
-            return chain
-                .request(key)
-                .forward(heap, owner, Resume(Phase::Return));
+            let resume = Resume::guest(heap, Phase::Return)?;
+            return chain.request(key).forward(heap, owner, resume);
         }
     };
     match chain {
         Chain::Has => Ok(boolean(own.is_some())),
         Chain::Get(receiver) => {
             let get = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
-            Ok(get.step(receiver, &Resume(Phase::Return)))
+            get.step(receiver, &())
+                .try_map_resume(|()| Resume::guest(heap, Phase::Return))
         }
         Chain::Set { value, receiver } => {
             if let Some(set) = Set::inherited(own) {
@@ -533,7 +571,7 @@ where
                         callee,
                         receiver,
                         args: Arguments::One(value),
-                        resume: Resume(Phase::Setter),
+                        resume: Resume::guest(heap, Phase::Setter)?,
                     }
                 } else {
                     boolean(false)
@@ -561,7 +599,7 @@ where
     if jillclimb_descriptor_value::requires_dispatch(heap.kind(object)?) {
         let key = pin!(name.retain(host, budget, heap)).await?;
         let step = jillclimb_property_definition::assign(heap, object, key, value)?;
-        return Ok(step.map_resume(|next| Resume(Phase::Definition(next))));
+        return step.try_map_resume(|next| Resume::guest(heap, Phase::Definition(next)));
     }
     let key = match name {
         PropertyName::Existing(key) => key,
@@ -595,11 +633,11 @@ where
         host, budget, heap, object, key, descriptor
     ))
     .await?;
-    Ok(step.map_resume(|next| Resume(Phase::Definition(next))))
+    step.try_map_resume(|next| Resume::guest(heap, Phase::Definition(next)))
 }
 
 fn construct<H>(
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     target: ObjectId,
     kind: ObjectKind,
     call: Call<'_>,
@@ -629,7 +667,7 @@ where
         receiver: Value::Undefined,
         new_target: Some(new_target),
         args: Source::ArrayLike(list),
-        resume: Resume(Phase::Return),
+        resume: Resume::guest(heap, Phase::Return)?,
     })
 }
 

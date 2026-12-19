@@ -1,0 +1,13 @@
+const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+const t = new W.Table({{element: "externref", initial: 2}});
+const first = {{value: 0}}, second = {{value: 2}};
+for (const [value, index] of [[first, 0], [second, 1]]) {{
+  try {{
+    new W.Instance(mod, {{m: {{t, value, index}}}});
+    throw new Error("start did not trap");
+  }} catch (e) {{
+    if (!(e instanceof W.RuntimeError)) throw e;
+  }}
+}}
+t.get(0).value++;
+first.value === 1 && second.value === 2 && t.get(1) === second;

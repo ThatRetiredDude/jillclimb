@@ -1,0 +1,2 @@
+const image = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const first = new WebAssembly.Instance(image).exports.mem;

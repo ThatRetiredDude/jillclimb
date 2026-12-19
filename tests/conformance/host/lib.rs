@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use jillclimb::{Host, Policy};
 
-pub use jillclimb_local_storage::{RealmSlot, implement_storage, storage};
+pub use jillclimb_local_storage::{RealmFuel, RealmSlot, implement_storage, storage};
 
 // Keep immutable choices and distinct provider types. A check must select
 // the live provider even if a previously selected provider still grants.

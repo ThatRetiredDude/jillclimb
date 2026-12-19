@@ -102,7 +102,7 @@ fn option_error_causes() {
         let mut cx = Context {
             host: &Local,
             budget: &mut Budget::new(&policy),
-            heap: &mut Default::default(),
+            heap: &mut jillclimb_heap::OwnedHeap::new(),
             integers: &mut Default::default(),
         };
         let unknown = run(cx.name("private option")).unwrap();
@@ -147,7 +147,7 @@ fn option_publication_requires_full_fuel() {
                 let mut cx = Context {
                     host: &Local,
                     budget: &mut Budget::new(policy),
-                    heap: &mut Default::default(),
+                    heap: &mut jillclimb_heap::OwnedHeap::new(),
                     integers: &mut Default::default(),
                 };
                 let result = if name {
@@ -195,7 +195,7 @@ fn saved_operands() {
         let mut cx = Context {
             host: &Local,
             budget: &mut Budget::new(&policy),
-            heap: &mut Default::default(),
+            heap: &mut jillclimb_heap::OwnedHeap::new(),
             integers: &mut Default::default(),
         };
         let (args, getter) = comparison_inputs(&mut cx);
@@ -220,7 +220,12 @@ fn comparison_inputs(cx: &mut Context<'_, Local>) -> ([Value; 3], ObjectId) {
         .unwrap();
     let getter = cx
         .heap
-        .create_object(cx.host, cx.budget, ObjectKind::HostFunction(None), None)
+        .create_object(
+            cx.host,
+            cx.budget,
+            ObjectKind::host_function(jillclimb_heap::HostCallable::Function),
+            None,
+        )
         .unwrap();
     let property = Descriptor {
         kind: Kind::Accessor {
@@ -243,19 +248,18 @@ fn check_window(cx: &mut Context<'_, Local>, call: Call<'_>, getter: ObjectId) {
         ..call
     };
     assert!(matches!(
-        begin(constructor),
+        begin(cx.heap, constructor).unwrap(),
         WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
     ));
     let before = cx.heap.slot_count().unwrap();
-    let mut advance =
-        |window: &mut [Value], next, reply| run(resume(cx, call, window, next, reply));
     let WorkStep::Prepare {
         slots,
         resume: start,
-    } = begin(call)
+    } = begin(cx.heap, call).unwrap()
     else {
         panic!("missing window")
     };
+    let mut advance = |window: &mut [Value], next, reply| run(resume(cx, window, next, reply));
     let ready = Ok(Value::Undefined);
     let mut registers = vec![Value::Null; slots + 1];
     for len in [0, slots / 2, slots - 1, slots + 1] {

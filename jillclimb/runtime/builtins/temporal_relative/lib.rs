@@ -10,7 +10,7 @@ use jillclimb_temporal::{
     Calendar, Date, DateTime, Disambiguation, Instant, NS_PER_DAY, Offset, OffsetMatch, Overflow,
     Slots, Temporal, Time, Zone,
 };
-use jillclimb_temporal_math::{Rounding, add_instant, add_time};
+use jillclimb_temporal_math::{Increment, Rounding, add_instant, add_time};
 use jillclimb_temporal_span::Span;
 
 /// Add a duration to a receiver. Subtraction uses its negated duration.
@@ -141,7 +141,9 @@ pub fn round_duration(
     relative: Option<Slots>,
 ) -> Option<Duration> {
     if !rounding.is_valid_difference(largest)
-        || (rounding.unit <= Unit::Day && rounding.increment > 1 && largest != rounding.unit)
+        || (rounding.unit <= Unit::Day
+            && rounding.increment != Increment::ONE
+            && largest != rounding.unit)
     {
         return None;
     }
@@ -234,12 +236,12 @@ fn add_zoned(
 }
 
 fn round_zoned(start: Instant, zone: Zone, rounding: Rounding) -> Option<Instant> {
-    if rounding.unit == Unit::Nanosecond && rounding.increment == 1 {
+    if rounding.unit == Unit::Nanosecond && rounding.increment == Increment::ONE {
         return Some(start);
     }
     let dt = zone.local(start)?;
     if rounding.unit == Unit::Day {
-        if rounding.increment != 1 {
+        if rounding.increment != Increment::ONE {
             return None;
         }
         let tomorrow = Date::from_epoch_days(dt.date.epoch_days().checked_add(1)?);
@@ -248,12 +250,12 @@ fn round_zoned(start: Instant, zone: Zone, rounding: Rounding) -> Option<Instant
         // A transition just after midnight may revisit the previous date.
         let ns = start.nanoseconds().min(upper.checked_sub(1)?);
         let progress = ns.checked_sub(lower)?;
-        let step = upper.checked_sub(lower)?;
+        let step = jillclimb_temporal_math::Step::new(upper.checked_sub(lower)?)?;
         let rounded = jillclimb_temporal_math::round(progress, step, rounding.mode)?;
         return Instant::new(lower.checked_add(rounded)?);
     }
     let rounded = rounding.date_time(dt)?;
-    let offset = Offset::Prefer(OffsetMatch::Exact(zone.offset_at(start)));
+    let offset = Offset::Prefer(OffsetMatch::Exact(zone.offset_at(start)?));
     zone.resolve(rounded, Disambiguation::Compatible, offset)
 }
 

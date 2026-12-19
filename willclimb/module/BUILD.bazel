@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//willclimb:__subpackages__"],
     deps = [
+        "//lib/runtime/identity",
         "//willclimb/module/decode",
         "//willclimb/module/sections",
         "//willclimb/module/types",

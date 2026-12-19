@@ -7,24 +7,24 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use jillclimb_bootstrap::initialize;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, PromiseMethod};
 use jillclimb_jobs::{
-    Callback, Callbacks, Function, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions,
+    Callback, Callbacks, Function, Import, Job, JobHost, JobSlot, OwnedJobs, Promise, Reactions,
     Settlement,
 };
-use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_promise_aggregate::{Collector, settle};
-use jillclimb_promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
-use jillclimb_promise_elements::{Element, Kind as Collection, Link};
+use jillclimb_promise_builtin::{Arguments, NextJob, Resume, Step, call, invoke, resume};
+use jillclimb_promise_elements::{Element, Kind as Collection};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
 
 struct Instance {
-    budget: Budget,
-    heap: Heap<Local>,
-    jobs: Jobs<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
+    jobs: OwnedJobs<Local>,
     ctor: ObjectId,
 }
 
@@ -36,9 +36,34 @@ impl Instance {
         Self {
             budget,
             heap,
-            jobs: Jobs::new(),
+            jobs: OwnedJobs::new(),
             ctor,
         }
+    }
+
+    /// Model an unrelated heap with the same slot number and a different
+    /// payload. A live promise can no longer be overwritten for this fixture.
+    fn conflicting(source: ObjectId, kind: ObjectKind) -> Self {
+        let mut other = Self::new();
+        let first = other.heap.slot_count().unwrap();
+        assert!(source.index() >= first);
+        for index in first..=source.index() {
+            ready(other.heap.reserve(&Local, &mut other.budget, 1, 0)).unwrap();
+            other
+                .heap
+                .create_object(
+                    &Local,
+                    &mut other.budget,
+                    if index == source.index() {
+                        kind
+                    } else {
+                        ObjectKind::Ordinary
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        other
     }
 
     fn start(&mut self, method: PromiseMethod, receiver: Value, args: &[Value]) -> Step {
@@ -60,9 +85,7 @@ impl Instance {
     }
 
     fn invoke(&mut self, object: ObjectId, args: &[Value]) -> Step {
-        let ObjectKind::PromiseFunction(function) = self.heap.kind(object).unwrap() else {
-            panic!("expected promise callback")
-        };
+        let function = self.heap.suspend_getter(object).unwrap();
         let input = Call {
             receiver: Value::Undefined,
             new_target: None,
@@ -94,13 +117,8 @@ impl Instance {
     }
 
     fn next(&mut self) -> Option<Step> {
-        ready(next_job(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            &mut self.jobs,
-        ))
-        .unwrap()
+        let job = NextJob::select(&mut self.jobs).unwrap()?;
+        Some(ready(job.start(&Local, &mut self.budget, &mut self.heap)).unwrap())
     }
 
     fn result(&self, id: ObjectId) -> Option<Settlement> {
@@ -240,7 +258,13 @@ impl HeapHost for CancelAt {
 }
 
 impl JobHost for CancelAt {
+    type RequestOwner = jillclimb_heap::RequestOwner;
     type JobBuffer = View<JobSlot>;
+
+    fn request_arenas() -> &'static jillclimb_jobs::RequestArenas {
+        static ARENAS: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        &ARENAS
+    }
 
     async fn job_buffer(&self, n: usize) -> Result<Self::JobBuffer, Self::Error> {
         Ok(View(Local.job_buffer(n).await?, Arc::clone(&self.0)))
@@ -278,13 +302,18 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
     let host = CancelAt(Arc::new(AtomicUsize::new(usize::MAX)));
     let mut budget = Budget::new(policy);
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
-    let mut queue = Jobs::new();
+    let mut queue = OwnedJobs::new();
     ready(queue.reserve(&host, &mut budget)).unwrap();
     ready(heap.reserve(&host, &mut budget, 20, 20)).unwrap();
     let id = heap
-        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .create_promise(
+            &host,
+            &mut budget,
+            jillclimb_heap::FreshPromise::Pending,
+            None,
+        )
         .unwrap();
-    let (mut source, pair) = Promise::new(id);
+    let pair = Promise::new(id).1;
     let handler = heap.intrinsic(Intrinsic::Promise).unwrap();
     let target = heap
         .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
@@ -307,12 +336,22 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
         )
         .unwrap()
     );
+    let resolve = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::PromiseFunction(Function::Resolve(pair)),
+            None,
+        )
+        .unwrap();
+    let function = heap.suspend_getter(resolve).unwrap();
     if op == Transition::Settle {
-        queue
-            .then(
+        heap.batch()
+            .commit_reaction(
                 &host,
                 &mut budget,
-                &mut source,
+                &mut queue,
+                id,
                 Reactions::Then {
                     fulfilled: Some(handler),
                     rejected: None,
@@ -325,22 +364,22 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
             )
             .unwrap();
     } else if op == Transition::Dequeue {
-        assert!(source.claim(pair));
-        queue
-            .adopt(
-                &host,
-                &mut budget,
-                &mut source,
-                pair,
-                target,
-                Callback {
-                    function: handler,
-                    realm: RealmId::PRIMARY,
-                },
-            )
-            .unwrap();
+        heap.adopt_promise(
+            &host,
+            &mut budget,
+            &mut queue,
+            pair,
+            target,
+            Callback {
+                function: handler,
+                realm: RealmId::PRIMARY,
+            },
+        )
+        .unwrap();
     }
-    heap.set_kind(id, ObjectKind::Promise(source)).unwrap();
+    let ObjectKind::Promise(source) = heap.kind(id).unwrap() else {
+        panic!("expected a live promise")
+    };
     let count = heap.slot_count().unwrap();
     let head = queue.peek().unwrap();
     let jobs = budget.used(Resource::Jobs);
@@ -356,9 +395,8 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
     };
     host.0.store(view, Relaxed);
     let result = match op {
-        Transition::Dequeue => {
-            ready(next_job(&host, &mut budget, &mut heap, &mut queue)).map(Option::unwrap)
-        }
+        Transition::Dequeue => NextJob::select(&mut queue)
+            .and_then(|job| ready(job.unwrap().start(&host, &mut budget, &mut heap))),
         Transition::Register => ready(call(
             &host,
             &mut budget,
@@ -373,7 +411,7 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
             &mut budget,
             &mut heap,
             &mut queue,
-            Function::Resolve(pair),
+            function,
             input,
             builtin_constructor,
         )),
@@ -395,7 +433,7 @@ fn issue(policy: &Policy, op: Issuance, cutoff: usize) -> usize {
     let host = CancelAt(Arc::new(AtomicUsize::new(usize::MAX)));
     let mut budget = Budget::new(policy);
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
-    let mut jobs = Jobs::new();
+    let mut jobs = OwnedJobs::new();
     ready(heap.reserve(&host, &mut budget, 32, 32)).unwrap();
     let ctor = heap.intrinsic(Intrinsic::Promise).unwrap();
     let alternate = heap.intrinsic(Intrinsic::Array).unwrap();
@@ -467,12 +505,11 @@ fn register_indexed<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    pair: Callbacks,
 ) -> Result<Callbacks, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    ready(group.register(host, budget, heap, pair))
+    ready(group.register(host, budget, heap))
 }
 
 fn returned_object(step: Step) -> ObjectId {
@@ -601,6 +638,56 @@ fn executor_throw_before_and_after_resolution() {
     }
 }
 
+/// The getter hands control to a guest after claiming the resolving round.
+/// Refuse another queue before that claim and again before resuming.
+#[test]
+fn resolver_checks_its_queue_before_handoff() {
+    let mut i = Instance::new();
+    let [p, resolve, _] = i.deferred();
+    let object = i.thenable(i.ctor);
+    let mut peer = Budget::new(&Policy::default());
+    let mut jobs = OwnedJobs::new();
+    ready(jobs.reserve(&Local, &mut peer)).unwrap();
+    let before = i.heap.kind(p).unwrap();
+    let fuel = i.budget.used(Resource::Fuel);
+    let function = i.heap.suspend_getter(resolve).unwrap();
+    let input = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Object(object)],
+    };
+    let result = ready(invoke(
+        &Local,
+        &mut i.budget,
+        &mut i.heap,
+        &mut jobs,
+        function,
+        input,
+        builtin_constructor,
+    ));
+    assert_eq!(i.heap.kind(p).unwrap(), before);
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(i.budget.used(Resource::Fuel), fuel);
+
+    let Step::Call { resume: next, .. } = i.invoke(resolve, &[Value::Object(object)]) else {
+        panic!("getter skipped")
+    };
+    let fuel = i.budget.used(Resource::Fuel);
+    let result = ready(resume(
+        &Local,
+        &mut i.budget,
+        &mut i.heap,
+        &mut jobs,
+        next,
+        Err(Value::Null),
+        builtin_constructor,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(i.budget.used(Resource::Fuel), fuel);
+    undefined(i.resume(next, Err(Value::Null)));
+    assert_eq!(i.result(p), Some(Settlement::Rejected(Value::Null)));
+}
+
 /// A then getter can register a reaction and attempt another resolution.
 /// Its throw rejects both the original and the pass-through child.
 #[test]
@@ -694,6 +781,209 @@ fn thenable_assimilation_and_chaining() {
     assert_eq!(i.budget.used(Resource::Jobs), 0);
 }
 
+/// Two heaps may issue the same callbacks at identical numeric slots.
+/// A suspended collector cannot close or extend the other group.
+#[test]
+fn collector_belongs_to_its_heap() {
+    let (mut a, mut b) = (Instance::new(), Instance::new());
+    let make = |i: &mut Instance| {
+        let [_, resolve, reject] = i.deferred();
+        let mut group =
+            Collector::new(&mut i.heap, Collection::All, Callbacks { resolve, reject }).unwrap();
+        let id = register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap)
+            .unwrap()
+            .resolve;
+        (group, id)
+    };
+    let (mut mine, id) = make(&mut a);
+    let (theirs, peer) = make(&mut b);
+    assert_eq!(id, peer);
+    let slots = b.heap.slot_count().unwrap();
+    let fuel = b.budget.used(Resource::Fuel);
+    let memory = b.budget.used(Resource::MemoryBytes);
+    let record = b.heap.kind(peer).unwrap();
+    // Settlement belongs to the original callback even with a valid peer payer.
+    let callee = a.heap.suspend_getter(id).unwrap();
+    assert!(matches!(
+        ready(settle(
+            &Local,
+            &mut b.budget,
+            &mut b.heap,
+            callee,
+            Value::Null
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(mine.finish(&Local, &mut b.budget, &mut b.heap)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        register_indexed(&mut mine, &Local, &mut b.budget, &mut b.heap),
+        Err(Fault::InvalidState)
+    ));
+    // A batch from another heap cannot publish an already prepared capture.
+    let step = a
+        .heap
+        .capture_element(callee, Value::Null)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b.heap.batch().commit_element(&Local, &mut b.budget, step),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(b.heap.kind(peer).unwrap(), record);
+    assert_eq!(b.heap.slot_count().unwrap(), slots);
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    assert_eq!(b.budget.used(Resource::MemoryBytes), memory);
+    for (group, instance) in [(mine, &mut a), (theirs, &mut b)] {
+        undefined(instance.invoke(id, &[Value::Null]));
+        assert!(
+            ready(group.finish(&Local, &mut instance.budget, &mut instance.heap))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// Each rejection handler keeps its primary. Invalid transitions roll
+/// back staged objects and leave the original callbacks ready to settle.
+#[test]
+fn settled_callbacks_keep_their_original_element() {
+    let mut i = Instance::new();
+    let [_, resolve, reject] = i.deferred();
+    let mut collector = Collector::new(
+        &mut i.heap,
+        Collection::AllSettled,
+        Callbacks { resolve, reject },
+    )
+    .unwrap();
+    let [first, last] = [(); 2]
+        .map(|()| register_indexed(&mut collector, &Local, &mut i.budget, &mut i.heap).unwrap());
+    let redirect = i.heap.kind(last.reject).unwrap();
+    assert_eq!(
+        i.heap
+            .replace_kind(&Local, &mut i.budget, first.reject, redirect),
+        Err(Fault::InvalidState)
+    );
+    // A fresh alias could otherwise consume the real element's result.
+    let slots = i.heap.slot_count().unwrap();
+    let head = i.heap.kind(first.resolve).unwrap();
+    // Another meter cannot win the first settlement or exhaust this iterator.
+    let mut peer = Budget::new(&Policy::default());
+    let callee = i.heap.suspend_getter(first.resolve).unwrap();
+    let input = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Null],
+    };
+    assert!(matches!(
+        ready(invoke(
+            &Local,
+            &mut peer,
+            &mut i.heap,
+            &mut i.jobs,
+            callee,
+            input,
+            builtin_constructor
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(settle(&Local, &mut peer, &mut i.heap, callee, Value::Null)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(collector.finish(&Local, &mut peer, &mut i.heap)),
+        Err(Fault::InvalidState)
+    ));
+    let (close, _) = i
+        .heap
+        .close_elements(callee, Collection::AllSettled, resolve)
+        .unwrap();
+    assert_eq!(
+        i.heap.batch().commit_element(&Local, &mut peer, close),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(peer.used(Resource::Fuel), 0);
+    assert_eq!(i.heap.kind(first.resolve).unwrap(), head);
+    for kind in [head, redirect] {
+        let mut batch = i.heap.batch();
+        assert_eq!(
+            batch.create_object(&Local, &mut i.budget, kind, None),
+            Err(Fault::InvalidState)
+        );
+        let shell = batch
+            .create_object(&Local, &mut i.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        assert_eq!(
+            batch.replace_kind(&Local, &mut i.budget, shell, kind),
+            Err(Fault::InvalidState)
+        );
+        drop(batch);
+        assert_eq!(i.heap.slot_count().unwrap(), slots);
+        assert_eq!(i.heap.kind(first.resolve).unwrap(), head);
+    }
+    // A new handler cannot join a group of another kind or redirect it.
+    ready(i.heap.reserve(&Local, &mut i.budget, 9, 10)).unwrap();
+    let callbacks = Callbacks { resolve, reject };
+    for (kind, group) in [
+        (Collection::All, callbacks),
+        (
+            Collection::AllSettled,
+            Callbacks {
+                resolve: reject,
+                reject: resolve,
+            },
+        ),
+    ] {
+        assert!(matches!(
+            i.heap
+                .batch()
+                .commit_handlers(&Local, &mut i.budget, Some(first.resolve), group, kind),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(i.heap.slot_count().unwrap(), slots);
+        assert_eq!(i.heap.kind(first.resolve).unwrap(), head);
+    }
+    let capture = i
+        .heap
+        .capture_element(callee, Value::Null)
+        .unwrap()
+        .unwrap();
+    let (close, _) = i
+        .heap
+        .close_elements(callee, Collection::AllSettled, resolve)
+        .unwrap();
+    let tail = i.heap.suspend_getter(last.resolve).unwrap();
+    assert!(matches!(
+        i.heap.close_elements(tail, Collection::AllSettled, resolve),
+        Err(Fault::InvalidState)
+    ));
+    // Both previews predate the competing rejection. Neither can publish.
+    undefined(i.invoke(first.reject, &[Value::Null]));
+    let slots = i.heap.slot_count().unwrap();
+    for step in [capture, close] {
+        let mut batch = i.heap.batch();
+        batch
+            .create_object(&Local, &mut i.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        assert_eq!(
+            batch.commit_element(&Local, &mut i.budget, step),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(i.heap.slot_count().unwrap(), slots);
+    }
+    undefined(i.invoke(last.resolve, &[Value::Null]));
+    assert!(
+        ready(collector.finish(&Local, &mut i.budget, &mut i.heap))
+            .unwrap()
+            .is_some()
+    );
+    undefined(i.invoke(first.resolve, &[Value::Undefined]));
+    undefined(i.invoke(last.reject, &[Value::Undefined]));
+}
+
 /// Elements can outlive iteration. Refuse changes to their identity,
 /// links or result kind without consuming the last callback.
 #[test]
@@ -701,77 +991,89 @@ fn changed_element_chain_cannot_publish_a_partial_array() {
     let mut i = Instance::new();
     let [promise, resolve, reject] = i.deferred();
     let pair = Callbacks { resolve, reject };
-    let mut collector = Collector::new(Collection::All);
+    let mut collector = Collector::new(&mut i.heap, Collection::All, pair).unwrap();
     let [a, b, c] = [(); 3].map(|()| {
-        register_indexed(&mut collector, &Local, &mut i.budget, &mut i.heap, pair)
+        register_indexed(&mut collector, &Local, &mut i.budget, &mut i.heap)
             .unwrap()
             .resolve
     });
     undefined(i.invoke(c, &[Value::Null]));
     undefined(i.invoke(b, &[Value::Number(5.0)]));
     assert!(
-        ready(collector.finish(&Local, &mut i.budget, &mut i.heap, pair))
+        ready(collector.finish(&Local, &mut i.budget, &mut i.heap))
             .unwrap()
             .is_none()
     );
 
     let [head, middle, last] = [a, b, c].map(|id| i.heap.kind(id).unwrap());
-    let following = Element::new(
-        a,
-        Link::Following {
-            first: a,
-            previous: a,
-        },
-    );
-    let mut cyclic = Element::new(
-        b,
-        Link::Following {
-            first: a,
-            previous: b,
-        },
-    );
-    cyclic.capture(Ok(Value::Number(5.0)));
-    let mut rejected = Element::new(
-        b,
-        Link::Following {
-            first: a,
-            previous: a,
-        },
-    );
-    // The last index is already staged when materialization reaches this tag.
+    assert!(matches!(
+        Element::head(a, Collection::All, a),
+        Err(Fault::InvalidState)
+    ));
+    let fresh = Element::head(a, Collection::All, resolve).unwrap();
+    assert!(matches!(
+        fresh.open(Collection::Any, resolve),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        fresh.open(Collection::All, reject),
+        Err(Fault::InvalidState)
+    ));
+    let mut open = fresh.open(Collection::All, resolve).unwrap();
+    assert!(matches!(open.append(a), Err(Fault::InvalidState)));
+    let mut rejected = open.append(b).unwrap();
+    assert!(matches!(open.append(b), Err(Fault::InvalidState)));
+    assert!(matches!(open.append(a), Err(Fault::InvalidState)));
+    assert!(matches!(
+        rejected.open(Collection::All, resolve),
+        Err(Fault::InvalidState)
+    ));
+    let (closed, _) = open.close();
+    assert!(matches!(
+        closed.open(Collection::All, resolve),
+        Err(Fault::InvalidState)
+    ));
+    let foreign = Element::head(b, Collection::All, resolve).unwrap();
+    // A copied observation cannot change the captured outcome.
     rejected.capture(Err(Value::Null));
 
     let slots = i.heap.slot_count().unwrap();
+    let callee = i.heap.suspend_getter(a).unwrap();
     let deliver = |i: &mut Instance| {
         ready(settle(
             &Local,
             &mut i.budget,
             &mut i.heap,
-            a,
-            false,
+            callee,
             Value::Boolean(true),
         ))
     };
     let element = |item| ObjectKind::PromiseFunction(Function::Element(item));
     for (first, second) in [
-        (element(following), middle),
+        (middle, middle),
         (head, last),
-        (head, element(cyclic)),
+        (head, element(foreign)),
         (head, element(rejected)),
     ] {
-        i.heap.set_kind(a, first).unwrap();
-        i.heap.set_kind(b, second).unwrap();
-        assert!(matches!(deliver(&mut i), Err(Fault::InvalidState)));
+        for (id, kind) in [(a, first), (b, second)] {
+            assert_eq!(
+                i.heap.replace_kind(&Local, &mut i.budget, id, kind),
+                Err(Fault::InvalidState)
+            );
+        }
         assert_eq!(
             [a, b, c].map(|id| i.heap.kind(id).unwrap()),
-            [first, second, last]
+            [head, middle, last]
         );
         assert_eq!(i.heap.slot_count().unwrap(), slots);
         assert_eq!(i.result(promise), None);
     }
-    i.heap.set_kind(a, head).unwrap();
-    i.heap.set_kind(b, middle).unwrap();
     let delivery = deliver(&mut i).unwrap().unwrap();
+    assert_eq!(
+        i.heap.replace_kind(&Local, &mut i.budget, a, head),
+        Err(Fault::InvalidState)
+    );
+    assert!(deliver(&mut i).unwrap().is_none());
     assert_eq!(delivery.callee, resolve);
     assert!(matches!(
         i.heap.kind(delivery.argument).unwrap(),
@@ -940,28 +1242,28 @@ fn cancellation_preserves_a_partial_collection() {
             resolve: heap.intrinsic(Intrinsic::Promise).unwrap(),
             reject: heap.intrinsic(Intrinsic::Array).unwrap(),
         };
-        let mut group = Collector::new(Collection::AllSettled);
-        let first = register_indexed(&mut group, &host, &mut budget, &mut heap, pair)
+        let mut group = Collector::new(&mut heap, Collection::AllSettled, pair).unwrap();
+        let first = register_indexed(&mut group, &host, &mut budget, &mut heap)
             .unwrap()
             .resolve;
-        let last = register_indexed(&mut group, &host, &mut budget, &mut heap, pair)
-            .unwrap()
-            .resolve;
+        let last_pair = register_indexed(&mut group, &host, &mut budget, &mut heap).unwrap();
+        let last = last_pair.resolve;
+        let first_call = heap.suspend_getter(first).unwrap();
+        let last_call = heap.suspend_getter(last_pair.reject).unwrap();
         if stage == Stage::Deliver {
             assert!(
                 ready(settle(
                     &host,
                     &mut budget,
                     &mut heap,
-                    first,
-                    false,
+                    first_call,
                     Value::Null
                 ))
                 .unwrap()
                 .is_none()
             );
             assert!(
-                ready(group.finish(&host, &mut budget, &mut heap, pair))
+                ready(group.finish(&host, &mut budget, &mut heap))
                     .unwrap()
                     .is_none()
             );
@@ -972,15 +1274,14 @@ fn cancellation_preserves_a_partial_collection() {
         host.0.store(view, Relaxed);
         let result = match stage {
             Stage::Append => {
-                register_indexed(&mut group, &host, &mut budget, &mut heap, pair).map(|_| None)
+                register_indexed(&mut group, &host, &mut budget, &mut heap).map(|_| None)
             }
-            Stage::Close => ready(group.finish(&host, &mut budget, &mut heap, pair)),
+            Stage::Close => ready(group.finish(&host, &mut budget, &mut heap)),
             Stage::Capture | Stage::Deliver => ready(settle(
                 &host,
                 &mut budget,
                 &mut heap,
-                last,
-                true,
+                last_call,
                 Value::Null,
             )),
         };
@@ -1023,39 +1324,39 @@ fn cancellation_preserves_a_partial_collection() {
 }
 
 /// An exhausted collector cannot append or close again. Neither a non-element
-/// nor a paired rejection for an unpaired element may complete the delivery.
+/// nor the original unpaired reject function can complete element delivery.
 #[test]
 fn closed_collection_rejects_invalid_callbacks() {
     let mut i = Instance::new();
     let [promise, resolve, reject] = i.deferred();
     let pair = Callbacks { resolve, reject };
-    let mut group = Collector::new(Collection::All);
-    let id = register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap, pair)
+    let mut group = Collector::new(&mut i.heap, Collection::All, pair).unwrap();
+    let id = register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap)
         .unwrap()
         .resolve;
     assert!(
-        ready(group.finish(&Local, &mut i.budget, &mut i.heap, pair))
+        ready(group.finish(&Local, &mut i.budget, &mut i.heap))
             .unwrap()
             .is_none()
     );
     let original = i.heap.kind(id).unwrap();
     let slots = i.heap.slot_count().unwrap();
     assert!(matches!(
-        register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap, pair),
+        register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap),
         Err(Fault::InvalidState)
     ));
     assert!(matches!(
-        ready(group.finish(&Local, &mut i.budget, &mut i.heap, pair)),
+        ready(group.finish(&Local, &mut i.budget, &mut i.heap)),
         Err(Fault::InvalidState)
     ));
-    for (owner, secondary) in [(resolve, false), (id, true)] {
+    for endpoint in [resolve, reject] {
+        let callee = i.heap.suspend_getter(endpoint).unwrap();
         assert!(matches!(
             ready(settle(
                 &Local,
                 &mut i.budget,
                 &mut i.heap,
-                owner,
-                secondary,
+                callee,
                 Value::Null
             )),
             Err(Fault::InvalidState)
@@ -1145,23 +1446,16 @@ fn revoked_during_prototype_lookup() {
         .unwrap();
     for value in [Value::Null, Value::Object(ctor)] {
         ready(i.heap.reserve(&Local, &mut i.budget, 2, 0)).unwrap();
-        let kind = ObjectKind::Proxy {
-            kind: jillclimb_heap::ProxyKind::Constructor,
-            slots: Some(jillclimb_heap::ProxySlots {
-                target,
-                handler: ctor,
-            }),
-        };
-        let proxy = i
+        let (proxy, revoker) = i
             .heap
-            .create_object(&Local, &mut i.budget, kind, None)
-            .unwrap();
-        let revoker = i
-            .heap
-            .create_object(
+            .create_revocable_proxy(
                 &Local,
                 &mut i.budget,
-                ObjectKind::ProxyRevoker(Some(proxy)),
+                jillclimb_heap::ProxyKind::Constructor,
+                jillclimb_heap::ProxySlots {
+                    target,
+                    handler: ctor,
+                },
                 None,
             )
             .unwrap();
@@ -1206,7 +1500,8 @@ fn revoked_during_prototype_lookup() {
 }
 
 /// A queued adoption needs the current resolver round. A reaction needs
-/// a settled source. Rejection before dispatch preserves the queue and charge.
+/// its own heap's settled source, even when another heap has the same
+/// realm and object number. Rejection preserves the queue and charge.
 #[test]
 fn invalid_job_source_preserves_the_pending_job() {
     fn check_source(i: &mut Instance, source: ObjectId) {
@@ -1216,18 +1511,27 @@ fn invalid_job_source_preserves_the_pending_job() {
         for invalid in [
             ObjectKind::Ordinary,
             ObjectKind::Promise(Promise::new(source).0),
+            ObjectKind::Promise(Promise::completed(source, Err(Value::Number(6.0)))),
         ] {
-            i.heap.set_kind(source, invalid).unwrap();
             assert!(matches!(
-                ready(next_job(&Local, &mut i.budget, &mut i.heap, &mut i.jobs)),
+                i.heap.replace_kind(&Local, &mut i.budget, source, invalid),
+                Err(Fault::InvalidState)
+            ));
+            let mut wrong = Instance::conflicting(source, invalid);
+            assert!(matches!(
+                ready(NextJob::select(&mut i.jobs).unwrap().unwrap().start(
+                    &Local,
+                    &mut i.budget,
+                    &mut wrong.heap
+                )),
                 Err(Fault::InvalidState)
             ));
             assert_eq!(i.heap.slot_count().unwrap(), slots);
-            assert_eq!(i.heap.kind(source).unwrap(), invalid);
+            assert_eq!(wrong.heap.kind(source).unwrap(), invalid);
+            assert_eq!(i.heap.kind(source).unwrap(), valid);
             assert_eq!(i.jobs.peek().unwrap(), Some(head));
             assert_eq!(i.budget.used(Resource::Jobs), 1);
         }
-        i.heap.set_kind(source, valid).unwrap();
     }
 
     let mut i = Instance::new();
@@ -1282,28 +1586,26 @@ fn invalid_capability_completion_preserves_the_executor() {
     undefined(i.invoke(executor, &[Value::Object(yes), Value::Object(no)]));
     let saved = i.heap.kind(executor).unwrap();
     let slots = i.heap.slot_count().unwrap();
-    for (kind, value) in [
-        (saved, Value::Null),
-        (ObjectKind::Ordinary, Value::Object(p)),
-    ] {
-        i.heap.set_kind(executor, kind).unwrap();
-        assert!(matches!(
-            ready(resume(
-                &Local,
-                &mut i.budget,
-                &mut i.heap,
-                &mut i.jobs,
-                continuation,
-                Ok(value),
-                builtin_constructor
-            )),
-            Err(Fault::InvalidState)
-        ));
-        assert_eq!(i.heap.kind(executor).unwrap(), kind);
-        assert_eq!(i.heap.slot_count().unwrap(), slots);
-        assert!(i.jobs.peek().unwrap().is_none());
-    }
-    i.heap.set_kind(executor, saved).unwrap();
+    let other = ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Species));
+    assert!(matches!(
+        i.heap.replace_kind(&Local, &mut i.budget, executor, other),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            continuation,
+            Ok(Value::Null),
+            builtin_constructor
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(i.heap.kind(executor).unwrap(), saved);
+    assert_eq!(i.heap.slot_count().unwrap(), slots);
+    assert!(i.jobs.peek().unwrap().is_none());
     let record = returned_object(i.resume(continuation, Ok(Value::Object(p))));
     assert_eq!(i.read_capability(record), [p, yes, no]);
 }
@@ -1314,9 +1616,7 @@ fn invalid_capability_completion_preserves_the_executor() {
 fn invalid_dispatch_does_not_consume_the_resolver() {
     let mut i = Instance::new();
     let [p, yes, _] = i.deferred();
-    let ObjectKind::PromiseFunction(function) = i.heap.kind(yes).unwrap() else {
-        panic!("missing resolving function");
-    };
+    let function = i.heap.suspend_getter(yes).unwrap();
     let mut input = Call {
         receiver: Value::Object(i.ctor),
         new_target: Some(i.ctor),
@@ -1353,12 +1653,20 @@ fn invalid_dispatch_does_not_consume_the_resolver() {
     ));
     assert_eq!(i.heap.kind(p).unwrap(), original);
     input.new_target = None;
-    i.heap.set_kind(p, ObjectKind::Ordinary).unwrap();
-    assert!(matches!(dispatch(&mut i, input), Err(Fault::InvalidState)));
-    assert_eq!(i.heap.kind(p).unwrap(), ObjectKind::Ordinary);
+    assert!(matches!(
+        i.heap
+            .replace_kind(&Local, &mut i.budget, p, ObjectKind::Ordinary),
+        Err(Fault::InvalidState)
+    ));
+    let mut wrong = Instance::conflicting(p, ObjectKind::Ordinary);
+    assert!(matches!(
+        dispatch(&mut wrong, input),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(wrong.heap.kind(p).unwrap(), ObjectKind::Ordinary);
+    assert_eq!(i.heap.kind(p).unwrap(), original);
     assert_eq!(i.heap.slot_count().unwrap(), slots);
     assert!(i.jobs.peek().unwrap().is_none());
-    i.heap.set_kind(p, original).unwrap();
     undefined(dispatch(&mut i, input).unwrap());
     assert_eq!(i.result(p), Some(Settlement::Fulfilled(Value::Null)));
 }
@@ -1373,31 +1681,38 @@ fn import_jobs_require_a_loader_and_issue_once() {
     for result in [Ok(ns), Err(Value::Object(ns))] {
         ready(i.heap.reserve(&Local, &mut i.budget, 1, 0)).unwrap();
         let proto = i.heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
+        let shell = i
+            .heap
+            .create_import_shell(&Local, &mut i.budget, Some(proto), Some(1))
+            .unwrap();
+        let name = jillclimb_value::ModuleName::source(specifier);
+        let request = shell.prepare(&i.heap, name).unwrap();
+        ready(i.jobs.reserve(&Local, &mut i.budget)).unwrap();
         let id = i
             .heap
-            .create_object(&Local, &mut i.budget, ObjectKind::Ordinary, Some(proto))
+            .enqueue_import(&Local, &mut i.budget, &mut i.jobs, request)
             .unwrap();
-        let (mut p, _) = Promise::new(id);
         let load = Import {
             promise: id,
             referrer: 1,
-            name: jillclimb_value::ModuleName::source(specifier),
+            name,
         };
-        ready(i.jobs.reserve(&Local, &mut i.budget)).unwrap();
-        i.jobs.import(&Local, &mut i.budget, &mut p, load).unwrap();
-        i.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
         assert!(matches!(
-            ready(next_job(&Local, &mut i.budget, &mut i.heap, &mut i.jobs)),
+            NextJob::select(&mut i.jobs),
             Err(Fault::MissingCapability(Capability::ModuleLoader))
         ));
-        assert_eq!(
-            i.jobs.pop(&Local, &mut i.budget).unwrap(),
-            Some(Job::Import(load))
-        );
-        i.jobs
-            .imported(&Local, &mut i.budget, &mut p, result)
+        i.heap
+            .dispatch_job(
+                &Local,
+                &mut i.budget,
+                &mut i.jobs,
+                Job::Import(load).dispatch().unwrap(),
+            )
             .unwrap();
-        i.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
+        jillclimb_heap::ImportDelivery::ready(&mut i.heap, &mut i.jobs, id, result)
+            .unwrap()
+            .enqueue(&Local, &mut i.budget)
+            .unwrap();
         let Some(Step::Call { callee, args, .. }) = i.next() else {
             panic!("no settlement call")
         };
@@ -1411,4 +1726,101 @@ fn import_jobs_require_a_loader_and_issue_once() {
         assert_eq!(i.result(id), Some(expected));
         assert!(i.next().is_none());
     }
+}
+
+/// A claimed pair and a dequeued thenable may have identical indices in
+/// two heaps. Neither a getter nor a throwing job can settle its peer.
+#[test]
+fn detached_replies_belong_to_the_issuing_heap() {
+    for queued in [false, true] {
+        let [(mut first, p, a), (mut second, q, b)] = [(), ()].map(|()| {
+            let mut i = Instance::new();
+            let [p, resolve, _] = i.deferred();
+            let object = i.thenable(i.ctor);
+            let Step::Call { mut resume, .. } = i.invoke(resolve, &[Value::Object(object)]) else {
+                panic!("missing then getter")
+            };
+            if queued {
+                undefined(i.resume(resume, Ok(Value::Object(i.ctor))));
+                let Step::Call { resume: next, .. } = i.next().unwrap() else {
+                    panic!("missing thenable job")
+                };
+                resume = next;
+            }
+            (i, p, resume)
+        });
+        assert_eq!(p, q);
+        assert_eq!(a.is_internal_handler(&first.heap), Ok(false));
+        assert_eq!(
+            a.is_internal_handler(&second.heap),
+            Err(Fault::InvalidState)
+        );
+        let before = second.budget.used(Resource::Fuel);
+        let wrong = ready(resume(
+            &Local,
+            &mut second.budget,
+            &mut second.heap,
+            &mut second.jobs,
+            a,
+            Err(Value::Null),
+            builtin_constructor,
+        ));
+        assert!(
+            matches!(wrong, Err(Fault::InvalidState)),
+            "{wrong:?} {:?}",
+            second.result(q)
+        );
+        assert_eq!(second.budget.used(Resource::Fuel), before);
+        assert_eq!(second.result(q), None);
+        undefined(second.resume(b, Err(Value::Boolean(true))));
+        undefined(first.resume(a, Err(Value::Null)));
+        assert_eq!(
+            second.result(q),
+            Some(Settlement::Rejected(Value::Boolean(true)))
+        );
+        assert_eq!(first.result(p), Some(Settlement::Rejected(Value::Null)));
+    }
+}
+
+/// A detached resolving function cannot claim a same-index promise in a
+/// different heap, even if both have the same outstanding round.
+#[test]
+fn invocation_requires_the_published_callee() {
+    let mut first = Instance::new();
+    let mut second = Instance::new();
+    let [p, resolve, _] = first.deferred();
+    assert_eq!(second.deferred()[0], p);
+    let function = first.heap.suspend_getter(resolve).unwrap();
+    let input = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Null],
+    };
+    let invoke_with = |i: &mut Instance, function| {
+        ready(invoke(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            function,
+            input,
+            builtin_constructor,
+        ))
+    };
+    let before = second.budget.used(Resource::Fuel);
+    let non_callback = second.heap.suspend_getter(p).unwrap();
+    assert!(matches!(
+        invoke_with(&mut second, non_callback),
+        Err(Fault::InvalidState)
+    ));
+    let wrong = invoke_with(&mut second, function);
+    assert!(
+        matches!(wrong, Err(Fault::InvalidState)),
+        "{wrong:?} {:?}",
+        second.result(p)
+    );
+    assert_eq!(second.result(p), None);
+    assert_eq!(second.budget.used(Resource::Fuel), before);
+    undefined(invoke_with(&mut first, function).unwrap());
+    assert_eq!(first.result(p), Some(Settlement::Fulfilled(Value::Null)));
 }

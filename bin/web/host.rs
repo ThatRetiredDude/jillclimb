@@ -9,10 +9,10 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    Atom, BigInt, BigIntId, Budget, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
-    ExtensionId, GlobalBinding, Host, HostBinding, HostCall, HostResult, Limit, ObjectId,
-    ObjectPreview, OrdinaryProperty, OwnValue, Policy, Realm, Resource, SnapshotWriter, StringId,
-    Value, compile,
+    AdapterSource, Atom, BigInt, BigIntHandle, Budget, Checkpoint, CompileOptions, ExecutionError,
+    ExtensionHost, ExtensionId, GlobalBinding, Host, HostBinding, HostDispatch, HostResult, Limit,
+    ObjectHandle, ObjectId, ObjectPreview, OrdinaryProperty, OwnValue, Policy, Realm, Resource,
+    SnapshotWriter, StringHandle, ValueHandle, compile,
 };
 use jillclimb_local_storage::implement_storage;
 use jillclimb_snapshot_codec::{Encoding, Input, Output};
@@ -50,7 +50,13 @@ const POLICY: Policy = {
 
 pub struct Repl {
     realm: Realm<'static, Browser>,
-    log: jillclimb::HandleId,
+    log: jillclimb::RootKey,
+}
+
+enum Writer {
+    Standard,
+    Owned35,
+    Owned37,
 }
 
 impl Repl {
@@ -61,10 +67,9 @@ impl Repl {
             arity: 1,
             service: LOG,
         };
-        let log = drive(realm.install(Some(&console), "log", binding))?
-            .persist()
-            .map_err(message)?;
-        drop(console);
+        let log = drive(realm.install(Some(console), "log", binding))?;
+        let root = realm.retain(ValueHandle::Object(log)).map_err(message)?;
+        let log = realm.persist(root).map_err(message)?;
         let repl = Self { realm, log };
         repl.install_window(false)?;
         Ok(repl)
@@ -72,7 +77,24 @@ impl Repl {
 
     /// Restore only trusted checkpoints. Any script on this origin can
     /// replace the spent counters and console method ID in `IndexedDB`.
-    pub fn restore(mut bytes: &[u8]) -> Result<Self, String> {
+    pub fn restore(bytes: &[u8]) -> Result<Self, String> {
+        Self::restore_from(bytes, Writer::Standard)
+    }
+
+    /// An owned-storage v35 checkpoint without a retained program has no
+    /// bytecode version to identify its writer. Authenticate it before import.
+    pub fn restore_owned_v35(bytes: &[u8]) -> Result<Self, String> {
+        Self::restore_from(bytes, Writer::Owned35)
+    }
+
+    /// Import a trusted checkpoint from the owned-storage v37 writer.
+    /// Both v37 writers used JILLWEB2 but charged different storage costs.
+    /// The host must establish which writer produced the receipt.
+    pub fn restore_owned_v37(bytes: &[u8]) -> Result<Self, String> {
+        Self::restore_from(bytes, Writer::Owned37)
+    }
+
+    fn restore_from(mut bytes: &[u8], writer: Writer) -> Result<Self, String> {
         if bytes.len() > MAX_SNAPSHOT {
             return Err("invalid or incompatible browser checkpoint".into());
         }
@@ -89,18 +111,39 @@ impl Repl {
             let used = usize::from_le_bytes(take(&mut bytes)?);
             budget.spend(&Browser, resource, used).map_err(message)?;
         }
-        let checkpoint =
-            Checkpoint::from_trusted_parts(&Browser, &budget, extent).map_err(message)?;
+        // The two v36 writers use different browser envelopes. The
+        // trusted header selects the layout, never the spent counts.
+        let checkpoint = match (writer, &log) {
+            (Writer::Owned35, LogBinding::Slot(_)) => {
+                jillclimb::StoredCheckpoint::from_owned_v35(&Browser, &budget, extent)
+            }
+            (Writer::Owned35, LogBinding::Handle(_)) | (Writer::Owned37, LogBinding::Slot(_)) => {
+                return Err("invalid or incompatible browser checkpoint".into());
+            }
+            (Writer::Owned37, LogBinding::Handle(_)) => {
+                jillclimb::StoredCheckpoint::from_owned_v37(&Browser, &budget, extent)
+            }
+            (Writer::Standard, LogBinding::Slot(_))
+                if jillclimb::SnapshotReader::read(&mut Input::new(Encoding::Varint, bytes))
+                    .map_err(message)?
+                    == Some(Atom::U32(36)) =>
+            {
+                jillclimb::StoredCheckpoint::from_owned_v36(&Browser, &budget, extent)
+            }
+            (Writer::Standard, _) => Checkpoint::from_trusted_parts(&Browser, &budget, extent),
+        }
+        .map_err(message)?;
         let mut input = Input::new(Encoding::Varint, bytes);
         let realm = drive(Realm::restore(&Browser, &POLICY, &checkpoint, &mut input))?;
         // The guest may have deleted console.log but retained its function
         // in a promise reaction. Rebind that identity, never a property lookup.
         let method = match log {
-            LogBinding::Handle(id) => realm.trusted_restored_object(id),
-            LogBinding::Slot(id) => realm.trusted_legacy_object(id),
+            LogBinding::Handle(id) => realm.restored_object(checkpoint.trusted_object(id)),
+            LogBinding::Slot(id) => realm.legacy_object(checkpoint.trusted_legacy_object(id)),
         }
         .map_err(message)?;
-        realm.bind_function(&method, Some(LOG)).map_err(message)?;
+        let log = realm.object_handle(&method).map_err(message)?;
+        realm.bind_function(log, Some(LOG)).map_err(message)?;
         let log = method.persist().map_err(message)?;
         Ok(Self { realm, log })
     }
@@ -113,7 +156,10 @@ impl Repl {
             .try_reserve_exact(HEADER + stream.0.bytes().len())
             .map_err(message)?;
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&self.log.index().to_le_bytes());
+        let log = checkpoint
+            .object(self.log)
+            .ok_or("invalid browser checkpoint binding")?;
+        bytes.extend_from_slice(&log.id().index().to_le_bytes());
         bytes.extend_from_slice(&checkpoint.bytes().to_le_bytes());
         for &resource in Resource::ALL {
             bytes.extend_from_slice(&checkpoint.budget().used(resource).to_le_bytes());
@@ -156,17 +202,17 @@ impl Repl {
                     while self.realm.run_next_job().await? {}
                     log = CONSOLE.take();
                     // A full console must never hide the script's outcome.
-                    let raw = value.get().map_err(jillclimb::Fault::widen)?;
+                    let raw = self.realm.value_handle(&value)?;
                     if thrown {
                         diagnostic = Some(format!("uncaught {}", self.result_text(raw)?));
-                    } else if raw != Value::Undefined {
+                    } else if raw != ValueHandle::Undefined {
                         completion = Some(self.result_text(raw)?);
                     }
                     Ok::<_, ExecutionError<io::Error>>(())
                 })?;
             }
         }
-        if let Some(Value::String(id)) = self.window_binding(FAILURE_BINDING)? {
+        if let Some(ValueHandle::String(id)) = self.window_binding(FAILURE_BINDING)? {
             return Err(self.realm.with_string(id, string).map_err(message)?);
         }
         // Rejections belong to the selected realm, including after rewind.
@@ -176,15 +222,15 @@ impl Repl {
         )
     }
 
-    fn result_text(&self, value: Value) -> Result<String, ExecutionError<io::Error>> {
-        if let Value::Object(id) = value
+    fn result_text(&self, value: ValueHandle) -> Result<String, ExecutionError<io::Error>> {
+        if let Some(object) = value.object()
             && let Some(label) = self.realm.error_label(value)?
         {
             let mut text = label.to_string();
             let property = self
                 .realm
-                .inspect_ordinary(id, &b"message".map(u16::from))?;
-            if let Some(OwnValue::Data(Value::String(message))) =
+                .inspect_object(object, &b"message".map(u16::from))?;
+            if let Some(OwnValue::Data(ValueHandle::String(message))) =
                 property.map(OrdinaryProperty::value)
             {
                 let detail = self.realm.with_string(message, string)?;
@@ -212,7 +258,7 @@ impl Repl {
     /// The window isn't subject to the inspector's binding or text limits.
     /// Read only data slots: restoring a view must never call a component.
     pub fn view(&self) -> Result<String, String> {
-        let Some(Value::String(id)) = self.window_binding(VIEW_BINDING)? else {
+        let Some(ValueHandle::String(id)) = self.window_binding(VIEW_BINDING)? else {
             return Ok("null".into());
         };
         self.realm
@@ -232,8 +278,9 @@ impl Repl {
             CompileOptions::default(),
             &POLICY,
         ))?;
+        let source = AdapterSource::new(&program).ok_or("window adapter must be a script")?;
         drive(async {
-            match self.realm.install_adapter(&program).await {
+            match self.realm.install_adapter(source).await {
                 // A previous session may have shadowed React's dependencies
                 // (e.g. Symbol). Keep the console usable in that realm.
                 Err(ExecutionError::Exception(_)) if legacy => Ok(()),
@@ -242,16 +289,16 @@ impl Repl {
         })
     }
 
-    fn window_binding(&self, key: &str) -> Result<Option<Value>, String> {
+    fn window_binding(&self, key: &str) -> Result<Option<ValueHandle>, String> {
         let mut found = None;
         self.realm
             .inspect_bindings(|name, _, value| {
                 if name == b"ui".map(u16::from) || name == b"React".map(u16::from) {
-                    found = Some(Value::Undefined);
+                    found = Some(ValueHandle::Undefined);
                     return ControlFlow::Break(());
                 }
                 if name.iter().copied().eq(key.encode_utf16()) {
-                    found = Some(value.unwrap_or(Value::Undefined));
+                    found = Some(value.unwrap_or(ValueHandle::Undefined));
                     return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(())
@@ -292,7 +339,7 @@ impl Repl {
         let mut items = Vec::new();
         for (name, key, binding, value) in bindings {
             let mut item = match value {
-                Some(Value::Object(id)) => self.object(id).map_err(message)?,
+                Some(ValueHandle::Object(id)) => self.object(id).map_err(message)?,
                 Some(value) => self.leaf(value).map_err(message)?,
                 None if binding == GlobalBinding::Property => json!({"kind": "accessor"}),
                 None => json!({"kind": "uninitialized"}),
@@ -312,7 +359,7 @@ impl Repl {
         Ok(json!({"version": 2, "items": items, "truncated": truncated}))
     }
 
-    fn object(&self, id: ObjectId) -> Result<Json, ExecutionError<io::Error>> {
+    fn object(&self, id: ObjectHandle) -> Result<Json, ExecutionError<io::Error>> {
         let mut properties = Vec::new();
         let (kind, truncated) = self.realm.preview_object(id, 128, |key, value| {
             if properties.len() == MAX_FIELDS {
@@ -332,9 +379,9 @@ impl Repl {
                 json!({"kind": "promise", "state": state, "result": result})
             }
             ObjectPreview::Function | ObjectPreview::AsyncFunction => {
-                let name = self.realm.inspect_ordinary(id, &b"name".map(u16::from))?;
+                let name = self.realm.inspect_object(id, &b"name".map(u16::from))?;
                 let name = match name.map(OrdinaryProperty::value) {
-                    Some(OwnValue::Data(Value::String(name))) => {
+                    Some(OwnValue::Data(ValueHandle::String(name))) => {
                         self.realm.with_string(name, preview_text)?
                     }
                     _ => Json::from(""),
@@ -376,19 +423,19 @@ impl Repl {
         Ok(item)
     }
 
-    fn leaf(&self, value: Value) -> Result<Json, ExecutionError<io::Error>> {
+    fn leaf(&self, value: ValueHandle) -> Result<Json, ExecutionError<io::Error>> {
         let kind = match value {
-            Value::String(id) => {
+            ValueHandle::String(id) => {
                 let text = self.realm.with_string(id, preview_text)?;
                 return Ok(json!({"kind": "string", "value": text}));
             }
-            Value::Undefined => "undefined",
-            Value::Null => "null",
-            Value::Boolean(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::BigInt(_) => "bigint",
-            Value::Symbol(_) => "symbol",
-            Value::Object(_) => "opaque",
+            ValueHandle::Undefined => "undefined",
+            ValueHandle::Null => "null",
+            ValueHandle::Boolean(_) => "boolean",
+            ValueHandle::Number(_) => "number",
+            ValueHandle::BigInt(_) => "bigint",
+            ValueHandle::Symbol(_) => "symbol",
+            ValueHandle::Object(_) => "opaque",
         };
         let mut text = self.display(value)?;
         if text.len() > MAX_PREVIEW {
@@ -398,7 +445,7 @@ impl Repl {
         Ok(json!({"kind": kind, "value": text}))
     }
 
-    fn display(&self, value: Value) -> Result<String, ExecutionError<io::Error>> {
+    fn display(&self, value: ValueHandle) -> Result<String, ExecutionError<io::Error>> {
         display(
             value,
             |id| self.realm.with_string(id, string),
@@ -426,15 +473,14 @@ implement_storage!(Browser);
 
 impl ExtensionHost for Browser {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> io::Result<Option<HostResult>> {
+        request: HostDispatch<'_, Self>,
+    ) -> io::Result<Option<HostResult<'_, Self>>> {
+        let (_, service, call) = request.into_parts();
         if service != LOG {
             return Ok(None);
         }
         CONSOLE.with_borrow_mut(|text| {
-            for (index, &value) in call.arguments().iter().enumerate() {
+            for (index, value) in call.values().enumerate() {
                 if text.len() >= MAX_OUTPUT {
                     break;
                 }
@@ -443,14 +489,20 @@ impl ExtensionHost for Browser {
                 }
                 let part = display(
                     value,
-                    |id| call.string(id).map(string),
-                    |id| call.bigint(id).map(|n| integer(n.negative(), n.limbs())),
+                    |_| {
+                        call.string(jillclimb::HostInput::Argument(index))
+                            .map(string)
+                    },
+                    |_| {
+                        call.bigint(jillclimb::HostInput::Argument(index))
+                            .map(|n| integer(n.negative(), n.limbs()))
+                    },
                 )
                 .map_err(io::Error::other)?;
                 append(text, &part);
             }
             append(text, "\n");
-            Ok(Some(HostResult::Return(Value::Undefined)))
+            Ok(Some(HostResult::Return(jillclimb::Immediate::Undefined)))
         })
     }
 }
@@ -564,20 +616,20 @@ fn integer(negative: bool, limbs: &[u32]) -> String {
 
 // As in the shell, displaying an object must never call guest code.
 fn display<E>(
-    value: Value,
-    string: impl FnOnce(StringId) -> Result<String, E>,
-    integer: impl FnOnce(BigIntId) -> Result<String, E>,
+    value: ValueHandle,
+    string: impl FnOnce(StringHandle) -> Result<String, E>,
+    integer: impl FnOnce(BigIntHandle) -> Result<String, E>,
 ) -> Result<String, E> {
     Ok(match value {
-        Value::Undefined => "undefined".into(),
-        Value::Null => "null".into(),
-        Value::Boolean(b) => b.to_string(),
-        Value::Number(f64::INFINITY) => "Infinity".into(),
-        Value::Number(f64::NEG_INFINITY) => "-Infinity".into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(id) => return string(id),
-        Value::BigInt(id) => return integer(id),
-        Value::Object(_) => "[object]".into(),
-        Value::Symbol(_) => "[symbol]".into(),
+        ValueHandle::Undefined => "undefined".into(),
+        ValueHandle::Null => "null".into(),
+        ValueHandle::Boolean(b) => b.to_string(),
+        ValueHandle::Number(f64::INFINITY) => "Infinity".into(),
+        ValueHandle::Number(f64::NEG_INFINITY) => "-Infinity".into(),
+        ValueHandle::Number(n) => n.to_string(),
+        ValueHandle::String(id) => return string(id),
+        ValueHandle::BigInt(id) => return integer(id),
+        ValueHandle::Object(_) => "[object]".into(),
+        ValueHandle::Symbol(_) => "[symbol]".into(),
     })
 }

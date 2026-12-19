@@ -2,17 +2,17 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, LocaleMethod, ObjectMethod, WellKnownSymbol};
 use jillclimb_locale_builtin::{Resume, begin, resume};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Fixture {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     constructor: ObjectId,
 }
 
@@ -70,10 +70,7 @@ impl Fixture {
             object,
             name,
             Partial {
-                change: Change::Accessor {
-                    get: Some(Some(id)),
-                    set: None,
-                },
+                change: Change::Getter(Some(id)),
                 ..Partial::default()
             },
         );
@@ -621,4 +618,126 @@ fn information_rollback() {
             }
         }
     }
+}
+
+/// Changing a six-unit tag between host views can shorten its language.
+/// A two-unit write must not publish a string measured at three units.
+#[test]
+fn shortened_language() {
+    use jillclimb_heap::HeapHost;
+    use jillclimb_policy::Host;
+
+    struct Changing(Vec<u16>);
+
+    impl Host for Changing {
+        type Error = <Local as Host>::Error;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl HeapHost for Changing {
+        type HeapSlots = <Local as HeapHost>::HeapSlots;
+        type StringUnits = Self;
+
+        async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+            Local.heap_slots(count).await
+        }
+
+        async fn string_units(&self, count: usize) -> Result<Self, Self::Error> {
+            Local.string_units(count).await.map(Self)
+        }
+    }
+
+    impl AsRef<[u16]> for Changing {
+        fn as_ref(&self) -> &[u16] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[u16]> for Changing {
+        fn as_mut(&mut self) -> &mut [u16] {
+            let original = b"azb-US".map(u16::from);
+            if self.0.starts_with(&original) {
+                self.0[..original.len()].copy_from_slice(&b"az-419".map(u16::from));
+            }
+            &mut self.0
+        }
+    }
+
+    let host = Changing(Vec::new());
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 3, 9)).unwrap();
+    let tag = heap.intern_str(&host, &mut budget, "azb-US").unwrap();
+    let locale = heap
+        .batch()
+        .commit_locale(&host, &mut budget, tag, None)
+        .unwrap();
+    let call = Call {
+        receiver: Value::Object(locale),
+        new_target: None,
+        args: &[],
+    };
+    let read = begin(&host, &mut budget, &mut heap, LocaleMethod::Language, call);
+    assert!(matches!(ready(read), Err(Fault::InvalidState)));
+    assert_eq!(heap.slot_count().unwrap(), 2);
+}
+
+/// Equal string slots must never substitute the tag saved before a
+/// prototype getter. Reject even a throw before charging and allow retry.
+#[test]
+fn prototype_owner() {
+    fn capture(f: &mut Fixture, language: &str) -> (Value, Resume) {
+        let target = f.function();
+        let getter = f.getter(target, "prototype");
+        let tag = f.text(language);
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: Some(target),
+            args: &[tag],
+        };
+        let step = ready(begin(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            LocaleMethod::Constructor,
+            call,
+        ))
+        .unwrap();
+        (tag, waiting(step, getter, target, &[]))
+    }
+
+    let mut a = Fixture::new(&Policy::default());
+    let mut b = Fixture::new(&Policy::default());
+    let (tag, next) = capture(&mut a, "de-CH-x-abc");
+    assert_eq!(capture(&mut b, "fr-BE-x-abc").0, tag);
+    let before = b.budget.used(Resource::Fuel);
+    let slots = b.heap.slot_count().unwrap();
+    let input = a.object(None);
+    a.hook(input);
+    let CallStep::Call {
+        resume: convert, ..
+    } = a.make(Value::Object(input), Value::Undefined)
+    else {
+        panic!("missing tag conversion")
+    };
+    let options = a.object(None);
+    a.getter(options, "language");
+    let CallStep::Call { resume: read, .. } = a.make(tag, Value::Object(options)) else {
+        panic!("missing option getter")
+    };
+    for heap in [&mut b.heap, &mut a.heap] {
+        for pending in [next, convert, read] {
+            for result in [Ok(Value::Null), Err(tag)] {
+                let peer = ready(resume(&Local, &mut b.budget, heap, pending, result));
+                assert!(matches!(peer, Err(Fault::InvalidState)), "{peer:?}");
+            }
+        }
+    }
+    assert_eq!(b.budget.used(Resource::Fuel), before);
+    assert_eq!(b.heap.slot_count().unwrap(), slots);
+    let id = object(done(a.resume(next, Ok(Value::Null))));
+    a.assert_text(id, LocaleMethod::ToString, "de-CH-x-abc");
 }

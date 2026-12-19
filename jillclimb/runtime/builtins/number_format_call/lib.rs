@@ -1,13 +1,15 @@
 //! Observable number formatting and plural selection on the guest stack.
 #![no_std]
+#![forbid(unsafe_code)]
 
+use core::convert::identity;
 use core::pin::pin;
 
-use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, map_into};
 use jillclimb_constructor_prototype::Step as Prototype;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intl_legacy::{Access, Formatter, Request as Legacy};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_intl_legacy::{Access, ChainReceiver, Formatter, Request as Legacy};
 use jillclimb_intrinsic::{Intrinsic, NumberFormatMethod, PluralRulesMethod};
 use jillclimb_locale_list::{Available, Locales};
 use jillclimb_number_format_builtin::{Output, Values};
@@ -21,19 +23,74 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 
 /// Only handles and immutable options survive guest entry.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingIntegers<Pending>);
+
+impl Resume {
+    fn park<H>(
+        heap: &mut Heap<H>,
+        integers: &mut BigInts<H>,
+        step: CallStep<Next>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        let next = match step {
+            CallStep::Complete(result) => return Ok(CallStep::Complete(result)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+        };
+        let pending = heap.suspend_getter(next)?;
+        let state = integers.suspend(Pending::Call(pending))?;
+        Ok(step.map_resume(|_| Self(state)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Call(PendingGetter<Next>),
+    Options(jillclimb_number_options::Resume<Purpose, ObjectId>),
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Legacy(jillclimb_intl_legacy::Resume),
-    Prototype(Service, ObjectId),
-    Options(Purpose, jillclimb_number_options::Resume),
+    Prototype(
+        Constructor,
+        jillclimb_constructor_prototype::Lookup,
+        [Value; 2],
+    ),
     Convert(Display, jillclimb_primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Constructor {
+    NumberFormat(ChainReceiver),
+    PluralRules,
+}
+
+impl Constructor {
+    const fn prototype(self) -> Intrinsic {
+        match self {
+            Self::NumberFormat(_) => Intrinsic::NumberFormatPrototype,
+            Self::PluralRules => Intrinsic::PluralRulesPrototype,
+        }
+    }
+
+    const fn with_prototype(self, prototype: ObjectId) -> Service<Purpose, ObjectId> {
+        match self {
+            Self::NumberFormat(chain) => {
+                Service::NumberFormat(Purpose::Construct { prototype, chain })
+            }
+            Self::PluralRules => Service::PluralRules(prototype),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Purpose {
-    Construct(Service, ObjectId),
+    Construct {
+        prototype: ObjectId,
+        chain: ChainReceiver,
+    },
     LocaleString(Value),
 }
 
@@ -50,7 +107,7 @@ impl Display {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        integers: &BigInts<H>,
+        integers: &mut BigInts<H>,
         start: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -78,7 +135,7 @@ impl Display {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        integers: &BigInts<H>,
+        integers: &mut BigInts<H>,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -86,7 +143,7 @@ impl Display {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|s| Resume(Next::Convert(self, s))));
+                return Resume::park(heap, integers, step.map_resume(|s| Next::Convert(self, s)));
             };
             if matches!(value, Value::Symbol(_)) {
                 return Ok(TYPE_ERROR);
@@ -131,35 +188,37 @@ enum Endpoint {
     End(Value),
 }
 
-const fn prototype(service: Service) -> Intrinsic {
-    match service {
-        Service::NumberFormat => Intrinsic::NumberFormatPrototype,
-        Service::PluralRules => Intrinsic::PluralRulesPrototype,
-    }
+enum Selected {
+    Complete(BuiltinStep),
+    Legacy(jillclimb_intl_legacy::Step),
+    Prototype(Service<Purpose, ObjectId>, [Value; 2]),
+    Convert(Display, CallStep<jillclimb_primitive::Resume>),
+    Options(jillclimb_number_options::Resume<Purpose, ObjectId>, Value),
 }
 
 async fn construct<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
-    service: Service,
+    integers: &mut BigInts<H>,
+    constructor: Constructor,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    let target = match (call.new_target, service) {
+    let target = match (call.new_target, constructor) {
         (Some(id), _) => id,
-        (None, Service::NumberFormat) => heap.intrinsic(Intrinsic::NumberFormat)?,
-        (None, Service::PluralRules) => return Ok(TYPE_ERROR),
+        (None, Constructor::NumberFormat(_)) => heap.intrinsic(Intrinsic::NumberFormat)?,
+        (None, Constructor::PluralRules) => return Ok(TYPE_ERROR),
     };
+    let args = [call.arg(0), call.arg(1)];
     let next = pin!(jillclimb_constructor_prototype::begin(
         host,
         budget,
         heap,
         target,
-        prototype(service)
+        constructor.prototype()
     ))
     .await?;
     match next {
@@ -169,14 +228,16 @@ where
                 budget,
                 heap,
                 integers,
-                Purpose::Construct(service, id),
-                call
+                constructor.with_prototype(id),
+                args
             ))
             .await
         }
-        Prototype::Invoke(step) => {
-            Ok(step.map_resume(|()| Resume(Next::Prototype(service, target))))
-        }
+        Prototype::Invoke(step) => Resume::park(
+            heap,
+            integers,
+            step.map_resume(|lookup| Next::Prototype(constructor, lookup, args)),
+        ),
     }
 }
 
@@ -185,25 +246,41 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     method: NumberFormatMethod,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge_fuel(host, 1).await?;
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
+    pin!(budget.charge_fuel(host, 1)).await?;
     if method == NumberFormatMethod::Constructor {
         return pin!(construct(
             host,
             budget,
             heap,
             integers,
-            Service::NumberFormat,
+            Constructor::NumberFormat(ChainReceiver::new(call)),
             call
         ))
         .await;
     }
+    pin!(number_method(host, budget, heap, integers, method, call)).await
+}
+
+async fn number_method<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    method: NumberFormatMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -233,11 +310,10 @@ where
                 budget,
                 heap,
                 Formatter::Number,
-                call,
-                Legacy::Unwrap(access),
+                Legacy::Unwrap(access, call.receiver),
             ))
             .await?;
-            return pin!(legacy(host, budget, heap, step)).await;
+            return pin!(legacy(host, budget, heap, integers, step)).await;
         }
         NumberFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
         NumberFormatMethod::FormatRange => (Endpoint::Start(call.arg(1)), Output::Text),
@@ -263,13 +339,15 @@ pub async fn plural<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     method: PluralRulesMethod,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     if method == PluralRulesMethod::Constructor {
         return pin!(construct(
@@ -277,7 +355,7 @@ where
             budget,
             heap,
             integers,
-            Service::PluralRules,
+            Constructor::PluralRules,
             call
         ))
         .await;
@@ -330,13 +408,15 @@ pub async fn locale<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     value: Value,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
@@ -346,8 +426,8 @@ where
         budget,
         heap,
         integers,
-        Purpose::LocaleString(value),
-        call
+        Service::NumberFormat(Purpose::LocaleString(value)),
+        [call.arg(0), call.arg(1)]
     ))
     .await
 }
@@ -357,13 +437,15 @@ pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     formatter: ObjectId,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
@@ -383,93 +465,149 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     state: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
+    // Finish validation and primitive conversion before polling the formatter.
+    // Share one result slot to leave room for rendering on the native stack.
+    let mut output = Err(Fault::InvalidState);
+    let selected = pin!(select(host, budget, heap, integers, state, result)).await;
+    match selected {
+        Err(error) => return Err(error),
+        Ok(Selected::Complete(step)) => return Ok(CallStep::Complete(step)),
+        Ok(Selected::Options(next, value)) => {
+            pin!(map_into(
+                pin!(resume_options(host, budget, heap, integers, next, value)),
+                identity,
+                &mut output
+            ))
+            .await
+        }
+        Ok(Selected::Legacy(step)) => {
+            pin!(map_into(
+                pin!(legacy(host, budget, heap, integers, step)),
+                identity,
+                &mut output
+            ))
+            .await
+        }
+        Ok(Selected::Prototype(service, args)) => {
+            pin!(map_into(
+                pin!(configure(host, budget, heap, integers, service, args)),
+                identity,
+                &mut output
+            ))
+            .await
+        }
+        Ok(Selected::Convert(display, step)) => {
+            pin!(map_into(
+                pin!(display.advance(host, budget, heap, integers, step)),
+                identity,
+                &mut output
+            ))
+            .await
+        }
+    }
+    output
+}
+
+async fn resume_options<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    next: jillclimb_number_options::Resume<Purpose, ObjectId>,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let step = pin!(jillclimb_number_options::resume(
+        host,
+        budget,
+        heap,
+        next,
+        Ok(value)
+    ))
+    .await?;
+    pin!(configured(host, budget, heap, integers, step)).await
+}
+
+async fn select<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    state: Resume,
+    result: Result<Value, Value>,
+) -> Result<Selected, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    // A locale receiver or range endpoint can retain an integer ID.
+    // Another table on this payer can assign it a different value.
+    let pending = state.0.enter(integers)?;
+    match &pending {
+        Pending::Call(next) => {
+            next.enter(heap)?;
+        }
+        Pending::Options(next) => next.check_heap(heap)?,
+    }
+    heap.check_payer(budget)?;
+    integers.check_account(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
-        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+        Err(thrown) => return Ok(Selected::Complete(BuiltinStep::Throw(thrown))),
     };
-    match state.0 {
-        Next::Legacy(next) => {
-            let step = pin!(jillclimb_intl_legacy::resume(
-                host, budget, heap, next, value
-            ))
-            .await?;
-            pin!(legacy(host, budget, heap, step)).await
-        }
-        Next::Prototype(service, target) => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                target,
-                value,
-                prototype(service),
-            )?
-            else {
-                return Ok(TYPE_ERROR);
-            };
-            pin!(configure(
-                host,
-                budget,
-                heap,
-                integers,
-                Purpose::Construct(service, id),
-                call
-            ))
-            .await
-        }
-        Next::Options(purpose, next) => {
-            let step = pin!(jillclimb_number_options::resume(
-                host,
-                budget,
-                heap,
-                next,
-                Ok(value)
-            ))
-            .await?;
-            pin!(configured(
-                host, budget, heap, integers, purpose, call, step
-            ))
-            .await
-        }
-        Next::Convert(display, next) => {
-            let step = pin!(jillclimb_primitive::resume(
-                host,
-                budget,
-                heap,
-                next,
-                Ok(value)
-            ))
-            .await?;
-            pin!(display.advance(host, budget, heap, integers, step)).await
-        }
-    }
+    Ok(match pending {
+        Pending::Call(next) => match next.enter(heap)? {
+            Next::Legacy(next) => {
+                let step = pin!(jillclimb_intl_legacy::resume(
+                    host, budget, heap, next, value
+                ))
+                .await?;
+                Selected::Legacy(step)
+            }
+            Next::Prototype(constructor, lookup, args) => {
+                let Some(id) = lookup.finish(host, budget, heap, value)? else {
+                    return Ok(Selected::Complete(BuiltinStep::Error(ErrorKind::Type)));
+                };
+                Selected::Prototype(constructor.with_prototype(id), args)
+            }
+            Next::Convert(display, next) => {
+                let step = pin!(jillclimb_primitive::resume(
+                    host,
+                    budget,
+                    heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?;
+                Selected::Convert(display, step)
+            }
+        },
+        Pending::Options(next) => Selected::Options(next, value),
+    })
 }
 
 async fn legacy<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
     step: jillclimb_intl_legacy::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     let (access, id) = match step {
         jillclimb_intl_legacy::Step::Invoke(call) => {
-            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
-        }
-        jillclimb_intl_legacy::Step::Define(fallback) => {
-            let call = pin!(fallback.define(host, budget, heap)).await?;
-            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+            return Resume::park(heap, integers, call.map_resume(Next::Legacy));
         }
         jillclimb_intl_legacy::Step::Receiver(access, id) => (access, id),
     };
@@ -497,50 +635,33 @@ async fn configure<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
-    purpose: Purpose,
-    call: Call<'_>,
+    integers: &mut BigInts<H>,
+    service: Service<Purpose, ObjectId>,
+    [locales, options]: [Value; 2],
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    let service = match purpose {
-        Purpose::Construct(service, _) => service,
-        Purpose::LocaleString(_) => Service::NumberFormat,
-    };
     let step = pin!(jillclimb_number_options::begin(
-        host,
-        budget,
-        heap,
-        call.arg(0),
-        call.arg(1),
-        service,
+        host, budget, heap, locales, options, service,
     ))
     .await?;
-    pin!(configured(
-        host, budget, heap, integers, purpose, call, step
-    ))
-    .await
+    pin!(configured(host, budget, heap, integers, step)).await
 }
 
 async fn configured<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
-    purpose: Purpose,
-    call: Call<'_>,
-    step: jillclimb_number_options::Step,
+    integers: &mut BigInts<H>,
+    step: jillclimb_number_options::Step<Purpose, ObjectId>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    let resolved = match step {
-        jillclimb_number_options::Step::Ready(resolved) => resolved,
-        jillclimb_number_options::Step::Plural(options) => {
-            let Purpose::Construct(Service::PluralRules, prototype) = purpose else {
-                return Err(Fault::InvalidState);
-            };
+    let (purpose, resolved) = match step {
+        jillclimb_number_options::Step::Ready(purpose, resolved) => (purpose, resolved),
+        jillclimb_number_options::Step::Plural(prototype, options) => {
             pin!(heap.reserve(host, budget, 1, 0)).await?;
             let mut batch = heap.batch();
             let object = batch.create_object(
@@ -556,12 +677,16 @@ where
             ))));
         }
         jillclimb_number_options::Step::Invoke(call) => {
-            return Ok(call.map_resume(|next| Resume(Next::Options(purpose, next))));
+            let next = match call {
+                CallStep::Complete(outcome) => return Ok(CallStep::Complete(outcome)),
+                CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+            };
+            let state = integers.suspend(Pending::Options(next))?;
+            return Ok(call.map_resume(|_| Resume(state)));
         }
     };
     let outcome = match purpose {
-        Purpose::Construct(Service::PluralRules, _) => return Err(Fault::InvalidState),
-        Purpose::Construct(Service::NumberFormat, prototype) => {
+        Purpose::Construct { prototype, chain } => {
             let outcome = pin!(jillclimb_number_format_builtin::construct(
                 host, budget, heap, prototype, resolved
             ))
@@ -574,11 +699,10 @@ where
                 budget,
                 heap,
                 Formatter::Number,
-                call,
-                Legacy::Chain(id),
+                Legacy::Chain(chain, id),
             ))
             .await?;
-            return pin!(legacy(host, budget, heap, step)).await;
+            return pin!(legacy(host, budget, heap, integers, step)).await;
         }
         Purpose::LocaleString(value) => {
             pin!(jillclimb_number_format_builtin::format_with_integers(

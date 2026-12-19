@@ -12,7 +12,7 @@ use jillclimb_value::StringId;
 
 const FOLDED_BITS: usize = 10;
 const HIGH_BITS: usize = 4;
-const DEPTH: usize = FOLDED_BITS + HIGH_BITS;
+const DEPTH: usize = FOLDED_BITS + HIGH_BITS - 1;
 // Permanent one-unit ids occupy the high end of the id range. No slot
 // index plus one can reach MAX. Reserving zero as a niche keeps Route
 // within the original radix allocation.
@@ -50,11 +50,11 @@ impl Digest {
         self,
         text: &[u16],
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         growth: usize,
         verification: &mut Verification,
         mut check: impl FnMut() -> Result<(), F>,
-    ) -> Result<Option<Index>, F>
+    ) -> Result<Option<Vacancy>, F>
     where
         F: From<Fault<E>>,
     {
@@ -131,26 +131,51 @@ impl<H: Host> Work for Fuel<'_, H> {
 /// exact discriminators. No committed search paths need to be repaired.
 #[derive(Clone, Copy, Default)]
 pub struct Roots {
-    radix: Option<StringId>,
-    trie: Option<StringId>,
+    // The first differing bit only needs the latest head of each partition.
+    // Keep it here, preserving the predecessor and the full hash in 60 bytes.
+    radix: Option<Root>,
+    opposite: Option<Root>,
+    first: bool,
+    trie: Option<Root>,
     credit: usize,
 }
 
 impl Roots {
     pub const EMPTY: Self = Self {
         radix: None,
+        opposite: None,
+        first: false,
         trie: None,
         credit: 0,
     };
 
     /// Distinct logical views can far exceed the physical store. Fund
     /// expensive splits from physical growth plus one chunk per record.
-    pub const fn insert(&mut self, id: StringId, index: &mut Index, growth: usize, width: usize) {
+    pub fn bind(
+        &mut self,
+        id: StringId,
+        vacancy: Vacancy,
+        growth: usize,
+        width: usize,
+    ) -> Option<(Index, Root)> {
+        let encoded = NonZeroU32::new(id.index().checked_add(1)?)?;
+        if encoded == ABSENT {
+            return None;
+        }
+        let root = Root(encoded);
+        let mut index = vacancy.into_index();
         self.credit = self.credit.saturating_add(growth);
         match &mut index.0 {
-            Route::Radix(_) => self.radix = Some(id),
+            Route::Radix(radix) => {
+                let first = radix.first();
+                if first != self.first {
+                    self.opposite = self.radix;
+                    self.first = first;
+                }
+                self.radix = Some(root);
+            }
             Route::Trie(trie) => {
-                self.trie = Some(id);
+                self.trie = Some(root);
                 if matches!(trie.split, Split::Unit(..)) {
                     if let Some(remaining) = self.credit.checked_sub(width.saturating_sub(CHUNK)) {
                         self.credit = remaining;
@@ -161,6 +186,26 @@ impl Roots {
                 }
             }
         }
+        Some((index, root))
+    }
+}
+
+/// The published head of a radix or trie path, with the absent link excluded.
+#[derive(Clone, Copy)]
+pub struct Root(NonZeroU32);
+
+impl Root {
+    pub const fn id(self) -> StringId {
+        StringId::new(self.0.get().saturating_sub(1))
+    }
+}
+
+/// Only a fresh placement can be bound into the live search roots.
+pub struct Vacancy(Index);
+
+impl Vacancy {
+    const fn into_index(self) -> Index {
+        self.0
     }
 }
 
@@ -180,6 +225,16 @@ struct Radix {
 }
 
 impl Radix {
+    const fn path(&self) -> u32 {
+        let folded = self.hash ^ (self.hash >> (2 * FOLDED_BITS));
+        let prefix = (folded ^ (folded >> FOLDED_BITS)) & ((1 << FOLDED_BITS) - 1);
+        prefix | ((self.hash >> (32 - HIGH_BITS)) << FOLDED_BITS)
+    }
+
+    const fn first(&self) -> bool {
+        self.path() & 1 != 0
+    }
+
     fn inherit<E>(
         &mut self,
         id: StringId,
@@ -189,10 +244,7 @@ impl Radix {
         // Keep the original ten-bit path, which folds in the high bits
         // of UTF-16 units. Split a former bucket by the top four hash
         // bits. These links only skip records a full comparison rejects.
-        let diff = self.hash ^ older.hash;
-        let folded = diff ^ (diff >> (2 * FOLDED_BITS));
-        let prefix = (folded ^ (folded >> FOLDED_BITS)) & ((1 << FOLDED_BITS) - 1);
-        let bits = prefix | ((diff >> (32 - HIGH_BITS)) << FOLDED_BITS);
+        let bits = (self.path() ^ older.path()) >> 1;
         let bit = usize::try_from(bits.trailing_zeros())
             .map_err(|_| Fault::Overflow)?
             .min(DEPTH);
@@ -238,7 +290,7 @@ struct Trie {
     parent: Option<Edge>,
     children: [Option<StringId>; 3],
     split: Split,
-    backup: Option<StringId>,
+    backup: Option<Root>,
 }
 
 impl Trie {
@@ -280,10 +332,10 @@ impl Index {
         &self,
         text: &[u16],
         roots: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         growth: usize,
         check: impl FnMut() -> Result<(), Fault<Infallible>>,
-    ) -> Result<Self, Fault<Infallible>> {
+    ) -> Result<Vacancy, Fault<Infallible>> {
         Digest(self.fingerprint())
             .rebuild(text, roots, read, growth, &mut Verification::new(0), check)?
             .ok_or(Fault::InvalidState)
@@ -319,7 +371,7 @@ impl Index {
         prefix: Option<(&Self, &[u16])>,
         text: &[u16],
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         mut work: impl FnMut(usize) -> Result<(), F>,
     ) -> Result<Placement, F>
     where
@@ -347,7 +399,7 @@ impl Index {
     pub fn find_iter<'a>(
         text: &(impl ExactSizeIterator<Item = u16> + Clone),
         root: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
     ) -> Result<Option<StringId>, Fault<Infallible>> {
         Ok(match Self::locate(text, root, read, work)? {
@@ -361,14 +413,14 @@ impl Index {
     pub fn probe<'text, 'heap>(
         text: EncodedUnits<'text>,
         root: Roots,
-        read: impl Fn(StringId) -> Option<(&'heap Self, &'heap [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'heap>,
         work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
     ) -> Result<Probe<'text>, Fault<Infallible>> {
         Ok(match Self::locate(&text.units(), root, read, work)? {
             Placement::Existing(id) => Probe::Existing(id),
             Placement::Vacant(index) => Probe::Copy(Spelling {
                 text,
-                hash: index.fingerprint(),
+                hash: index.0.fingerprint(),
             }),
         })
     }
@@ -376,12 +428,12 @@ impl Index {
     fn locate<'a>(
         text: &(impl ExactSizeIterator<Item = u16> + Clone),
         root: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         mut work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
     ) -> Result<Placement, Fault<Infallible>> {
         let mut hash = OFFSET_BASIS;
         let mut units = text.clone();
-        let len = text.len();
+        let len = declared_units(text)?;
         for _ in 0..len {
             work(1)?;
             hash = extend_hash(hash, units.next().ok_or(Fault::InvalidState)?);
@@ -405,7 +457,7 @@ impl Index {
         budget: &mut Budget,
         text: &[u16],
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
     ) -> Result<Placement, Fault<H::Error>>
     where
         H: Host,
@@ -549,7 +601,7 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
     fn walk<'a, E, F>(
         &self,
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         work: &mut impl FnMut(usize) -> Result<(), F>,
         mut restore: Option<(usize, &mut Verification)>,
     ) -> Result<Placement, F>
@@ -568,7 +620,7 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
     async fn radix<'a, E, F>(
         &self,
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         work: &mut impl Work<Error = F>,
         mut verification: Option<&mut Verification>,
     ) -> Result<Option<Placement>, F>
@@ -581,13 +633,25 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
         };
         let mut shared = 0;
         let mut count = 0usize;
-        let mut cursor = last.radix;
+        let mut cursor = last.radix.map(Root::id);
         while let Some(id) = cursor {
             work.charge(1).await?;
-            let (older, text) = read(id).ok_or(Fault::InvalidState)?;
+            let SearchRow::String(older, text) = read(id) else {
+                return Err(Fault::InvalidState.into());
+            };
             let Route::Radix(previous) = &older.0 else {
                 return Err(Fault::InvalidState.into());
             };
+            if radix.first() != previous.first() {
+                if Some(id) != last.radix.map(Root::id) || previous.first() != last.first {
+                    return Err(Fault::InvalidState.into());
+                }
+                cursor = last.opposite.map(Root::id);
+                if cursor.is_some_and(|next| next.index() >= id.index()) {
+                    return Err(Fault::InvalidState.into());
+                }
+                continue;
+            }
             if self.hash == previous.hash
                 && self.length == text.len()
                 && verification
@@ -606,28 +670,27 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
         }
         // Preserve the compact, immutable common path. A bucket never
         // exceeds RADIX_LIMIT: additional keys enter the digital trie.
-        Ok((count < RADIX_LIMIT).then_some(Placement::Vacant(Index(Route::Radix(radix)))))
+        Ok((count < RADIX_LIMIT).then_some(Placement::Vacant(Vacancy(Index(Route::Radix(radix))))))
     }
 
     async fn trie<'a, E, F>(
         &self,
         last: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         work: &mut impl Work<Error = F>,
         mut restore: Option<(usize, &mut Verification)>,
     ) -> Result<Placement, F>
     where
         F: From<Fault<E>>,
     {
-        let read = |id| {
-            let (index, units) = read(id)?;
-            let Route::Trie(trie) = &index.0 else {
-                return None;
-            };
-            Some((trie, units))
+        let read = |id| match read(id) {
+            SearchRow::Invalid => Err(Fault::<E>::InvalidState),
+            SearchRow::String(Index(Route::Trie(trie)), units) => Ok(Some((trie, units))),
+            SearchRow::Missing | SearchRow::String(Index(Route::Radix(_)), _) => Ok(None),
         };
         let credit = last.credit;
-        let last = last.trie;
+        let head = last.trie;
+        let last = head.map(Root::id);
         let mut index = Trie {
             hash: self.hash,
             anchor: None,
@@ -637,14 +700,14 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
             backup: None,
         };
         let Some(last) = last else {
-            return Ok(Placement::Vacant(Index(Route::Trie(index))));
+            return Ok(Placement::Vacant(Vacancy(Index(Route::Trie(index)))));
         };
         work.charge(1).await?;
-        let (recent, _) = read(last).ok_or(Fault::InvalidState)?;
+        let (recent, _) = read(last)?.ok_or(Fault::InvalidState)?;
         let anchor = recent.anchor.unwrap_or(last);
         index.anchor = Some(anchor);
         index.backup = if recent.needs_ranks() {
-            Some(last)
+            head
         } else {
             recent.backup
         };
@@ -655,9 +718,9 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
         };
         let mut spelling = false;
         loop {
-            let (parent, _) = read(edge.node).ok_or(Fault::InvalidState)?;
+            let (parent, _) = read(edge.node)?.ok_or(Fault::InvalidState)?;
             if let Some(next) = parent.child(edge.side)
-                && let Some((branch, units)) = read(next)
+                && let Some((branch, units)) = read(next)?
                 && branch.parent == Some(edge)
             {
                 if next.index() <= edge.node.index() {
@@ -671,7 +734,7 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
                 edge = Edge { node: next, side };
                 continue;
             }
-            let (candidate, units) = read(leaf).ok_or(Fault::InvalidState)?;
+            let (candidate, units) = read(leaf)?.ok_or(Fault::InvalidState)?;
             let diff = candidate.hash ^ self.hash;
             index.split = if diff != 0 {
                 Split::Hash(diff.isolate_lowest_one())
@@ -686,7 +749,7 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
                 {
                     verification.needs_ranks = true;
                     index.split = Split::Shared;
-                    return Ok(Placement::Vacant(Index(Route::Trie(index))));
+                    return Ok(Placement::Vacant(Vacancy(Index(Route::Trie(index)))));
                 }
                 spelling = true;
                 edge = Edge {
@@ -700,12 +763,15 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
                     return Ok(Placement::Existing(leaf));
                 };
                 if restore.is_none() && self.length > CHUNK {
-                    let mut other = index.backup;
+                    let mut other = index.backup.map(Root::id);
                     let mut last = None;
                     while let Some(id) = other {
                         work.charge(1).await?;
-                        let (shared, text) = read(id).ok_or(Fault::InvalidState)?;
-                        other = shared.backup;
+                        let (shared, text) = read(id)?.ok_or(Fault::InvalidState)?;
+                        other = shared.backup.map(Root::id);
+                        if other.is_some_and(|previous| previous.index() >= id.index()) {
+                            return Err(Fault::InvalidState.into());
+                        }
                         if self.length != text.len()
                             || self.hash != shared.hash
                             || !first.agrees(text)?
@@ -735,14 +801,22 @@ impl<I: Iterator<Item = u16> + Clone> Key<I> {
                 Split::Unit(first.at, first.mask)
             };
             index.parent = Some(edge);
-            return Ok(Placement::Vacant(Index(Route::Trie(index))));
+            return Ok(Placement::Vacant(Vacancy(Index(Route::Trie(index)))));
         }
     }
 }
 
+/// A child left by rollback may be absent or reused. A malformed
+/// committed row cannot serve as evidence that a spelling is vacant.
+pub enum SearchRow<'a> {
+    Missing,
+    Invalid,
+    String(&'a Index, &'a [u16]),
+}
+
 pub enum Placement {
     Existing(StringId),
-    Vacant(Index),
+    Vacant(Vacancy),
 }
 
 pub enum Probe<'a> {
@@ -762,7 +836,7 @@ impl Spelling<'_> {
         self,
         tail: &mut [u16],
         root: Roots,
-        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        read: impl Fn(StringId) -> SearchRow<'a>,
         mut work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
     ) -> Result<Placement, Fault<Infallible>> {
         let units = self.text.units();
@@ -796,4 +870,14 @@ where
         Poll::Ready(result) => result,
         Poll::Pending => Err(Fault::InvalidState.into()),
     }
+}
+
+/// `ExactSizeIterator` is a safe host trait. Its default `len` can panic on
+/// inconsistent hints. The consumer must still check the actual count.
+pub fn declared_units<E>(units: &impl ExactSizeIterator) -> Result<usize, Fault<E>> {
+    let (len, upper) = units.size_hint();
+    if upper != Some(len) {
+        return Err(Fault::InvalidState);
+    }
+    Ok(len)
 }

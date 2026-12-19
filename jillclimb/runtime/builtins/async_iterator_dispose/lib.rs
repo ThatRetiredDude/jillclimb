@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use jillclimb_async_step::AsyncStep;
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, Request};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::IteratorField;
 use jillclimb_policy::{Budget, Fault};
@@ -21,7 +21,7 @@ pub struct Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Lookup,
+    Lookup(Value),
     Return,
 }
 
@@ -29,19 +29,30 @@ pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    receiver: Value,
-    next: Option<(&Resume, Result<Value, Value>)>,
+    request: Request<'_, Resume>,
 ) -> Result<AsyncStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let (mut state, result) = match next {
-        Some((&state, result)) => (state, result),
-        None => {
+    heap.check_payer(budget)?;
+    let (mut state, result) = match request {
+        Request::Resume(state, result) => {
+            state.output.check(heap, budget)?;
+            let (Ok(value) | Err(value)) = result;
+            heap.check_value(value)?;
+            (state, result)
+        }
+        Request::Begin(call) => {
+            if call.new_target.is_some() {
+                return Ok(AsyncStep::Run(CallStep::Complete(BuiltinStep::Error(
+                    ErrorKind::Type,
+                ))));
+            }
+            let receiver = call.receiver;
             let output = pin!(DisposalOutput::new(host, budget, heap)).await?;
             let state = Resume {
                 output,
-                stage: Stage::Lookup,
+                stage: Stage::Lookup(receiver),
             };
             let read = pin!(jillclimb_proxy_trap::read_named_v(
                 host,
@@ -66,8 +77,8 @@ where
     };
     let outcome = match (state.stage, result) {
         (_, Err(reason)) => Err(reason),
-        (Stage::Lookup, Ok(Value::Undefined | Value::Null)) => Ok(()),
-        (Stage::Lookup, Ok(value)) => {
+        (Stage::Lookup(_), Ok(Value::Undefined | Value::Null)) => Ok(()),
+        (Stage::Lookup(receiver), Ok(value)) => {
             if let Value::Object(callee) = value
                 && heap.kind(callee)?.is_callable()
             {

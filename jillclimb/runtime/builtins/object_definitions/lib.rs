@@ -9,16 +9,15 @@ use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::requires_dispatch;
-use jillclimb_heap::{Heap, HeapHost, Keys, ObjectKind, snapshot_keys};
-use jillclimb_intrinsic::ReflectMethod;
+use jillclimb_heap::{Heap, HeapHost, KeyInquiry, KeyReply, Keys, ObjectKind, snapshot_keys};
 use jillclimb_key_list::Array;
-use jillclimb_key_scope::KeyScope;
+use jillclimb_key_scope::{KeyOwner, KeyScope, Retained};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Kind, Partial};
-use jillclimb_proxy_trap::reflect;
+use jillclimb_proxy_trap::{Reflect, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
+const TYPE_ERROR: jillclimb_call::BuiltinStep = Error(ErrorKind::Type);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
@@ -29,31 +28,30 @@ pub enum Target {
 
 /// The calling guest frame owns the temporary descriptor list.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(Next<(KeyInquiry, ObjectId, Target), KeyReply>);
 
 impl Resume {
-    const fn keys(self) -> Option<Keys> {
-        match self.0 {
-            Next::List(..) => None,
-            Next::Plan(plan, _) => Some(plan.keys),
-        }
-    }
-
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if let Some(keys) = self.keys() {
-            keys.release(budget, heap)?;
+        self.retained().abandon(budget, heap)
+    }
+}
+
+impl KeyOwner for Resume {
+    fn retained(&self) -> Retained {
+        match self.0 {
+            Next::List((inquiry, ..)) => Retained::inquiry(inquiry),
+            Next::Plan(plan, _) => Retained::reply(plan.keys),
         }
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Next {
-    List(ObjectId, Target),
-    Plan(Plan, Phase),
+enum Next<L, K> {
+    List(L),
+    Plan(Plan<K>, Phase),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,10 +64,20 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Plan {
-    keys: Keys,
+struct Plan<K = Keys> {
+    keys: K,
     source: ObjectId,
     target: Target,
+}
+
+impl<K> Plan<K> {
+    fn with<L>(self, keys: L) -> Plan<L> {
+        Plan {
+            keys,
+            source: self.source,
+            target: self.target,
+        }
+    }
 }
 
 /// A complete conversion without a getter or trap. Never put this in
@@ -86,7 +94,7 @@ impl Plan {
     async fn advance<H>(
         mut self,
         host: &H,
-        mut scope: KeyScope<'_, H>,
+        mut scope: KeyScope<'_, H, Resume>,
         returned: Option<(Phase, Value)>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -111,14 +119,21 @@ impl Plan {
             };
             pin!(self.apply(host, budget, heap, definition)).await
         };
-        scope.finish(step)
+        match step {
+            Ok(Complete(done)) => scope.finish(Ok(Complete(done))),
+            Ok(step) => {
+                let plan = self.with(scope.suspend(self.keys)?);
+                Ok(step.map_resume(|phase| Resume(Next::Plan(plan, phase))))
+            }
+            Err(e) => scope.finish(Err(e)),
+        }
     }
 
     fn progress<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         returned: Option<(Phase, Value)>,
     ) -> Result<Progress, Fault<H::Error>>
     where
@@ -131,9 +146,12 @@ impl Plan {
                 if own.is_some_and(|a| a.enumerable) {
                     let step = reflect(
                         heap,
-                        ReflectMethod::Get,
-                        Arguments::Two([Value::Object(self.source), key.value()]),
-                        Resume(Next::Plan(self, Phase::Attributes)),
+                        self.source,
+                        Reflect::Get {
+                            key: key.into(),
+                            receiver: None,
+                        },
+                        Phase::Attributes,
                     );
                     return Ok(Progress::Step(step?));
                 }
@@ -147,7 +165,7 @@ impl Plan {
             }
             Some((Phase::Define(next), value)) => Progress::Apply(Some((next, value))),
             Some((Phase::Applied, Value::Boolean(true))) => Progress::Apply(None),
-            Some((Phase::Applied, Value::Boolean(false))) => Progress::Step(TYPE_ERROR),
+            Some((Phase::Applied, Value::Boolean(false))) => Progress::Step(Complete(TYPE_ERROR)),
             Some((Phase::Applied, _)) => return Err(Fault::InvalidState),
         };
         Ok(progress)
@@ -159,7 +177,7 @@ impl Plan {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         mut resumed: Option<Read>,
-    ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
+    ) -> Result<Option<CallStep<Phase>>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -176,7 +194,7 @@ impl Plan {
                         heap,
                         self.source,
                         key,
-                        Resume(Next::Plan(*self, Phase::Enumerability(key))),
+                        Phase::Enumerability(key),
                     )?;
                     return Ok(Some(step));
                 }
@@ -193,10 +211,10 @@ impl Plan {
                     Kind::Accessor { get: None, .. } => Value::Undefined,
                     Kind::Accessor {
                         get: Some(callee), ..
-                    } => return Ok(Some(self.getter(callee, self.source, Phase::Attributes))),
+                    } => return Ok(Some(Self::getter(callee, self.source, Phase::Attributes))),
                 };
                 let Value::Object(object) = value else {
-                    return Ok(Some(TYPE_ERROR));
+                    return Ok(Some(Complete(TYPE_ERROR)));
                 };
                 if let Some(fields) = &previous
                     && fields.object == object
@@ -212,31 +230,29 @@ impl Plan {
             };
             match read {
                 Read::Complete(update) => self.keys.stage(host, budget, heap, update)?,
-                Read::Invalid => return Ok(Some(TYPE_ERROR)),
+                Read::Invalid => return Ok(Some(Complete(TYPE_ERROR))),
                 Read::Intercept(next) => {
                     let step = pin!(next.intercept(host, budget, heap)).await?;
-                    return Ok(Some(
-                        step.map_resume(|next| Resume(Next::Plan(*self, Phase::Read(next)))),
-                    ));
+                    return Ok(Some(step.map_resume(Phase::Read)));
                 }
                 Read::Getter {
                     callee,
                     receiver,
                     resume,
                 } => {
-                    return Ok(Some(self.getter(callee, receiver, Phase::Read(resume))));
+                    return Ok(Some(Self::getter(callee, receiver, Phase::Read(resume))));
                 }
             }
         }
         Ok(None)
     }
 
-    const fn getter(self, callee: ObjectId, receiver: ObjectId, phase: Phase) -> CallStep<Resume> {
+    const fn getter(callee: ObjectId, receiver: ObjectId, phase: Phase) -> CallStep<Phase> {
         CallStep::Call {
             callee,
             receiver: Value::Object(receiver),
             args: Arguments::None,
-            resume: Resume(Next::Plan(self, phase)),
+            resume: phase,
         }
     }
 
@@ -322,12 +338,12 @@ impl Plan {
     }
 
     async fn apply<H>(
-        mut self,
+        &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         mut resumed: Option<(jillclimb_property_definition::Resume, Value)>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -360,7 +376,7 @@ impl Plan {
                         id,
                         key,
                         update,
-                        Resume(Next::Plan(self, Phase::Applied))
+                        Phase::Applied
                     ))
                     .await;
                 }
@@ -372,17 +388,17 @@ impl Plan {
             // A guest rejection preserves earlier successful definitions.
             if let Complete(Return(Value::Boolean(applied))) = step {
                 if !applied {
-                    return Ok(TYPE_ERROR);
+                    return Ok(Complete(TYPE_ERROR));
                 }
             } else {
-                return Ok(step.map_resume(|next| Resume(Next::Plan(self, Phase::Define(next)))));
+                return Ok(step.map_resume(Phase::Define));
             }
         }
     }
 }
 
 enum Progress {
-    Step(CallStep<Resume>),
+    Step(CallStep<Phase>),
     Collect(Option<Read>),
     Apply(Option<(jillclimb_property_definition::Resume, Value)>),
 }
@@ -406,14 +422,14 @@ where
         if matches!(properties, Value::Null)
             || matches!(properties, Value::Undefined) && matches!(target, Target::Existing(_))
         {
-            return Ok(TYPE_ERROR);
+            return Ok(Complete(TYPE_ERROR));
         }
         // Only nonempty strings have enumerable own properties after boxing.
         // Their first index contains a string, an invalid descriptor value.
         if let Value::String(id) = properties
             && !heap.string(id)?.is_empty()
         {
-            return Ok(TYPE_ERROR);
+            return Ok(Complete(TYPE_ERROR));
         }
         let object = match target {
             Target::Existing(id) => id,
@@ -425,12 +441,12 @@ where
         return Ok(Complete(Return(Value::Object(object))));
     };
     if requires_dispatch(heap.kind(source)?) {
-        return reflect(
-            heap,
-            ReflectMethod::OwnKeys,
-            Arguments::One(properties),
-            Resume(Next::List(source, target)),
-        );
+        let step = reflect(heap, source, Reflect::OwnKeys, ())?;
+        if let Complete(done) = step {
+            return Ok(Complete(done));
+        }
+        let inquiry = KeyInquiry::begin(host, budget, heap)?;
+        return Ok(step.map_resume(|()| Resume(Next::List((inquiry, source, target)))));
     }
     let keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
     let plan = Plan {
@@ -438,7 +454,7 @@ where
         source,
         target,
     };
-    let scope = KeyScope::new(keys, budget, heap)?;
+    let scope = KeyScope::start(keys, budget, heap)?;
     pin!(plan.advance(host, scope, None)).await
 }
 
@@ -452,9 +468,18 @@ pub fn resume<'a, H>(
 where
     H: HeapHost,
 {
-    let scope = KeyScope::optional(state.keys(), budget, heap);
+    let joined = match state.0 {
+        Next::List((_, source, target)) => {
+            KeyScope::new(state, budget, heap).map(|scope| (scope, Next::List((source, target))))
+        }
+        Next::Plan(plan, phase) => match plan.keys.resume(budget, heap) {
+            Ok(keys) => KeyScope::start(keys, budget, heap)
+                .map(|scope| (scope, Next::Plan(plan.with(keys), phase))),
+            Err(error) => Err(error),
+        },
+    };
     async move {
-        let mut scope = scope?;
+        let (mut scope, next) = joined?;
         let (budget, heap) = scope.parts();
         budget.charge_fuel(host, 1).await?;
         let (Ok(value) | Err(value)) = result;
@@ -462,8 +487,8 @@ where
         if result.is_err() {
             return scope.finish(Ok(Complete(Throw(value))));
         }
-        let (plan, scope, returned) = match state.0 {
-            Next::List(source, target) => {
+        let (plan, scope, returned) = match next {
+            Next::List((source, target)) => {
                 let array = Array::new(heap, value)?;
                 let keys = pin!(array.capture(host, budget, heap, &[])).await?;
                 let plan = Plan {
@@ -471,7 +496,7 @@ where
                     source,
                     target,
                 };
-                (plan, KeyScope::new(keys, budget, heap)?, None)
+                (plan, KeyScope::start(keys, budget, heap)?, None)
             }
             Next::Plan(plan, phase) => (plan, scope, Some((phase, value))),
         };
@@ -482,7 +507,7 @@ where
 fn attributes<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     value: Value,
 ) -> Result<Read, Fault<H::Error>>
 where

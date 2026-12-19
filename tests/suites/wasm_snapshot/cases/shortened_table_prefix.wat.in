@@ -1,0 +1,1 @@
+(module (func) {siblings} (table (export "last") 1 externref))

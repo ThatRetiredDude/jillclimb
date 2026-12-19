@@ -8,7 +8,7 @@ use std::future::Future;
 use jillclimb::{
     Budget, Checkpoint, CompileOptions, Goal, GrammarAccess, HostBinding, LowerAccess, ModuleKey,
     ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine,
-    Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
+    Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, ValueHandle, compile, parse,
 };
 use jillclimb_host::Local;
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -64,7 +64,7 @@ fn restore<'h, H, R>(
     input: &mut R,
 ) -> Realm<'h, H>
 where
-    H: Runtime,
+    H: Runtime + jillclimb::ImportHost,
     R: SnapshotReader,
 {
     run(Realm::restore(host, policy, checkpoint, input)).unwrap()
@@ -75,15 +75,17 @@ where
     H: Runtime,
     B: AsRef<[u8]> + Sync,
 {
-    let Value::Object(id) = run(realm.execute(script)).unwrap() else {
+    let Some(id) = run(realm.execute_object(script)).unwrap() else {
         panic!("expected a function");
     };
-    run(realm.call(id, Value::Undefined, &[])).unwrap()
+    run(realm.call(id, ValueHandle::Undefined, &[]))
+        .unwrap()
+        .raw()
 }
 
 fn evaluate<H, L>(host: &H, loader: &L)
 where
-    H: Runtime,
+    H: Runtime + jillclimb::ImportHost,
     L: ModuleLoader<Error = H::Error>,
 {
     let policy = Policy::default();
@@ -113,14 +115,13 @@ where
     assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Idle);
     assert_eq!(
         run(restored.parse_json(b"42")).unwrap(),
-        Value::Number(42.0)
+        ValueHandle::Number(42.0)
     );
     let mut budget = Budget::new(&policy);
-    let (copy, charge) = run(script.duplicate(host, &mut budget)).unwrap();
-    assert_eq!(charge.used(Resource::MemoryBytes), script.byte_len());
-    assert_eq!(observe(&restored, &copy), Value::Number(42.0));
+    let copy = run(script.duplicate(host, &mut budget)).unwrap();
+    assert_eq!(copy.budget().used(Resource::MemoryBytes), script.byte_len());
+    assert_eq!(observe(&restored, copy.program()), Value::Number(42.0));
     drop(copy);
-    drop(charge);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert_eq!(observe(&realm, &script), Value::Number(41.0));
 }

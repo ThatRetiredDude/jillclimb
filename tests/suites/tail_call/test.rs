@@ -7,7 +7,7 @@ use jillclimb::bytecode::{
 };
 use jillclimb::{
     Budget, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value,
-    compile, export_cache, import_cache,
+    ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -37,13 +37,13 @@ fn nested_calls_can_retain_or_suspend_their_bindings() {
     let realm = Realm::new(&Local, &policy);
     let source = include_str!("cases/nested_calls_can_retain_or_suspend_their_bindings.js");
     let p = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let Value::Object(promise) = run(realm.execute(&p)).unwrap() else {
+    let ValueHandle::Object(promise) = run(realm.execute_value(&p)).unwrap() else {
         panic!("expected a promise");
     };
     while run(realm.run_next_job()).unwrap() {}
     assert_eq!(
         realm.promise_result(promise).unwrap(),
-        Some(Value::Boolean(true))
+        Some(ValueHandle::Boolean(true))
     );
 }
 
@@ -165,7 +165,7 @@ fn caller(end: Target, later: bool) -> Program<Vec<u8>> {
         &Local,
         &mut budget,
         "",
-        options,
+        options.into(),
         layout,
         sections,
     ))
@@ -216,7 +216,10 @@ fn caller(end: Target, later: bool) -> Program<Vec<u8>> {
     ] {
         builder.emit(instruction).unwrap();
     }
-    let raw = run(builder.finish(&Local, &mut guard)).unwrap();
+    let raw = run(builder.finish(&Local, &mut guard))
+        .unwrap()
+        .into_top_level()
+        .unwrap();
     run(import_cache(
         &Local,
         "",
@@ -239,28 +242,35 @@ fn handler_bound_survives_import_and_restore() {
             let code = caller(Target(end), later);
             assert_eq!(code.may_have_handler(Target(4)), end > 4 || later);
             let realm = Realm::new(&Local, &policy);
-            let Some(f) = run(realm.execute_object(&code)).unwrap() else {
+            let Some(f) = run(realm.execute_owned_object(&code)).unwrap() else {
                 panic!("expected a function");
             };
-            let arg = run(realm.execute_object(&thrower)).unwrap().unwrap();
+            let arg = run(realm.execute_owned_object(&thrower)).unwrap().unwrap();
             for encoding in [Encoding::Fixed, Encoding::Varint] {
                 let mut out = Output::new(encoding);
                 let saved = realm.snapshot(&mut out).unwrap();
                 let restored =
                     run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-                let restored_f = restored.trusted_restored_object(f.id()).unwrap();
-                let restored_arg = restored.trusted_restored_object(arg.id()).unwrap();
-                for (current, f, arg) in
+                let restored_f = restored
+                    .restored_object(saved.object(f.key()).unwrap())
+                    .unwrap();
+                let restored_arg = restored
+                    .restored_object(saved.object(arg.key()).unwrap())
+                    .unwrap();
+                for (current, callee, argument) in
                     [(&realm, &f, &arg), (&restored, &restored_f, &restored_arg)]
                 {
-                    let args = [Value::Object(arg.get().unwrap())];
-                    let result = run(current.call_object(f, Value::Undefined, &args));
+                    let result = run(current.call(
+                        current.object_handle(callee).unwrap(),
+                        ValueHandle::Undefined,
+                        &[current.object_handle(argument).unwrap().value()],
+                    ));
                     if end > 4 {
-                        assert_eq!(result.unwrap(), Value::Number(17.0));
+                        assert_eq!(result.unwrap(), ValueHandle::Number(17.0));
                     } else {
                         assert!(matches!(
                             result,
-                            Err(ExecutionError::Exception(Value::Number(17.0)))
+                            Err(ExecutionError::Exception(value)) if value == ValueHandle::Number(17.0)
                         ));
                     }
                 }
@@ -280,14 +290,14 @@ fn private_parameters_take_bounded_space() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let measure = |n: u32| {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
             panic!("expected a function");
         };
-        let args = [Value::Number(f64::from(n)), Value::Number(0.0)];
+        let args = [ValueHandle::Number(f64::from(n)), ValueHandle::Number(0.0)];
         let calls = n.div_ceil(2);
         assert_eq!(
-            run(realm.call(f, Value::Undefined, &args)).unwrap(),
-            Value::Number(f64::from(n + calls))
+            run(realm.call(f, ValueHandle::Undefined, &args)).unwrap(),
+            ValueHandle::Number(f64::from(n + calls))
         );
         let state = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
         state.budget().used(Resource::MemoryBytes)
@@ -315,11 +325,11 @@ fn private_lexicals_take_bounded_space() {
         let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
         let measure = |n: u32| {
             let realm = Realm::new(&Local, &policy);
-            let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+            let Some(f) = run(realm.execute_object(&program)).unwrap() else {
                 panic!("expected a function");
             };
-            let n = Value::Number(f64::from(n));
-            let result = run(realm.call(f, Value::Undefined, &[n]));
+            let n = ValueHandle::Number(f64::from(n));
+            let result = run(realm.call(f, ValueHandle::Undefined, &[n]));
             assert_eq!(result.unwrap_or_else(|error| panic!("{body}: {error}")), n);
             let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
             let budget = saved.budget();
@@ -345,17 +355,24 @@ fn retained_lexicals_survive_private_tail_calls() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_owned_object(&program)).unwrap() else {
             panic!("expected a function");
         };
         let mut out = Output::new(encoding);
         let saved = realm.snapshot(&mut out).unwrap();
         let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-        let copy = restored.trusted_restored_object(f.id()).unwrap();
-        for (current, f) in [(&realm, &f), (&restored, &copy)] {
+        let resumed = restored
+            .restored_object(saved.object(f.key()).unwrap())
+            .unwrap();
+        for (current, callee) in [(&realm, &f), (&restored, &resumed)] {
             assert_eq!(
-                run(current.call_object(f, Value::Undefined, &[])).unwrap(),
-                Value::Boolean(true)
+                run(current.call(
+                    current.object_handle(callee).unwrap(),
+                    ValueHandle::Undefined,
+                    &[]
+                ))
+                .unwrap(),
+                ValueHandle::Boolean(true)
             );
         }
     }
@@ -371,17 +388,24 @@ fn exposed_parameters_survive_later_calls() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_owned_object(&program)).unwrap() else {
             panic!("expected a function");
         };
         let mut out = Output::new(encoding);
         let saved = realm.snapshot(&mut out).unwrap();
         let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-        let copy = restored.trusted_restored_object(f.id()).unwrap();
-        for (current, f) in [(&realm, &f), (&restored, &copy)] {
+        let resumed = restored
+            .restored_object(saved.object(f.key()).unwrap())
+            .unwrap();
+        for (current, callee) in [(&realm, &f), (&restored, &resumed)] {
             assert_eq!(
-                run(current.call_object(f, Value::Undefined, &[])).unwrap(),
-                Value::Boolean(true)
+                run(current.call(
+                    current.object_handle(callee).unwrap(),
+                    ValueHandle::Undefined,
+                    &[]
+                ))
+                .unwrap(),
+                ValueHandle::Boolean(true)
             );
         }
     }

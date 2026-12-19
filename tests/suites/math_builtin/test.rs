@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, MathMethod, ObjectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+use jillclimb_math_builtin::{Reply, Resume};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -71,8 +72,8 @@ impl HeapHost for Services {
 
 struct Conversion {
     host: Services,
-    budget: Budget,
-    heap: Heap<Services>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Services>,
     left: Value,
     right: Value,
     hook: ObjectId,
@@ -84,10 +85,10 @@ impl Conversion {
         let mut budget = Budget::new(&Policy::permissive());
         let mut heap = Heap::new();
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-        ready(heap.reserve(&host, &mut budget, roots + 16, 32)).unwrap();
+        ready(heap.reserve(&host, &mut budget, roots + 16, 64)).unwrap();
         heap.initialize_roots(&host, &mut budget).unwrap();
-        let symbol = heap.create_symbol(&host, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+        let symbol = heap
+            .create_well_known(&host, &mut budget, WellKnownSymbol::ToPrimitive)
             .unwrap();
         let kind = ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf));
         let hook = heap.create_object(&host, &mut budget, kind, None).unwrap();
@@ -153,8 +154,10 @@ impl Conversion {
             &self.host,
             &mut self.budget,
             &mut self.heap,
-            resume,
-            call(args),
+            match resume {
+                Resume::Fixed(next) => Reply::Fixed(next),
+                Resume::Many(next) => Reply::Many(next, args),
+            },
             result,
         ))
         .unwrap()
@@ -268,6 +271,7 @@ fn variadic_conversions() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(3));
     let mut limited = Budget::new(&policy);
+    let mut heap = Heap::new();
     let args = [Value::Number(f64::NAN); 3];
     let outcome = ready(jillclimb_math_builtin::call(
         &Local,
@@ -334,14 +338,14 @@ fn random_reservations() {
 }
 
 /// Convert from left to right, preserving the first result through a
-/// second object's getter and method. Ignore extra operands of a pair.
+/// second object's getter and method even when the callback frame changes.
 #[test]
 fn object_operands() {
     let mut c = Conversion::new();
     let args = [c.left, c.right, c.left];
     let step = c.begin(MathMethod::Pow, &args);
     c.expect(step, c.left, false);
-    let step = c.resume(step, &args, Ok(Value::Number(2.0)));
+    let step = c.resume(step, &[c.left, Value::Number(7.0)], Ok(Value::Number(2.0)));
     c.expect(step, c.right, true);
     let step = c.resume(step, &args, Ok(Value::Object(c.hook)));
     c.expect(step, c.right, false);
@@ -380,13 +384,90 @@ fn late_variadic_throw() {
     check(step, 13.0);
 }
 
+/// A shorter frame cannot suppress the later getter, even after NaN.
+#[test]
+fn variadic_reply_needs_the_original_length() {
+    let mut c = Conversion::new();
+    let args = [c.left, c.right];
+    let step = c.begin(MathMethod::Min, &args);
+    let CallStep::Call {
+        resume: Resume::Many(next),
+        ..
+    } = step
+    else {
+        panic!()
+    };
+    let fuel = c.budget.used(Resource::Fuel);
+    let result = Ok(Value::Number(f64::NAN));
+    let truncated = ready(jillclimb_math_builtin::resume(
+        &c.host,
+        &mut c.budget,
+        &mut c.heap,
+        Reply::Many(next, &[c.left]),
+        result,
+    ));
+    assert!(matches!(truncated, Err(Fault::InvalidState)));
+    assert_eq!(c.budget.used(Resource::Fuel), fuel);
+    let step = c.resume(step, &args, result);
+    c.expect(step, c.right, true);
+}
+
+/// Colliding object ids do not permit foreign Math replies or fuel debits.
+#[test]
+fn fixed_reply_stays_on_the_funded_heap() {
+    let mut c = Conversion::new();
+    let mut foreign = Conversion::new();
+    assert_eq!(c.right, foreign.right);
+    let step = c.begin(MathMethod::Imul, &[c.left, c.right]);
+    let CallStep::Call {
+        resume: Resume::Fixed(next),
+        ..
+    } = step
+    else {
+        panic!()
+    };
+    let fuel = foreign.budget.used(Resource::Fuel);
+    let result = Ok(Value::Number(3.0));
+    let moved = ready(jillclimb_math_builtin::resume(
+        &foreign.host,
+        &mut foreign.budget,
+        &mut foreign.heap,
+        Reply::Fixed(next),
+        result,
+    ));
+    assert!(matches!(moved, Err(Fault::InvalidState)));
+    let unpaid = ready(jillclimb_math_builtin::resume(
+        &c.host,
+        &mut foreign.budget,
+        &mut c.heap,
+        Reply::Fixed(next),
+        result,
+    ));
+    assert!(matches!(unpaid, Err(Fault::InvalidState)));
+    let unpaid = ready(jillclimb_math_builtin::begin(
+        &c.host,
+        &mut foreign.budget,
+        &mut c.heap,
+        MathMethod::Abs,
+        call(&[c.left]),
+    ));
+    assert!(matches!(unpaid, Err(Fault::InvalidState)));
+    assert_eq!(foreign.budget.used(Resource::Fuel), fuel);
+    let step = c.resume(step, &[], result);
+    c.expect(step, c.right, true);
+}
+
 /// Resuming an object hook under unlimited quotas still checks cancellation
 /// before handling its guest completion.
 #[test]
 fn cancelled_conversion() {
     let mut c = Conversion::new();
     let args = [c.left];
-    let CallStep::Call { resume, .. } = c.begin(MathMethod::Abs, &args) else {
+    let CallStep::Call {
+        resume: Resume::Fixed(next),
+        ..
+    } = c.begin(MathMethod::Abs, &args)
+    else {
         panic!()
     };
     c.host.cancel.store(true, Relaxed);
@@ -394,8 +475,7 @@ fn cancelled_conversion() {
         &c.host,
         &mut c.budget,
         &mut c.heap,
-        resume,
-        call(&args),
+        Reply::Fixed(next),
         Err(c.left),
     ));
     assert!(matches!(result, Err(Fault::Cancelled)));

@@ -5,8 +5,8 @@
 use core::cmp::Ordering;
 
 use jillclimb::{
-    ExtensionHost, HostArguments as Args, HostCall, HostResult, HostResume, ObjectId, OutputError,
-    Value as Js,
+    ExtensionHost, HostArguments as Args, HostResume, NativeCall, NativeResult, ObjectId,
+    OutputError, Value as Js,
 };
 use jillclimb_binary::to_uint32;
 use jillclimb_extension_operands::{Tag, at, brand, field, index, number, output_fault};
@@ -22,12 +22,12 @@ const CONCAT: u32 = 186;
 const SUBSTRING: u32 = 187;
 const EQUALS: u32 = 188;
 const COMPARE: u32 = 189;
-const FROM_ARRAY: u32 = 190;
+pub const FROM_ARRAY: u32 = 190;
 const INTO_ARRAY: u32 = 191;
 pub const LAST: u32 = INTO_ARRAY;
 
 pub async fn install<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     global: ObjectId,
 ) -> Result<(), OutputError>
@@ -66,18 +66,18 @@ where
 
 pub async fn dispatch<H, J>(
     store: &mut Store<'_, H>,
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     id: u32,
-) -> Result<HostResult, Error>
+) -> Result<NativeResult, Error>
 where
     H: Host,
     J: ExtensionHost,
 {
     if let Some((_, result)) = call.resumed() {
         return Ok(match result {
-            Ok(v) => HostResult::Return(v),
-            Err(v) => HostResult::Throw(v),
+            Ok(v) => NativeResult::Return(v),
+            Err(v) => NativeResult::Throw(v),
         });
     }
     let arg = |i: usize| call.arguments().get(i).copied().unwrap_or(Js::Undefined);
@@ -127,10 +127,7 @@ where
             let left = units(call, a)?;
             let right = units(call, b)?;
             store
-                .charge(
-                    u64::try_from(left.len().min(right.len())).map_err(|_| Error::Overflow)?,
-                    0,
-                )
+                .charge(u64::try_from(left.len().min(right.len())).map_err(|_| Error::Overflow)?)
                 .await?;
             let order = left.cmp(right);
             if id == EQUALS {
@@ -144,15 +141,17 @@ where
             }
         }
         FROM_ARRAY => {
-            let array = array_id(call, ctx, a).await?;
+            let slot = array_id(call, ctx, a).await?;
+            let array = willclimb_engine::bridge_array(store, slot)?;
             let start = index(unsigned(b)?)?;
             let end = index(unsigned(c)?)?;
             let len = end.checked_sub(start).ok_or(Trap::ArrayBounds)?;
             let units = store.array16(array, start, len)?;
-            Js::String(call.utf16(len, units).await.map_err(output_fault)?)
+            Js::String(call.utf16(units).await.map_err(output_fault)??)
         }
         INTO_ARRAY => {
-            let array = array_id(call, ctx, b).await?;
+            let slot = array_id(call, ctx, b).await?;
+            let array = willclimb_engine::bridge_array(store, slot)?;
             let start = index(unsigned(c)?)?;
             let units = units(call, a)?;
             store.write_array16(array, start, units).await?;
@@ -160,10 +159,10 @@ where
         }
         _ => return Err(Error::InvalidState),
     };
-    Ok(HostResult::Return(value))
+    Ok(NativeResult::Return(value))
 }
 
-fn units<'a, J>(call: &'a HostCall<'_, J>, v: Js) -> Result<&'a [u16], Error>
+fn units<'a, J>(call: &'a NativeCall<'_, J>, v: Js) -> Result<&'a [u16], Error>
 where
     J: ExtensionHost,
 {
@@ -181,16 +180,16 @@ fn unsigned(v: Js) -> Result<u32, Error> {
 }
 
 async fn string_op<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     name: &str,
     receiver: Js,
     args: Args,
-) -> Result<HostResult, Error>
+) -> Result<NativeResult, Error>
 where
     J: ExtensionHost,
 {
-    Ok(HostResult::Call {
+    Ok(NativeResult::Call {
         callee: field(call, ctx, name).await.map_err(output_fault)?,
         receiver,
         new_target: None,
@@ -202,7 +201,7 @@ where
     })
 }
 
-async fn array_id<J>(call: &mut HostCall<'_, J>, ctx: ObjectId, v: Js) -> Result<usize, Error>
+async fn array_id<J>(call: &mut NativeCall<'_, J>, ctx: ObjectId, v: Js) -> Result<usize, Error>
 where
     J: ExtensionHost,
 {

@@ -21,5 +21,6 @@ interpreter_library(
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/value",
+        "//jillclimb/runtime/weak_cell",
     ],
 )

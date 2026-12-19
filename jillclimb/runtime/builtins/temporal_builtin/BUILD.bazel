@@ -11,7 +11,6 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/binary",
-        "//jillclimb/runtime/builtins/date",
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/duration_format_builtin",
         "//jillclimb/runtime/builtins/temporal",

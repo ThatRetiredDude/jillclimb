@@ -3,13 +3,18 @@
 #![cfg(test)]
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Local, run};
 
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
+    eval_value(realm, source).raw()
+}
+
+fn eval_value(realm: &Realm<'_, Local>, source: &str) -> ValueHandle {
     let program = run(compile(
         &Local,
         source,
@@ -17,7 +22,8 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
         &Policy::default(),
     ))
     .unwrap_or_else(|error| panic!("cannot compile {source}: {error}"));
-    run(realm.execute(&program)).unwrap_or_else(|error| panic!("cannot execute {source}: {error}"))
+    run(realm.execute_value(&program))
+        .unwrap_or_else(|error| panic!("cannot execute {source}: {error}"))
 }
 
 /// The species getter returns its receiver unchanged. A primitive species
@@ -73,16 +79,19 @@ fn try_identity_and_order() {
 #[test]
 fn retained_resolver_and_throwing_reaction() {
     let realm = Realm::new(&Local, &Policy::default());
-    let Value::Object(resolve) = eval(
+    let Some(resolve) = eval_value(
         &realm,
         include_str!("guest_cases/retained_resolver_and_throwing_reaction.js"),
-    ) else {
+    )
+    .object() else {
         panic!("missing resolver")
     };
     assert!(!run(realm.run_next_job()).unwrap());
-    let item = eval(&realm, include_str!("guest_cases/read_item.js"));
+    let item = eval_value(&realm, include_str!("guest_cases/read_item.js"));
     assert_eq!(
-        run(realm.call(resolve, Value::Null, &[item])).unwrap(),
+        run(realm.call(resolve, ValueHandle::Null, &[item]))
+            .unwrap()
+            .raw(),
         Value::Undefined
     );
     assert!(run(realm.run_next_job()).unwrap());

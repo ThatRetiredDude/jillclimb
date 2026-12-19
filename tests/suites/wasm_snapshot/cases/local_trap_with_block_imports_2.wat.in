@@ -1,0 +1,5 @@
+(module
+          (import "" "m" (memory 0)) (import "" "t" (table 0 funcref))
+          (import "" "a" (global i32)) (memory $local 0)
+          (data (memory {target}) (offset global.get 0 i32.const 65536 i32.add {adds}) "X")
+          (data (memory 0) (i32.const 0) "Y"))

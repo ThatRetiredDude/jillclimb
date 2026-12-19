@@ -77,7 +77,10 @@ fn live_exports() {
         let value = Value::Number(2.0);
         for init in [false, true] {
             let defined = if init {
-                heap.set_export(&Local, &mut budget, cell, value).unwrap();
+                heap.edit_export(cell, 1)
+                    .unwrap()
+                    .set(&Local, &mut budget, value)
+                    .unwrap();
                 ErrorKind::Type
             } else {
                 ErrorKind::Reference

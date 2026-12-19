@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    ErrorKind, ExtensionHost, HostArguments, HostAttributes, HostCall, HostResult, ObjectId,
+    ErrorKind, ExtensionHost, HostArguments, HostAttributes, NativeCall, NativeResult, ObjectId,
     OutputError, RealmIntrinsic, Value,
 };
 use jillclimb_extension_metadata::{GLOBAL, MEMORY, TABLE, TAG};
@@ -19,7 +19,7 @@ const COMPILE_ERROR: u8 = 8;
 const LINK_ERROR: u8 = 9;
 pub const RUNTIME_ERROR: u8 = 10;
 
-const PROTOTYPE: u32 = 7;
+pub const PROTOTYPE: u32 = 7;
 
 const START: u32 = 0;
 const GOT_PROTOTYPE: u32 = 1;
@@ -57,7 +57,7 @@ impl Interface {
 
     async fn create<J>(
         self,
-        call: &mut HostCall<'_, J>,
+        call: &mut NativeCall<'_, J>,
         intrinsics: ObjectId,
         base: ObjectId,
         ctor: Option<ObjectId>,
@@ -102,7 +102,7 @@ impl Interface {
 /// Capture pristine intrinsics once. All methods share the original grant
 /// and their private context stays on the snapshotable guest heap.
 pub async fn install<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     intrinsics: ObjectId,
 ) -> Result<ObjectId, OutputError>
 where
@@ -150,13 +150,13 @@ where
 
 /// Read newTarget.prototype once, in the constructor's realm, after Web IDL
 /// argument conversion. Error constructors do this before converting message.
-pub async fn dispatch<J>(call: &mut HostCall<'_, J>) -> Result<HostResult, OutputError>
+pub async fn dispatch<J>(call: &mut NativeCall<'_, J>) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
     let (step, state, result) = match call.resumed() {
         None => (START, Value::Undefined, Value::Undefined),
-        Some((_, Err(reason))) => return Ok(HostResult::Throw(reason)),
+        Some((_, Err(reason))) => return Ok(NativeResult::Throw(reason)),
         Some((resume, Ok(value))) => (resume.step, resume.state, value),
     };
     let method = call.method_id().ok_or(OutputError)?;
@@ -196,7 +196,7 @@ where
                 Interface::Error(_) => (RealmIntrinsic::ErrorPrototype, "errorPrototype"),
             };
             let Some(base) = call.function_intrinsic(object(state)?, intrinsic).await? else {
-                return Ok(HostResult::Error(ErrorKind::Type));
+                return Ok(NativeResult::Error(ErrorKind::Type));
             };
             let proto = if base == field(call, intrinsics, key).await? {
                 let ctor = if method == PROTOTYPE {
@@ -221,11 +221,11 @@ where
             )
             .await;
         }
-        DONE => return Ok(HostResult::Return(result)),
+        DONE => return Ok(NativeResult::Return(result)),
         _ => return Err(OutputError),
     };
     if method == PROTOTYPE {
-        return Ok(HostResult::Return(proto));
+        return Ok(NativeResult::Return(proto));
     }
     // The intrinsic Error handles message coercion, cause and the error brand.
     let args = HostArguments::Two([arg(call, 0), arg(call, 1)]);
@@ -235,7 +235,7 @@ where
 /// A foreign realm receives a stable prototype without inheriting a
 /// capability from the realm that installed the extension.
 pub async fn fallback<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     base: ObjectId,
     id: u8,
@@ -262,7 +262,7 @@ where
 }
 
 pub async fn constructor<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     name: &str,
     id: u32,
@@ -291,7 +291,7 @@ where
     Ok(proto)
 }
 pub async fn accessor<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     proto: ObjectId,
     name: &str,
@@ -309,7 +309,7 @@ where
     call.define_accessor(proto, name, get, set).await
 }
 pub async fn method<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
     proto: ObjectId,
     name: &str,

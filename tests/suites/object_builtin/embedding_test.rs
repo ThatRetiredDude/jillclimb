@@ -199,6 +199,16 @@ fn intercepted_prototypes() {
     ]);
 }
 
+/// Only a legacy accessor lookup follows the proxy's prototype. It
+/// retains the same key across both traps and stops at a null parent.
+#[test]
+fn inherited_accessor_key() {
+    check(&[
+        include_str!("embedding_cases/inherited_accessor_key.js"),
+        include_str!("embedding_cases/inherited_accessor_key_2.js"),
+    ]);
+}
+
 /// Reentrant key getters keep separate lists on guest frames. A lowered
 /// frame limit remains terminal even inside a try statement.
 #[test]

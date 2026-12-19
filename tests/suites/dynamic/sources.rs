@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Capability, CompileOptions, DynamicHost, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    Host, HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, SourceAccess,
+    Host, HostBinding, HostDispatch, HostResult, Policy, Realm, RealmSetup, SourceAccess,
     StringCompilationHost, Value, compile,
 };
 use jillclimb_host::{Local, ScriptGrant, implement_storage, run, storage};
@@ -70,10 +70,9 @@ impl StringCompilationHost for Services {
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, call) = request.into_parts();
         assert_eq!(service, CHILD);
         assert!(call.arguments().is_empty());
         Ok(Some(HostResult::CreateRealm(&CHILD_SETUP)))

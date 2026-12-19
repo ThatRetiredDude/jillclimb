@@ -1,0 +1,1 @@
+(global.get $g)

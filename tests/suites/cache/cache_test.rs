@@ -15,7 +15,7 @@ use jillclimb::bytecode::{
 use jillclimb::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
     CompileOptions, ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm,
-    Resource, Value, compile, export_cache, import_cache,
+    Resource, Value, ValueHandle, compile, export_cache, import_cache, live,
 };
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
@@ -180,7 +180,7 @@ fn isolated_reuse() {
     assert_eq!(original.verify_work(), imported.verify_work());
     for program in [&original, &imported] {
         let realm = Realm::new(&Local, &policy);
-        let Value::String(id) = run(realm.execute(program)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(program)).unwrap() else {
             panic!("expected string");
         };
         realm
@@ -270,7 +270,7 @@ fn capabilities_belong_to_the_realm() {
         let granted = Realm::new(&host, &Policy::default());
         assert!(matches!(
             run(granted.execute(program)),
-            Err(ExecutionError::Exception(Value::Number(34.5)))
+            Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(34.5)
         ));
         assert_eq!(
             host.source.0.lock().unwrap().as_slice(),
@@ -562,21 +562,6 @@ fn historical_instructions() {
     }
 }
 
-/// Internal evaluation goals are denied even if the caller and cache agree.
-#[test]
-fn eval_is_private() {
-    let mut h = header("");
-    h.options.goal = Goal::Eval;
-    let records = [CacheRecord::Header(h), RETURN];
-    assert_eq!(reject("", &records), CacheError::Options);
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut tape = Tape::new(&records);
-        let result = run(import_cache(&Local, "", h.options, &policy, &mut tape));
-        assert_eq!(result.err(), Some(CacheError::Options));
-        assert_eq!(tape.reads, 0);
-    }
-}
-
 /// The record reader reports how framing failed and releases any partial program.
 #[test]
 fn malformed() {
@@ -706,7 +691,10 @@ fn quotas() {
     let h = header("0");
     let records = [CacheRecord::Header(h), CacheRecord::Source(b"0"), RETURN];
     let bytes = h.layout.byte_len(h.source_bytes, h.sections).unwrap();
-    let minimum = h.layout.minimum_work(h.sections, h.options.goal).unwrap();
+    let minimum = h
+        .layout
+        .minimum_work(h.sections, h.options.goal.into())
+        .unwrap();
     let reference = run(import_cache(
         &Local,
         "0",
@@ -738,7 +726,7 @@ fn quotas() {
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                     drop(program);
                     budget
-                        .release::<Infallible>(Resource::MemoryBytes, bytes)
+                        .release::<Infallible>(live::MemoryBytes, bytes)
                         .unwrap();
                 } else {
                     assert_eq!(

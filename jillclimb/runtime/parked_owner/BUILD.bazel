@@ -7,9 +7,13 @@ interpreter_library(
         "//jillclimb/runtime/clock",
         "//jillclimb/runtime/entropy",
     ],
-    visibility = ["//jillclimb/runtime/activation_snapshot:__pkg__"],
+    visibility = [
+        "//jillclimb/runtime/activation_snapshot:__pkg__",
+        "//jillclimb/runtime/builtins/array_await:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/activation_site",
+        "//jillclimb/runtime/cursor",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/policy",

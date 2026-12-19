@@ -5,15 +5,16 @@ use core::pin::pin;
 
 use jillclimb_access::{Get, Selection, Set};
 use jillclimb_bigint::BigInt;
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead};
-use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
+use jillclimb_coerce::{InlinePrimitive, InlineText, PrimitiveKey};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, PropertyRead};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_property::{Descriptor, Partial};
+use jillclimb_proxy_trap::{Reflect, ReflectKey};
 use jillclimb_to_object::to_object_in;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -49,17 +50,113 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Progress);
+
+impl Resume {
+    /// A computed key still in conversion cannot yet be a getter.
+    pub const fn getter(self) -> Option<Getter> {
+        match self.0 {
+            Progress::Key(..) => None,
+            Progress::Access(next) => next.getter(),
+        }
+    }
+}
+
+impl From<Resolved> for Resume {
+    fn from(next: Resolved) -> Self {
+        Self(Progress::Access(next))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Progress {
+    Key(
+        PendingIntegers<PendingGetter<Reference>>,
+        jillclimb_primitive::Resume,
+    ),
+    Access(Resolved),
+}
+
+/// The key is already known. This continuation needs no integer table
+/// and cannot restart `ToPropertyKey`.
+#[derive(Clone, Copy, Debug)]
+pub struct Resolved(Phase);
+
+impl Resolved {
+    /// An assignment with no result must still check the strict write reply.
+    pub const fn strict_effect(self) -> Option<StrictEffect> {
+        let phase = match self.0 {
+            Phase::Reply(owner, Reply::Setter(_)) => Effect::Setter(owner),
+            Phase::Reply(
+                owner,
+                Reply::Checked {
+                    value: Some(_),
+                    strict: true,
+                },
+            ) => Effect::Checked(owner),
+            Phase::Define {
+                strict: true, next, ..
+            } => Effect::Define(next),
+            Phase::Reply(..) | Phase::Define { strict: false, .. } => return None,
+        };
+        Some(StrictEffect(phase))
+    }
+
+    /// A read of an already resolved key can suspend only on its getter.
+    pub const fn getter(self) -> Option<Getter> {
+        if let Phase::Reply(owner, Reply::Getter) = self.0 {
+            Some(Getter(owner))
+        } else {
+            None
+        }
+    }
+}
+
+/// Only for a caller that discards the original assignment value.
+#[derive(Clone, Copy, Debug)]
+pub struct StrictEffect(Effect);
+
+impl StrictEffect {
+    pub const fn resume(self) -> Resolved {
+        let value = Value::Undefined;
+        Resolved(match self.0 {
+            Effect::Setter(owner) => Phase::Reply(owner, Reply::Setter(value)),
+            Effect::Checked(owner) => Phase::Reply(
+                owner,
+                Reply::Checked {
+                    strict: true,
+                    value: Some(value),
+                },
+            ),
+            Effect::Define(next) => Phase::Define {
+                value,
+                strict: true,
+                next,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Effect {
+    Setter(PendingGetter<()>),
+    Checked(PendingGetter<()>),
+    Define(jillclimb_property_definition::Resume),
+}
+
+/// A read retains neither a setter value nor a property definition.
+#[derive(Clone, Copy, Debug)]
+pub struct Getter(PendingGetter<()>);
+
+impl Getter {
+    pub const fn resume(self) -> Resolved {
+        Resolved(Phase::Reply(self.0, Reply::Getter))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Key(Reference, jillclimb_primitive::Resume),
-    Getter,
-    Setter(Value),
-    Checked {
-        value: Option<Value>,
-        strict: bool,
-    },
+    Reply(PendingGetter<()>, Reply),
     Define {
         value: Value,
         strict: bool,
@@ -67,14 +164,55 @@ enum Phase {
     },
 }
 
+/// Selection during a key batch describes what to do with an answer.
+/// Only an answer bound to the issuing heap may leave as a continuation.
+#[derive(Clone, Copy, Debug)]
+enum Reply {
+    Getter,
+    Setter(Value),
+    Checked { value: Option<Value>, strict: bool },
+}
+
+impl Reply {
+    fn issue<H>(
+        heap: &mut Heap<H>,
+        step: CallStep<Self>,
+    ) -> Result<CallStep<Resolved>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let CallStep::Complete(done) = step {
+            return Ok(CallStep::Complete(done));
+        }
+        Ok(Self::bind(heap.suspend_getter(())?, step))
+    }
+
+    fn bind(owner: PendingGetter<()>, step: CallStep<Self>) -> CallStep<Resolved> {
+        step.map_resume(|answer| Resolved(Phase::Reply(owner, answer)))
+    }
+}
+
 /// Finish the name lookup before polling an operation that reserves
 /// storage or defines a property. Only the key or read result survives.
+enum Key<'a> {
+    Ready(Lookup<'a>),
+    Inline(InlinePrimitive),
+}
+
 enum Lookup<'a> {
     Existing(PropertyKey),
     Stage(Spelling<'a>),
     Read(Get),
     Indexed(ObjectId, Index),
     Error(ErrorKind),
+}
+
+/// Finish conversion before polling either kind of property access.
+/// Borrow fresh spellings until staging commits or rolls back.
+enum Converted<'a> {
+    Existing(PropertyKey),
+    Stage(Spelling<'a>),
+    Step(CallStep<Resume>),
 }
 
 enum Spelling<'a> {
@@ -85,19 +223,41 @@ enum Spelling<'a> {
 /// Finish polling and drop any primitive wrapper before applying a
 /// descriptor. Neither operation needs the other's native poll frame.
 enum Prepared {
+    Direct(Direct),
+    Selected(Selection),
+}
+
+/// Direct operations do not search a prototype chain. Keep their call-step
+/// construction off the native stack used for ordinary receiver lookup.
+#[derive(Clone, Copy)]
+enum Direct {
     Key,
     Define(ObjectId, Value),
     Delete(ObjectId, bool),
     Deleted(bool, bool),
-    Selected(Selection),
+}
+
+impl Direct {
+    fn decide(self, key: PropertyKey) -> Decision {
+        match self {
+            Self::Key => Decision::Publish(CallStep::Complete(BuiltinStep::Return(key.value()))),
+            Self::Define(id, value) => {
+                Decision::Write(id, Descriptor::data(value).into(), value, true)
+            }
+            Self::Delete(id, strict) => Decision::Delete(id, strict),
+            Self::Deleted(deleted, strict) => {
+                Decision::Step(assigned(deleted, Value::Boolean(deleted), strict))
+            }
+        }
+    }
 }
 
 /// Whether a key staged in a heap batch escapes through a guest call
 /// or must be published atomically with an own data property.
 enum Decision {
     Revoked,
-    Step(CallStep<Resume>),
-    Publish(CallStep<Resume>),
+    Step(CallStep<Reply>),
+    Publish(CallStep<Reply>),
     Write(ObjectId, Partial, Value, bool),
     Delete(ObjectId, bool),
 }
@@ -130,74 +290,73 @@ impl Reference {
         }
     }
 
-    async fn converted<H>(
+    async fn converted<'a, H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        integers: &BigInts<H>,
+        integers: &'a mut BigInts<H>,
+        inline: &'a mut Option<InlineText>,
         step: CallStep<jillclimb_primitive::Resume>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<Converted<'a>, Fault<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
-        };
-        let inline;
-        let lookup = if let Some(lookup) = self.stored_key(host, budget, integers, value)? {
-            lookup
-        } else {
-            inline = Text::new(value)?;
-            let Some(text) = &inline else {
-                return Err(Fault::InvalidState);
-            };
-            pin!(self.spelling(host, budget, heap, text)).await?
-        };
-        match lookup {
-            Lookup::Read(get) => Ok(get.step(self.receiver, &Resume(Phase::Getter))),
-            Lookup::Indexed(owner, index) => self.indexed(heap, owner, index),
-            Lookup::Error(error) => Ok(CallStep::Complete(BuiltinStep::Error(error))),
-            Lookup::Existing(key) => {
-                pin!(resolved(
-                    host,
-                    budget,
-                    heap,
-                    self.receiver,
-                    key,
-                    self.action
-                ))
-                .await
+            if let CallStep::Complete(outcome) = step {
+                return Ok(Converted::Step(CallStep::Complete(outcome)));
             }
-            Lookup::Stage(name) => pin!(self.staged(host, budget, heap, name)).await,
-        }
+            let pending = integers.suspend(heap.suspend_getter(self)?)?;
+            return Ok(Converted::Step(
+                step.map_resume(|next| Resume(Progress::Key(pending, next))),
+            ));
+        };
+        let lookup = match self.key(host, budget, integers, value)? {
+            Key::Ready(lookup) => lookup,
+            Key::Inline(value) => {
+                let text = inline.insert(value.spell()?);
+                pin!(self.spelling(host, budget, heap, text)).await?
+            }
+        };
+        let step = match lookup {
+            Lookup::Read(get) => get.step(self.receiver, &Reply::Getter),
+            Lookup::Indexed(owner, index) => self.indexed(heap, owner, index)?,
+            Lookup::Error(error) => CallStep::Complete(BuiltinStep::Error(error)),
+            Lookup::Existing(key) => return Ok(Converted::Existing(key)),
+            Lookup::Stage(name) => return Ok(Converted::Stage(name)),
+        };
+        Ok(Converted::Step(
+            Reply::issue(heap, step)?.map_resume(Resume::from),
+        ))
     }
 
     /// Handle keys with existing storage. Otherwise charge for one
     /// inline spelling and let the caller own its text.
-    fn stored_key<'a, H>(
+    fn key<'a, H>(
         self,
         host: &H,
         budget: &mut Budget,
         integers: &'a BigInts<H>,
         key: Value,
-    ) -> Result<Option<Lookup<'a>>, Fault<H::Error>>
+    ) -> Result<Key<'a>, Fault<H::Error>>
     where
         H: BigIntHost,
     {
         if let Value::BigInt(id) = key {
             let integer = integers.get(id)?;
-            return Ok(Some(Lookup::Stage(Spelling::Integer(integer))));
+            return Ok(Key::Ready(Lookup::Stage(Spelling::Integer(integer))));
         }
         budget.check(host)?;
         if self.invalid() {
-            return Ok(Some(Lookup::Error(ErrorKind::Type)));
+            return Ok(Key::Ready(Lookup::Error(ErrorKind::Type)));
         }
-        if let Some(property) = PropertyKey::from_value(key) {
-            return Ok(Some(Lookup::Existing(property)));
+        if !matches!(key, Value::String(_) | Value::Symbol(_)) {
+            budget.charge(host, Resource::Fuel, 1)?;
         }
-        budget.charge(host, Resource::Fuel, 1)?;
-        Ok(None)
+        Ok(match PrimitiveKey::new(key)? {
+            PrimitiveKey::Stored(property) => Key::Ready(Lookup::Existing(property)),
+            PrimitiveKey::Inline(value) => Key::Inline(value),
+        })
     }
 
     async fn spelling<'a, H>(
@@ -205,12 +364,12 @@ impl Reference {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        spelling: &'a Text,
+        spelling: &'a InlineText,
     ) -> Result<Lookup<'a>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let name = spelling.inline().ok_or(Fault::InvalidState)?;
+        let name = spelling.units()?;
         if matches!(self.action, Action::Get | Action::GetFrom(_)) {
             let selection = pin!(jillclimb_access::select_named_v(
                 host,
@@ -251,12 +410,14 @@ impl Reference {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         spelling: Spelling<'_>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Resolved>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let units = match spelling {
-            Spelling::Integer(integer) => jillclimb_bigint_format::capacity(integer, 10)?,
+            Spelling::Integer(integer) => {
+                jillclimb_bigint_format::capacity(integer, jillclimb_bigint_format::Radix::DECIMAL)?
+            }
             Spelling::Inline(text) => text.len(),
         };
         let slots = match self.action {
@@ -269,23 +430,39 @@ impl Reference {
             | Action::Define(_) => 2,
         };
         pin!(heap.reserve(host, budget, slots, units)).await?;
+        // A reflected request can publish the name. Acquire its owner
+        // before staging so nothing fallible remains after commit.
+        let issuer = heap.suspend_getter(())?;
         let mut batch = heap.batch();
         let name = match spelling {
             Spelling::Integer(integer) => {
                 pin!(jillclimb_bigint_format::format_in(
-                    host, budget, &mut batch, integer, 10
+                    host,
+                    budget,
+                    &mut batch,
+                    integer,
+                    jillclimb_bigint_format::Radix::DECIMAL
                 ))
                 .await
             }
             Spelling::Inline(name) => batch.intern(host, budget, name),
         }?;
         let key = PropertyKey::String(name);
-        let prepared = pin!(self.prepare(host, budget, &mut batch, key)).await?;
-        let decision = self.selected(host, budget, &batch, key, &prepared)?;
+        // Borrow the lookup and its decision in place. Moving both creates
+        // large temporaries when the guest resumes a property write.
+        let prepared = pin!(self.prepare(host, budget, &mut batch, key)).await;
+        let selected = match prepared {
+            Ok(ref prepared) => self.selected(host, budget, &batch, key, prepared),
+            Err(fault) => return Err(fault),
+        };
+        let decision = match selected {
+            Ok(ref decision) => decision,
+            Err(fault) => return Err(fault),
+        };
         if let Err(stop) = budget.poll(host) {
             return Err(stop.fault());
         }
-        let step = match decision {
+        let step = match *decision {
             Decision::Revoked => {
                 drop(batch);
                 return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
@@ -317,7 +494,7 @@ impl Reference {
                 assigned(deleted, Value::Boolean(deleted), strict)
             }
         };
-        Ok(step)
+        Ok(Reply::bind(issuer, step))
     }
 
     async fn prepare<H>(
@@ -333,7 +510,7 @@ impl Reference {
         let name = key.value();
         heap.check_value(name)?;
         if matches!(self.action, Action::ResolveKey) {
-            return Ok(Prepared::Key);
+            return Ok(Prepared::Direct(Direct::Key));
         }
         heap.check_value(self.receiver)?;
         if let Action::Delete { strict } = self.action {
@@ -342,7 +519,7 @@ impl Reference {
                 if matches!(heap.kind(id)?, ObjectKind::Proxy { .. }) {
                     return Ok(Prepared::Selected(Selection::Proxy(id)));
                 }
-                return Ok(Prepared::Delete(id, strict));
+                return Ok(Prepared::Direct(Direct::Delete(id, strict)));
             }
             pin!(heap.reserve(host, budget, 1, 0)).await?;
             let mut batch = heap.batch();
@@ -350,13 +527,13 @@ impl Reference {
                 .ok_or(Fault::InvalidState)?;
             return batch
                 .delete(host, budget, id, key)
-                .map(|deleted| Prepared::Deleted(deleted, strict));
+                .map(|deleted| Prepared::Direct(Direct::Deleted(deleted, strict)));
         }
         if let Action::Define(value) = self.action {
             let Value::Object(id) = self.receiver else {
                 return Err(Fault::InvalidState);
             };
-            return Ok(Prepared::Define(id, value));
+            return Ok(Prepared::Direct(Direct::Define(id, value)));
         }
         // A primitive wrapper is dropped before any key can be published.
         let selection = pin!(jillclimb_access::select_v(
@@ -384,29 +561,8 @@ impl Reference {
     where
         H: HeapHost,
     {
-        let name = key.value();
         let selection = match *prepared {
-            Prepared::Key => {
-                return Ok(Decision::Publish(CallStep::Complete(BuiltinStep::Return(
-                    name,
-                ))));
-            }
-            Prepared::Define(id, value) => {
-                return Ok(Decision::Write(
-                    id,
-                    Descriptor::data(value).into(),
-                    value,
-                    true,
-                ));
-            }
-            Prepared::Delete(id, strict) => return Ok(Decision::Delete(id, strict)),
-            Prepared::Deleted(deleted, strict) => {
-                return Ok(Decision::Step(assigned(
-                    deleted,
-                    Value::Boolean(deleted),
-                    strict,
-                )));
-            }
+            Prepared::Direct(action) => return Ok(action.decide(key)),
             Prepared::Selected(selection) => selection,
         };
         // ECMA-262 10.4.6.9 rejects [[Set]] irrespective of the receiver.
@@ -422,7 +578,7 @@ impl Reference {
                     ErrorKind::Reference,
                 ))));
             }
-            Selection::Proxy(owner) => return self.intercept(heap, owner, name),
+            Selection::Proxy(owner) => return self.intercept(heap, owner, key.into()),
             Selection::Indexed(owner, index) => {
                 if index == Index::Invalid
                     && let Action::Set { strict, .. } | Action::SetFrom { strict, .. } = self.action
@@ -430,7 +586,7 @@ impl Reference {
                 {
                     // Direct writes on mutable buffers coerce the value. On
                     // immutable buffers even inherited strict writes throw.
-                    return self.intercept(heap, owner, name);
+                    return self.intercept(heap, owner, key.into());
                 }
                 return Ok(Decision::Step(self.indexed(heap, owner, index)?));
             }
@@ -440,9 +596,7 @@ impl Reference {
         let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) = self.action
         else {
             let got = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
-            return Ok(Decision::Step(
-                got.step(self.receiver, &Resume(Phase::Getter)),
-            ));
+            return Ok(Decision::Step(got.step(self.receiver, &Reply::Getter)));
         };
         if let Action::SetFrom { base, .. } = self.action
             && let Value::Object(id) = self.receiver
@@ -450,7 +604,7 @@ impl Reference {
         {
             // The original base controls setters and writability. An exotic
             // receiver controls its own descriptor and the final definition.
-            return self.intercept(heap, base, name);
+            return self.intercept(heap, base, key.into());
         }
         let write = jillclimb_access::prepare_descriptor(
             host,
@@ -475,7 +629,7 @@ impl Reference {
         heap: &Heap<H>,
         owner: ObjectId,
         index: Index,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Reply>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -491,7 +645,7 @@ impl Reference {
         };
         // Bounds depend on the current buffer. Forward an exact numeric
         // index so an inherited element needs no retained string allocation.
-        let index = Value::Number(Length::new(i).ok_or(Fault::InvalidState)?.number());
+        let index = ReflectKey::Index(Length::new(i).ok_or(Fault::InvalidState)?);
         self.reflect(heap, owner, index)
     }
 
@@ -499,7 +653,7 @@ impl Reference {
         self,
         heap: &Heap<H>,
         owner: ObjectId,
-        name: Value,
+        name: ReflectKey,
     ) -> Result<Decision, Fault<H::Error>>
     where
         H: HeapHost,
@@ -514,37 +668,40 @@ impl Reference {
         self,
         heap: &Heap<H>,
         owner: ObjectId,
-        name: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+        name: ReflectKey,
+    ) -> Result<CallStep<Reply>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let target = Value::Object(owner);
-        let (method, args, phase) = match self.action {
+        let (method, phase) = match self.action {
             Action::Get | Action::GetFrom(_) => (
-                ReflectMethod::Get,
-                Arguments::Three([target, name, self.receiver]),
-                Phase::Getter,
+                Reflect::Get {
+                    key: name,
+                    receiver: Some(self.receiver),
+                },
+                Reply::Getter,
             ),
             Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => (
-                ReflectMethod::Set,
-                Arguments::Four([target, name, value, self.receiver]),
-                Phase::Checked {
+                Reflect::Set {
+                    key: name,
+                    value,
+                    receiver: Some(self.receiver),
+                },
+                Reply::Checked {
                     value: Some(value),
                     strict,
                 },
             ),
             Action::Delete { strict } => (
-                ReflectMethod::DeleteProperty,
-                Arguments::Two([target, name]),
-                Phase::Checked {
+                Reflect::DeleteProperty(name),
+                Reply::Checked {
                     value: None,
                     strict,
                 },
             ),
             Action::ResolveKey | Action::Define(_) => return Err(Fault::InvalidState),
         };
-        jillclimb_proxy_trap::reflect(heap, method, args, Resume(phase))
+        jillclimb_proxy_trap::reflect(heap, owner, method, phase)
     }
 }
 
@@ -553,7 +710,7 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     receiver: Value,
     key: Value,
     action: Action,
@@ -561,11 +718,13 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let reference = Reference { receiver, action };
     if reference.invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
+    integers.check_account(budget)?;
     heap.check_value(reference.base())?;
     heap.check_value(receiver)?;
     let step = pin!(jillclimb_primitive::begin(
@@ -576,40 +735,74 @@ where
         Hint::String
     ))
     .await?;
-    pin!(reference.converted(host, budget, heap, integers, step)).await
+    let mut inline = None;
+    let next = pin!(reference.converted(host, budget, heap, integers, &mut inline, step)).await;
+    let step = match next {
+        Ok(Converted::Existing(key)) => {
+            pin!(resolved(host, budget, heap, receiver, key, action)).await
+        }
+        Ok(Converted::Stage(name)) => pin!(reference.staged(host, budget, heap, name)).await,
+        Ok(Converted::Step(step)) => return Ok(step),
+        Err(error) => return Err(error),
+    };
+    step.map(|step| step.map_resume(Resume::from))
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    integers: &BigInts<H>,
+    integers: &mut BigInts<H>,
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    if let Phase::Key(reference, state) = resume.0 {
-        let step = pin!(jillclimb_primitive::resume(
-            host, budget, heap, state, result
-        ))
-        .await?;
-        return pin!(reference.converted(host, budget, heap, integers, step)).await;
-    }
-    pin!(resume_resolved(host, budget, heap, resume, result)).await
+    let step = match resume.0 {
+        Progress::Key(pending, state) => {
+            heap.check_payer(budget)?;
+            integers.check_account(budget)?;
+            let reference = pending.enter(integers)?.enter(heap)?;
+            let step = pin!(jillclimb_primitive::resume(
+                host, budget, heap, state, result
+            ))
+            .await?;
+            let mut inline = None;
+            let next =
+                pin!(reference.converted(host, budget, heap, integers, &mut inline, step)).await;
+            match next {
+                Ok(Converted::Existing(key)) => {
+                    let Reference { receiver, action } = reference;
+                    pin!(resolved(host, budget, heap, receiver, key, action)).await
+                }
+                Ok(Converted::Stage(name)) => {
+                    pin!(reference.staged(host, budget, heap, name)).await
+                }
+                Ok(Converted::Step(step)) => return Ok(step),
+                Err(error) => return Err(error),
+            }
+        }
+        Progress::Access(ready) => pin!(resume_resolved(host, budget, heap, ready, result)).await,
+    };
+    step.map(|step| step.map_resume(Resume::from))
 }
 
 pub async fn resume_resolved<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    resume: Resume,
+    resume: Resolved,
     result: Result<Value, Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Resolved>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    match resume.0 {
+        Phase::Reply(owner, _) => owner.enter(heap)?,
+        Phase::Define { next, .. } => next.check_heap(heap)?,
+    }
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -620,12 +813,15 @@ where
     };
     heap.check_value(value)?;
     let value = match resume.0 {
-        Phase::Getter => value,
-        Phase::Setter(assigned) => assigned,
-        Phase::Checked {
-            value: original,
-            strict,
-        } => {
+        Phase::Reply(_, Reply::Getter) => value,
+        Phase::Reply(_, Reply::Setter(assigned)) => assigned,
+        Phase::Reply(
+            _,
+            Reply::Checked {
+                value: original,
+                strict,
+            },
+        ) => {
             let Value::Boolean(written) = value else {
                 return Err(Fault::InvalidState);
             };
@@ -646,17 +842,16 @@ where
             .await?;
             return definition(step, assigned, strict);
         }
-        Phase::Key(..) => return Err(Fault::InvalidState),
     };
     Ok(CallStep::Complete(BuiltinStep::Return(value)))
 }
 
-const fn setter(callee: ObjectId, receiver: Value, value: Value) -> CallStep<Resume> {
+const fn setter(callee: ObjectId, receiver: Value, value: Value) -> CallStep<Reply> {
     CallStep::Call {
         callee,
         receiver,
         args: Arguments::One(value),
-        resume: Resume(Phase::Setter(value)),
+        resume: Reply::Setter(value),
     }
 }
 
@@ -669,10 +864,11 @@ pub async fn resolved<H>(
     receiver: Value,
     key: PropertyKey,
     action: Action,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Resolved>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let reference = Reference { receiver, action };
     if reference.invalid() {
@@ -680,12 +876,21 @@ where
     }
     heap.check_value(reference.base())?;
     heap.check_value(receiver)?;
-    let prepared = pin!(reference.prepare(host, budget, heap, key)).await?;
-    let decision = reference.selected(host, budget, heap, key, &prepared)?;
+    // Borrow the lookup and its decision in place. Moving both creates
+    // large temporaries when the guest resumes a property write.
+    let prepared = pin!(reference.prepare(host, budget, heap, key)).await;
+    let selected = match prepared {
+        Ok(ref prepared) => reference.selected(host, budget, heap, key, prepared),
+        Err(fault) => return Err(fault),
+    };
+    let decision = match selected {
+        Ok(ref decision) => decision,
+        Err(fault) => return Err(fault),
+    };
     budget.check(host)?;
-    let (object, update, value, strict) = match decision {
+    let (object, update, value, strict) = match *decision {
         Decision::Revoked => return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await,
-        Decision::Step(step) | Decision::Publish(step) => return Ok(step),
+        Decision::Step(step) | Decision::Publish(step) => return Reply::issue(heap, step),
         Decision::Delete(id, strict) => {
             let deleted = heap.delete(host, budget, id, key)?;
             return Ok(assigned(deleted, Value::Boolean(deleted), strict));
@@ -703,7 +908,7 @@ fn definition<E>(
     step: CallStep<jillclimb_property_definition::Resume>,
     value: Value,
     strict: bool,
-) -> Result<CallStep<Resume>, Fault<E>> {
+) -> Result<CallStep<Resolved>, Fault<E>> {
     if let CallStep::Complete(BuiltinStep::Return(result)) = step {
         let Value::Boolean(written) = result else {
             return Err(Fault::InvalidState);
@@ -711,7 +916,7 @@ fn definition<E>(
         return Ok(assigned(written, value, strict));
     }
     Ok(step.map_resume(|next| {
-        Resume(Phase::Define {
+        Resolved(Phase::Define {
             value,
             strict,
             next,
@@ -719,7 +924,10 @@ fn definition<E>(
     }))
 }
 
-const fn assigned(written: bool, value: Value, strict: bool) -> CallStep<Resume> {
+const fn assigned<R>(written: bool, value: Value, strict: bool) -> CallStep<R>
+where
+    R: Copy,
+{
     CallStep::Complete(if !written && strict {
         TYPE_ERROR
     } else {

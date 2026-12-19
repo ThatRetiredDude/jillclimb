@@ -9,7 +9,7 @@ use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_json_output::{Key, Member, Scalar, Walk};
-use jillclimb_json_work::{Context, JsonHost, Work};
+use jillclimb_json_work::{Context, JsonHost, SavedWalk, Work};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, StringId, Value};
@@ -28,7 +28,13 @@ pub enum Item {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Phase, SavedWalk);
+
+impl Resume {
+    pub const fn saved(self) -> SavedWalk {
+        self.1
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -72,8 +78,10 @@ where
             Phase::Read => {
                 let step = pin!(walk.member.read(host, budget, heap)).await?;
                 let CallStep::Complete(BuiltinStep::Return(v)) = step else {
-                    pin!(work.save_walk(host, budget, walk)).await?;
-                    return Ok(Step::Invoke(step.map_resume(|()| Resume(Phase::Hook))));
+                    let saved = pin!(work.save_walk(host, budget, walk)).await?;
+                    return Ok(Step::Invoke(
+                        step.map_resume(|()| Resume(Phase::Hook, saved)),
+                    ));
                 };
                 value = v;
                 Phase::Hook
@@ -98,8 +106,8 @@ where
                     ))
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                        pin!(work.save_walk(host, budget, walk)).await?;
-                        return Ok(Step::Invoke(step.map_resume(|()| Resume(next))));
+                        let saved = pin!(work.save_walk(host, budget, walk)).await?;
+                        return Ok(Step::Invoke(step.map_resume(|()| Resume(next, saved))));
                     };
                     value = method;
                     next
@@ -111,27 +119,27 @@ where
                 if let Value::Object(callee) = value
                     && heap.kind(callee)?.is_callable()
                 {
-                    pin!(work.save_walk(host, budget, walk)).await?;
+                    let saved = pin!(work.save_walk(host, budget, walk)).await?;
                     let key = pin!(name(host, budget, heap, walk.member)).await?;
                     return Ok(invoke(
                         callee,
                         original,
                         Arguments::One(Value::String(key)),
-                        Phase::Replace,
+                        Resume(Phase::Replace, saved),
                     ));
                 }
                 value = original;
                 Phase::Replace
             }
             Phase::Replace => {
-                if let Some(callee) = walk.options.replacer {
-                    pin!(work.save_walk(host, budget, walk)).await?;
+                if let Some(callee) = walk.options.function() {
+                    let saved = pin!(work.save_walk(host, budget, walk)).await?;
                     let (holder, key) = pin!(receiver(host, budget, heap, walk.member)).await?;
                     return Ok(invoke(
                         callee,
                         Value::Object(holder),
                         Arguments::Two([Value::String(key), value]),
-                        Phase::Unbox,
+                        Resume(Phase::Unbox, saved),
                     ));
                 }
                 Phase::Unbox
@@ -146,8 +154,17 @@ where
                 }
             }
             Phase::Convert(hint, input) => {
-                pin!(work.save_walk(host, budget, walk)).await?;
-                return pin!(unbox(context, budget, heap, work, hint, input, value)).await;
+                let saved = pin!(work.save_walk(host, budget, walk)).await?;
+                return pin!(unbox(
+                    context,
+                    budget,
+                    heap,
+                    work,
+                    (hint, input),
+                    saved,
+                    value
+                ))
+                .await;
             }
         };
     }
@@ -158,8 +175,8 @@ async fn unbox<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
-    hint: Hint,
-    input: Option<jillclimb_primitive::Resume>,
+    (hint, input): (Hint, Option<jillclimb_primitive::Resume>),
+    saved: SavedWalk,
     value: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -179,11 +196,11 @@ where
         pin!(jillclimb_primitive::begin(host, budget, heap, value, hint)).await?
     };
     let CallStep::Complete(BuiltinStep::Return(primitive)) = step else {
-        return Ok(Step::Invoke(
-            step.map_resume(|next| Resume(Phase::Convert(hint, Some(next)))),
-        ));
+        return Ok(Step::Invoke(step.map_resume(|next| {
+            Resume(Phase::Convert(hint, Some(next)), saved)
+        })));
     };
-    work.pop_walk()?;
+    work.pop_walk(saved)?;
     if hint == Hint::String {
         let text = pin!(context.spelling(budget, heap, primitive)).await?;
         let Some(text) = Key::new(host, budget, heap, text)? else {
@@ -197,12 +214,12 @@ where
     classify(host, budget, heap, Value::Number(n))
 }
 
-const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase) -> Step {
+const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, resume: Resume) -> Step {
     Step::Invoke(CallStep::Call {
         callee,
         receiver,
         args,
-        resume: Resume(next),
+        resume,
     })
 }
 
@@ -220,11 +237,13 @@ where
             pin!(heap.reserve(host, budget, 1, 0)).await?;
             heap.intern_str(host, budget, "")
         }
-        Member::Property(_, Key::Name(id)) => Ok(id),
-        Member::Property(_, Key::Inline(value)) => {
-            pin!(jillclimb_coerce::to_string(host, budget, heap, value))
-                .await?
-                .ok_or(Fault::InvalidState)
+        Member::Property(_, Key::Name(id), _) => Ok(id),
+        Member::Property(_, Key::Inline(value), _) => {
+            budget.charge_fuel(host, 1).await?;
+            let text = value.spell()?;
+            let units = text.units()?;
+            pin!(heap.reserve(host, budget, 1, units.len())).await?;
+            heap.intern(host, budget, units)
         }
         Member::Element(_, index) => {
             pin!(jillclimb_array_like::index_key(host, budget, heap, index)).await
@@ -252,7 +271,7 @@ where
             batch.commit();
             Ok(pair)
         }
-        Member::Element(id, _) | Member::Property(id, _) => {
+        Member::Element(id, _) | Member::Property(id, _, _) => {
             Ok((id, pin!(name(host, budget, heap, member)).await?))
         }
     }
@@ -282,8 +301,8 @@ where
     let scalar = match value {
         Value::Undefined | Value::Symbol(_) => return Ok(Step::Emit(Item::Omit)),
         Value::Boolean(b) => Scalar::Boolean(b),
-        Value::Number(n) if n.is_finite() => Scalar::Number(n),
-        Value::Null | Value::Number(_) => Scalar::Null,
+        Value::Number(n) => Scalar::number(n),
+        Value::Null => Scalar::Null,
         Value::String(id) => Scalar::String(Key::Name(id)),
         Value::BigInt(_) => return Ok(TYPE_ERROR),
         Value::Object(id) => {
@@ -301,7 +320,7 @@ where
                 else {
                     return Err(Fault::InvalidState);
                 };
-                Scalar::Raw(text)
+                Scalar::Raw(heap.strings()?.raw_json(text).ok_or(Fault::InvalidState)?)
             } else {
                 return Ok(Step::Emit(Item::Object(id)));
             }

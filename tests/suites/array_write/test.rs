@@ -3,11 +3,11 @@
 
 use jillclimb_array_write::{Action, Resume, begin, define, length};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -42,7 +42,7 @@ fn data(desc: Option<Descriptor>, configurable: bool) -> Value {
     value
 }
 
-fn fixture(kind: ObjectKind) -> (Heap<Local>, Budget, ObjectId) {
+fn fixture(kind: ObjectKind) -> (OwnedHeap<Local>, OwnedBudget, ObjectId) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
     ready(heap.reserve(&Local, &mut budget, 16, 48)).unwrap();
@@ -334,11 +334,12 @@ fn atomic_extension() {
         writable: true,
     };
     for mut policy in [Policy::default(), Policy::permissive()] {
-        let (mut heap, mut inspect, array) = fixture(initial);
+        let (source, mut inspect, array) = fixture(initial);
         let mut success = false;
         for fuel in 0..256 {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
             let mut limited = Budget::new(&policy);
+            let mut heap = ready(source.duplicate(&Local, limited.host_setup().budget())).unwrap();
             let result = ready(begin(
                 &Local,
                 &mut limited,
@@ -513,6 +514,7 @@ fn atomic_definition_request() {
     for fuel in 0..8192 {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut trial = Budget::new(&policy);
+        let mut heap = ready(heap.duplicate(&Local, trial.host_setup().budget())).unwrap();
         let result = ready(begin(
             &Local,
             &mut trial,
@@ -650,4 +652,49 @@ fn definition_grows_before_staging() {
             assert!(budget.used(Resource::MemoryBytes) > memory);
         }
     }
+}
+
+/// A fresh payer cannot request a proxy trap on a stopped heap or spend
+/// another account's fuel attempting ordinary indexed writes.
+#[test]
+fn foreign_payer_cannot_request_proxy_delete() {
+    let mut owner = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut owner)).unwrap();
+    let object = proxy(&mut heap, &mut owner);
+    let target = heap
+        .intrinsic(jillclimb_intrinsic::Intrinsic::ObjectPrototype)
+        .unwrap();
+    assert!(owner.charge(&Local, Resource::Fuel, usize::MAX).is_err());
+    let mut other = Budget::new(&Policy::default());
+    let deletion = ready(begin(
+        &Local,
+        &mut other,
+        &mut heap,
+        object,
+        0,
+        Action::Delete,
+    ));
+    assert!(matches!(deletion, Err(Fault::InvalidState)), "{deletion:?}");
+    assert!(matches!(
+        ready(define(
+            &Local,
+            &mut other,
+            &mut heap,
+            target,
+            0,
+            Value::Null
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(length(
+            &Local,
+            &mut other,
+            &mut heap,
+            target,
+            Length::new(1).unwrap()
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), 0);
 }

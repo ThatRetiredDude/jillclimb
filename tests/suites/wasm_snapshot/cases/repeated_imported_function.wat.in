@@ -1,0 +1,9 @@
+(module
+        (type $f (func (result i32)))
+        (type $s (struct (field i32) (field (ref $f))))
+        (import "app" "value" (func $f (type $f)))
+        (func (export "value") (type $f) i32.const 42)
+        (elem declare func $f)
+        (global $s (ref $s) i32.const 0 {adds} ref.func $f struct.new $s)
+        (func (export "read") (result i32)
+            global.get $s struct.get $s 1 call_ref $f))

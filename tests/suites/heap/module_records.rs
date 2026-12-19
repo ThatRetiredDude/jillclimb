@@ -6,7 +6,6 @@ use std::collections::TryReserveError;
 use std::io;
 
 use jillclimb_heap::NamespaceTarget;
-use jillclimb_heap_record::Record;
 use jillclimb_host::Local;
 use jillclimb_policy::{Budget, Policy, Resource};
 use jillclimb_snapshot::{
@@ -17,6 +16,8 @@ use jillclimb_snapshot_examples::{Encoding, Input, Output};
 use jillclimb_value::Value;
 
 const MODES: [Encoding; 2] = [Encoding::Fixed, Encoding::Varint];
+
+type Record = jillclimb_heap_record::Record<jillclimb_heap::PendingRequests>;
 
 struct Prefix {
     output: Output,

@@ -11,12 +11,14 @@ use std::thread;
 use jillclimb::{
     BindError, Capability, Checkpoint, CompileOptions, DynamicRequest, ExecutionError, Fault, Goal,
     Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program,
-    Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSlot,
-    compile,
+    Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, ValueHandle, WaitQueue,
+    WaitSlot, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::Probe;
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
 
 #[derive(Clone, Copy)]
 enum Boundary {
@@ -125,7 +127,7 @@ fn setup(realm: &Realm<'_, Probe<'_>>) {
         let Some(id) = drive(pin!(realm.execute_object(&script(source)))).unwrap() else {
             panic!("expected buffer")
         };
-        jillclimb_host::run(realm.bind_shared(&id, SharedId::new(key))).unwrap();
+        jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
     }
 }
 
@@ -191,27 +193,33 @@ fn exercise_witness(stack: usize) {
             let queue = WaitQueue::new(&mut slots);
             let mut words = [AtomicU64::new(0)];
             let mut other = [AtomicU64::new(0)];
-            let block = SharedMemory::new(&mut words, 8, None)
+            let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
-            let spare = SharedMemory::new(&mut other, 8, None)
+            let spare = SharedMemory::new(&BLOCKS, &mut other, 8, None)
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
             let host = Probe::new(&block, &spare).with_escrow();
             let mut sender = Realm::new(&host, &policy);
             sender.join_wait_queue(&queue).unwrap();
-            let Some(id) = drive(pin!(sender.execute_object(&prepare))).unwrap() else {
+            let Some(id) = drive(pin!(sender.execute_owned_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             let mut snapshot = Output::new(encoding);
             let cp = sender.snapshot(&mut snapshot).unwrap();
-            jillclimb_host::run(sender.bind_shared(&id, SharedId::new(0))).unwrap();
+            jillclimb_host::run(
+                sender.bind_shared(sender.object_handle(&id).unwrap(), SharedId::new(0)),
+            )
+            .unwrap();
             let restore = |key| {
                 let realm = restore_realm(&host, &policy, &cp, &snapshot);
-                let buffer = realm.trusted_restored_object(id.id()).unwrap();
-                jillclimb_host::run(realm.bind_shared(&buffer, SharedId::new(key))).unwrap();
+                let buffer = realm.restored_object(cp.object(id.key()).unwrap()).unwrap();
+                jillclimb_host::run(
+                    realm.bind_shared(realm.object_handle(&buffer).unwrap(), SharedId::new(key)),
+                )
+                .unwrap();
                 drop(buffer);
                 realm
             };
@@ -324,11 +332,11 @@ fn local_and_remote_delivery() {
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
         let mut other = [AtomicU64::new(0)];
-        let block = SharedMemory::new(&mut words, 8, None)
+        let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
-        let second = SharedMemory::new(&mut other, 8, None)
+        let second = SharedMemory::new(&BLOCKS, &mut other, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -424,7 +432,7 @@ fn explicit_membership_and_cleanup() {
         let queue = WaitQueue::new(&mut slots);
         let foreign = WaitQueue::new(&mut []);
         let mut words = [AtomicU64::new(0)];
-        let block = SharedMemory::new(&mut words, 8, None)
+        let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -500,11 +508,11 @@ fn full_queue_preserves_peer() {
     let queue = WaitQueue::new(&mut slots);
     let mut left = [AtomicU64::new(0)];
     let mut right = [AtomicU64::new(0)];
-    let first = SharedMemory::new(&mut left, 8, None)
+    let first = SharedMemory::new(&BLOCKS, &mut left, 8, None)
         .unwrap()
         .with_waiters(&queue)
         .unwrap();
-    let second = SharedMemory::new(&mut right, 8, None)
+    let second = SharedMemory::new(&BLOCKS, &mut right, 8, None)
         .unwrap()
         .with_waiters(&queue)
         .unwrap();
@@ -549,7 +557,7 @@ fn cancellation_before_guest_mutation_retires_registrations() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let block = SharedMemory::new(&mut words, 8, None)
+        let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -568,12 +576,10 @@ fn cancellation_before_guest_mutation_retires_registrations() {
             let mut owner = Realm::new(&host, &policy);
             owner.join_wait_queue(&queue).unwrap();
             setup(&owner);
-            let Value::Object(object) = eval(
-                &owner,
-                include_str!(
-                    "dispatch_cases/cancellation_before_guest_mutation_retires_registrations_2.js"
-                ),
-            ) else {
+            let Some(object) = run(pin!(owner.execute_object(&script(include_str!(
+                "dispatch_cases/cancellation_before_guest_mutation_retires_registrations_2.js"
+            )))))
+            .unwrap() else {
                 panic!("expected ordinary object")
             };
             assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
@@ -597,7 +603,7 @@ fn cancellation_before_guest_mutation_retires_registrations() {
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 )),
                 Boundary::Inspect => assert!(matches!(
-                    owner.inspect_ordinary(object, &[u16::from(b'x')]),
+                    owner.inspect_object(object, &[u16::from(b'x')]),
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 )),
                 Boundary::Rejections => assert!(matches!(
@@ -649,11 +655,11 @@ fn restored_import_waits_on_its_own_grant() {
             let queue = WaitQueue::new(&mut slots);
             let mut a = [AtomicU64::new(0)];
             let mut c = [AtomicU64::new(0)];
-            let left = SharedMemory::new(&mut a, 8, None)
+            let left = SharedMemory::new(&BLOCKS, &mut a, 8, None)
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
-            let right = SharedMemory::new(&mut c, 8, None)
+            let right = SharedMemory::new(&BLOCKS, &mut c, 8, None)
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
@@ -661,14 +667,16 @@ fn restored_import_waits_on_its_own_grant() {
             let fresh = Probe::new(&right, &left).with_imports();
             let loader = Loader::default();
             let mut live = Realm::new(&original, &policy);
-            let Some(buffer) = drive(pin!(live.execute_object(&prepare))).unwrap() else {
+            let Some(buffer) = drive(pin!(live.execute_owned_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             assert!(module_job(&live, &modules, &loader).unwrap());
             let mut output = Output::new(encoding);
             let checkpoint = live.snapshot(&mut output).unwrap();
             let mut restored = restore_realm(&fresh, &policy, &checkpoint, &output);
-            let restored_buffer = restored.trusted_restored_object(buffer.id()).unwrap();
+            let restored_buffer = restored
+                .restored_object(checkpoint.object(buffer.key()).unwrap())
+                .unwrap();
             for (realm, buffer) in [(&live, buffer), (&restored, restored_buffer)] {
                 assert_eq!(
                     eval(
@@ -677,7 +685,10 @@ fn restored_import_waits_on_its_own_grant() {
                     ),
                     Value::Boolean(true)
                 );
-                jillclimb_host::run(realm.bind_shared(&buffer, SharedId::new(0))).unwrap();
+                jillclimb_host::run(
+                    realm.bind_shared(realm.object_handle(&buffer).unwrap(), SharedId::new(0)),
+                )
+                .unwrap();
             }
             for realm in [&mut live, &mut restored] {
                 realm.join_wait_queue(&queue).unwrap();
@@ -757,7 +768,7 @@ fn selected_wait_preserves_the_import_fifo() {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
         let mut words = [AtomicU64::new(0)];
-        let block = SharedMemory::new(&mut words, 8, None)
+        let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
             .unwrap()
             .with_waiters(&queue)
             .unwrap();
@@ -778,7 +789,7 @@ fn selected_wait_preserves_the_import_fifo() {
             owner.join_wait_queue(&queue).unwrap();
             setup(&owner);
             let loader = Loader::default();
-            let Value::Object(wait) = try_eval(&owner, &register).unwrap() else {
+            let Some(wait) = drive(pin!(owner.execute_object(&register))).unwrap() else {
                 panic!("expected a pending wait");
             };
             assert_eq!(
@@ -855,7 +866,7 @@ fn selected_wait_preserves_the_import_fifo() {
             }
             assert!(matches!(
                 owner.promise_result(wait).unwrap(),
-                Some(Value::String(_))
+                Some(ValueHandle::String(_))
             ));
             assert_eq!(
                 eval(&owner, include_str!("dispatch_cases/read_trace.js")),
@@ -870,5 +881,43 @@ fn selected_wait_preserves_the_import_fifo() {
             );
             assert!(!owner.has_unhandled_rejection().unwrap());
         }
+    }
+}
+
+/// Completed external waits cease to pin the heap. Compaction can then
+/// recycle their Promise slots while the agent still belongs to this realm.
+#[test]
+fn completed_wait_survives_compaction() {
+    let policy = Policy::default();
+    let mut slots = [WaitSlot::default()];
+    let queue = WaitQueue::new(&mut slots);
+    let mut words = [AtomicU64::new(0)];
+    let block = SharedMemory::new(&BLOCKS, &mut words, 8, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    let host = Probe::new(&block, &block).with_escrow();
+    let mut owner = Realm::new(&host, &policy);
+    let mut peer = Realm::new(&host, &policy);
+    for realm in [&mut owner, &mut peer] {
+        realm.join_wait_queue(&queue).unwrap();
+        setup(realm);
+    }
+    let wait = script(include_str!(
+        "dispatch_cases/cancellation_before_guest_mutation_retires_registrations.js"
+    ));
+    let notify = script(include_str!(
+        "dispatch_cases/explicit_membership_and_cleanup_2.js"
+    ));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for _ in 0..4 {
+            assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
+            assert_eq!(execute(&owner, &notify).unwrap(), Value::Number(1.0));
+        }
+        owner.snapshot(&mut Output::new(encoding)).unwrap();
+        assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
+        assert_eq!(execute(&peer, &notify).unwrap(), Value::Number(1.0));
+        assert!(ready_job(&owner).unwrap());
+        jobs(&owner, 0);
     }
 }

@@ -314,6 +314,65 @@ impl Class {
     }
 }
 
+/// A positional operand retained across guest calls. Keep the complete
+/// value until the operation reaches its observable conversion.
+#[derive(Clone, Copy, Debug)]
+pub struct Operand(Packed);
+
+impl Operand {
+    pub const fn new(value: Value) -> Self {
+        Self(match value {
+            Value::Undefined => Packed::Undefined,
+            Value::Null => Packed::Null,
+            Value::Boolean(v) => Packed::Boolean(v),
+            Value::Number(v) => Packed::Number(Unaligned(v)),
+            Value::Object(v) => Packed::Object(Unaligned(v)),
+            Value::String(v) => Packed::String(Unaligned(v)),
+            Value::Symbol(v) => Packed::Symbol(Unaligned(v)),
+            Value::BigInt(v) => Packed::BigInt(Unaligned(v)),
+        })
+    }
+
+    pub const fn get(self) -> Value {
+        match self.0 {
+            Packed::Undefined => Value::Undefined,
+            Packed::Null => Value::Null,
+            Packed::Boolean(v) => Value::Boolean(v),
+            Packed::Number(v) => Value::Number(v.0),
+            Packed::Object(v) => Value::Object(v.0),
+            Packed::String(v) => Value::String(v.0),
+            Packed::Symbol(v) => Value::Symbol(v.0),
+            Packed::BigInt(v) => Value::BigInt(v.0),
+        }
+    }
+
+    pub const fn number(self) -> Option<f64> {
+        if let Packed::Number(v) = self.0 {
+            Some(v.0)
+        } else {
+            None
+        }
+    }
+}
+
+// Keep the typed ID or number inline, with one byte of tag per field.
+// Copy the payload out by value, never borrow the unaligned member.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+struct Unaligned<T: Copy>(T);
+
+#[derive(Clone, Copy, Debug)]
+enum Packed {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(Unaligned<f64>),
+    Object(Unaligned<ObjectId>),
+    String(Unaligned<jillclimb_value::StringId>),
+    Symbol(Unaligned<jillclimb_value::SymbolId>),
+    BigInt(Unaligned<jillclimb_value::BigIntId>),
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Integer {
     Exact,

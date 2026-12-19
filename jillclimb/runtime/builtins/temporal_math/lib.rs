@@ -2,8 +2,10 @@
 
 #![no_std]
 
+use core::num::{NonZeroI128, NonZeroU32};
+
 use jillclimb_duration::{Duration, Unit};
-use jillclimb_temporal::{DateTime, Instant, NS_PER_DAY, Time};
+use jillclimb_temporal::{DateTime, FractionDigits, Instant, NS_PER_DAY, Time};
 
 pub use jillclimb_rounding::RoundingMode;
 
@@ -15,35 +17,41 @@ pub const MAX_INCREMENT: u32 = 1_000_000_000;
 pub struct Rounding {
     pub unit: Unit,
     pub mode: RoundingMode,
-    pub increment: u32,
+    pub increment: Increment,
 }
 
 impl Rounding {
     /// Convert fractional second digits to a rounding increment for `toString`.
-    pub fn fraction(digits: Option<u8>, mode: RoundingMode) -> Option<Self> {
-        let digits = digits.unwrap_or(9);
-        let (unit, places): (Unit, u8) = match digits {
-            0 => (Unit::Second, 0),
-            1..=3 => (Unit::Millisecond, 3),
-            4..=6 => (Unit::Microsecond, 6),
-            7..=9 => (Unit::Nanosecond, 9),
-            _ => return None,
+    pub fn fraction(digits: Option<FractionDigits>, mode: RoundingMode) -> Self {
+        const TEN: Increment = Increment(NonZeroU32::MIN.saturating_add(9));
+        const HUNDRED: Increment = Increment(NonZeroU32::MIN.saturating_add(99));
+        let (unit, increment) = match digits.unwrap_or(FractionDigits::NANOSECOND) {
+            FractionDigits::Zero => (Unit::Second, Increment::ONE),
+            FractionDigits::One => (Unit::Millisecond, HUNDRED),
+            FractionDigits::Two => (Unit::Millisecond, TEN),
+            FractionDigits::Three => (Unit::Millisecond, Increment::ONE),
+            FractionDigits::Four => (Unit::Microsecond, HUNDRED),
+            FractionDigits::Five => (Unit::Microsecond, TEN),
+            FractionDigits::Six => (Unit::Microsecond, Increment::ONE),
+            FractionDigits::Seven => (Unit::Nanosecond, HUNDRED),
+            FractionDigits::Eight => (Unit::Nanosecond, TEN),
+            FractionDigits::Nine => (Unit::Nanosecond, Increment::ONE),
         };
-        Some(Self {
+        Self {
             unit,
+            increment,
             mode,
-            increment: 10u32.checked_pow(u32::from(places.checked_sub(digits)?))?,
-        })
+        }
     }
 
     /// The common part of `GetDifferenceSettings`. The receiver determines
     /// which units are allowed and whether the rounding mode is negated.
     pub fn is_valid_difference(self, largest: Unit) -> bool {
-        if largest > self.unit || !(1..=MAX_INCREMENT).contains(&self.increment) {
+        if largest > self.unit {
             return false;
         }
         if let Some(maximum) = self.radix() {
-            return self.increment < maximum && maximum.checked_rem(self.increment) == Some(0);
+            return self.increment.get() < maximum && maximum.is_multiple_of(self.increment.get());
         }
         true
     }
@@ -63,11 +71,11 @@ impl Rounding {
     }
 
     pub fn instant(self, instant: Instant) -> Option<Instant> {
-        if self.unit < Unit::Hour || !(1..=MAX_INCREMENT).contains(&self.increment) {
+        if self.unit < Unit::Hour {
             return None;
         }
         let step = self.step()?;
-        if i128::from(NS_PER_DAY).checked_rem(step)? != 0 {
+        if i128::from(NS_PER_DAY).checked_rem(step.0.get())? != 0 {
             return None;
         }
         // RoundNumberToIncrementAsIfPositive makes truncation point toward
@@ -88,7 +96,7 @@ impl Rounding {
         if !self.is_valid_difference(Unit::Second) {
             return None;
         }
-        if self.unit == Unit::Nanosecond && self.increment == 1 {
+        if self.unit == Unit::Nanosecond && self.increment == Increment::ONE {
             return Some(duration);
         }
         // Every allowed step divides a day an even number of times. Including
@@ -124,7 +132,9 @@ impl Rounding {
     }
 
     fn clock(self, time: Time) -> Option<i128> {
-        if !self.is_valid_difference(Unit::Day) || (self.unit == Unit::Day && self.increment != 1) {
+        if !self.is_valid_difference(Unit::Day)
+            || (self.unit == Unit::Day && self.increment != Increment::ONE)
+        {
             return None;
         }
         // RoundTime resets half-even parity at the next larger clock field.
@@ -139,8 +149,10 @@ impl Rounding {
     }
 
     /// Fixed size in nanoseconds after operation-specific option validation.
-    pub fn step(self) -> Option<i128> {
-        i128::from(self.unit.nanoseconds()?).checked_mul(i128::from(self.increment))
+    pub fn step(self) -> Option<Step> {
+        let ns =
+            i128::from(self.unit.nanoseconds()?).checked_mul(i128::from(self.increment.get()))?;
+        Step::new(ns)
     }
 
     const fn radix(self) -> Option<u32> {
@@ -153,12 +165,44 @@ impl Rounding {
     }
 }
 
-/// Round a signed integer to a positive increment without a floating-point
-/// intermediate. Zero, negative increments and unrepresentable results fail.
-pub fn round(ns: i128, increment_ns: i128, mode: RoundingMode) -> Option<i128> {
-    if increment_ns <= 0 {
-        return None;
+/// `GetRoundingIncrementOption` bounds the unit count before the next guest
+/// property read. Divisibility depends on the receiver and smallest unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Increment(NonZeroU32);
+
+impl Increment {
+    pub const ONE: Self = Self(NonZeroU32::MIN);
+
+    pub fn new(count: u32) -> Option<Self> {
+        if count > MAX_INCREMENT {
+            return None;
+        }
+        Some(Self(NonZeroU32::new(count)?))
     }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// A positive interval in nanoseconds. A local day can have a variable
+/// length, so steps need not be a whole number of fixed units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Step(NonZeroI128);
+
+impl Step {
+    pub fn new(ns: i128) -> Option<Self> {
+        if ns < 0 {
+            return None;
+        }
+        Some(Self(NonZeroI128::new(ns)?))
+    }
+}
+
+/// Round to a positive interval without a floating-point intermediate.
+/// An unrepresentable result still fails.
+pub fn round(ns: i128, step: Step, mode: RoundingMode) -> Option<i128> {
+    let increment_ns = step.0.get();
     let remainder = ns.checked_rem(increment_ns)?;
     if remainder == 0 {
         return Some(ns);

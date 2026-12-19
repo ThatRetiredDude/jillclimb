@@ -4,17 +4,17 @@
 use std::thread;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intl_builtin::{Resume, begin, resume};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Guest {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Guest {
@@ -41,10 +41,7 @@ impl Guest {
             .intern_str(&Local, &mut self.budget, name)
             .unwrap();
         let descriptor = Partial {
-            change: Change::Accessor {
-                get: Some(Some(callee)),
-                set: None,
-            },
+            change: Change::Getter(Some(callee)),
             ..Partial::default()
         };
         assert!(
@@ -88,18 +85,12 @@ impl Guest {
         .unwrap()
     }
 
-    fn resume(
-        &mut self,
-        next: Resume,
-        call: Call<'_>,
-        value: Result<Value, Value>,
-    ) -> CallStep<Resume> {
+    fn resume(&mut self, next: Resume, value: Result<Value, Value>) -> CallStep<Resume> {
         ready(resume(
             &Local,
             &mut self.budget,
             &mut self.heap,
             next,
-            call,
             value,
         ))
         .unwrap()
@@ -177,30 +168,23 @@ fn constructor_order() {
                 let missing = Value::Object(ObjectId::new(u32::MAX));
                 for reply in [Ok(missing), Err(missing)] {
                     assert!(matches!(
-                        ready(resume(
-                            &Local,
-                            &mut g.budget,
-                            &mut g.heap,
-                            next,
-                            call,
-                            reply
-                        )),
+                        ready(resume(&Local, &mut g.budget, &mut g.heap, next, reply)),
                         Err(Fault::InvalidState)
                     ));
                     assert_eq!(g.heap.slot_count().unwrap(), count);
                 }
             }
             assert!(
-                matches!(g.resume(next,call,Err(Value::Object(list))),CallStep::Complete(BuiltinStep::Throw(Value::Object(id))) if id==list)
+                matches!(g.resume(next,Err(Value::Object(list))),CallStep::Complete(BuiltinStep::Throw(Value::Object(id))) if id==list)
             );
             if receiver == convertible {
                 assert!(matches!(
-                    g.resume(next, call, Ok(Value::Undefined)),
+                    g.resume(next, Ok(Value::Undefined)),
                     CallStep::Complete(BuiltinStep::Error(ErrorKind::Range))
                 ));
             }
             assert_eq!(g.heap.slot_count().unwrap(), count);
-            step = g.resume(next, call, Ok(answer));
+            step = g.resume(next, Ok(answer));
         }
         let id = returned(step);
         assert_eq!(g.heap.prototype(id).unwrap(), Some(prototype));
@@ -253,7 +237,7 @@ fn method_conversion() {
         input,
         &[string],
     );
-    let units = returned(g.resume(next, call, Ok(key)));
+    let units = returned(g.resume(next, Ok(key)));
     assert!(matches!(
         g.heap.kind(units).unwrap(),
         ObjectKind::Array { length: 45, .. }
@@ -276,16 +260,25 @@ fn method_conversion() {
         input,
         &[string],
     );
-    // Neither brand established before suspension applies to a changed receiver.
-    let wrong = Call {
-        receiver: Value::Object(input),
-        ..call
-    };
-    assert!(matches!(
-        g.resume(next, wrong, Ok(text)),
-        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    let mut peer = Guest::new(&Policy::default());
+    let fuel = peer.budget.used(Resource::Fuel);
+    let foreign = ready(resume(
+        &Local,
+        &mut peer.budget,
+        &mut peer.heap,
+        next,
+        Err(Value::Null),
     ));
-    let segments = returned(g.resume(next, call, Ok(text)));
+    assert!(matches!(foreign, Err(Fault::InvalidState)));
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+    let segments = returned(g.resume(next, Ok(text)));
+    let ObjectKind::Segments {
+        segmenter: owner, ..
+    } = g.heap.kind(segments).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(owner, segmenter);
     call.receiver = Value::Object(segments);
     let next = pending(
         g.begin(IntlMethod::Containing, call),
@@ -293,13 +286,9 @@ fn method_conversion() {
         input,
         &[number],
     );
+    let _ = returned(g.resume(next, Ok(Value::Number(2.0))));
     assert!(matches!(
-        g.resume(next, wrong, Ok(Value::Number(2.0))),
-        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
-    ));
-    let _ = returned(g.resume(next, call, Ok(Value::Number(2.0))));
-    assert!(matches!(
-        g.resume(next, call, Ok(Value::Number(3.0))),
+        g.resume(next, Ok(Value::Number(3.0))),
         CallStep::Complete(BuiltinStep::Return(Value::Undefined))
     ));
 }

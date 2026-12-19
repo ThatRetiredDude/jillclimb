@@ -7,14 +7,14 @@ use core::num::NonZeroU32;
 use jillclimb_buffers::BufferId;
 use jillclimb_collator_style::{CaseFirst, Locale, Order, Sensitivity, Usage};
 use jillclimb_collection::{CollectionId, CollectionIterator};
-use jillclimb_date::Time;
+use jillclimb_date::DateValue;
 use jillclimb_disposal::{Action, Stack};
 use jillclimb_heap_fields::{read_index, write_index};
 use jillclimb_intrinsic::Builtin;
 use jillclimb_length::Length;
 use jillclimb_object_kind::{
-    ActiveIterator, ArrayIteration, GeneratorState, HostFunctionKey, JointIterator, JointKind,
-    ObjectKind, ProxyKind, ProxySlots, ZipMode,
+    ActiveIterator, ArrayIteration, GeneratorState, HostCallable, HostFunctionKey, JointIterator,
+    JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
 };
 use jillclimb_policy::{Fault, Host};
 use jillclimb_property::Descriptor;
@@ -40,7 +40,7 @@ const COLLATOR_LOCALE: u8 = 0x80;
 const NAMED_LIST: u8 = 0x80;
 
 /// Indices in a record remain untrusted until the heap checks all references.
-pub enum Record {
+pub enum Record<Q> {
     Root(Option<u32>),
     CompactRoot(Option<u32>),
     Realm(NonZeroU32),
@@ -95,7 +95,7 @@ pub enum Record {
     },
     Object {
         realm: RealmId,
-        kind: ObjectKind,
+        kind: ObjectKind<Q>,
         prototype: Option<ObjectId>,
         extensible: bool,
     },
@@ -121,7 +121,10 @@ pub enum Record {
     Argument(Option<(u32, Value)>),
 }
 
-impl Record {
+impl<Q> Record<Q>
+where
+    Q: Copy + Default,
+{
     pub fn write<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
@@ -497,6 +500,47 @@ impl Record {
     }
 }
 
+/// A cleanup or weak registration follows its owner and its predecessor.
+/// Rebuild this ordering from the snapshot stream. The host can still move
+/// an intact link, so check its issued position on each borrowed view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationLink {
+    owner: ObjectId,
+    slot: NonZeroU32,
+    previous: Option<NonZeroU32>,
+}
+
+impl RegistrationLink {
+    pub fn new<E>(
+        owner: ObjectId,
+        index: u32,
+        previous: Option<NonZeroU32>,
+    ) -> Result<Self, Fault<E>> {
+        let slot = NonZeroU32::new(index).ok_or(Fault::InvalidState)?;
+        if owner.index() >= index || previous.is_some_and(|p| p.get() <= owner.index() || p >= slot)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Self {
+            owner,
+            slot,
+            previous,
+        })
+    }
+
+    pub const fn owner(self) -> ObjectId {
+        self.owner
+    }
+
+    pub const fn previous(self) -> Option<NonZeroU32> {
+        self.previous
+    }
+
+    pub const fn slot(self) -> NonZeroU32 {
+        self.slot
+    }
+}
+
 /// One instance field. The evaluated key and initializer are private
 /// to this class definition and never appear among its own property keys.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -710,9 +754,9 @@ where
     out.named_flag("retain_numeric", options.retain_numeric)
 }
 
-fn read_collator<H, R>(
+fn read_collator<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -762,11 +806,12 @@ where
     body(out)
 }
 
-fn write_kind<H, W>(
+fn write_kind<H, W, Q>(
     out: &mut Encoder<'_, H, W>,
-    kind: ObjectKind,
+    kind: ObjectKind<Q>,
 ) -> Result<(), SnapshotError<H::Error, W::Error>>
 where
+    Q: Copy,
     H: Host,
     W: Writer,
 {
@@ -774,24 +819,25 @@ where
         ObjectKind::Ordinary => out.named_u8("kind", 0),
         ObjectKind::Error => out.named_u8("kind", 1),
         // Function identity is guest state. The selector is host authority.
-        ObjectKind::HostFunction(_) => out.named_u8("kind", 11),
-        ObjectKind::KeyedHostFunction { key, .. } => {
-            write_tagged(out, KEYED_HOST_FUNCTION, |out| {
+        ObjectKind::HostFunction(brand, _) => match brand {
+            HostCallable::Function => out.named_u8("kind", 11),
+            HostCallable::HtmlDda => out.named_u8("kind", 48),
+            HostCallable::Keyed(key) => write_tagged(out, KEYED_HOST_FUNCTION, |out| {
                 out.named_u64("host_function_key", key.0)
-            })
-        }
+            }),
+        },
         ObjectKind::HostMethod {
             binding,
             context,
             method,
             constructor,
+            ..
         } => write_tagged(out, HOST_METHOD, |out| {
             out.named_u32("host_binding_id", binding.index())?;
             out.named_u32("host_context_id", context.index())?;
             out.named_u32("host_method_id", method)?;
             out.named_flag("host_constructor", constructor)
         }),
-        ObjectKind::HtmlDda(_) => out.named_u8("kind", 48),
         ObjectKind::Builtin(builtin) => write_words(out, 2, [("builtin_id", builtin.id())]),
         ObjectKind::Array { length, writable } => write_tagged(out, 3, |out| {
             out.named_u32("length", length)?;
@@ -1011,7 +1057,7 @@ where
         ObjectKind::WeakRef(target) => {
             write_tagged(out, 53, |out| out.named_value("target", target.value()))
         }
-        ObjectKind::FinalizationRegistry { cleanup, .. } => {
+        ObjectKind::FinalizationRegistry { cleanup } => {
             write_words(out, 54, [("cleanup_id", cleanup.index())])
         }
         ObjectKind::Collection(id) => write_tagged(out, 36, |out| id.write_snapshot(out)),
@@ -1031,10 +1077,11 @@ where
 // Each fallible read can need a separate host or codec error temporary.
 // Decode large payloads separately and forward delegated results directly
 // to keep those temporaries out of the common dispatch frame.
-fn read_kind<H, R>(
+fn read_kind<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
+    Q: Copy + Default,
     H: Host,
     R: Reader,
 {
@@ -1042,17 +1089,14 @@ where
     match tag {
         0 => Ok(ObjectKind::Ordinary),
         1 => Ok(ObjectKind::Error),
-        11 => Ok(ObjectKind::HostFunction(None)),
+        11 => Ok(ObjectKind::host_function(HostCallable::Function)),
+        48 => Ok(ObjectKind::host_function(HostCallable::HtmlDda)),
         KEYED_HOST_FUNCTION if input.supports_host_bindings() => read_as(
             input,
             |input| input.named_u64("host_function_key"),
-            |key| ObjectKind::KeyedHostFunction {
-                key: HostFunctionKey(key),
-                service: None,
-            },
+            |key| ObjectKind::host_function(HostCallable::Keyed(HostFunctionKey(key))),
         ),
         HOST_METHOD if input.supports_host_bindings() => read_host_method(input),
-        48 => Ok(ObjectKind::HtmlDda(None)),
         2 => read_builtin(input),
         3 => read_pair(
             input,
@@ -1260,16 +1304,9 @@ where
         55 => read_as(
             input,
             |input| input.named_u32("program_id"),
-            |program| ObjectKind::ModuleNamespace {
-                program,
-                exports: None,
-            },
+            |program| ObjectKind::ModuleNamespace { program },
         ),
-        31 => read_as(
-            input,
-            |input| input.named_u32("array_buffer_id"),
-            |id| ObjectKind::ArrayBuffer(BufferId::new(id)),
-        ),
+        31 => read_as(input, BufferId::read_snapshot, ObjectKind::ArrayBuffer),
         32 => read_pair(
             input,
             "buffer_id",
@@ -1298,7 +1335,6 @@ where
             |input| input.named_u32("cleanup_id"),
             |id| ObjectKind::FinalizationRegistry {
                 cleanup: ObjectId::new(id),
-                last: None,
             },
         ),
         36 => read_as(input, CollectionId::read_snapshot, ObjectKind::Collection),
@@ -1315,19 +1351,19 @@ where
     }
 }
 
-fn read_host_method<H, R>(
+fn read_host_method<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
 {
-    Ok(ObjectKind::HostMethod {
-        binding: ObjectId::new(input.named_u32("host_binding_id")?),
-        context: ObjectId::new(input.named_u32("host_context_id")?),
-        method: input.named_u32("host_method_id")?,
-        constructor: input.named_flag("host_constructor")?,
-    })
+    Ok(ObjectKind::host_method(
+        ObjectId::new(input.named_u32("host_binding_id")?),
+        ObjectId::new(input.named_u32("host_context_id")?),
+        input.named_u32("host_method_id")?,
+        input.named_flag("host_constructor")?,
+    ))
 }
 
 // Apply the constructor inside a single fallible decode. A separate
@@ -1365,9 +1401,9 @@ where
     Ok(make(first, second))
 }
 
-fn read_builtin<H, R>(
+fn read_builtin<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1377,24 +1413,20 @@ where
     Ok(ObjectKind::Builtin(builtin))
 }
 
-fn read_date<H, R>(
+fn read_date<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
 {
-    let bits = input.named_u64("date_bits")?;
-    let n = f64::from_bits(bits);
-    if !n.is_nan() && Time::clip(n).is_none_or(|t| t.number().to_bits() != bits) {
-        return Err(SnapshotError::Invalid);
-    }
-    Ok(ObjectKind::Date(n))
+    let date = DateValue::from_bits(input.named_u64("date_bits")?).ok_or(SnapshotError::Invalid)?;
+    Ok(ObjectKind::Date(date))
 }
 
-fn read_proxy<H, R>(
+fn read_proxy<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1417,9 +1449,9 @@ where
     })
 }
 
-fn read_array_iterator<H, R>(
+fn read_array_iterator<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1438,9 +1470,9 @@ where
     Ok(ObjectKind::ArrayIterator { array, index, kind })
 }
 
-fn read_regexp_iterator<H, R>(
+fn read_regexp_iterator<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1454,10 +1486,10 @@ where
     })
 }
 
-fn read_function<H, R>(
+fn read_function<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
     has_home: bool,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1474,10 +1506,10 @@ where
     })
 }
 
-fn read_formatter<H, R>(
+fn read_formatter<H, R, Q>(
     input: &mut Decoder<'_, H, R>,
     formatter: Formatter,
-) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+) -> Result<ObjectKind<Q>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
@@ -1558,7 +1590,7 @@ where
             if let Some(active) = active {
                 out.named_u32("active_index", active.index)?;
                 out.named_u32("iterator_id", active.iterator.index())?;
-                write_index(out, "next", active.next.map(ObjectId::index))?;
+                write_index(out, "next", Some(active.next.index()))?;
             }
             Ok(())
         }
@@ -1597,7 +1629,7 @@ where
                 Some(ActiveIterator {
                     index,
                     iterator: ObjectId::new(input.named_u32("iterator_id")?),
-                    next: read_index(input, "next")?.map(ObjectId::new),
+                    next: ObjectId::new(read_index(input, "next")?.ok_or(SnapshotError::Invalid)?),
                 })
             } else {
                 None

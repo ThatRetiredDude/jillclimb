@@ -32,10 +32,10 @@ where
     .await?;
     jillclimb_realm_permission::authorize(host, budget).map_err(Fault::widen)?;
     let caller = heap.realm();
-    let mut batch = heap.batch();
-    let realm =
-        jillclimb_bootstrap::populate(host, budget, &mut batch, environments.next_index()?)?;
-    let result = setup.install(host, budget, &mut batch)?;
+    let batch =
+        jillclimb_bootstrap::populate(host, budget, heap.batch(), environments.next_index()?)?;
+    let realm = batch.realm();
+    let (mut batch, result) = setup.install(host, budget, batch)?;
     batch.enter_realm(caller)?;
     environments.create_global(host, budget, realm)?;
     batch.commit();

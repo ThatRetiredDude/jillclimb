@@ -146,6 +146,14 @@ fn constructor_prototype_order() {
     check(&realm, include_str!("cases/constructor_prototype_order.js"));
 }
 
+/// Prototype and overflow getters cannot change the validated duration
+/// or the signed operand saved by subtraction.
+#[test]
+fn duration_across_getters() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, include_str!("cases/duration_across_getters.js"));
+}
+
 /// In a skipped local hour no offset can match. Applying an explicit
 /// offset and resolving wall time can select instants one hour apart.
 #[test]

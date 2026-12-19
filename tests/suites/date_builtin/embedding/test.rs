@@ -90,3 +90,10 @@ fn date_setters_capture_before_conversion() {
         "cases/date_setters_capture_before_conversion.js"
     ));
 }
+
+/// A multi-field constructor must finish each conversion before reading
+/// the new target's prototype. Neither callback may lose the date or target.
+#[test]
+fn constructor_fields() {
+    exercise(include_str!("cases/constructor_fields.js"));
+}

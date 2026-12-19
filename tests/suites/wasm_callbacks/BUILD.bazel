@@ -1,11 +1,25 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "wasm_callbacks",
     src = "test.rs",
-    compile_data = glob(["cases/*.wat"]),
+    compile_data = glob([
+        "cases/*.wat",
+        "cases/*.wat.in",
+    ]),
     deps = [
         "//tests/suites/wasm_host",
         "//willclimb",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//willclimb",
+        "//willclimb/runtime/stack",
+        "//willclimb/runtime/task",
     ],
 )

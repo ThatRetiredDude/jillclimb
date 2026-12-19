@@ -74,6 +74,19 @@ fn upgrade_starter_checkpoint() {
     assert_eq!(upgraded.run(release_two).unwrap()["log"], "");
 }
 
+/// A preview writer selector must match both the envelope and the realm version.
+#[test]
+fn preview_import_requires_matching_writer() {
+    let legacy = starter_checkpoint();
+    assert!(Repl::restore_owned_v35(&legacy).is_err());
+    assert!(Repl::restore_owned_v37(&legacy).is_err());
+    let saved = Repl::new().unwrap().save().unwrap();
+    assert!(Repl::restore_owned_v35(&saved).is_err());
+    assert!(Repl::restore_owned_v37(&saved).is_err());
+    let restored = Repl::restore(&saved).unwrap();
+    assert_eq!(restored.save().unwrap(), saved);
+}
+
 /// Rewind restores the suspended function, its original console callback and
 /// its charges, without repeating setup or sharing state with the first branch.
 #[test]

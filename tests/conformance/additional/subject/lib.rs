@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jillclimb::{
-    ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Limit,
-    ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
+    ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostDispatch, HostResult, Limit,
+    ModuleError, ObjectHandle, Policy, Pristine, Program, Realm, UnhandledRejections, Value,
+    ValueHandle, compile, parse,
 };
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, conformance_policy, run};
@@ -208,7 +209,7 @@ impl Session<'_> {
     }
 
     pub fn execute(&self, code: &Code) -> Result<Observed, Error> {
-        let value = self.outcome(run(self.realm.execute(code)))?;
+        let value = self.outcome(run(self.realm.execute_value(code)))?;
         self.observe(value)
     }
 
@@ -236,10 +237,11 @@ impl Session<'_> {
         }
         let root = self.compile_detailed(source, options)?;
         let value = match loader.execute(&self.realm, root, &self.subject.policy) {
-            Ok(Value::Object(promise)) => {
+            Ok(ValueHandle::Object(promise)) => {
                 let root = self.object(promise)?;
                 self.jobs()?;
-                let settlement = self.outcome(self.realm.promise_result(self.local(&root)?));
+                let promise = self.local(&root)?;
+                let settlement = self.outcome(self.realm.promise_result(promise));
                 if let Err(Error::Throw(kind, value)) = settlement {
                     return Err(Error::ModuleRejection(ModuleRejection {
                         promise: root,
@@ -254,28 +256,29 @@ impl Session<'_> {
             Err(ModuleError::Execution(error)) => return Err(self.error(error)),
         };
         match value {
-            Value::Undefined => Ok(Observed::Undefined),
+            ValueHandle::Undefined => Ok(Observed::Undefined),
             _ => Err(Error::Fault(Fault::InvalidState)),
         }
     }
 
     /// Call a guest function in this session with exact binary64 inputs.
     pub fn call(&self, callee: &ObjectId, args: &[f64]) -> Result<Observed, Error> {
-        let values: Vec<_> = args.iter().copied().map(Value::Number).collect();
+        let values: Vec<_> = args.iter().copied().map(ValueHandle::Number).collect();
         self.invoke(callee, &values)
     }
 
     /// Access an object's guest-visible properties via a guest function.
     /// The caller must account for possible effects, including throws.
     pub fn call_object(&self, callee: &ObjectId, argument: &ObjectId) -> Result<Observed, Error> {
-        self.invoke(callee, &[Value::Object(self.local(argument)?)])
+        self.invoke(callee, &[self.local(argument)?.value()])
     }
 
-    fn invoke(&self, callee: &ObjectId, values: &[Value]) -> Result<Observed, Error> {
+    fn invoke(&self, callee: &ObjectId, values: &[ValueHandle]) -> Result<Observed, Error> {
         let callee = self.local(callee)?;
         // A batch must be able to identify the exact interrupted call.
         supervise(self.deadline, |_| {
-            let value = self.outcome(run(self.realm.call(callee, Value::Undefined, values)))?;
+            let value =
+                self.outcome(run(self.realm.call(callee, ValueHandle::Undefined, values)))?;
             self.observe(value)
         })
     }
@@ -399,48 +402,43 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn observe(&self, value: Value) -> Result<Observed, Error> {
+    fn observe(&self, value: ValueHandle) -> Result<Observed, Error> {
         Ok(match value {
-            Value::Undefined => Observed::Undefined,
-            Value::Null => Observed::Null,
-            Value::Boolean(b) => Observed::Boolean(b),
-            Value::Number(n) => Observed::Number(n),
-            Value::String(id) => Observed::String(
+            ValueHandle::Undefined => Observed::Undefined,
+            ValueHandle::Null => Observed::Null,
+            ValueHandle::Boolean(b) => Observed::Boolean(b),
+            ValueHandle::Number(n) => Observed::Number(n),
+            ValueHandle::String(id) => Observed::String(
                 self.realm
                     .with_string(id, <[u16]>::to_vec)
                     .map_err(inspect_error)?,
             ),
-            Value::BigInt(id) => self
+            ValueHandle::BigInt(id) => self
                 .realm
                 .with_bigint(id, |negative, words| Observed::BigInt {
                     negative,
                     words: words.to_vec(),
                 })
                 .map_err(inspect_error)?,
-            Value::Object(id) => Observed::Object(self.object(id)?),
-            Value::Symbol(_) => Observed::Symbol,
+            ValueHandle::Object(object) => Observed::Object(self.object(object)?),
+            ValueHandle::Symbol(_) => Observed::Symbol,
         })
     }
 
     /// Observations can outlive the realm. Keep their values for this
     /// session and export only the scoped tokens.
-    fn object(&self, id: jillclimb::ObjectId) -> Result<ObjectId, Error> {
-        let root = self
-            .realm
-            .retain(Value::Object(id))
-            .map_err(inspect_error)?;
+    fn object(&self, id: ObjectHandle) -> Result<ObjectId, Error> {
+        let root = self.realm.retain_object(id).map_err(inspect_error)?;
         Ok(ObjectId {
             id: root.persist().map_err(Fault::widen)?,
             scope: Arc::clone(&self.scope),
         })
     }
 
-    fn local(&self, object: &ObjectId) -> Result<jillclimb::ObjectId, Error> {
+    fn local(&self, object: &ObjectId) -> Result<ObjectHandle, Error> {
         if Arc::ptr_eq(&object.scope, &self.scope) {
-            let root = self.realm.claim(object.id).map_err(inspect_error)?;
-            let Value::Object(id) = root.get().map_err(Fault::widen)? else {
-                return Err(Error::Fault(Fault::InvalidState));
-            };
+            let root = self.realm.claim_object(object.id).map_err(inspect_error)?;
+            let id = self.realm.object_handle(&root).map_err(inspect_error)?;
             root.persist().map_err(Fault::widen)?;
             Ok(id)
         } else {
@@ -501,7 +499,7 @@ pub enum Observed {
 /// Retain only the session identity, never its heap or authority.
 #[derive(Clone, Debug)]
 pub struct ObjectId {
-    id: jillclimb::HandleId,
+    id: jillclimb::RootKey,
     scope: Arc<()>,
 }
 
@@ -644,7 +642,7 @@ impl Host for Services {
             .lock()
             .unwrap()
             .fault
-            .get_or_insert(Error::Quota(request.resource));
+            .get_or_insert(Error::Quota(request.resource()));
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
         std::future::pending()
@@ -653,37 +651,26 @@ impl Host for Services {
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
-        if self.realm_factory.get().is_some() {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
+        if host.realm_factory.get().is_some() {
             if service == CREATE_REALM {
                 return Ok(Some(HostResult::CreateRealm(&CHILD)));
             }
             if service == EVALUATE {
-                return Ok(Some(match call.arguments().first() {
-                    Some(Value::String(source)) => HostResult::EvaluateScript(*source),
-                    _ => HostResult::Error(ErrorKind::Type),
-                }));
+                return Ok(Some(call.evaluate_script()));
             }
         }
         if service == DRAIN {
             return Ok(Some(HostResult::RunPromiseJobs));
         }
         if service == DETACH {
-            return Ok(Some(HostResult::DetachArrayBuffer {
-                buffer: call
-                    .arguments()
-                    .first()
-                    .copied()
-                    .unwrap_or(Value::Undefined),
-                key: call.arguments().get(1).copied(),
-            }));
+            return Ok(Some(call.detach_array_buffer()));
         }
         if service == ASSERT {
             let valid = matches!(call.arguments(), [Value::Boolean(true)]);
-            let Ok(mut capture) = self.capture.lock() else {
+            let Ok(mut capture) = host.capture.lock() else {
                 return Ok(None); // The final capture reports poisoning as a setup failure.
             };
             if !valid {
@@ -691,16 +678,18 @@ impl ExtensionHost for Services {
                 return Ok(None);
             }
             capture.assertions += 1;
-            return Ok(Some(HostResult::Return(Value::Boolean(true))));
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Boolean(
+                true,
+            ))));
         }
         if service != WRITE {
             return Ok(None);
         }
-        let [Value::String(id), Value::Boolean(newline)] = call.arguments() else {
+        let [Value::String(_), Value::Boolean(newline)] = call.arguments() else {
             return Ok(None);
         };
-        let result = call.string(*id);
-        let Ok(mut capture) = self.capture.lock() else {
+        let result = call.string(jillclimb::HostInput::Argument(0));
+        let Ok(mut capture) = host.capture.lock() else {
             return Ok(None); // The final capture reports poisoning as a setup failure.
         };
         match result {
@@ -718,7 +707,7 @@ impl ExtensionHost for Services {
                 if *newline {
                     capture.units.push(u16::from(b'\n'));
                 }
-                return Ok(Some(HostResult::Return(Value::Undefined)));
+                return Ok(Some(HostResult::Return(jillclimb::Immediate::Undefined)));
             }
         }
         Ok(None)

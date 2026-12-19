@@ -5,10 +5,14 @@ interpreter_library(
     src = "lib.rs",
     expected_deps = [
         "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/frame_slots",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/host_value",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/registers",
         "//jillclimb/runtime/shared_binding",
         "//jillclimb/runtime/value",
+        "//lib/runtime/byte_location",
         "//lib/runtime/credit",
     ],
     visibility = [
@@ -16,6 +20,9 @@ interpreter_library(
         "//tests/suites:__subpackages__",
     ],
     deps = [
+        "//jillclimb/runtime/frame_slots",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/host_value",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/registers",
         "//jillclimb/runtime/value",

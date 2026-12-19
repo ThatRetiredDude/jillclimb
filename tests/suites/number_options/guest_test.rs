@@ -311,7 +311,7 @@ fn locale_receiver() {
     ] {
         assert!(matches!(
             evaluate(source),
-            Err(ExecutionError::Exception(Value::Boolean(false)))
+            Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Boolean(false)
         ));
     }
 }
@@ -364,7 +364,7 @@ fn option_errors() {
     assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Range));
     assert!(matches!(
         evaluate(include_str!("guest_cases/option_errors_4.js")),
-        Err(ExecutionError::Exception(Value::Boolean(true)))
+        Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Boolean(true)
     ));
 }
 

@@ -6,20 +6,20 @@ use core::pin::pin;
 use jillclimb_array_visit::{Holes, Indices, Visit};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::to_boolean;
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intrinsic::ArrayMethod;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, Value};
 
-const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 pub type Step = CallStep<Resume>;
 
-/// Only the executing VM can supply a call's guest return or throw.
+/// Keep the receiver and any partially collected result on their issuing heap.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
@@ -52,15 +52,15 @@ impl Start {
             jillclimb_array_length::Step::Length(length) => length,
             jillclimb_array_length::Step::Invoke(step) => {
                 return Ok(Work::Yield(
-                    step.map_resume(|next| Resume(Next::Length(self, next))),
+                    step.map_resume(|next| Next::Length(self, next)),
                 ));
             }
         };
         let Value::Object(callback) = self.callback else {
-            return Ok(Work::Yield(TYPE_ERROR));
+            return Ok(Work::Yield(CallStep::Complete(TYPE_ERROR)));
         };
         if !heap.kind(callback)?.is_callable() {
-            return Ok(Work::Yield(TYPE_ERROR));
+            return Ok(Work::Yield(CallStep::Complete(TYPE_ERROR)));
         }
         let items = Items {
             indices: Indices::new(self.object, length, self.reverse),
@@ -89,9 +89,7 @@ impl Iteration {
             jillclimb_array_read::Step::Absent => return Work::Scan(self),
             jillclimb_array_read::Step::Value(value) => value,
             jillclimb_array_read::Step::Invoke(step) => {
-                return Work::Yield(
-                    step.map_resume(|next| Resume(Next::Element(self, index, next))),
-                );
+                return Work::Yield(step.map_resume(|next| Next::Element(self, index, next)));
             }
         };
         let visit = match self.method {
@@ -106,11 +104,11 @@ impl Iteration {
         ) else {
             return Work::Scan(self);
         };
-        Work::Yield(Step::Call {
+        Work::Yield(CallStep::Call {
             callee: self.items.callback,
             receiver,
             args,
-            resume: Resume(Next::Callback(self, index, value)),
+            resume: Next::Callback(self, index, value),
         })
     }
 
@@ -142,7 +140,7 @@ impl Iteration {
         };
         let value = visit.returned(heap, index, element, result, &mut self.items.argument)?;
         Ok(if let Some(value) = value {
-            Work::Yield(Step::Complete(BuiltinStep::Return(value)))
+            Work::Yield(CallStep::Complete(BuiltinStep::Return(value)))
         } else {
             Work::Scan(self)
         })
@@ -172,7 +170,7 @@ impl Items {
     ) -> Result<Work, Fault<E>> {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
             return Ok(Work::Yield(
-                step.map_resume(|next| Resume(Next::Species(self, kind, next))),
+                step.map_resume(|next| Next::Species(self, kind, next)),
             ));
         };
         let Value::Object(object) = value else {
@@ -234,7 +232,7 @@ struct Output {
 }
 
 enum Work {
-    Yield(Step),
+    Yield(CallStep<Next>),
     Species(Items, Transform),
     Scan(Iteration),
     Write(Iteration, Value),
@@ -254,7 +252,7 @@ impl Work {
         loop {
             budget.charge_fuel(host, 1).await?;
             self = match self {
-                Self::Yield(step) => return Ok(step),
+                Self::Yield(step) => return suspend(heap, step),
                 Self::Species(items, kind) => {
                     let length = if matches!(kind, Transform::Map) {
                         items.indices.remaining()
@@ -311,7 +309,7 @@ impl Work {
                         return Err(Fault::InvalidState);
                     };
                     if output.next >= Length::MAX.get() {
-                        return Ok(TYPE_ERROR);
+                        return Ok(Step::Complete(TYPE_ERROR));
                     }
                     let step = pin!(jillclimb_array_write::begin(
                         host,
@@ -324,7 +322,7 @@ impl Work {
                     .await?;
                     output.next = output.next.checked_add(1).ok_or(Fault::Overflow)?;
                     if let Some(step) = step {
-                        return Ok(step.map_resume(|next| Resume(Next::Write(iteration, next))));
+                        return suspend(heap, step.map_resume(|next| Next::Write(iteration, next)));
                     }
                     Self::Scan(iteration)
                 }
@@ -356,7 +354,7 @@ where
     );
     let method = Method::from_array(method).ok_or(Fault::Unsupported)?;
     if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
+        return Ok(Step::Complete(TYPE_ERROR));
     }
     let callback = call.arg(0);
     let argument = call.args.get(1).copied();
@@ -365,7 +363,7 @@ where
         heap.check_value(value)?;
     }
     let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
-        return Ok(TYPE_ERROR);
+        return Ok(Step::Complete(TYPE_ERROR));
     };
     let start = Start {
         object,
@@ -388,6 +386,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let next = resume.0.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -397,7 +396,7 @@ where
         }
     };
     heap.check_value(value)?;
-    let work = match resume.0 {
+    let work = match next {
         Next::Length(start, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
@@ -421,8 +420,7 @@ where
             items.species(kind, step)?
         }
         Next::Element(iteration, index, next) => {
-            let object = iteration.items.indices.object();
-            let step = pin!(next.resume(host, budget, heap, object, index.get(), value)).await?;
+            let step = pin!(next.resume(host, budget, heap, value)).await?;
             iteration.element(index, step)
         }
         Next::Callback(iteration, index, element) => {
@@ -430,10 +428,22 @@ where
         }
         Next::Write(iteration, next) => {
             if !next.accepted(value)? {
-                return Ok(TYPE_ERROR);
+                return Ok(Step::Complete(TYPE_ERROR));
             }
             Work::Scan(iteration)
         }
     };
     pin!(work.run(host, budget, heap)).await
+}
+
+fn suspend<H>(heap: &mut Heap<H>, step: CallStep<Next>) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let next = match step {
+        CallStep::Complete(result) => return Ok(Step::Complete(result)),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    let pending = heap.suspend_getter(next)?;
+    Ok(step.map_resume(|_| Resume(pending)))
 }

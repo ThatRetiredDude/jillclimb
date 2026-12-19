@@ -1,6 +1,8 @@
 //! Numeric keys of ECMAScript integer-indexed exotic objects.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_length::Length;
 use jillclimb_policy::Fault;
 
@@ -37,10 +39,15 @@ pub fn classify<E>(units: &[u16]) -> Result<Option<Index>, Fault<E>> {
         return Ok(Some(Index::Invalid));
     }
     if let Some(index) = jillclimb_property::array_index(units) {
-        let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
+        let index = usize::try_from(index.get()).map_err(|_| Fault::Overflow)?;
         return Ok(Some(Index::At(index)));
     }
-    let n = jillclimb_number_parse::string_to_number(units, || Ok(()))?;
+    // The caller already metered this bounded spelling. Parsing cannot
+    // fail and should never carry the embedding host's error payload.
+    let n = match jillclimb_number_parse::string_to_number(units, || Ok::<_, Infallible>(())) {
+        Ok(n) => n,
+        Err(never) => match never {},
+    };
     let spelling = jillclimb_number::decimal(n).map_err(|_| Fault::InvalidState)?;
     if !units
         .iter()

@@ -2,12 +2,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use jillclimb::{ExtensionHost, HostCall, ObjectId, OutputError, Value as Js};
-use jillclimb_extension_operands::{index, output_fault};
-use willclimb::module::{
-    Composite, HeapType, Import, Item, Packed, Reader, RefType, Span, Type, ValType, View,
+use jillclimb::{ExtensionHost, NativeCall, ObjectId, OutputArray, OutputError, Value as Js};
+use jillclimb_extension_charged_bytes::{ChargedImport, CustomSections, all_imports};
+use jillclimb_extension_operands::{
+    Signature, SignatureSlot, at, import_type, index, number, output_fault,
 };
-use willclimb::{Error, Host, Store};
+use willclimb::module::{
+    Composite, HeapType, Item, Packed, Reader, RefType, Span, Type, ValType, View,
+};
+use willclimb::{Error, Host, Module, Store};
+
+pub use jillclimb_extension_charged_bytes::ChargedBytes;
 
 pub const FUNC: u8 = 0;
 pub const TABLE: u8 = 1;
@@ -17,6 +22,33 @@ pub const TAG: u8 = 4;
 
 const MODULE_HEADER_BYTES: usize = 8;
 const CUSTOM_SECTION: u8 = 0;
+
+const IMPORT_MODULE: usize = 0;
+const IMPORT_NAME: usize = 1;
+const EXPORT_NAME: usize = 2;
+const CUSTOM_NAME: usize = 3;
+
+#[derive(Clone, Copy)]
+pub enum Query {
+    ImportCount,
+    ExportCount,
+    ImportKind,
+    ExportKind,
+    Name,
+    CustomCount,
+    CustomLength,
+    CustomCopy,
+    ImportType,
+    ImportSignature,
+}
+
+pub enum Reply<'a, 's, H: Host> {
+    Number(f64),
+    Copy {
+        to: usize,
+        bytes: ChargedBytes<'a, 's, H>,
+    },
+}
 
 #[derive(Clone, Copy)]
 pub enum Reflection {
@@ -28,14 +60,16 @@ pub enum Reflection {
 impl Reflection {
     pub async fn read<H, J>(
         self,
-        view: View<'_>,
+        module: &Module<H>,
         store: &mut Store<'_, H>,
-        call: &mut HostCall<'_, J>,
+        call: &mut NativeCall<'_, J>,
     ) -> Result<Js, Error>
     where
         H: Host,
         J: ExtensionHost,
     {
+        let metadata = store.metadata(module)?;
+        let view = metadata.view();
         match self {
             Self::Imports(hidden) => {
                 let out = call.array().await.map_err(output_fault)?;
@@ -46,58 +80,55 @@ impl Reflection {
                     }
                     descriptor(
                         call,
-                        out,
-                        Some(name(&view, store, import.module).await?),
-                        name(&view, store, import.name).await?,
+                        &out,
+                        Some(name(view, store, import.module).await?),
+                        name(view, store, import.name).await?,
                         import.item,
                     )
                     .await
                     .map_err(output_fault)?;
                 }
-                Ok(Js::Object(out))
+                Ok(Js::Object(out.finish(call).map_err(output_fault)?))
             }
             Self::Exports => {
                 let out = call.array().await.map_err(output_fault)?;
                 for export in view.exports {
                     descriptor(
                         call,
-                        out,
+                        &out,
                         None,
-                        name(&view, store, export.name).await?,
+                        name(view, store, export.name).await?,
                         export.item,
                     )
                     .await
                     .map_err(output_fault)?;
                 }
-                Ok(Js::Object(out))
+                Ok(Js::Object(out.finish(call).map_err(output_fault)?))
             }
             Self::CustomSections(key) => {
                 let out = call.array().await.map_err(output_fault)?;
                 // The core store does not index custom sections. One walk
                 // preserves duplicates and the order in the original binary.
-                let mut reader = Reader::new(view.bytes, MODULE_HEADER_BYTES);
+                let mut reader = Reader::at(view.bytes, MODULE_HEADER_BYTES)?;
                 while !reader.done() {
-                    store.charge(1, 0).await?;
+                    store.charge(1).await?;
                     let id = reader.byte()?;
                     let mut section = reader.section()?;
                     if id != CUSTOM_SECTION {
                         continue;
                     }
-                    let name = name(&view, store, section.string()?).await?;
+                    let name = name(view, store, section.string()?).await?;
                     let units = call.string(key).map_err(|_| Error::InvalidState)?;
                     if !name.encode_utf16().eq(units.iter().copied()) {
                         continue;
                     }
-                    let bytes = section
-                        .bytes
-                        .get(section.pos..)
-                        .ok_or(Error::InvalidState)?;
+                    let bytes = section.remaining();
                     let buffer = call.array_buffer(bytes).await.map_err(output_fault)?;
-                    call.push(out, Js::Object(buffer))
+                    call.push(&out, Js::Object(buffer))
                         .await
                         .map_err(output_fault)?;
                 }
-                Ok(Js::Object(out))
+                Ok(Js::Object(out.finish(call).map_err(output_fault)?))
             }
         }
     }
@@ -113,14 +144,14 @@ where
     H: Host,
 {
     store
-        .charge(u64::try_from(span.len).map_err(|_| Error::Overflow)?, 0)
+        .charge(u64::try_from(span.len).map_err(|_| Error::Overflow)?)
         .await?;
     Ok(view.name(span)?)
 }
 
 async fn descriptor<J>(
-    call: &mut HostCall<'_, J>,
-    out: ObjectId,
+    call: &mut NativeCall<'_, J>,
+    out: &OutputArray<'_>,
     module: Option<&str>,
     name: &str,
     item: Item,
@@ -149,11 +180,104 @@ const fn kind_name(item: Item) -> &'static str {
     }
 }
 
+/// Unindexed metadata must pay for each section walk, even a failed
+/// lookup. The costs of walking a binary and copying a result are separate.
+pub async fn query<'a, 's, H>(
+    store: &'a mut Store<'s, H>,
+    module: &'a Module<H>,
+    op: Query,
+    args: &[Js],
+) -> Result<Reply<'a, 's, H>, Error>
+where
+    H: Host,
+{
+    let metadata = store.metadata(module)?;
+    let view = metadata.view();
+    let import = |i: usize| view.imports.get(i).ok_or(Error::Argument);
+    let export = |i: usize| view.exports.get(i).ok_or(Error::Argument);
+    let idx = || at(args, 2);
+    let n = match op {
+        Query::ImportCount => number(view.imports.len())?,
+        Query::ExportCount => number(view.exports.len())?,
+        Query::ImportKind => kind(import(idx()?)?.item),
+        Query::ExportKind => kind(export(idx()?)?.item),
+        Query::Name => {
+            let bytes = match idx()? {
+                IMPORT_MODULE => import(at(args, 3)?)?.module.slice(view.bytes)?,
+                IMPORT_NAME => import(at(args, 3)?)?.name.slice(view.bytes)?,
+                EXPORT_NAME => export(at(args, 3)?)?.name.slice(view.bytes)?,
+                CUSTOM_NAME => {
+                    let binary = CustomSections::new(store, &metadata).await?;
+                    binary.section(at(args, 3)?)?.name
+                }
+                _ => return Err(Error::Argument),
+            };
+            if matches!(args.get(4), Some(Js::Object(_))) {
+                return Ok(Reply::Copy {
+                    to: 4,
+                    bytes: ChargedBytes::new(store, bytes).await?,
+                });
+            }
+            number(bytes.len())?
+        }
+        Query::CustomCount => {
+            let binary = CustomSections::new(store, &metadata).await?;
+            number(binary.count()?)?
+        }
+        Query::CustomLength | Query::CustomCopy => {
+            let binary = CustomSections::new(store, &metadata).await?;
+            let payload = binary.section(idx()?)?.payload;
+            if matches!(op, Query::CustomCopy) {
+                return Ok(Reply::Copy {
+                    to: 3,
+                    bytes: ChargedBytes::new(store, payload).await?,
+                });
+            }
+            number(payload.len())?
+        }
+        Query::ImportType => import_type(&metadata, idx()?)?,
+        Query::ImportSignature => {
+            Signature::imported(&metadata, idx()?)?.encode(SignatureSlot::read(args)?)?
+        }
+    };
+    store.check()?;
+    Ok(Reply::Number(n))
+}
+
+fn kind(item: Item) -> f64 {
+    f64::from(match item {
+        Item::Func(_) => FUNC,
+        Item::Table(_) => TABLE,
+        Item::Memory(_) => MEMORY,
+        Item::Global(_) => GLOBAL,
+        Item::Tag(_) => TAG,
+    })
+}
+
 /// Both validation and compilation recognize the same hidden imports.
 /// The constants namespace takes precedence, even over wasm:js-string.
-pub fn compatible(
-    view: &View<'_>,
-    import: &Import,
+pub async fn compatible<H>(
+    store: &mut Store<'_, H>,
+    module: &Module<H>,
+    strings: bool,
+    namespace: Option<&[u16]>,
+) -> Result<bool, Error>
+where
+    H: Host,
+{
+    if !strings && namespace.is_none() {
+        store.check()?;
+        return Ok(true);
+    }
+    let metadata = store.metadata(module)?;
+    all_imports(store, &metadata, |charged| {
+        compatible_import(charged, strings, namespace)
+    })
+    .await
+}
+
+fn compatible_import(
+    charged: ChargedImport<'_>,
     strings: bool,
     namespace: Option<&[u16]>,
 ) -> Result<bool, Error> {
@@ -162,6 +286,7 @@ pub fn compatible(
     const I32: ValType = ValType::I32;
     const ARRAY: ValType = ValType::reference(true, HeapType::Array);
 
+    let (view, import) = charged.into_parts();
     if let Some(namespace) = namespace
         && view
             .name(import.module)?
@@ -172,9 +297,9 @@ pub fn compatible(
             return Ok(false);
         };
         let global = view.globals.get(index(i)?).ok_or(Error::InvalidState)?;
-        return Ok(!global.mutable
+        return Ok(!global.mutable()
             && matches!(
-                global.ty,
+                global.ty(),
                 ValType::Ref(RefType {
                     heap: HeapType::Extern,
                     ..
@@ -199,8 +324,9 @@ pub fn compatible(
     let Item::Func(i) = import.item else {
         return Ok(false);
     };
-    let id = view.funcs.get(index(i)?).ok_or(Error::InvalidState)?.ty;
-    let simple = |t: &Type| t.final_ && t.group.len == 1 && t.supertype.is_none();
+    let id = view.funcs.get(index(i)?).ok_or(Error::InvalidState)?.ty();
+    let simple =
+        |t: &Type| t.inheritance.is_final() && t.group.len == 1 && t.inheritance.parent().is_none();
     let get = |id| view.types.get(index(id)?).ok_or(Error::InvalidState);
     let (actual, results) = view.signature(id)?;
     if !simple(get(id)?) || results != [result] || actual.len() != params.len() {

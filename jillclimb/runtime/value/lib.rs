@@ -39,6 +39,11 @@ impl Value {
     }
 }
 
+/// Position in the issuing realm's retained programs. Resolution still
+/// requires a verified source program and a fresh loader grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodeId(pub u32);
+
 /// Host-selected identity of one module in a realm, stable across
 /// snapshots. Equal images can still represent distinct modules.
 /// This identity carries no authority to resolve a request.

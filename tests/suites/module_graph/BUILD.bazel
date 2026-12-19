@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "graph_test",
@@ -8,6 +9,8 @@ host_test(
         "cases/*.js",
         "cases/*.js.in",
     ]),
+    # A cached larger pthread stack would hide overflows on the requested stack.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//jillclimb",
         "//jillclimb/compiler/default_export",
@@ -31,13 +34,40 @@ host_test(
     name = "storage_test",
     size = "small",
     src = "storage_test.rs",
-    compile_data = glob([
+    compile_data = [
+        "cases/invalid_exports_10.js",
+        "cases/rejection_back_edge.js",
+        "cases/rejection_member.js",
+    ] + glob([
         "storage_cases/*.js",
         "storage_cases/*.js.in",
     ]),
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_graph/requests",
+        "//jillclimb/runtime/module_graph/table",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "traversal_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/module_graph/requests",
+        "//jillclimb/runtime/module_graph/table",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
     ],
 )

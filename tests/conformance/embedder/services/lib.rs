@@ -8,9 +8,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use jillclimb::{
-    CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, HandleId, Host,
-    HostBinding, HostCall, HostResult, ObjectId, OwnValue, OwnedValue, Policy, Realm, RealmSetup,
-    SharedId, SharedMemory, Timeout, Value, compile,
+    CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostDispatch, HostResult, Immediate, ObjectHandle, OwnValue, OwnedObject, Policy,
+    Realm, RealmSetup, RootKey, SharedId, SharedMemory, Timeout, Value, ValueHandle, compile,
 };
 use jillclimb_agents::{Agent, ElapsedClock, Task};
 use jillclimb_host::{Deadline, SplitMix64, TickClock};
@@ -170,8 +170,8 @@ impl<'a, 'b> Services<'a, 'b> {
         &self,
         realm: &Realm<'_, Self>,
         program: &jillclimb::Program<Vec<u8>>,
-    ) -> Result<Value, ExecutionError<TryReserveError>> {
-        self.drive(pin!(realm.execute(program)))
+    ) -> Result<ValueHandle, ExecutionError<TryReserveError>> {
+        self.drive(pin!(realm.execute_value(program)))
     }
 
     pub fn drain(&self, realm: &Realm<'_, Self>) -> Result<(), ExecutionError<TryReserveError>> {
@@ -200,8 +200,9 @@ impl<'a, 'b> Services<'a, 'b> {
             }
             match agent.task()? {
                 Task::Ready(callback) => {
-                    let function = realm.claim(callback)?;
-                    pin!(realm.call(object_id(&function)?, Value::Undefined, &[])).await?;
+                    let function = realm.claim_object(callback)?;
+                    pin!(realm.call(realm.object_handle(&function)?, ValueHandle::Undefined, &[]))
+                        .await?;
                 }
                 Task::Idle => return Ok(atomic != Timeout::Idle),
                 Task::Pending => return Ok(true),
@@ -225,10 +226,10 @@ impl<'a, 'b> Services<'a, 'b> {
                 jillclimb_host::run(compile(self, source, CompileOptions::default(), policy))
                     .map_err(AgentError::Compilation)?;
             match self.execute(&realm, &code).map_err(AgentError::Execution)? {
-                Value::Undefined => Entry::Parent(global),
-                observer @ Value::Object(_) => Entry::Worker(
+                ValueHandle::Undefined => Entry::Parent(global),
+                ValueHandle::Object(observer) => Entry::Worker(
                     realm
-                        .retain(observer)
+                        .retain_object(observer)
                         .map_err(AgentError::Execution)?
                         .persist()
                         .map_err(|err| AgentError::Fault(err.widen()))?,
@@ -244,13 +245,19 @@ impl<'a, 'b> Services<'a, 'b> {
     fn finish_worker(
         &self,
         realm: &Realm<'_, Self>,
-        observer: HandleId,
-        result: Value,
+        observer: RootKey,
+        result: ValueHandle,
     ) -> Result<(), AgentError> {
-        let saved = realm.claim(observer).map_err(AgentError::Execution)?;
-        let observer = object_id(&saved).map_err(AgentError::Execution)?;
-        self.drive(pin!(realm.call(observer, Value::Undefined, &[result])))
+        let saved = realm
+            .claim_object(observer)
             .map_err(AgentError::Execution)?;
+        let observer = realm.object_handle(&saved).map_err(AgentError::Execution)?;
+        self.drive(pin!(realm.call(
+            observer,
+            ValueHandle::Undefined,
+            &[result]
+        )))
+        .map_err(AgentError::Execution)?;
         self.drain(realm).map_err(AgentError::Execution)?;
         if let Some(error) = self.take_fault() {
             return Err(AgentError::Fault(error));
@@ -274,26 +281,39 @@ impl<'a, 'b> Services<'a, 'b> {
     pub async fn install(
         &self,
         realm: &Realm<'_, Self>,
-    ) -> Result<HandleId, ExecutionError<TryReserveError>> {
+    ) -> Result<RootKey, ExecutionError<TryReserveError>> {
         for &(name, binding) in GLOBALS {
             pin!(realm.install(None, name, binding)).await?;
         }
         let object = pin!(realm.install(None, "$262", HostBinding::Object)).await?;
+        let object = realm.retain_object(object)?;
         let mut global = None;
         for &(name, binding) in GROUP {
-            let id = pin!(realm.install(Some(&object), name, binding)).await?;
+            let id =
+                pin!(realm.install(Some(realm.object_handle(&object)?), name, binding)).await?;
             if matches!(binding, HostBinding::Global) {
-                global = Some(id.persist().map_err(Fault::widen)?);
+                global = Some(realm.retain_object(id)?.persist().map_err(Fault::widen)?);
             }
         }
-        let agent = pin!(realm.install(Some(&object), "agent", HostBinding::Object)).await?;
+        let agent = pin!(realm.install(
+            Some(realm.object_handle(&object)?),
+            "agent",
+            HostBinding::Object
+        ))
+        .await?;
+        let agent = realm.retain_object(agent)?;
         if let Some((_, bindings)) = self.agent.as_ref().and_then(Agent::setup) {
             for (name, arity, service) in bindings {
-                pin!(realm.install(Some(&agent), name, function(arity, service))).await?;
+                pin!(realm.install(
+                    Some(realm.object_handle(&agent)?),
+                    name,
+                    function(arity, service)
+                ))
+                .await?;
             }
         } else {
             for &(name, binding) in AGENT {
-                pin!(realm.install(Some(&agent), name, binding)).await?;
+                pin!(realm.install(Some(realm.object_handle(&agent)?), name, binding)).await?;
             }
         }
         let global = global.ok_or(ExecutionError::Fault(Fault::InvalidState))?;
@@ -314,13 +334,13 @@ impl<'a, 'b> Services<'a, 'b> {
         Ok(())
     }
 
-    fn timeout(&self, arguments: &[Value]) -> HostResult {
+    fn timeout(&self, arguments: &[Value]) -> HostResult<'_, Self> {
         let timer = self
             .guest_timeout
             .get_or_init(|| Mutex::new((-1.0, self.deadline)));
         let mut timer = timer.lock().unwrap();
         match arguments {
-            [] => HostResult::Return(Value::Number(timer.0)),
+            [] => HostResult::Return(Immediate::Number(timer.0)),
             [Value::Number(seconds)] if seconds.is_finite() => {
                 if *seconds < 0.0 {
                     *timer = (-1.0, self.deadline);
@@ -330,7 +350,7 @@ impl<'a, 'b> Services<'a, 'b> {
                     };
                     *timer = (*seconds, self.deadline.earlier(Deadline::new(timeout)));
                 }
-                HostResult::Return(Value::Undefined)
+                HostResult::Return(Immediate::Undefined)
             }
             _ => HostResult::Error(ErrorKind::Type),
         }
@@ -411,7 +431,7 @@ impl Host for Services<'_, '_> {
         self.fault
             .lock()
             .unwrap()
-            .get_or_insert(Fault::Exhausted(request.resource));
+            .get_or_insert(Fault::Exhausted(request.resource()));
         self.cancelled.store(true, Ordering::Release);
         std::future::pending()
     }
@@ -454,59 +474,46 @@ impl jillclimb::EntropyHost<TryReserveError> for Services<'_, '_> {
 
 impl ExtensionHost for Services<'_, '_> {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         let first = call
             .arguments()
             .first()
             .copied()
             .unwrap_or(Value::Undefined);
         let result = match service {
-            HTML_DDA => HostResult::Return(Value::Null),
+            HTML_DDA => HostResult::Return(Immediate::Null),
             CREATE_REALM => HostResult::CreateRealm(&CHILD),
-            EVALUATE => match first {
-                Value::String(source) => HostResult::EvaluateScript(source),
-                _ => HostResult::Error(ErrorKind::Type),
-            },
-            DETACH => HostResult::DetachArrayBuffer {
-                buffer: first,
-                key: call.arguments().get(1).copied(),
-            },
+            EVALUATE => call.evaluate_script(),
+            DETACH => call.detach_array_buffer(),
             GC => HostResult::CollectGarbage,
-            TIMEOUT => self.timeout(call.arguments()),
+            TIMEOUT => host.timeout(call.arguments()),
             SHARE => match call.arguments() {
-                [Value::Object(_)] => HostResult::AliasLocalShared {
-                    previous: None,
-                    next: 0,
-                },
-                [Value::Object(_), Value::Object(_)] => HostResult::AliasLocalShared {
-                    previous: Some(jillclimb::SharedPrefix::Local(0)),
-                    next: 1,
-                },
+                [Value::Object(_)] => call.alias_local_shared(None, 0),
+                [Value::Object(_), Value::Object(_)] => call.alias_local_shared(Some(0), 1),
                 _ => HostResult::Error(ErrorKind::Type),
             },
             PRINT => {
                 // TODO(anp) Request guest ToString for non-string arguments.
-                let Value::String(id) = first else {
+                let Value::String(_) = first else {
                     return Ok(None);
                 };
-                match call.string(id) {
-                    Ok(units) => self.observe(units),
+                match call.string(jillclimb::HostInput::Argument(0)) {
+                    Ok(units) => host.observe(units),
                     Err(error) => {
-                        *self.fault.lock().unwrap() = Some(error);
+                        *host.fault.lock().unwrap() = Some(error);
                         return Ok(None);
                     }
                 }
-                HostResult::Return(Value::Undefined)
+                HostResult::Return(Immediate::Undefined)
             }
             UNAVAILABLE => return Ok(None),
             _ => {
-                let Some(agent) = &self.agent else {
+                let Some(agent) = &host.agent else {
                     return Ok(None);
                 };
-                return Ok(pin!(agent.extension(service, call)).await);
+                return Ok(pin!(agent.extension(call)).await);
             }
         };
         Ok(Some(result))
@@ -544,48 +551,47 @@ pub enum Signal {
 /// Preserve the identities from the freshly evaluated prelude. A later
 /// replacement of the global binding cannot impersonate this constructor.
 pub struct HarnessError<'r> {
-    constructor: OwnedValue<'r>,
-    prototype: OwnedValue<'r>,
+    constructor: OwnedObject<'r>,
+    prototype: OwnedObject<'r>,
 }
 
 impl<'r> HarnessError<'r> {
     pub fn capture(
         realm: &'r Realm<'_, Services>,
-        global: HandleId,
+        global: RootKey,
     ) -> Result<Option<Self>, ExecutionError<TryReserveError>> {
         let key = b"Test262Error".map(u16::from);
-        let global = realm.claim(global)?;
-        let Some(binding) = realm.inspect_ordinary(object_id(&global)?, &key)? else {
+        let global = realm.claim_object(global)?;
+        let Some(binding) = realm.inspect_object(realm.object_handle(&global)?, &key)? else {
             return Ok(None);
         };
-        let OwnValue::Data(Value::Object(constructor)) = binding.value() else {
+        let OwnValue::Data(ValueHandle::Object(constructor)) = binding.value() else {
             return Ok(None);
         };
-        let Some(object) = realm.inspect_ordinary(constructor, &b"prototype".map(u16::from))?
-        else {
+        let Some(object) = realm.inspect_object(constructor, &b"prototype".map(u16::from))? else {
             return Ok(None);
         };
         if !object.is_function() {
             return Ok(None);
         }
-        let OwnValue::Data(Value::Object(prototype)) = object.value() else {
+        let OwnValue::Data(ValueHandle::Object(prototype)) = object.value() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            constructor: realm.retain(Value::Object(constructor))?,
-            prototype: realm.retain(Value::Object(prototype))?,
+            constructor: realm.retain_object(constructor)?,
+            prototype: realm.retain_object(prototype)?,
         }))
     }
 
     pub fn matches(
         &self,
         realm: &Realm<'_, Services>,
-        object: ObjectId,
+        object: ObjectHandle,
     ) -> Result<bool, ExecutionError<TryReserveError>> {
-        let constructor = object_id(&self.constructor)?;
-        let prototype = object_id(&self.prototype)?;
+        let constructor = realm.object_handle(&self.constructor)?;
+        let prototype = realm.object_handle(&self.prototype)?;
         let key = b"constructor".map(u16::from);
-        let Some(thrown) = realm.inspect_ordinary(object, &key)? else {
+        let Some(thrown) = realm.inspect_object(object, &key)? else {
             return Ok(false);
         };
         if thrown.is_function()
@@ -594,16 +600,16 @@ impl<'r> HarnessError<'r> {
         {
             return Ok(false);
         }
-        let Some(parent) = realm.inspect_ordinary(prototype, &key)? else {
+        let Some(parent) = realm.inspect_object(prototype, &key)? else {
             return Ok(false);
         };
-        if parent.value() != OwnValue::Data(Value::Object(constructor)) {
+        if parent.value() != OwnValue::Data(ValueHandle::Object(constructor)) {
             return Ok(false);
         }
-        let Some(name) = realm.inspect_ordinary(constructor, &b"name".map(u16::from))? else {
+        let Some(name) = realm.inspect_object(constructor, &b"name".map(u16::from))? else {
             return Ok(false);
         };
-        let OwnValue::Data(Value::String(id)) = name.value() else {
+        let OwnValue::Data(ValueHandle::String(id)) = name.value() else {
             return Ok(false);
         };
         realm.with_string(id, |units| units == b"Test262Error".map(u16::from))
@@ -611,8 +617,8 @@ impl<'r> HarnessError<'r> {
 }
 
 enum Entry {
-    Parent(HandleId),
-    Worker(HandleId),
+    Parent(RootKey),
+    Worker(RootKey),
 }
 
 /// Explicit Test262 host grant. Every worker runs the original script in a
@@ -621,7 +627,7 @@ pub fn with_agents<T>(
     policy: &Policy,
     grant: AgentGrant,
     deadline: Deadline,
-    parent: impl for<'a, 'b> FnOnce(&Services<'a, 'b>, &Realm<'_, Services<'a, 'b>>, HandleId) -> T,
+    parent: impl for<'a, 'b> FnOnce(&Services<'a, 'b>, &Realm<'_, Services<'a, 'b>>, RootKey) -> T,
 ) -> Result<T, AgentError> {
     jillclimb_agents::request(
         grant,
@@ -660,13 +666,6 @@ pub fn with_agents<T>(
             services.finish_worker(&realm, observer, result)
         },
     )?
-}
-
-pub fn object_id(handle: &OwnedValue<'_>) -> Result<ObjectId, ExecutionError<TryReserveError>> {
-    match handle.get().map_err(Fault::widen)? {
-        Value::Object(id) => Ok(id),
-        _ => Err(Fault::InvalidState.into()),
-    }
 }
 
 const fn function(arity: u32, service: ExtensionId) -> HostBinding {

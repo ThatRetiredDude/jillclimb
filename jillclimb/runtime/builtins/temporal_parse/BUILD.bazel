@@ -3,9 +3,17 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "temporal_parse",
     src = "lib.rs",
+    # Parsing clock fields must stay independent of calendar and zone tables.
+    expected_deps = [
+        "//jillclimb/runtime/builtins/civil_time",
+        "//jillclimb/runtime/builtins/gregorian",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/temporal_parse:__pkg__",
     ],
-    deps = ["//jillclimb/runtime/builtins/gregorian"],
+    deps = [
+        "//jillclimb/runtime/builtins/civil_time",
+        "//jillclimb/runtime/builtins/gregorian",
+    ],
 )

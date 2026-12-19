@@ -6,7 +6,7 @@ use std::thread;
 
 use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource,
-    Value, compile,
+    Value, ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -109,7 +109,7 @@ fn supplementary_digits_cost_fuel() {
             run(Realm::restore(&Local, &limits, &start, &mut saved.input())).unwrap()
         };
         let measure = |realm: &Realm<'_, Local>, program, text: &str| {
-            let Value::String(id) = run(realm.execute(program)).unwrap() else {
+            let ValueHandle::String(id) = run(realm.execute_value(program)).unwrap() else {
                 panic!("expected a localized string")
             };
             realm
@@ -238,7 +238,7 @@ fn range_conversion_order() {
     let thrown = evaluate(include_str!("cases/range_conversion_order_7.js"));
     assert!(matches!(
         thrown,
-        Err(ExecutionError::Exception(Value::Boolean(true)))
+        Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Boolean(true)
     ));
 }
 

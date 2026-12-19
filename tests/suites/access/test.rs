@@ -4,16 +4,22 @@
 use jillclimb_access::{Get, Selection, Set, get, lookup, prepare_set, select, select_named};
 use jillclimb_binary::ElementType;
 use jillclimb_buffers::Buffers;
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ObjectMethod};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_typed_array::{Buffer, TypedArray};
+use jillclimb_typed_array::Buffer;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, SymbolId, Value};
 
-fn objects() -> (Heap<Local>, Budget, ObjectId, ObjectId, PropertyKey) {
+fn objects() -> (
+    OwnedHeap<Local>,
+    OwnedBudget,
+    ObjectId,
+    ObjectId,
+    PropertyKey,
+) {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
     ready(heap.reserve(&Local, &mut budget, 8, 1)).unwrap();
@@ -299,22 +305,27 @@ fn temporary_primitives() {
     for fuel in 0..30 {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let mut copy = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
         let get = ready(jillclimb_access::get_v(
             &Local,
-            &mut Budget::new(&policy),
-            &mut heap,
+            &mut budget,
+            &mut copy,
             receiver,
             key,
         ));
+        assert!(matches!(copy.kind(next), Err(Fault::InvalidState)));
         if let Ok(get) = get {
             assert_eq!(get, Some(Get::Getter(accessor)));
         } else {
             assert!(matches!(get, Err(Fault::Exhausted(Resource::Fuel))));
         }
+        let mut budget = Budget::new(&policy);
+        let mut copy = ready(heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
         let set = ready(jillclimb_access::prepare_set_v(
             &Local,
-            &mut Budget::new(&policy),
-            &mut heap,
+            &mut budget,
+            &mut copy,
             receiver,
             key,
             Value::Null,
@@ -324,7 +335,7 @@ fn temporary_primitives() {
         } else {
             assert!(matches!(set, Err(Fault::Exhausted(Resource::Fuel))));
         }
-        assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
+        assert!(matches!(copy.kind(next), Err(Fault::InvalidState)));
     }
     let result = ready(jillclimb_access::named_v(
         &Local,
@@ -357,16 +368,12 @@ fn temporary_primitives() {
 #[test]
 fn intercepted_chain() {
     let (mut heap, mut budget, target, handler, symbol) = objects();
-    let kind = ObjectKind::Proxy {
-        kind: ProxyKind::Object,
-        slots: Some(ProxySlots { target, handler }),
-    };
-    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
-    let revoker = heap
-        .create_object(
+    let (proxy, revoker) = heap
+        .create_revocable_proxy(
             &Local,
             &mut budget,
-            ObjectKind::ProxyRevoker(Some(proxy)),
+            ProxyKind::Object,
+            ProxySlots { target, handler },
             None,
         )
         .unwrap();
@@ -439,18 +446,22 @@ fn indexed_prototype() {
         .unwrap();
     let shape = Buffer::new(1, None).unwrap();
     let mut buffers = Buffers::new();
-    let id = ready(buffers.prepare(&Local, &mut budget, shape))
-        .unwrap()
-        .commit()
-        .unwrap();
-    let buffer = heap
-        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
-        .unwrap();
-    let view = TypedArray::new(ElementType::Uint8, shape, 0, None).unwrap();
-    let kind = ObjectKind::TypedArray { buffer, view };
-    let array = heap
-        .create_object(&Local, &mut budget, kind, Some(proxy))
-        .unwrap();
+    let prepared = ready(buffers.prepare(&Local, &mut budget, shape)).unwrap();
+    let buffer = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+    let array = ready(heap.create_buffer_alias(
+        &Local,
+        &mut budget,
+        &buffers,
+        buffer,
+        jillclimb_heap::BufferAlias::Elements {
+            element: ElementType::Uint8,
+            byte_offset: 0,
+            length: None,
+        },
+        Some(proxy),
+    ))
+    .unwrap()
+    .unwrap();
     let child = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(array))
         .unwrap();

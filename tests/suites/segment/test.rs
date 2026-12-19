@@ -1,14 +1,14 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_segment::{Granularity, Segment, Segments};
+use jillclimb_segment::{Granularity, Segment, Segmenter};
 
 fn collect(input: &[u16], granularity: Granularity) -> Vec<Segment> {
-    let mut cursor = Segments::new(granularity);
+    let mut cursor = Segmenter::new(granularity).scan(input);
     let mut result = Vec::new();
     let mut reads = 0;
     while let Some(segment) = cursor
-        .next_segment(input, || {
+        .next_segment(|| {
             reads += 1;
             Ok::<_, ()>(())
         })
@@ -119,11 +119,11 @@ fn cancellation_preserves_position() {
         Granularity::Word,
         Granularity::Sentence,
     ] {
-        let mut cursor = Segments::new(granularity);
+        let mut cursor = Segmenter::new(granularity).scan(&input);
         while cursor.position() < input.len() {
             let mut expected = cursor;
             let mut reads = 0;
-            let part = expected.next_segment(&input, || {
+            let part = expected.next_segment(|| {
                 reads += 1;
                 Ok::<_, usize>(())
             });
@@ -132,7 +132,7 @@ fn cancellation_preserves_position() {
             for stop in 0..reads {
                 let mut probe = cursor;
                 let mut remaining = stop;
-                let stopped = probe.next_segment(&input, || {
+                let stopped = probe.next_segment(|| {
                     if remaining == 0 {
                         return Err(stop);
                     }
@@ -141,7 +141,7 @@ fn cancellation_preserves_position() {
                 });
                 assert_eq!(stopped, Err(stop));
                 assert_eq!(probe, cursor);
-                assert_eq!(probe.next_segment(&input, || Ok(())), part);
+                assert_eq!(probe.next_segment(|| Ok(())), part);
                 assert_eq!(probe, expected);
             }
             cursor = expected;
@@ -158,31 +158,34 @@ fn restore() {
     for name in ["grapheme", "word", "sentence"] {
         let name: Vec<_> = name.encode_utf16().collect();
         let kind = Granularity::parse(&name).unwrap();
-        let mut cursor = Segments::new(kind);
+        let mut cursor = Segmenter::new(kind).scan(&input);
         for offset in 0..=input.len() {
-            let restored = Segments::new(kind)
-                .at_boundary(&input, offset, step)
+            let restored = Segmenter::new(kind)
+                .scan(&input)
+                .at_boundary(offset, step)
                 .unwrap();
             if cursor.position() == offset {
                 assert_eq!(restored, Some(cursor));
-                cursor.next_segment(&input, step).unwrap();
+                cursor.next_segment(step).unwrap();
             } else {
                 assert_eq!(restored, None);
             }
         }
         assert_eq!(
-            Segments::new(kind).at_boundary(&[], 0, step).unwrap(),
-            Some(Segments::new(kind))
+            Segmenter::new(kind).scan(&[]).at_boundary(0, step).unwrap(),
+            Some(Segmenter::new(kind).scan(&[]))
         );
         assert_eq!(
-            Segments::new(kind)
-                .at_boundary(&input, usize::MAX, step)
+            Segmenter::new(kind)
+                .scan(&input)
+                .at_boundary(usize::MAX, step)
                 .unwrap(),
             None
         );
         let mut remaining = 3;
-        let error = Segments::new(kind)
-            .at_boundary(&input, input.len(), || {
+        let error = Segmenter::new(kind)
+            .scan(&input)
+            .at_boundary(input.len(), || {
                 if remaining == 0 {
                     return Err("stop");
                 }
@@ -210,20 +213,33 @@ fn japanese_boundaries() {
     ];
     let input: Vec<_> = words.concat().encode_utf16().collect();
     let step = || Ok::<_, ()>(());
-    let ja = Segments::from_slots(&b"ja".map(u16::from), &b"word".map(u16::from)).unwrap();
+    let ja = Segmenter::from_slots(&b"ja".map(u16::from), &b"word".map(u16::from))
+        .unwrap()
+        .scan(&input);
     let mut cursor = ja;
     for word in words {
         let start = cursor.position();
-        assert_eq!(ja.at_boundary(&input, start, step).unwrap(), Some(cursor));
+        assert_eq!(ja.at_boundary(start, step).unwrap(), Some(cursor));
         let end = start + word.encode_utf16().count();
-        assert_eq!(
-            cursor.next_segment(&input, step).unwrap().unwrap().end(),
-            end
-        );
+        assert_eq!(cursor.next_segment(step).unwrap().unwrap().end(), end);
         for index in start + 1..end {
-            assert!(ja.at_boundary(&input, index, step).unwrap().is_none());
+            assert!(ja.at_boundary(index, step).unwrap().is_none());
         }
     }
     assert_eq!(cursor.position(), input.len());
-    assert_eq!(cursor.next_segment(&input, step).unwrap(), None);
+    assert_eq!(cursor.next_segment(step).unwrap(), None);
+}
+
+/// A boundary after ASCII cannot be reused inside a pair in another scan.
+#[test]
+fn independent_inputs() {
+    let step = || Ok::<_, ()>(());
+    let profile = Segmenter::new(Granularity::Grapheme);
+    let mut ascii = profile.scan(&[65, 66]);
+    let pair = profile.scan(&[0xd83d, 0xde00]);
+    let end = ascii.next_segment(step).unwrap().unwrap().end();
+    assert_eq!(end, 1);
+    assert_eq!(ascii.at_boundary(end, step).unwrap(), Some(ascii));
+    assert!(pair.at_boundary(end, step).unwrap().is_none());
+    assert!(pair.at_boundary(2, step).unwrap().is_some());
 }

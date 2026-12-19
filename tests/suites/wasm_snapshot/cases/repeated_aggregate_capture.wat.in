@@ -1,0 +1,8 @@
+(module
+        (type $x (struct))
+        (type $s (struct (field i16) (field {field})))
+        (global $x (ref $x) (struct.new $x))
+        (global $y (ref $x) (struct.new $x))
+        (global $s (ref $s) i32.const 0 {adds} global.get $x {wrap} struct.new $s)
+        (func (export "read") (result i32)
+            global.get $s struct.get $s 1 {unwrap} global.get $x ref.eq))

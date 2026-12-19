@@ -4,7 +4,10 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_extension_metadata::{GLOBAL, MEMORY, TABLE, TAG};
-use willclimb::{Error, module::Bounds};
+use willclimb::{
+    Error,
+    module::{MemoryBounds, TableBounds},
+};
 
 const HEADER: &[u8] = b"\0asm\x01\0\0\0";
 const TYPE_SECTION: u8 = 1;
@@ -35,12 +38,35 @@ const F32_CONST: u8 = 0x43;
 const F64_CONST: u8 = 0x44;
 const REF_NULL: u8 = 0xd0;
 
+/// Only these two reference types have standalone JS table constructors.
+#[derive(Clone, Copy)]
+pub struct Element(u8);
+
+impl Element {
+    pub const fn parse(code: u8) -> Result<Self, Error> {
+        match code {
+            FUNCREF | EXTERNREF => Ok(Self(code)),
+            _ => Err(Error::Argument),
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Definition<'a> {
     Tag(&'a [u8]),
-    Global { ty: u8, mutable: bool },
-    Memory(Bounds),
-    Table { element: u8, bounds: Bounds },
+    Global {
+        ty: u8,
+        mutable: bool,
+    },
+    Memory(MemoryBounds),
+    Table {
+        element: Element,
+        bounds: TableBounds,
+    },
 }
 
 impl<'a> Definition<'a> {
@@ -73,13 +99,18 @@ impl<'a> Definition<'a> {
             }
             Self::Table { element, bounds } => {
                 out.start(TABLE_SECTION)?;
-                out.push(element)?;
-                out.bounds(bounds)?;
+                out.push(element.code())?;
+                out.bounds(bounds.minimum(), bounds.maximum(), bounds.wide(), false)?;
                 &[EXPORT_SECTION, 4, 1, 0, TABLE, 0]
             }
             Self::Memory(bounds) => {
                 out.start(MEMORY_SECTION)?;
-                out.bounds(bounds)?;
+                out.bounds(
+                    bounds.minimum(),
+                    bounds.maximum(),
+                    bounds.wide(),
+                    bounds.shared(),
+                )?;
                 &[EXPORT_SECTION, 4, 1, 0, MEMORY, 0]
             }
             Self::Global { ty, mutable } => {
@@ -135,13 +166,19 @@ impl Section {
         self.push(u8::try_from(n).map_err(|_| Error::Overflow)?)
     }
 
-    fn bounds(&mut self, b: Bounds) -> Result<(), Error> {
-        let flags = if b.max.is_some() { MAXIMUM } else { 0 }
-            | if b.wide { WIDE } else { 0 }
-            | if b.shared { SHARED } else { 0 };
+    fn bounds(
+        &mut self,
+        min: u64,
+        max: Option<u64>,
+        wide: bool,
+        shared: bool,
+    ) -> Result<(), Error> {
+        let flags = if max.is_some() { MAXIMUM } else { 0 }
+            | if wide { WIDE } else { 0 }
+            | if shared { SHARED } else { 0 };
         self.push(flags)?;
-        self.unsigned(b.min)?;
-        if let Some(max) = b.max {
+        self.unsigned(min)?;
+        if let Some(max) = max {
             self.unsigned(max)?;
         }
         Ok(())

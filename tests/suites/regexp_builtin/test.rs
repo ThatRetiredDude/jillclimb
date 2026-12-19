@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_regexp_builtin::{MatchFrame, MatchHost};
 use jillclimb_regexp_host::{PatternHost, PatternSlot};
@@ -20,8 +20,8 @@ use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
     host: Provider,
-    heap: Heap<Provider>,
-    budget: Budget,
+    heap: OwnedHeap<Provider>,
+    budget: OwnedBudget,
     prototype: ObjectId,
 }
 
@@ -31,23 +31,20 @@ impl Realm {
         let mut heap = Heap::new();
         let mut budget = Budget::new(policy);
         let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8;
-        run(heap.reserve(&host, &mut budget, slots, 0)).unwrap();
+        run(heap.reserve(
+            &host,
+            &mut budget,
+            slots,
+            WellKnownSymbol::Match.description().len(),
+        ))
+        .unwrap();
         heap.initialize_roots(&host, &mut budget).unwrap();
         let prototype = heap
             .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, prototype)
             .unwrap();
-        let ctor = heap
-            .create_object(
-                &host,
-                &mut budget,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
-                None,
-            )
-            .unwrap();
-        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
-        heap.initialize_regexp(&host, &mut budget).unwrap();
+        heap.install_regexp(&host, &mut budget, None).unwrap();
         let array = heap
             .create_object(
                 &host,
@@ -66,8 +63,7 @@ impl Realm {
             .unwrap();
         heap.install_intrinsic(Intrinsic::TypeErrorPrototype, error)
             .unwrap();
-        let matcher = heap.create_symbol(&host, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::Match, matcher)
+        heap.create_well_known(&host, &mut budget, WellKnownSymbol::Match)
             .unwrap();
         Self {
             host,
@@ -418,11 +414,27 @@ fn getters_check_receiver() {
     let ordinary = realm.object(ObjectKind::Ordinary);
     let source = realm.string("a/b");
     let flags = realm.string("iygv");
-    let regexp = realm.object(ObjectKind::RegExp {
-        source,
-        flags,
-        legacy: true,
-    });
+    run(realm.heap.reserve(
+        &realm.host,
+        &mut realm.budget,
+        3,
+        jillclimb_heap::LAST_INDEX.len(),
+    ))
+    .unwrap();
+    let regexp = Value::Object(
+        realm
+            .heap
+            .batch()
+            .commit_matcher(
+                &realm.host,
+                &mut realm.budget,
+                Some(realm.prototype),
+                source,
+                flags,
+                true,
+            )
+            .unwrap(),
+    );
     for (method, expected) in [
         (RegExpMethod::HasIndices, false),
         (RegExpMethod::Global, true),
@@ -605,7 +617,7 @@ fn recompile_order() {
     let mut realm = Realm::new(&Policy::default());
     let id = realm.regexp("old", "g");
     let last = realm.last_index(id);
-    realm.define(id, last.key, Partial::value(Value::Number(4.0)));
+    realm.define(id, last.key(), Partial::value(Value::Number(4.0)));
     let original = realm.heap.kind(id).unwrap();
     let invalid = [Value::String(realm.string("["))];
     assert_eq!(
@@ -622,7 +634,7 @@ fn recompile_order() {
     assert!(realm.last_index(id).value.same_value(Value::Number(0.0)));
     realm.define(
         id,
-        last.key,
+        last.key(),
         Descriptor {
             configurable: false,
             enumerable: false,
@@ -726,10 +738,8 @@ fn index_coercion() {
             None,
         ),
     ] {
-        let last = realm.last_index(id);
         assert!(
-            last.set(&realm.host, &mut realm.budget, &mut realm.heap, id, value)
-                .unwrap()
+            LastIndex::set(&realm.host, &mut realm.budget, &mut realm.heap, id, value).unwrap()
         );
         let last = realm.last_index(id);
         assert_eq!(
@@ -804,7 +814,7 @@ fn test_and_exec_lookup() {
     assert_eq!(last.value, Value::Number(2.0));
     realm.define(
         id,
-        last.key,
+        last.key(),
         Descriptor {
             configurable: false,
             enumerable: false,
@@ -850,7 +860,7 @@ fn cancel_on_scratch_release() {
             let name = PropertyKey::String(realm.string("flags"));
             let flags = Value::String(realm.string("g"));
             realm.define(id, name, Partial::value(flags));
-            let key = realm.last_index(id).key;
+            let key = realm.last_index(id).key();
             realm.define(id, key, Partial::value(Value::Number(-0.0)));
             let history = realm.heap.regexp_history().unwrap();
             realm.host.cancel_on_release.store(true, Relaxed);
@@ -896,7 +906,7 @@ fn check_symbol_methods() {
     let flags = Value::String(realm.string("g"));
     let name = PropertyKey::String(realm.string("flags"));
     realm.define(id, name, Partial::value(flags));
-    let key = realm.last_index(id).key;
+    let key = realm.last_index(id).key();
     realm.define(id, key, Partial::value(Value::Number(-0.0)));
     let arg = [Value::String(realm.string("aabc"))];
     assert_eq!(
@@ -942,7 +952,7 @@ fn fault_at_every_growth() {
         assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
         let requests = realm.host.match_requests.load(Relaxed);
         assert!(requests > 1);
-        let key = realm.last_index(id).key;
+        let key = realm.last_index(id).key();
         assert!(
             realm
                 .heap
@@ -1030,7 +1040,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     let name = PropertyKey::String(realm.string("flags"));
     let flags = Value::String(realm.string("g"));
     realm.define(id, name, Partial::value(flags));
-    let key = realm.last_index(id).key;
+    let key = realm.last_index(id).key();
     realm.define(id, key, Partial::value(Value::Number(-0.0)));
     let input = realm.string("abcad ad");
     let replacement = if method == RegExpMethod::Replace {
@@ -1040,17 +1050,33 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     };
     let args = [Value::String(input), replacement];
     let receiver = if method == RegExpMethod::Next {
+        run(realm.heap.reserve(&realm.host, &mut realm.budget, 1, 0)).unwrap();
+        let proto = realm
+            .heap
+            .create_object(&realm.host, &mut realm.budget, ObjectKind::Ordinary, None)
+            .unwrap();
         realm
             .heap
-            .install_intrinsic(Intrinsic::ObjectPrototype, realm.prototype)
+            .install_intrinsic(Intrinsic::ObjectPrototype, proto)
             .unwrap();
-        realm.object(ObjectKind::RegExpStringIterator {
+        run(realm.heap.reserve(&realm.host, &mut realm.budget, 1, 0)).unwrap();
+        let capture = jillclimb_heap::RegExpIteration {
             regexp: id,
             input,
             global: true,
             unicode: false,
-            done: false,
-        })
+        };
+        Value::Object(
+            realm
+                .heap
+                .create_regexp_iterator(
+                    &realm.host,
+                    &mut realm.budget,
+                    capture,
+                    Some(realm.prototype),
+                )
+                .unwrap(),
+        )
     } else {
         Value::Object(id)
     };
@@ -1092,4 +1118,53 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
         assert_ne!(realm.heap.regexp_history().unwrap(), history);
     }
     at
+}
+
+/// Strict assignment must fail even when a frozen index already has that value.
+#[test]
+fn frozen_index_refuses_same_value() {
+    let mut realm = Realm::new(&Policy::default());
+    let id = realm.regexp("a", "g");
+    let last = realm.last_index(id);
+    realm.define(
+        id,
+        last.key(),
+        Descriptor {
+            configurable: false,
+            enumerable: false,
+            kind: Kind::Data {
+                value: last.value,
+                writable: false,
+            },
+        }
+        .into(),
+    );
+    assert!(
+        !LastIndex::set(
+            &realm.host,
+            &mut realm.budget,
+            &mut realm.heap,
+            id,
+            last.value
+        )
+        .unwrap()
+    );
+}
+
+/// Equal key numbers in two heaps must not redirect a strict assignment.
+#[test]
+fn cross_heap_index() {
+    let mut a = Realm::new(&Policy::default());
+    a.string("lastIndex");
+    let first = a.regexp("x", "g");
+    let saved = a.last_index(first);
+    let mut b = Realm::new(&Policy::default());
+    let other = PropertyKey::String(b.string("different"));
+    let second = b.regexp("x", "g");
+    b.define(second, other, Descriptor::data(Value::Number(8.0)).into());
+    assert_eq!(saved.key(), other);
+    let value = Value::Number(13.0);
+    assert!(LastIndex::set(&b.host, &mut b.budget, &mut b.heap, second, value).unwrap());
+    assert_eq!(b.field(second, "different"), Value::Number(8.0));
+    assert_eq!(b.last_index(second).value, value);
 }

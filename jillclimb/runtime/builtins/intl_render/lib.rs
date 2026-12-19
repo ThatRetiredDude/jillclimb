@@ -29,6 +29,46 @@ pub enum Output {
     Parts,
 }
 
+/// A result cannot escape its heap transaction before the final host check.
+/// Dropping the guard rolls back the entire result, including keys.
+/// Checked by `//tests/suites/intl_option:intl_clients`.
+pub struct Staged<'a, H: HeapHost> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    batch: Batch<'a, H>,
+    value: Value,
+}
+
+impl<'a, H> Staged<'a, H>
+where
+    H: HeapHost,
+{
+    /// Stage a plural category without a formatting pattern.
+    pub async fn label(
+        host: &'a H,
+        budget: &'a mut Budget,
+        heap: &'a mut Heap<H>,
+        text: &str,
+    ) -> Result<Self, Fault<H::Error>> {
+        pin!(heap.reserve(host, budget, 1, text.len())).await?;
+        let mut batch = heap.batch();
+        let value = Value::String(batch.intern_str(host, budget, text)?);
+        Ok(Self {
+            host,
+            budget,
+            batch,
+            value,
+        })
+    }
+
+    /// Release scratch storage before calling this method.
+    pub fn publish(self) -> Result<Value, Fault<H::Error>> {
+        self.budget.check(self.host)?;
+        self.batch.commit();
+        Ok(self.value)
+    }
+}
+
 /// Publish the result of a formatter that has no outstanding reservations.
 pub async fn format<H>(
     host: &H,
@@ -40,21 +80,18 @@ pub async fn format<H>(
 where
     H: HeapHost,
 {
-    let (batch, value) = pin!(stage(host, budget, heap, pattern, output)).await?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(value)
+    let staged = pin!(stage(host, budget, heap, pattern, output)).await?;
+    staged.publish()
 }
 
-/// The caller releases any scratch, checks cancellation and commits the
-/// batch. Dropping the guard instead discards the result, including keys.
+/// Stage a complete render while the caller still owns its scratch storage.
 pub async fn stage<'a, H>(
-    host: &H,
-    budget: &mut Budget,
+    host: &'a H,
+    budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
     pattern: &impl Pattern,
     output: Output,
-) -> Result<(Batch<'a, H>, Value), Fault<H::Error>>
+) -> Result<Staged<'a, H>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -62,7 +99,12 @@ where
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let mut batch = heap.batch();
     let value = render(host, budget, &mut batch, pattern, output, size)?;
-    Ok((batch, value))
+    Ok(Staged {
+        host,
+        budget,
+        batch,
+        value,
+    })
 }
 
 const fn data(part: Part<'_>) -> Data<'_> {

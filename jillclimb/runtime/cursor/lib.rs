@@ -4,14 +4,12 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::{FunctionId, Register, Target};
-use jillclimb_call::ErrorKind;
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, ScopeKind,
 };
-use jillclimb_jobs::Callbacks;
+use jillclimb_jobs::AwaitOutput;
 use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
-use jillclimb_programs::CodeId;
-use jillclimb_value::{ObjectId, RealmId, Value};
+use jillclimb_value::{CodeId, ObjectId, RealmId, Value};
 
 /// Suspended callers retain the position of the pending instruction so a
 /// guest exception can find the same handler as a synchronous throw.
@@ -29,16 +27,7 @@ pub struct Cursor {
     pub origin: Origin,
     pub function: Option<FunctionId>,
     pub callee: Option<ObjectId>,
-    /// Only a construction frame applies constructor return rules.
-    pub construct: Option<Receiver>,
-    /// Generator instance that owns this activation after its initial suspension.
-    pub generator: Option<ObjectId>,
-    /// The current synchronous generator method's realm, cleared on yield.
-    pub resumer: Option<RealmId>,
-    /// Resolving functions for the result of an async function call.
-    pub async_body: Option<AsyncBody>,
-    /// A caller instruction's result, or no register for a host or builtin.
-    pub destination: Option<Register>,
+    pub returns: FrameReturn,
 }
 
 impl Cursor {
@@ -53,11 +42,7 @@ impl Cursor {
             origin: Origin::Defining,
             function: None,
             callee: None,
-            construct: None,
-            generator: None,
-            resumer: None,
-            async_body: None,
-            destination: None,
+            returns: FrameReturn::Ordinary(None),
         }
     }
 
@@ -69,11 +54,11 @@ impl Cursor {
         budget: &mut Budget,
         scopes: &EnvironmentArena<B, E>,
         value: Value,
-    ) -> Result<Result<Value, ErrorKind>, Fault<E>>
+    ) -> Result<Result<Value, ConstructError>, Fault<E>>
     where
         B: ScopeBuffer,
     {
-        let Some(receiver) = self.construct else {
+        let FrameReturn::Construct(receiver, _) = self.returns else {
             return Ok(Ok(value));
         };
         if matches!(value, Value::Object(_)) {
@@ -83,7 +68,7 @@ impl Cursor {
             return Ok(Ok(Value::Object(object)));
         }
         if value != Value::Undefined {
-            return Ok(Err(ErrorKind::Type));
+            return Ok(Err(ConstructError::Primitive));
         }
         let binding = scopes
             .this(host, budget, self.base)?
@@ -97,7 +82,7 @@ impl Cursor {
             }
             Ok(Ok(value))
         } else {
-            Ok(Err(ErrorKind::Reference))
+            Ok(Err(ConstructError::Uninitialized))
         }
     }
 
@@ -229,12 +214,57 @@ pub enum Block {
     Catch,
 }
 
+/// How this frame completes. Only a running synchronous generator has a
+/// resuming realm. Parked generators cannot retain a caller's register.
+#[derive(Clone, Copy, Debug)]
+pub enum FrameReturn {
+    Ordinary(Option<Register>),
+    Construct(Receiver, Option<Register>),
+    Async(AsyncBody),
+    SuspendedGenerator(ObjectId),
+    Generator(GeneratorCaller),
+    AsyncGenerator(ObjectId),
+}
+
+impl FrameReturn {
+    pub const fn generator(self) -> Option<ObjectId> {
+        match self {
+            Self::SuspendedGenerator(owner)
+            | Self::Generator(GeneratorCaller { owner, .. })
+            | Self::AsyncGenerator(owner) => Some(owner),
+            Self::Ordinary(_) | Self::Construct(..) | Self::Async(_) => None,
+        }
+    }
+}
+
+/// Completion runs in the resuming method's realm, which can differ from
+/// both the generator's realm and that of the method's caller.
+#[derive(Clone, Copy, Debug)]
+pub struct GeneratorCaller {
+    pub owner: ObjectId,
+    pub resumer: RealmId,
+    pub destination: Option<Register>,
+}
+
 /// Only the initial call returns the promise. After suspension each
 /// reaction returns undefined and keeps the original resolving functions.
 #[derive(Clone, Copy, Debug)]
 pub struct AsyncBody {
-    pub promise: Option<ObjectId>,
-    pub callbacks: Callbacks,
+    pub caller: Option<AsyncCaller>,
+    pub callbacks: AwaitOutput,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncCaller {
+    pub promise: ObjectId,
+    pub destination: Option<Register>,
+}
+
+/// Reasons to reject a derived return after restoring the caller's realm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstructError {
+    Primitive,
+    Uninitialized,
 }
 
 /// A derived constructor's receiver lives in its function binding so

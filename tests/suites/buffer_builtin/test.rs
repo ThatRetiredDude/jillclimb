@@ -7,17 +7,16 @@ use jillclimb_bootstrap::initialize;
 use jillclimb_buffer_builtin::{State, begin};
 use jillclimb_buffers::{BufferId, Buffers};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayBufferMethod, Builtin, Intrinsic, SharedArrayBufferMethod};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
-use jillclimb_typed_array::DataView;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     buffers: Buffers<Local>,
 }
 
@@ -171,22 +170,25 @@ fn operations() {
         BuiltinStep::Return(Value::Number(8.0))
     );
     let id = realm.id(original);
-    let (shape, bytes) = realm.buffers.get_mut(id).unwrap();
-    bytes.copy_from_slice(&[0xff, 0, 0x80, 3]);
-    let view = DataView::new(shape, 1, None).unwrap();
-    ready(realm.heap.reserve(&Local, &mut realm.budget, 1, 0)).unwrap();
-    let view = realm
-        .heap
-        .create_object(
-            &Local,
-            &mut realm.budget,
-            ObjectKind::DataView {
-                buffer: original,
-                view,
-            },
-            None,
-        )
-        .unwrap();
+    realm
+        .buffers
+        .get_mut(&Local, &mut realm.budget, id)
+        .unwrap()
+        .1
+        .copy_from_slice(&[0xff, 0, 0x80, 3]);
+    let view = ready(realm.heap.create_buffer_alias(
+        &Local,
+        &mut realm.budget,
+        &realm.buffers,
+        original,
+        jillclimb_heap::BufferAlias::Data {
+            byte_offset: 1,
+            byte_length: None,
+        },
+        None,
+    ))
+    .unwrap()
+    .unwrap();
     let copied = object(realm.apply(ArrayBufferMethod::Slice, original, &[Value::Number(-2.0)]));
     assert_eq!(realm.buffers.get(realm.id(copied)).unwrap().1, [0x80, 3]);
     assert_eq!(
@@ -336,11 +338,16 @@ fn transactional_copy() {
                 let (from, to) = (realm.id(from), realm.id(to));
                 realm
                     .buffers
-                    .get_mut(from)
+                    .get_mut(&Local, &mut realm.budget, from)
                     .unwrap()
                     .1
                     .copy_from_slice(&[9, 8, 7]);
-                realm.buffers.get_mut(to).unwrap().1.fill(1);
+                realm
+                    .buffers
+                    .get_mut(&Local, &mut realm.budget, to)
+                    .unwrap()
+                    .1
+                    .fill(1);
                 let spent = realm.budget.used(resource);
                 realm
                     .budget
@@ -419,4 +426,115 @@ fn conversion_failure_sources() {
         assert_eq!(error.completion(), Err(Fault::Exhausted(Resource::Fuel)));
         assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
     }
+}
+
+/// Rolling back an outer batch must never discard the only wrapper for
+/// bytes transferred from a detached source.
+#[test]
+fn transfer_requires_published_heap() {
+    let mut realm = Realm::new();
+    let source = object(realm.construct(false, &[Value::Number(2.0)]));
+    let id = realm.id(source);
+    let bytes = [0x80, 0xff];
+    realm
+        .buffers
+        .get_mut(&Local, &mut realm.budget, id)
+        .unwrap()
+        .1
+        .copy_from_slice(&bytes);
+    let memory = realm.budget.used(Resource::MemoryBytes);
+    let count = realm.buffers.count();
+    let result = {
+        let mut batch = realm.heap.batch();
+        let mut state = State {
+            host: &Local,
+            budget: &mut realm.budget,
+            heap: &mut batch,
+            buffers: &mut realm.buffers,
+        };
+        ready(begin(
+            &mut state,
+            Builtin::ArrayBuffer(ArrayBufferMethod::Transfer),
+            Call {
+                receiver: Value::Object(source),
+                new_target: None,
+                args: &[],
+            },
+        ))
+    };
+    assert_eq!(realm.buffers.get(id).unwrap().1, bytes);
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(realm.buffers.count(), count);
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+    let target = object(realm.apply(ArrayBufferMethod::Transfer, source, &[]));
+    assert_eq!(realm.buffers.get(realm.id(target)).unwrap().1, bytes);
+}
+
+/// Size conversion must not detach a peer's equal-numbered backing block.
+#[test]
+fn transfer_keeps_the_issuing_heap() {
+    let mut owner = Realm::new();
+    let mut peer = Realm::new();
+    let source = object(owner.construct(false, &[Value::Number(2.0)]));
+    assert_eq!(object(peer.construct(false, &[Value::Number(2.0)])), source);
+    let id = owner.id(source);
+    assert_eq!(peer.id(source), id);
+    owner
+        .buffers
+        .get_mut(&Local, &mut owner.budget, id)
+        .unwrap()
+        .1
+        .copy_from_slice(&[1, 2]);
+    peer.buffers
+        .get_mut(&Local, &mut peer.budget, id)
+        .unwrap()
+        .1
+        .copy_from_slice(&[3, 4]);
+    let CallStep::Call { resume, .. } = ready(begin(
+        &mut owner.state(),
+        Builtin::ArrayBuffer(ArrayBufferMethod::Transfer),
+        Call {
+            receiver: Value::Object(source),
+            new_target: None,
+            args: &[Value::Object(source)],
+        },
+    ))
+    .unwrap() else {
+        panic!("missing size conversion");
+    };
+    let fuel = peer.budget.used(Resource::Fuel);
+    let memory = peer.budget.used(Resource::MemoryBytes);
+    for result in [Ok(Value::Number(1.0)), Err(Value::Object(source))] {
+        let step = ready(jillclimb_buffer_builtin::resume(
+            &mut peer.state(),
+            resume,
+            result,
+        ));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    }
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+    assert_eq!(peer.budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(peer.buffers.get(id).unwrap().1, [3, 4]);
+    let fuel = owner.budget.used(Resource::Fuel);
+    // Recovering the issuing heap alone cannot authorize a different store.
+    let mut mixed = owner.state();
+    mixed.buffers = &mut peer.buffers;
+    let wrong = ready(jillclimb_buffer_builtin::resume(
+        &mut mixed,
+        resume,
+        Ok(Value::Number(1.0)),
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(owner.budget.used(Resource::Fuel), fuel);
+    assert_eq!(peer.buffers.get(id).unwrap().1, [3, 4]);
+    let CallStep::Complete(done) = ready(jillclimb_buffer_builtin::resume(
+        &mut owner.state(),
+        resume,
+        Ok(Value::Number(1.0)),
+    ))
+    .unwrap() else {
+        panic!("incomplete transfer");
+    };
+    assert!(owner.buffers.get(id).unwrap().0.is_detached());
+    assert_eq!(owner.buffers.get(owner.id(object(done))).unwrap().1, [1]);
 }

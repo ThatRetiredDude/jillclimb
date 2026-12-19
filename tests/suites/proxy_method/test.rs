@@ -4,10 +4,10 @@
 
 use jillclimb_call::BuiltinStep::{Return, Throw};
 use jillclimb_call::{BuiltinStep, CallStep};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_proxy_method::{Request, Resume, begin, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -16,8 +16,8 @@ const TRUE: Value = Value::Boolean(true);
 const FALSE: Value = Value::Boolean(false);
 
 struct Fixture {
-    budget: Budget,
-    heap: Heap<Local>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     slots: ProxySlots,
     callee: ObjectId,
     key: PropertyKey,
@@ -279,4 +279,43 @@ fn nested_effects() {
         t.heap.intrinsic(Intrinsic::ReflectGetPrototypeOf).unwrap()
     );
     assert_eq!(t.finish(proto, Value::Null), Return(Value::Null));
+}
+
+/// Equal target IDs cannot substitute another heap's missing property for
+/// a non-configurable property while the has trap runs.
+#[test]
+fn trap_keeps_its_target_heap() {
+    let mut owner = Fixture::new();
+    let mut peer = Fixture::new();
+    assert_eq!(owner.slots.target, peer.slots.target);
+    let next = owner.start(Request::Has(owner.key));
+    let local = peer.start(Request::Has(peer.key));
+    owner.define(Partial::value(TRUE));
+    let spent = peer.budget.used(Resource::Fuel);
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut peer.budget,
+            &mut owner.heap,
+            next,
+            Ok(FALSE)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    for answer in [Ok(FALSE), Err(FALSE)] {
+        let step = ready(resume(
+            &Local,
+            &mut peer.budget,
+            &mut peer.heap,
+            next,
+            answer,
+        ));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    }
+    assert_eq!(peer.budget.used(Resource::Fuel), spent);
+    owner.reject(next, FALSE);
+    assert!(matches!(
+        peer.finish(local, FALSE),
+        Return(Value::Boolean(false))
+    ));
 }

@@ -1,0 +1,6 @@
+(module (memory 1)
+         (data $a (i32.add (i32.const 0) (i32.sub (i32.const 2) (i32.const 2))) "a")
+         {} (data (i32.const -1) "b") {}
+         (data $gap (i32.const 0) "e") (data (i32.const 0) "f")
+         (func (export "scatter") (data.drop $gap))
+         (func (export "use") (memory.init $a (i32.const 0) (i32.const 0) (i32.const 1))))

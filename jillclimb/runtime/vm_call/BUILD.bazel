@@ -10,6 +10,8 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/array_await:__pkg__",
+        "//tests/suites/guest_realm/embedding:__pkg__",
+        "//tests/suites/vm_async:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/arguments",
@@ -46,6 +48,7 @@ interpreter_library(
         "//jillclimb/runtime/guest_realm",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/host_value",
         "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",

@@ -1,0 +1,9 @@
+// The trap prevents JS from wrapping the table, but its reader escapes.
+const mod = new WebAssembly.Module(new Uint8Array({module:?}));
+const table = {{}};
+try {{
+  new WebAssembly.Instance(mod, {{ m: {{ retain(get) {{ table.get = get; }} }} }});
+  throw "missing start trap";
+}} catch (error) {{
+  if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+}}

@@ -8,17 +8,22 @@ use jillclimb_call::ErrorKind;
 use jillclimb_duration::{Duration, Unit};
 use jillclimb_heap::HeapHost;
 use jillclimb_policy::Fault;
-use jillclimb_temporal::Slots;
-use jillclimb_temporal_math::{MAX_INCREMENT, Rounding, RoundingMode};
+use jillclimb_temporal::{Slots, Temporal};
+use jillclimb_temporal_math::{Increment, MAX_INCREMENT, Rounding, RoundingMode};
 use jillclimb_temporal_object::{Class, Context, Error, Instance, Integer};
 use jillclimb_temporal_read::{Cast, Request};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Operation {
-    Round,
+pub enum Direction {
     Since,
     Until,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operation {
+    Round,
+    Difference(Direction),
     Total,
 }
 
@@ -32,13 +37,25 @@ pub struct State {
     largest: Largest,
     smallest: Option<Unit>,
     mode: RoundingMode,
-    increment: u32,
+    increment: Increment,
 }
 
 impl State {
-    pub fn new<H>(
-        cx: &mut Context<'_, H>,
-        op: Operation,
+    pub fn for_difference(
+        direction: Direction,
+        receiver: Temporal,
+        options: Option<ObjectId>,
+    ) -> Self {
+        let mut state = Self::new(
+            Operation::Difference(direction),
+            Instance::Value(receiver).class(),
+        );
+        state.cursor = options.map(|id| (id, Field::Largest));
+        state
+    }
+
+    pub fn round<H>(
+        cx: &Context<'_, H>,
         receiver: Instance,
         options: Value,
     ) -> Result<Self, Error<H::Error>>
@@ -46,39 +63,60 @@ impl State {
         H: HeapHost + BigIntHost,
     {
         let class = receiver.class();
-        let mut state = Self {
+        let first = if class == Class::Duration {
+            Field::Largest
+        } else {
+            Field::Increment
+        };
+        Self::new(Operation::Round, class).with_unit(cx, first, options)
+    }
+
+    pub fn total<H>(cx: &Context<'_, H>, options: Value) -> Result<Self, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        Self::new(Operation::Total, Class::Duration).with_unit(cx, Field::Relative, options)
+    }
+
+    const fn new(op: Operation, class: Class) -> Self {
+        Self {
             op,
             class,
             cursor: None,
             largest: Largest::Unset,
             smallest: None,
-            mode: if op == Operation::Round {
+            mode: if matches!(op, Operation::Round) {
                 RoundingMode::HalfExpand
             } else {
                 RoundingMode::Trunc
             },
-            increment: 1,
-        };
-        if matches!(op, Operation::Round | Operation::Total) {
-            if matches!(options, Value::Undefined) {
-                return Err(ErrorKind::Type.into());
-            }
-            // The shorthand uses a null-prototype options object, so
-            // none of the other property reads have observable effects.
-            if let Value::String(id) = options {
-                state.smallest = Some(Unit::parse(cx.heap.string(id)?).ok_or(ErrorKind::Range)?);
-                return Ok(state);
-            }
+            increment: Increment::ONE,
         }
-        if let Some(object) = jillclimb_temporal_object::options(options)? {
-            let first = match op {
-                Operation::Total => Field::Relative,
-                Operation::Round if class != Class::Duration => Field::Increment,
-                Operation::Round | Operation::Since | Operation::Until => Field::Largest,
-            };
-            state.cursor = Some((object, first));
+    }
+
+    fn with_unit<H>(
+        mut self,
+        cx: &Context<'_, H>,
+        first: Field,
+        options: Value,
+    ) -> Result<Self, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        match options {
+            // The shorthand has no other observable property reads.
+            Value::String(id) => {
+                self.smallest = Some(Unit::parse(cx.heap.string(id)?).ok_or(ErrorKind::Range)?);
+            }
+            Value::Object(id) => self.cursor = Some((id, first)),
+            Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => return Err(ErrorKind::Type.into()),
         }
-        Ok(state)
+        Ok(self)
     }
 
     pub fn next(&self) -> Option<Request> {
@@ -97,24 +135,30 @@ impl State {
     /// If this returns a relative date operand, the caller must resolve
     /// all of its fields before requesting the next option.
     pub fn accept<H>(
-        &mut self,
+        mut self,
         cx: &mut Context<'_, H>,
         value: Value,
-    ) -> Result<Option<Value>, Error<H::Error>>
+    ) -> Result<Progress, Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
         let (object, field) = self.cursor.ok_or(Fault::InvalidState)?;
-        let mut relative = None;
         if !matches!(value, Value::Undefined) {
             match field {
-                Field::Relative => relative = Some(value),
+                Field::Relative => {
+                    let round = match self.op {
+                        Operation::Round => Some(self.largest),
+                        Operation::Total => None,
+                        Operation::Difference(_) => return Err(Fault::InvalidState.into()),
+                    };
+                    return Ok(Progress::Relative(Relative { object, round }, value));
+                }
                 Field::Increment => {
                     let n = cx.integer(value, Integer::Truncated)?;
                     if !(1.0..=f64::from(MAX_INCREMENT)).contains(&n) {
                         return Err(ErrorKind::Range.into());
                     }
-                    self.increment = to_uint32(n);
+                    self.increment = Increment::new(to_uint32(n)).ok_or(ErrorKind::Range)?;
                 }
                 Field::Mode => {
                     let Value::String(id) = value else {
@@ -143,7 +187,7 @@ impl State {
             }
         }
         self.cursor = field.after(self.op).map(|next| (object, next));
-        Ok(relative)
+        Ok(Progress::Next(self))
     }
 
     /// `other` is the matching receiver type for a difference, or the
@@ -175,11 +219,11 @@ impl State {
                     jillclimb_temporal_relative::total(d, unit, other).ok_or(ErrorKind::Range)?;
                 return Ok(Output::Number(value));
             }
-            (Operation::Since | Operation::Until, Instance::Value(t)) => {
+            (Operation::Difference(_), Instance::Value(t)) => {
                 let d = self.difference(t.slots(), other.ok_or(ErrorKind::Type)?)?;
                 Instance::Duration(d)
             }
-            (Operation::Since | Operation::Until, Instance::Duration(_))
+            (Operation::Difference(_), Instance::Duration(_))
             | (Operation::Total, Instance::Value(_)) => return Err(ErrorKind::Type),
         };
         Ok(Output::Instance(result))
@@ -198,7 +242,7 @@ impl State {
         let largest = self.largest.resolve(largest.min(r.unit));
         let d = jillclimb_temporal_relative::difference(start, end, largest, r)
             .ok_or(ErrorKind::Range)?;
-        Ok(if self.op == Operation::Since {
+        Ok(if self.op == Operation::Difference(Direction::Since) {
             d.negated()
         } else {
             d
@@ -206,7 +250,7 @@ impl State {
     }
 
     fn rounding(&self, unit: Unit) -> Rounding {
-        let mode = if self.op == Operation::Since {
+        let mode = if self.op == Operation::Difference(Direction::Since) {
             self.mode.negated()
         } else {
             self.mode
@@ -216,6 +260,32 @@ impl State {
             mode,
             increment: self.increment,
         }
+    }
+}
+
+pub enum Progress {
+    Next(State),
+    Relative(Relative, Value),
+}
+
+/// Only duration rounding reads `largestUnit` before `relativeTo`.
+/// A total starts at `relativeTo` and continues directly to `unit`.
+#[derive(Clone, Copy, Debug)]
+pub struct Relative {
+    object: ObjectId,
+    round: Option<Largest>,
+}
+
+impl Relative {
+    pub fn resume(self) -> State {
+        let (op, largest) = match self.round {
+            Some(largest) => (Operation::Round, largest),
+            None => (Operation::Total, Largest::Unset),
+        };
+        let mut state = State::new(op, Class::Duration);
+        state.largest = largest;
+        state.cursor = Field::Relative.after(op).map(|field| (self.object, field));
+        state
     }
 }
 

@@ -6,9 +6,12 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/heap:__pkg__",
+        "//tests/suites/iterator_joint:__pkg__",
+        "//tests/suites/iterator_record/clients:__pkg__",
         "//tests/suites/snapshot:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/length",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",

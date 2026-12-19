@@ -10,19 +10,19 @@ const FRACTION: u64 = HIDDEN_BIT - 1;
 const BIAS: u32 = 1023;
 const FRACTION_BITS: u32 = 52;
 const UNIT_EXPONENT: u32 = BIAS + FRACTION_BITS;
-pub const HALF: Format = Format {
+const HALF: Format = Format {
     bias: 15,
     fraction_bits: 10,
     sign: 1 << 15,
 };
-pub const SINGLE: Format = Format {
+const SINGLE: Format = Format {
     bias: 127,
     fraction_bits: 23,
     sign: 1 << 31,
 };
 
 #[derive(Clone, Copy)]
-pub struct Format {
+struct Format {
     bias: u32,
     fraction_bits: u32,
     sign: u32,
@@ -39,7 +39,7 @@ impl Format {
 
     // Round once from binary64, including at the subnormal and overflow
     // boundaries. Intermediates fit in u32 for both narrower formats.
-    pub const fn encode(self, value: f64) -> u32 {
+    const fn encode(self, value: f64) -> u32 {
         if value.is_nan() {
             return self.infinity() | (self.hidden_bit() >> 1);
         }
@@ -67,7 +67,7 @@ impl Format {
         sign | base.saturating_add(round_significand(value, shift))
     }
 
-    pub fn decode(self, bits: u32) -> f64 {
+    fn decode(self, bits: u32) -> f64 {
         let magnitude = bits & !self.sign;
         if magnitude > self.infinity() {
             return NAN;
@@ -94,6 +94,26 @@ impl Format {
         };
         f64::from_bits(sign | raw)
     }
+}
+
+/// Round directly to binary16 without a binary32 intermediate.
+pub const fn encode_half(value: f64) -> u16 {
+    let [lo, hi, ..] = HALF.encode(value).to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
+/// Widen binary16, canonicalizing NaNs.
+/// Checked by `//tests/suites/binary:binary_clients`.
+pub fn decode_half(bits: u16) -> f64 {
+    HALF.decode(u32::from(bits))
+}
+
+pub const fn encode_single(value: f64) -> u32 {
+    SINGLE.encode(value)
+}
+
+pub fn decode_single(bits: u32) -> f64 {
+    SINGLE.decode(bits)
 }
 
 /// Round to nearest, choosing the even integer on a tie.

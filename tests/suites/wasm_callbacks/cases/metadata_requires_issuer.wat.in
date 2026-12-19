@@ -1,0 +1,5 @@
+(module
+            (func (export "f") (param {param}))
+            (tag (export "e") (param {param}))
+            (global (export "g") {param} ({param}.const 0))
+            (table (export "t") 0 funcref))

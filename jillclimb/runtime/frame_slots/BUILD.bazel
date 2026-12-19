@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "frame_slots",
+    src = "lib.rs",
+    expected_deps = ["//jillclimb/runtime/value"],
+    visibility = [
+        "//jillclimb/runtime/builtin:__pkg__",
+        "//jillclimb/runtime/builtin_work:__pkg__",
+        "//jillclimb/runtime/extension:__pkg__",
+        "//jillclimb/runtime/frames:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/value"],
+)

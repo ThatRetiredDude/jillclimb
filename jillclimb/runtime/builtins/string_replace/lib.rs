@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, Render, Strings};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter, Render, Strings};
 use jillclimb_intrinsic::StringMethod;
 use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_strings::Search;
@@ -16,10 +16,35 @@ use jillclimb_value::{ObjectId, StringId, Value};
 const TYPE_ERROR: WorkStep<Resume> =
     WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
-/// Carries only immutable string handles and pending conversion state.
+#[derive(Clone, Copy, Debug)]
+pub enum Method {
+    Replace,
+    ReplaceAll,
+}
+
+impl Method {
+    pub const fn select(method: StringMethod) -> Option<Self> {
+        if matches!(method, StringMethod::Replace) {
+            Some(Self::Replace)
+        } else if matches!(method, StringMethod::ReplaceAll) {
+            Some(Self::ReplaceAll)
+        } else {
+            None
+        }
+    }
+
+    pub const fn intrinsic(self) -> StringMethod {
+        match self {
+            Self::Replace => StringMethod::Replace,
+            Self::ReplaceAll => StringMethod::ReplaceAll,
+        }
+    }
+}
+
+/// Heap-local operands remain sealed through preparation, calls and conversion.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    callback: Callback,
+    callback: PendingGetter<Callback>,
     after: After,
 }
 
@@ -42,7 +67,7 @@ struct Callback {
 }
 
 impl Callback {
-    fn invoke<E>(self) -> Result<WorkStep<Resume>, Fault<E>> {
+    fn invoke<E>(self) -> Result<WorkStep<After>, Fault<E>> {
         let offset = u32::try_from(self.pos).map_err(|_| Fault::Overflow)?;
         Ok(WorkStep::Run(CallStep::Call {
             callee: self.callee,
@@ -52,10 +77,7 @@ impl Callback {
                 Value::Number(f64::from(offset)),
                 Value::String(self.subject),
             ]),
-            resume: Resume {
-                callback: self,
-                after: After::Called,
-            },
+            resume: After::Called,
         }))
     }
 
@@ -93,7 +115,9 @@ impl Callback {
                 ))
                 .await?
                 .ok_or(Fault::InvalidState)?;
-                return self.invoke();
+                let step = self.invoke()?;
+                let callback = heap.suspend_getter(self)?;
+                return Ok(step.map_resume(|after| Resume { callback, after }));
             }
             values
         };
@@ -180,14 +204,14 @@ impl<H: Host> Render<H> for &Replace<'_> {
             match &self.material {
                 Material::Template(text) => {
                     let template = text.units(strings)?;
-                    let mut scan = Template::new(0, false);
+                    let mut scan = Template::plain();
                     while let Some(piece) = scan.next_funded(host, budget, template).await? {
                         let text = match piece {
                             Piece::Text(range) => template.get(range),
                             Piece::Prefix => input.get(..pos),
                             Piece::Match => Some(needle),
                             Piece::Suffix => input.get(last..),
-                            Piece::Capture(_) | Piece::Named(_) => return Err(Fault::InvalidState),
+                            Piece::Capture(never) => match never {},
                         };
                         append(text.ok_or(Fault::InvalidState)?, budget).await?;
                     }
@@ -255,12 +279,13 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: StringMethod,
+    method: Method,
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() || matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
@@ -290,7 +315,7 @@ pub async fn replace<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: StringMethod,
+    method: Method,
     input: Text,
     search: Value,
     replacement: Value,
@@ -298,9 +323,7 @@ pub async fn replace<H>(
 where
     H: HeapHost,
 {
-    if !matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
-        return Err(Fault::InvalidState);
-    }
+    heap.check_payer(budget)?;
     pin!(budget.charge_fuel(host, 1)).await?;
     let Some(needle) = Text::new(search)? else {
         return Ok(TYPE_ERROR);
@@ -337,7 +360,7 @@ where
             Value::String(string),
         ))));
     };
-    let all = method == StringMethod::ReplaceAll;
+    let all = matches!(method, Method::ReplaceAll);
     let Some(template) = template else {
         let Value::Object(callee) = replacement else {
             return Err(Fault::InvalidState);
@@ -381,15 +404,11 @@ where
         } else {
             WorkStep::Prepare {
                 slots: count,
-                resume: Resume {
-                    callback,
-                    after: After::Prepared,
-                },
+                resume: After::Prepared,
             }
         };
-        budget.check(host)?;
-        batch.commit();
-        return Ok(step);
+        let callback = batch.publish_getter(host, budget, callback)?;
+        return Ok(step.map_resume(|after| Resume { callback, after }));
     };
     let replace = Replace {
         input,
@@ -406,7 +425,6 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    _call: Call<'_>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
@@ -414,8 +432,9 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let callback = resume.callback.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
-    let callback = resume.callback;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let value = match result {
@@ -434,7 +453,9 @@ where
             if !matches!(value, Value::Undefined) {
                 return Err(Fault::InvalidState);
             }
-            return callback.invoke();
+            return Ok(callback
+                .invoke()?
+                .map_resume(|after| Resume { after, ..resume }));
         }
         After::Called => pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?,
         After::Convert(pending) => {
@@ -452,8 +473,8 @@ where
         pin!(callback.replace(host, budget, heap, registers, value)).await
     } else {
         Ok(WorkStep::Run(step.map_resume(|pending| Resume {
-            callback,
             after: After::Convert(pending),
+            ..resume
         })))
     }
 }
@@ -463,7 +484,7 @@ pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: StringMethod,
+    method: Method,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where

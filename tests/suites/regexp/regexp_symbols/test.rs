@@ -4,17 +4,17 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_instance::{create, read};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Fixture {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Fixture {
@@ -369,12 +369,16 @@ fn metered_iteration() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(10000));
     f.budget = Budget::new(&policy);
+    f.heap = ready(f.heap.duplicate(&Local, f.budget.host_setup().budget())).unwrap();
+    let bytes = f.budget.used(Resource::MemoryBytes);
+    assert_eq!(f.budget.used(Resource::Fuel), 0);
     assert!(matches!(
         f.call(id, RegExpMethod::Match, text),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
-    assert_eq!(f.budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
     f.budget = Budget::new(&Policy::permissive());
+    f.heap = ready(f.heap.duplicate(&Local, &mut f.budget)).unwrap();
     assert_eq!(f.get(id, "lastIndex"), Value::Number(12.0));
 }
 

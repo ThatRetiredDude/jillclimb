@@ -3,20 +3,23 @@
 
 use core::pin::pin;
 
+use jillclimb_array_join::{Method as Stringify, Render};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::{Call, CallStep, WorkStep};
 use jillclimb_constructors::Constructors;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{
-    ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod,
+    ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, SortMethod,
     TypedArrayMethod,
 };
-use jillclimb_iterator_state::State;
+use jillclimb_iterator_buffered::Method as BufferedMethod;
+use jillclimb_iterator_joint::Method as JointMethod;
+use jillclimb_iterator_state::{Command, State};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_regexp_exec::RegExpAccess;
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
 // Poll every asynchronous handler into the same slot. Returning unit
@@ -62,15 +65,6 @@ where
     const fn constructors(&self) -> Constructors<'a, H, H> {
         Constructors::new(self.host, self.programs)
     }
-
-    pub fn is_constructor(
-        &self,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        object: ObjectId,
-    ) -> Result<bool, Fault<H::Error>> {
-        jillclimb_constructors::is_constructor(self.host, budget, heap, self.programs, object)
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,29 +72,141 @@ pub enum Method {
     Aggregate,
     ToArray,
     IteratorJoin,
-    Joint(IteratorMethod),
-    JointStep(IteratorMethod),
-    Buffered(IteratorMethod),
-    Join(ArrayMethod),
-    TypedJoin(TypedArrayMethod),
+    Joint(JointMethod),
+    JointStep(Command),
+    Buffered(BufferedMethod),
+    Join(Stringify),
+    TypedJoin(Render),
     Locales(jillclimb_locale_array::Service),
-    ListFormat(jillclimb_intrinsic::ListFormatMethod),
+    ListFormat(jillclimb_list_format_call::Method),
     TypedTransform(jillclimb_typed_transform::Method),
     Sum,
-    RegExp(RegExpMethod),
+    RegExp(RegExp),
     CompareDurations,
-    From(ArrayMethod),
-    Dense(ArrayMethod),
+    From(jillclimb_array_from::Method),
+    Dense(jillclimb_array_dense::Method),
     Flat(jillclimb_array_flat::Method),
-    Sort(ArrayMethod),
-    TypedSort(TypedArrayMethod),
+    Sort(SortMethod),
+    TypedSort(SortMethod),
     TypedFactory(jillclimb_typed_factory::Method),
-    String(StringMethod),
-    Replace(StringMethod),
+    String(jillclimb_string_arguments::Method),
+    Replace(jillclimb_string_call::Replacement),
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Resume {
+pub enum RegExp {
+    Match,
+    Protocol(jillclimb_regexp_protocol::Method),
+    Replace,
+    Split,
+}
+
+impl RegExp {
+    const fn select(method: RegExpMethod) -> Option<Self> {
+        if matches!(method, RegExpMethod::Match) {
+            Some(Self::Match)
+        } else if matches!(method, RegExpMethod::Replace) {
+            Some(Self::Replace)
+        } else if matches!(method, RegExpMethod::Split) {
+            Some(Self::Split)
+        } else if let Some(protocol) = jillclimb_regexp_protocol::Method::select(method) {
+            Some(Self::Protocol(protocol))
+        } else {
+            None
+        }
+    }
+}
+
+/// A guest reply and a register allocation advance different operations.
+/// Keeping the saved step private prevents substituting a throw for a
+/// successful allocation or skipping a guest callback.
+#[derive(Clone, Copy, Debug)]
+pub enum Step<'a> {
+    Run(CallStep<Resume<'a>>),
+    Prepare(Preparation<Resume<'a>>),
+}
+
+impl<'a> Step<'a> {
+    fn from_work(step: &WorkStep<Next>, slots: usize, args: &'a [Value]) -> Self {
+        match *step {
+            WorkStep::Run(step) => Self::Run(step.map_resume(|next| Resume {
+                state: WorkState { next, slots },
+                args,
+            })),
+            WorkStep::Prepare { slots, resume } => Self::Prepare(Preparation(Resume {
+                state: WorkState {
+                    next: resume,
+                    slots,
+                },
+                args,
+            })),
+        }
+    }
+}
+
+/// Direct calls keep the original argument slice, even across scratch growth.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume<'a> {
+    state: WorkState,
+    args: &'a [Value],
+}
+
+impl Resume<'_> {
+    pub fn park(self, slots: jillclimb_frame_slots::ArgumentSlots<'_>) -> Option<Parked> {
+        slots.park(self.args, self.state).map(Parked)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Parked(jillclimb_frame_slots::Saved<WorkState>);
+
+#[derive(Clone, Copy, Debug)]
+struct WorkState {
+    next: Next,
+    slots: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Preparation<R>(R);
+
+impl Preparation<Resume<'_>> {
+    pub const fn slots(self) -> usize {
+        self.0.state.slots
+    }
+
+    pub fn park(
+        self,
+        slots: jillclimb_frame_slots::ArgumentSlots<'_>,
+    ) -> Option<Preparation<Parked>> {
+        self.0.park(slots).map(Preparation)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Reply<R> {
+    Guest(R, Result<Value, Value>),
+    Prepared(Preparation<R>),
+}
+
+impl Reply<Parked> {
+    /// After a guest call or stack growth the VM must borrow the live slots again.
+    pub fn in_frame(
+        self,
+        slots: jillclimb_frame_slots::ArgumentSlots<'_>,
+    ) -> Option<Reply<Resume<'_>>> {
+        let bind = |parked: Parked| {
+            let (state, args) = parked.0.enter(slots)?;
+            Some(Resume { state, args })
+        };
+        Some(match self {
+            Self::Guest(next, result) => Reply::Guest(bind(next)?, result),
+            Self::Prepared(Preparation(next)) => Reply::Prepared(Preparation(bind(next)?)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
     Aggregate(jillclimb_aggregate_builtin::Resume),
     Iterator(IteratorResume),
     Join(jillclimb_array_join::Resume),
@@ -115,14 +221,14 @@ pub enum Resume {
     Sort(jillclimb_array_sort::Resume),
     Typed(TypedResume),
     String(jillclimb_string_arguments::Resume),
-    Replace(jillclimb_string_call::Resume),
+    Replace(jillclimb_string_call::WorkResume),
 }
 
 /// A suspended iterator operation retains its own progress and uses the
 /// register window from the same guest frame after each callback.
 #[derive(Clone, Copy, Debug)]
-pub enum IteratorResume {
-    ToArray(jillclimb_iterator_list::Resume),
+enum IteratorResume {
+    ToArray(jillclimb_iterator_list::ToArray),
     Join(jillclimb_iterator_join::Resume),
     Joint(jillclimb_iterator_joint::Resume),
     JointStep(jillclimb_iterator_joint_step::Resume),
@@ -135,7 +241,7 @@ impl IteratorResume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
+        args: &[Value],
         registers: &mut [Value],
         result: Result<Value, Value>,
     ) -> Result<WorkStep<Self>, Fault<H::Error>>
@@ -147,12 +253,12 @@ impl IteratorResume {
             Self::Buffered(next) => invoke!(
                 output,
                 Self::Buffered,
-                next.resume(host, budget, heap, call, registers, result)
+                next.resume(host, budget, heap, registers, result)
             ),
             Self::Joint(next) => invoke!(
                 output,
                 Self::Joint,
-                next.resume(host, budget, heap, call, registers, result)
+                next.resume(host, budget, heap, args, registers, result)
             ),
             Self::JointStep(next) => invoke!(
                 output,
@@ -177,7 +283,7 @@ impl IteratorResume {
 /// Resume against the current buffers, including any guest resize, after
 /// borrowing the shared stores once. Inactive calls need no native frames.
 #[derive(Clone, Copy, Debug)]
-pub enum TypedResume {
+enum TypedResume {
     Transform(jillclimb_typed_transform::Resume),
     Sort(jillclimb_typed_sort::Resume),
     Factory(jillclimb_typed_factory::Resume),
@@ -187,28 +293,28 @@ impl TypedResume {
     async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
+        args: &[Value],
         registers: &mut [Value],
         result: Result<Value, Value>,
-        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+        output: &mut Result<WorkStep<Next>, Fault<H::Error>>,
     ) where
         H: HeapHost + BigIntHost + BufferHost,
     {
         match self {
             Self::Transform(next) => invoke!(
                 *output,
-                |next| Resume::Typed(Self::Transform(next)),
-                next.resume(views, call, registers, result)
+                |next| Next::Typed(Self::Transform(next)),
+                next.resume(views, registers, result)
             ),
             Self::Sort(next) => invoke!(
                 *output,
-                |next| Resume::Typed(Self::Sort(next)),
+                |next| Next::Typed(Self::Sort(next)),
                 jillclimb_typed_sort::resume(views, registers, next, result)
             ),
             Self::Factory(next) => invoke!(
                 *output,
-                |next| Resume::Typed(Self::Factory(next)),
-                next.resume(views, call, registers, result)
+                |next| Next::Typed(Self::Factory(next)),
+                next.resume(views, args, registers, result)
             ),
         }
     }
@@ -217,7 +323,7 @@ impl TypedResume {
 /// The regular expression protocols share the caller's result slot across
 /// initial dispatch and all returns from guest callbacks.
 #[derive(Clone, Copy, Debug)]
-pub enum RegExpResume {
+enum RegExpResume {
     Match(jillclimb_regexp_match_call::Resume),
     Protocol(jillclimb_regexp_protocol::Resume),
     Replace(jillclimb_regexp_replace_call::Resume),
@@ -229,47 +335,30 @@ impl RegExpResume {
         constructors: Constructors<'_, H, H>,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        method: RegExpMethod,
+        method: RegExp,
         call: Call<'_>,
-        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+        output: &mut Result<WorkStep<Next>, Fault<H::Error>>,
     ) where
         H: HeapHost + ProgramHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let host = constructors.host();
         match method {
-            RegExpMethod::Match => invoke!(
+            RegExp::Match => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Match(next)),
+                |next| Next::RegExp(Self::Match(next)),
                 jillclimb_regexp_match_call::begin(host, budget, heap, call)
             ),
-            RegExpMethod::Replace => invoke!(
+            RegExp::Replace => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Replace(next)),
+                |next| Next::RegExp(Self::Replace(next)),
                 jillclimb_regexp_replace_call::begin(host, budget, heap, call)
             ),
-            RegExpMethod::Split => invoke!(
+            RegExp::Split => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Split(next)),
+                |next| Next::RegExp(Self::Split(next)),
                 jillclimb_regexp_split_call::begin(host, budget, heap, call, constructors.check())
             ),
-            RegExpMethod::Constructor
-            | RegExpMethod::Escape
-            | RegExpMethod::Species
-            | RegExpMethod::Source
-            | RegExpMethod::Flags
-            | RegExpMethod::HasIndices
-            | RegExpMethod::Global
-            | RegExpMethod::IgnoreCase
-            | RegExpMethod::Multiline
-            | RegExpMethod::DotAll
-            | RegExpMethod::Unicode
-            | RegExpMethod::UnicodeSets
-            | RegExpMethod::Sticky
-            | RegExpMethod::Exec
-            | RegExpMethod::Test
-            | RegExpMethod::ToString
-            | RegExpMethod::Compile => *output = Err(Fault::InvalidState),
-            RegExpMethod::MatchAll | RegExpMethod::Search | RegExpMethod::Next => {
+            RegExp::Protocol(method) => {
                 pin!(jillclimb_call::map_into(
                     pin!(jillclimb_regexp_protocol::begin(
                         host,
@@ -294,7 +383,7 @@ impl RegExpResume {
         heap: &mut Heap<H>,
         registers: &mut [Value],
         result: Result<Value, Value>,
-        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+        output: &mut Result<WorkStep<Next>, Fault<H::Error>>,
     ) where
         H: HeapHost + ProgramHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
@@ -302,17 +391,17 @@ impl RegExpResume {
         match self {
             Self::Match(next) => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Match(next)),
+                |next| Next::RegExp(Self::Match(next)),
                 jillclimb_regexp_match_call::resume(host, budget, heap, registers, next, result)
             ),
             Self::Replace(next) => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Replace(next)),
+                |next| Next::RegExp(Self::Replace(next)),
                 jillclimb_regexp_replace_call::resume(host, budget, heap, registers, next, result)
             ),
             Self::Split(next) => invoke!(
                 *output,
-                |next| Resume::RegExp(Self::Split(next)),
+                |next| Next::RegExp(Self::Split(next)),
                 jillclimb_regexp_split_call::resume(
                     host,
                     budget,
@@ -352,16 +441,20 @@ pub fn resolve_for<H>(
 where
     H: HeapHost,
 {
-    if let Builtin::Iterator(method @ (IteratorMethod::HelperNext | IteratorMethod::HelperReturn)) =
-        builtin
-        && let Value::Object(object) = receiver
-    {
+    let command = if let Builtin::Iterator(IteratorMethod::HelperNext) = builtin {
+        Command::Next
+    } else if let Builtin::Iterator(IteratorMethod::HelperReturn) = builtin {
+        Command::Return
+    } else {
+        return Ok(resolve(builtin));
+    };
+    if let Value::Object(object) = receiver {
         let kind = heap.kind(object)?;
         if matches!(kind, ObjectKind::JointIterator(_)) {
-            return Ok(Some(Method::JointStep(method)));
+            return Ok(Some(Method::JointStep(command)));
         }
         if matches!(kind, ObjectKind::IteratorHelper(State::Buffered(_))) {
-            return Ok(Some(Method::Buffered(method)));
+            return Ok(Some(Method::Buffered(BufferedMethod::Helper(command))));
         }
     }
     Ok(resolve(builtin))
@@ -374,15 +467,20 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Error(jillclimb_intrinsic::ErrorMethod::AggregateError) = builtin {
         return Some(Method::Aggregate);
     }
-    if let Builtin::Iterator(method @ (IteratorMethod::Chunks | IteratorMethod::Windows)) = builtin
-    {
-        return Some(Method::Buffered(method));
+    if let Builtin::Iterator(IteratorMethod::Chunks) = builtin {
+        return Some(Method::Buffered(BufferedMethod::Chunks));
     }
-    if let Builtin::Iterator(
-        method @ (IteratorMethod::Concat | IteratorMethod::Zip | IteratorMethod::ZipKeyed),
-    ) = builtin
-    {
-        return Some(Method::Joint(method));
+    if let Builtin::Iterator(IteratorMethod::Windows) = builtin {
+        return Some(Method::Buffered(BufferedMethod::Windows));
+    }
+    if let Builtin::Iterator(IteratorMethod::Concat) = builtin {
+        return Some(Method::Joint(JointMethod::Concat));
+    }
+    if let Builtin::Iterator(IteratorMethod::Zip) = builtin {
+        return Some(Method::Joint(JointMethod::Zip));
+    }
+    if let Builtin::Iterator(IteratorMethod::ZipKeyed) = builtin {
+        return Some(Method::Joint(JointMethod::ZipKeyed));
     }
     if let Builtin::Iterator(IteratorMethod::ToArray) = builtin {
         return Some(Method::ToArray);
@@ -390,19 +488,20 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Iterator(IteratorMethod::Join) = builtin {
         return Some(Method::IteratorJoin);
     }
-    if let Builtin::Array(method) = builtin
-        && jillclimb_array_join::handles(method)
-    {
-        return Some(Method::Join(method));
+    if let Builtin::Array(ArrayMethod::Join) = builtin {
+        return Some(Method::Join(Stringify::Render(Render::Join)));
+    }
+    if let Builtin::Array(ArrayMethod::ToLocaleString) = builtin {
+        return Some(Method::Join(Stringify::Render(Render::ToLocaleString)));
+    }
+    if let Builtin::Array(ArrayMethod::ToString) = builtin {
+        return Some(Method::Join(Stringify::ToString));
     }
     if let Some(service) = jillclimb_locale_array::Service::resolve(builtin) {
         return Some(Method::Locales(service));
     }
     if let Builtin::ListFormat(method) = builtin
-        && !matches!(
-            method,
-            jillclimb_intrinsic::ListFormatMethod::SupportedLocalesOf
-        )
+        && let Some(method) = jillclimb_list_format_call::Method::select(method)
     {
         return Some(Method::ListFormat(method));
     }
@@ -410,23 +509,21 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
         return Some(Method::Sum);
     }
     if let Builtin::RegExp(method) = builtin
-        && matches!(
-            method,
-            RegExpMethod::Match
-                | RegExpMethod::MatchAll
-                | RegExpMethod::Next
-                | RegExpMethod::Replace
-                | RegExpMethod::Search
-                | RegExpMethod::Split
-        )
+        && let Some(method) = RegExp::select(method)
     {
         return Some(Method::RegExp(method));
     }
-    if let Builtin::Array(method @ (ArrayMethod::From | ArrayMethod::Of)) = builtin {
-        return Some(Method::From(method));
+    if let Builtin::Array(ArrayMethod::From) = builtin {
+        return Some(Method::From(jillclimb_array_from::Method::From));
     }
-    if let Builtin::Array(method @ (ArrayMethod::With | ArrayMethod::ToReversed)) = builtin {
-        return Some(Method::Dense(method));
+    if let Builtin::Array(ArrayMethod::Of) = builtin {
+        return Some(Method::From(jillclimb_array_from::Method::Of));
+    }
+    if let Builtin::Array(ArrayMethod::With) = builtin {
+        return Some(Method::Dense(jillclimb_array_dense::Method::With));
+    }
+    if let Builtin::Array(ArrayMethod::ToReversed) = builtin {
+        return Some(Method::Dense(jillclimb_array_dense::Method::ToReversed));
     }
     if let Builtin::Array(ArrayMethod::Flat) = builtin {
         return Some(Method::Flat(jillclimb_array_flat::Method::Flat));
@@ -434,22 +531,17 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Array(ArrayMethod::FlatMap) = builtin {
         return Some(Method::Flat(jillclimb_array_flat::Method::FlatMap));
     }
-    if let Builtin::Array(method) = builtin
-        && jillclimb_array_sort::handles(method)
-    {
-        return Some(Method::Sort(method));
+    if let Builtin::Array(ArrayMethod::Sort) = builtin {
+        return Some(Method::Sort(SortMethod::Sort));
+    }
+    if let Builtin::Array(ArrayMethod::ToSorted) = builtin {
+        return Some(Method::Sort(SortMethod::ToSorted));
     }
     if let Builtin::String(method) = builtin {
-        if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
+        if let Some(method) = jillclimb_string_call::Replacement::select(method) {
             return Some(Method::Replace(method));
         }
-        if matches!(
-            method,
-            StringMethod::Concat
-                | StringMethod::Raw
-                | StringMethod::FromCodePoint
-                | StringMethod::FromCharCode
-        ) {
+        if let Some(method) = jillclimb_string_arguments::Method::select(method) {
             return Some(Method::String(method));
         }
     }
@@ -457,27 +549,33 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
         if let Some(transform) = jillclimb_typed_transform::Method::select(method) {
             return Some(Method::TypedTransform(transform));
         }
-        if jillclimb_typed_sort::handles(method) {
-            return Some(Method::TypedSort(method));
+        if matches!(method, TypedArrayMethod::Sort) {
+            return Some(Method::TypedSort(SortMethod::Sort));
+        }
+        if matches!(method, TypedArrayMethod::ToSorted) {
+            return Some(Method::TypedSort(SortMethod::ToSorted));
         }
         if let Some(factory) = jillclimb_typed_factory::Method::select(method) {
             return Some(Method::TypedFactory(factory));
         }
-        if jillclimb_array_join::handles_typed(method) {
-            return Some(Method::TypedJoin(method));
+        if matches!(method, TypedArrayMethod::Join) {
+            return Some(Method::TypedJoin(Render::Join));
+        }
+        if matches!(method, TypedArrayMethod::ToLocaleString) {
+            return Some(Method::TypedJoin(Render::ToLocaleString));
         }
     }
     None
 }
 
 /// The VM checks all incoming handles before dispatching a built-in.
-pub async fn begin<H>(
+pub async fn begin<'f, H>(
     context: Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: Method,
-    call: Call<'_>,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    call: Call<'f>,
+) -> Result<Step<'f>, Fault<H::Error>>
 where
     H: HeapHost
         + BigIntHost
@@ -489,65 +587,66 @@ where
     let mut output = Err(Fault::InvalidState);
     match method {
         Method::CompareDurations => {
-            return Ok(jillclimb_temporal_compare::begin(call).map_resume(Resume::CompareDurations));
+            output = jillclimb_temporal_compare::begin(heap, call)
+                .map(|step| step.map_resume(Next::CompareDurations));
         }
         Method::Aggregate => invoke!(
             output,
-            Resume::Aggregate,
+            Next::Aggregate,
             jillclimb_aggregate_builtin::begin(host, budget, heap, call)
         ),
         Method::Buffered(method) => invoke!(
             output,
-            |next| Resume::Iterator(IteratorResume::Buffered(next)),
+            |next| Next::Iterator(IteratorResume::Buffered(next)),
             jillclimb_iterator_buffered::begin(host, budget, heap, method, call)
         ),
         Method::Joint(method) => invoke!(
             output,
-            |next| Resume::Iterator(IteratorResume::Joint(next)),
+            |next| Next::Iterator(IteratorResume::Joint(next)),
             jillclimb_iterator_joint::begin(host, budget, heap, method, call)
         ),
         Method::JointStep(method) => invoke!(
             output,
-            |next| Resume::Iterator(IteratorResume::JointStep(next)),
+            |next| Next::Iterator(IteratorResume::JointStep(next)),
             jillclimb_iterator_joint_step::begin(host, budget, heap, method, call)
         ),
         Method::ToArray => {
-            let step = jillclimb_iterator_list::to_array(host, budget, heap, call)?;
-            return Ok(step.map_resume(|next| Resume::Iterator(IteratorResume::ToArray(next))));
+            output = jillclimb_iterator_list::to_array(host, budget, heap, call)
+                .map(|step| step.map_resume(|next| Next::Iterator(IteratorResume::ToArray(next))));
         }
         Method::IteratorJoin => invoke!(
             output,
-            |next| Resume::Iterator(IteratorResume::Join(next)),
+            |next| Next::Iterator(IteratorResume::Join(next)),
             jillclimb_iterator_join::begin(host, budget, heap, call)
         ),
         Method::Join(method) => invoke!(
             output,
-            Resume::Join,
+            Next::Join,
             jillclimb_array_join::begin(host, budget, heap, method, call)
         ),
         Method::TypedJoin(method) => invoke!(
             output,
-            Resume::Join,
+            Next::Join,
             jillclimb_array_join::begin_typed(&mut context.views(budget, heap), method, call)
         ),
         Method::Locales(service) => invoke!(
             output,
-            Resume::Locales,
+            Next::Locales,
             service.begin(host, budget, heap, call)
         ),
         Method::ListFormat(method) => invoke!(
             output,
-            Resume::ListFormat,
+            Next::ListFormat,
             jillclimb_list_format_call::begin(host, budget, heap, method, call)
         ),
         Method::TypedTransform(method) => invoke!(
             output,
-            |next| Resume::Typed(TypedResume::Transform(next)),
+            |next| Next::Typed(TypedResume::Transform(next)),
             method.begin(&mut context.views(budget, heap), call)
         ),
         Method::Sum => invoke!(
             output,
-            Resume::Sum,
+            Next::Sum,
             jillclimb_math_sum::begin(host, budget, heap, call)
         ),
         Method::RegExp(method) => {
@@ -564,9 +663,9 @@ where
         Method::From(method) => {
             let constructors = context.constructors();
             let mut factory =
-                jillclimb_array_from::Factory::new(host, budget, heap, call, constructors.check());
+                jillclimb_array_from::Factory::new(host, budget, heap, constructors.check());
             pin!(jillclimb_call::map_into(
-                pin!(factory.begin(method)),
+                pin!(factory.begin(method, call)),
                 factory_result,
                 &mut output
             ))
@@ -574,54 +673,52 @@ where
         }
         Method::Dense(method) => invoke!(
             output,
-            Resume::Dense,
+            Next::Dense,
             jillclimb_array_dense::begin(host, budget, heap, method, call)
         ),
         Method::Flat(method) => invoke!(
             output,
-            Resume::Flat,
+            Next::Flat,
             jillclimb_array_flat::begin(host, budget, heap, method, call)
         ),
         Method::Sort(method) => invoke!(
             output,
-            Resume::Sort,
+            Next::Sort,
             jillclimb_array_sort::begin(host, budget, heap, method, call)
         ),
         Method::TypedSort(method) => {
-            let step = jillclimb_typed_sort::begin(&mut context.views(budget, heap), method, call)?;
-            return Ok(step.map_resume(|next| Resume::Typed(TypedResume::Sort(next))));
+            output = jillclimb_typed_sort::begin(&mut context.views(budget, heap), method, call)
+                .map(|step| step.map_resume(|next| Next::Typed(TypedResume::Sort(next))));
         }
         Method::TypedFactory(method) => {
-            let target = method.target(call, |id| context.is_constructor(budget, heap, id))?;
+            let constructors = context.constructors();
             invoke!(
                 output,
-                |next| Resume::Typed(TypedResume::Factory(next)),
-                method.begin(&mut context.views(budget, heap), call, target)
+                |next| Next::Typed(TypedResume::Factory(next)),
+                method.begin(&mut context.views(budget, heap), call, constructors.check())
             )
         }
         Method::String(method) => invoke!(
             output,
-            Resume::String,
+            Next::String,
             jillclimb_string_arguments::begin(host, budget, heap, method, call)
         ),
         Method::Replace(method) => invoke!(
             output,
-            Resume::Replace,
+            Next::Replace,
             jillclimb_string_call::begin_work(host, budget, heap, method, call)
         ),
     }
-    output
+    output.map(|step| Step::from_work(&step, 0, call.args))
 }
 
-pub async fn resume<H>(
+pub async fn resume<'f, H>(
     context: Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
     registers: &mut [Value],
-    next: Resume,
-    result: Result<Value, Value>,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    reply: Reply<Resume<'f>>,
+) -> Result<Step<'f>, Fault<H::Error>>
 where
     H: HeapHost
         + BigIntHost
@@ -631,8 +728,25 @@ where
 {
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
+    let (
+        Resume {
+            state: WorkState { next, slots },
+            args,
+        },
+        result,
+    ) = match reply {
+        Reply::Guest(next, result) => {
+            let (Ok(value) | Err(value)) = result;
+            heap.check_value(value)?;
+            (next, result)
+        }
+        Reply::Prepared(Preparation(next)) => (next, Ok(Value::Undefined)),
+    };
+    if slots != registers.len() {
+        return Err(Fault::InvalidState);
+    }
     match next {
-        Resume::CompareDurations(next) => {
+        Next::CompareDurations(next) => {
             let mut cx = jillclimb_temporal_compare::Context {
                 host,
                 budget,
@@ -641,49 +755,43 @@ where
             };
             pin!(jillclimb_call::map_into(
                 pin!(jillclimb_temporal_compare::resume(
-                    &mut cx, call, registers, next, result
+                    &mut cx, registers, next, result
                 )),
                 compare_result,
                 &mut output,
             ))
             .await
         }
-        Resume::Aggregate(next) => invoke!(
+        Next::Aggregate(next) => invoke!(
             output,
-            Resume::Aggregate,
-            jillclimb_aggregate_builtin::resume(host, budget, heap, call, registers, next, result)
+            Next::Aggregate,
+            jillclimb_aggregate_builtin::resume(host, budget, heap, registers, next, result)
         ),
-        Resume::Iterator(next) => invoke!(
+        Next::Iterator(next) => invoke!(
             output,
-            Resume::Iterator,
-            next.resume(host, budget, heap, call, registers, result)
+            Next::Iterator,
+            next.resume(host, budget, heap, args, registers, result)
         ),
-        Resume::Join(next) => invoke!(
+        Next::Join(next) => invoke!(
             output,
-            Resume::Join,
-            jillclimb_array_join::resume(
-                &mut context.views(budget, heap),
-                call,
-                registers,
-                next,
-                result
-            )
+            Next::Join,
+            jillclimb_array_join::resume(&mut context.views(budget, heap), registers, next, result)
         ),
-        Resume::Locales(next) => invoke!(
+        Next::Locales(next) => invoke!(
             output,
-            Resume::Locales,
-            next.resume(host, budget, heap, call, registers, result)
+            Next::Locales,
+            next.resume(host, budget, heap, registers, result)
         ),
-        Resume::ListFormat(next) => invoke!(
+        Next::ListFormat(next) => invoke!(
             output,
-            Resume::ListFormat,
-            jillclimb_list_format_call::resume(host, budget, heap, call, registers, next, result)
+            Next::ListFormat,
+            jillclimb_list_format_call::resume(host, budget, heap, registers, next, result)
         ),
-        Resume::Sum(next) => {
+        Next::Sum(next) => {
             let step = jillclimb_math_sum::resume(host, budget, heap, registers, next, result)?;
-            return Ok(step.map_resume(Resume::Sum));
+            output = Ok(step.map_resume(Next::Sum));
         }
-        Resume::RegExp(next) => {
+        Next::RegExp(next) => {
             pin!(next.resume(
                 context.constructors(),
                 budget,
@@ -694,30 +802,30 @@ where
             ))
             .await;
         }
-        Resume::From(next) => {
+        Next::From(next) => {
             let constructors = context.constructors();
             let mut factory =
-                jillclimb_array_from::Factory::new(host, budget, heap, call, constructors.check());
+                jillclimb_array_from::Factory::new(host, budget, heap, constructors.check());
             pin!(jillclimb_call::map_into(
-                pin!(factory.resume(next, result)),
+                pin!(factory.resume(next, args, result)),
                 factory_result,
                 &mut output
             ))
             .await
         }
-        Resume::Dense(next) => invoke!(
+        Next::Dense(next) => invoke!(
             output,
-            Resume::Dense,
-            jillclimb_array_dense::resume(host, budget, heap, call, registers, next, result)
+            Next::Dense,
+            jillclimb_array_dense::resume(host, budget, heap, registers, next, result)
         ),
-        Resume::Flat(next) => invoke!(
+        Next::Flat(next) => invoke!(
             output,
-            Resume::Flat,
-            jillclimb_array_flat::resume(host, budget, heap, call, registers, next, result)
+            Next::Flat,
+            jillclimb_array_flat::resume(host, budget, heap, registers, next, result)
         ),
-        Resume::Sort(next) => invoke!(
+        Next::Sort(next) => invoke!(
             output,
-            Resume::Sort,
+            Next::Sort,
             jillclimb_array_sort::resume(
                 host,
                 budget,
@@ -728,32 +836,32 @@ where
                 result
             )
         ),
-        Resume::Typed(next) => {
+        Next::Typed(next) => {
             let mut views = context.views(budget, heap);
-            pin!(next.resume(&mut views, call, registers, result, &mut output)).await;
+            pin!(next.resume(&mut views, args, registers, result, &mut output)).await;
         }
-        Resume::String(next) => invoke!(
+        Next::String(next) => invoke!(
             output,
-            Resume::String,
-            jillclimb_string_arguments::resume(host, budget, heap, call, registers, next, result)
+            Next::String,
+            jillclimb_string_arguments::resume(host, budget, heap, args, registers, next, result)
         ),
-        Resume::Replace(next) => invoke!(
+        Next::Replace(next) => invoke!(
             output,
-            Resume::Replace,
-            jillclimb_string_call::resume_work(host, budget, heap, call, registers, next, result)
+            Next::Replace,
+            jillclimb_string_call::resume_work(host, budget, heap, registers, next, result)
         ),
     }
-    output
+    output.map(|step| Step::from_work(&step, slots, args))
 }
 
-fn factory_result(step: CallStep<jillclimb_array_from::Resume>) -> WorkStep<Resume> {
-    WorkStep::Run(step.map_resume(Resume::From))
+fn factory_result(step: CallStep<jillclimb_array_from::Resume>) -> WorkStep<Next> {
+    WorkStep::Run(step.map_resume(Next::From))
 }
 
-fn protocol(step: CallStep<jillclimb_regexp_protocol::Resume>) -> WorkStep<Resume> {
-    WorkStep::Run(step.map_resume(|next| Resume::RegExp(RegExpResume::Protocol(next))))
+fn protocol(step: CallStep<jillclimb_regexp_protocol::Resume>) -> WorkStep<Next> {
+    WorkStep::Run(step.map_resume(|next| Next::RegExp(RegExpResume::Protocol(next))))
 }
 
-fn compare_result(step: CallStep<jillclimb_temporal_compare::Resume>) -> WorkStep<Resume> {
-    WorkStep::Run(step.map_resume(Resume::CompareDurations))
+fn compare_result(step: CallStep<jillclimb_temporal_compare::Resume>) -> WorkStep<Next> {
+    WorkStep::Run(step.map_resume(Next::CompareDurations))
 }

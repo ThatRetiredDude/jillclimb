@@ -18,6 +18,8 @@ host_test(
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
+        "//lib/runtime/buffer_bytes",
+        "//lib/runtime/mirror",
         "//tests/suites/heap_test_host",
     ],
 )

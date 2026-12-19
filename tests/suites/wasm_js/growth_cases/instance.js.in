@@ -1,0 +1,20 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+let reads = 0;
+const target = new Proxy(WebAssembly.Instance, {{
+  get(object, key) {{
+    if (key === "prototype") ++reads;
+    return object[key];
+  }},
+}});
+let refused = false;
+try {{
+  Reflect.construct(WebAssembly.Instance, [module], target);
+}} catch (error) {{
+  refused = error === null;
+}}
+const before = reads;
+const instance = Reflect.construct(WebAssembly.Instance, [module], target);
+const expected = refused ? 0 : 1;
+before === expected && reads === expected + 1 && instance instanceof WebAssembly.Instance
+  ? reads
+  : -1;

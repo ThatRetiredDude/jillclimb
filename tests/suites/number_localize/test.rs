@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use jillclimb_number_localize::{Localized, Part};
+use jillclimb_number_localize::{Finite, Localized, Part};
 use jillclimb_number_round::{Magnitude, WIDTH};
 use jillclimb_number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
@@ -74,18 +74,17 @@ fn real_values() {
         (-0.0, "0"),
         (f64::from_bits(1), "0"),
     ] {
-        let rounded = Localized::real(value, options, &mut digits).unwrap();
+        let rounded = Localized::real(Finite::new(value).unwrap(), options, &mut digits).unwrap();
         assert_eq!(render(&rounded), expected);
     }
     assert_eq!(format(1.0005, options), "1.001");
     assert_eq!(format(-0.0, options), "-0");
-    assert!(Localized::real(f64::INFINITY, options, &mut digits).is_err());
     let precise = Options {
         grouping: Grouping::Off,
         digits: DigitOptions::new(1, Precision::Fraction(Range { min: 100, max: 100 }), 1).unwrap(),
         ..options
     };
-    let max = Localized::real(f64::MAX, precise, &mut digits).unwrap();
+    let max = Localized::real(Finite::new(f64::MAX).unwrap(), precise, &mut digits).unwrap();
     assert_eq!(render(&max), format!("{:.100}", f64::MAX));
 }
 

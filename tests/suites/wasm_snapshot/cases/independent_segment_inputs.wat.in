@@ -1,0 +1,2 @@
+(module (import "" "" (global i32)) (import "" "a" (global i32))
+            (import "" "a" (global i32)) {imports} (global i32 (i32.const 0)) (func) {segment})

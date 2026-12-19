@@ -216,3 +216,18 @@ fn nested_option_getters() {
         .join()
         .unwrap();
 }
+
+/// Fractional precision rejects wrapping and nonfinite Numbers before
+/// consulting roundingMode, even when smallestUnit would override it.
+#[test]
+fn original_precision() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, include_str!("cases/original_precision.js"));
+}
+
+/// Recursive formatting of a second receiver cannot redirect the first.
+#[test]
+fn nested_receiver() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, include_str!("cases/nested_receiver.js"));
+}

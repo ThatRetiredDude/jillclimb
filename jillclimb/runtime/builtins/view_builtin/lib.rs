@@ -14,7 +14,7 @@ use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_typed_create::Creation;
 use jillclimb_typed_index::Index;
-use jillclimb_typed_write::Update;
+use jillclimb_typed_write::{Target, Update};
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
@@ -88,7 +88,7 @@ where
     if let Some(edit) = jillclimb_typed_mutation::Method::select(method) {
         return direct(pin!(edit.begin(&mut state, call)).await?);
     }
-    if jillclimb_uint8_builtin::handles(method) {
+    if let Some(method) = jillclimb_uint8_builtin::Method::parse(method) {
         return direct(pin!(jillclimb_uint8_builtin::begin(&mut state, method, call)).await?);
     }
     let value = match typed(&mut state, method, call) {
@@ -156,6 +156,13 @@ where
     if !matches!(state.heap.kind(object)?, ObjectKind::TypedArray { .. }) {
         return Err(Failure::Guest(ErrorKind::Type));
     }
+    if method == TypedArrayMethod::Reverse {
+        let (target, _) = Target::new(state, object)?.ok_or(Failure::Guest(ErrorKind::Type))?;
+        return Ok(Action::Update(Update::Reverse(target)));
+    }
+    if method == TypedArrayMethod::ToReversed {
+        return Ok(Action::Typed(Creation::reverse(state, object)?));
+    }
     let indexed = state.indexed(object)?;
     let shape = indexed.backing.shape;
     if method == TypedArrayMethod::Buffer {
@@ -187,24 +194,15 @@ where
         }
         return Ok(Action::Return(Value::Undefined));
     }
-    if matches!(
-        method,
-        TypedArrayMethod::Includes | TypedArrayMethod::IndexOf | TypedArrayMethod::LastIndexOf
-    ) {
+    if let Some(method) = jillclimb_typed_methods::Search::select(method) {
         return Ok(Action::Return(jillclimb_typed_methods::search(
             state, indexed, object, method, call,
         )?));
     }
-    if matches!(
-        method,
-        TypedArrayMethod::ToReversed | TypedArrayMethod::With
-    ) {
-        return Ok(Action::Typed(jillclimb_typed_methods::copy(
-            state, indexed, object, method, call,
+    if method == TypedArrayMethod::With {
+        return Ok(Action::Typed(jillclimb_typed_methods::replace(
+            state, indexed, object, call,
         )?));
-    }
-    if method == TypedArrayMethod::Reverse {
-        return Ok(Action::Update(Update::reverse(indexed, call.receiver)?));
     }
     // TODO(anp) dispatch remaining prototype methods and guest callbacks.
     Err(Fault::Unsupported.into())

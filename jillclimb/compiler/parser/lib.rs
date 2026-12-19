@@ -4,11 +4,11 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::pin::pin;
-use core::slice::SliceIndex;
 
 use jillclimb_parse_core::{Action, Context, Cursor, Error, Reader, Rule};
-use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop, live};
 use jillclimb_utf16::SourceText;
 
 pub use jillclimb_parse_context::EvalScope;
@@ -66,16 +66,16 @@ impl<H> ParseHost for H where
 }
 
 pub struct Tree<B> {
-    buffer: B,
+    nodes: Scratch<B, Node>,
     used: usize,
     bytes: usize,
     peak_frames: usize,
 }
 
 impl<B: AsRef<[Node]>> Tree<B> {
-    /// Reject a host view whose length changed after parsing.
+    /// Keep the checked grammar storage through publication and lowering.
     pub fn nodes(&self) -> Option<&[Node]> {
-        let nodes = self.buffer.as_ref();
+        let nodes = self.nodes.read()?;
         if size_of_val(nodes) != self.bytes {
             return None;
         }
@@ -180,78 +180,25 @@ enum State {
     Module(jillclimb_parse_module::State),
 }
 
-/// Only a reservation can change the number of parser slots.
-struct Scratch<B> {
+/// A reservation binds slots to their element type and location. A host
+/// can use one provider type for both frames and nodes.
+struct Scratch<B, T> {
+    kind: PhantomData<T>,
     slots: usize,
     buffer: B,
+    location: Location,
 }
 
-impl<B> Scratch<B> {
-    /// Admit both quotas before selecting a provider. Only convert its
-    /// own error, after the reservation has unwound.
-    async fn new<H, T, F, P, E>(
+impl<B, T> Scratch<B, T> {
+    /// Each allocation grants one exclusive loan. A second host writer
+    /// could replace live grammar state even at the same address.
+    async fn allocate<'a, H, F, P, E>(
+        owner: &'a mut Option<Self>,
         host: &H,
         memory: &mut Reservation<'_>,
-        slots: usize,
+        initial: usize,
         request: impl FnOnce(usize) -> F + Send,
-    ) -> Result<Self, Fault<E>>
-    where
-        H: Cancellation,
-        B: AsRef<[T]> + AsMut<[T]>,
-        F: Future<Output = Result<B, P>> + Send,
-        P: core::error::Error + Send + Into<E> + 'static,
-    {
-        let buffer = pin!(memory.extend_storage(host, slots, || request(slots)))
-            .await
-            .map_err(|fault| fault.map_host(Into::into))?;
-        Ok(Self { slots, buffer })
-    }
-
-    fn view<'a, H, T, I>(
-        &'a mut self,
-        host: &H,
-        budget: &mut Budget,
-        index: I,
-    ) -> Result<&'a mut I::Output, Fault<Infallible>>
-    where
-        H: Cancellation,
-        T: 'a,
-        B: AsMut<[T]>,
-        I: SliceIndex<[T]>,
-    {
-        let view = self.buffer.as_mut();
-        budget.poll(host).map_err(Stop::fault)?;
-        if view.len() != self.slots {
-            return Err(Fault::Capacity);
-        }
-        view.get_mut(index).ok_or(Fault::Capacity)
-    }
-
-    /// Append to a charged slot only after checking its current view.
-    fn append<H, T>(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        index: usize,
-        value: T,
-    ) -> Result<usize, Fault<Infallible>>
-    where
-        H: Cancellation,
-        B: AsMut<[T]>,
-    {
-        let slot = self.view(host, budget, index)?;
-        let next = index.checked_add(1).ok_or(Fault::Overflow)?;
-        *slot = value;
-        Ok(next)
-    }
-
-    /// Account for both allocations until the old buffer has been dropped.
-    async fn grow<H, T, F, P, E>(
-        &mut self,
-        host: &H,
-        memory: &mut Reservation<'_>,
-        request: impl FnOnce(usize) -> F + Send,
-    ) -> Result<(), Fault<E>>
+    ) -> Result<&'a mut [T], Fault<E>>
     where
         H: Cancellation,
         T: Copy,
@@ -259,127 +206,84 @@ impl<B> Scratch<B> {
         F: Future<Output = Result<B, P>> + Send,
         P: core::error::Error + Send + Into<E> + 'static,
     {
-        let required = self.slots.checked_add(1).ok_or(Fault::Overflow)?;
-        let slots = memory.growth::<T, _>(self.slots, required, usize::MAX)?;
-        memory
-            .spend(host, Resource::ParseWork, self.slots)
-            .map_err(Stop::fault)?;
-        let mut next = pin!(Self::new(host, memory, slots, request)).await?;
-        let src = self.view(host, memory, ..).map_err(Fault::widen)?;
-        let size = size_of_val(src);
-        next.view(host, memory, ..src.len())
-            .map_err(Fault::widen)?
-            .copy_from_slice(src);
-        *self = next;
-        memory.shrink(size)
-    }
-}
-
-/// Grammar output awaiting strictness, scope and regular expression checks.
-struct Forest<B> {
-    nodes: Scratch<B>,
-    used: usize,
-    peak_frames: usize,
-    patterns: bool,
-}
-
-impl<B> Forest<B>
-where
-    B: AsRef<[Node]> + AsMut<[Node]> + Send,
-{
-    async fn read<H>(
-        host: &H,
-        memory: &mut Reservation<'_>,
-        source: &str,
-        module: bool,
-        strict: bool,
-    ) -> Result<Self, ParseError<H::GrammarError>>
-    where
-        H: GrammarAccess<ParseNodes = B>,
-    {
-        let mut cursor = Cursor::new(source, module);
-        let initial = source.len().clamp(1, 8);
-        let nodes = |slots| host.node_provider().parse_nodes(slots);
-        let stack = |slots| host.parse_frame_provider().parse_frames(slots);
-        let mut forest = Self {
-            nodes: pin!(Scratch::new(host, memory, initial, nodes)).await?,
-            used: 0,
-            peak_frames: 0,
-            patterns: false,
+        let slots = if let Some(old) = owner {
+            let required = old.slots.checked_add(1).ok_or(Fault::Overflow)?;
+            let slots = memory.growth::<T, _>(old.slots, required, usize::MAX)?;
+            memory
+                .spend(host, Resource::ParseWork, old.slots)
+                .map_err(Stop::fault)?;
+            slots
+        } else {
+            initial
         };
-        let mut frames = pin!(Scratch::new(host, memory, initial, stack)).await?;
-        let context = Context {
-            module,
-            strict: strict || module,
-            ..Context::default()
-        };
-        let mut call = Some((Rule::Program, context));
-        let mut depth = 0_usize;
-        loop {
-            if let Some((rule, context)) = call {
-                if depth == frames.slots {
-                    pin!(frames.grow(host, memory, stack)).await?;
-                }
-                depth = frames
-                    .append(host, memory, depth, ParseFrame::new(rule, context))
-                    .map_err(Fault::widen)?;
-                forest.peak_frames = forest.peak_frames.max(depth);
-            }
-            let Some(index) = depth.checked_sub(1) else {
-                break;
-            };
-            memory.guest_step(host).await?;
-            let (action, context, pending) = forest
-                .step(host, memory, &mut frames, index, &mut cursor)
-                .map_err(ParseError::widen)?;
-            if let Some(node) = pending {
-                forest.patterns |= node.kind == Kind::RegExp;
-                if forest.used == forest.nodes.slots {
-                    pin!(forest.nodes.grow(host, memory, nodes)).await?;
-                }
-                forest.used = forest
-                    .nodes
-                    .append(host, memory, forest.used, node)
-                    .map_err(Fault::widen)?;
-            }
-            call = match action {
-                Action::Done => {
-                    depth = index;
-                    None
-                }
-                Action::Next => None,
-                Action::Call(rule) => Some((rule, context)),
-                Action::CallIn(rule, context) => Some((rule, context)),
-            };
+        let buffer = pin!(memory.extend_storage(host, slots, || request(slots)))
+            .await
+            .map_err(|fault| fault.map_host(Into::into))?;
+        let view = buffer.as_ref();
+        memory.poll(host).map_err(Stop::fault)?;
+        if view.len() != slots {
+            return Err(Fault::Capacity);
         }
-        let size = frames
-            .slots
-            .checked_mul(size_of::<ParseFrame>())
-            .ok_or(Fault::Overflow)?;
-        drop(frames);
-        memory.shrink(size)?;
-
-        Ok(forest)
+        let location = Location::of::<B>(core::ptr::from_ref(&buffer).addr(), view.as_ptr().addr());
+        let old = owner.take();
+        let next = owner.insert(Self {
+            slots,
+            buffer,
+            location,
+            kind: PhantomData,
+        });
+        let address = core::ptr::from_ref(&next.buffer).addr();
+        let view = next.buffer.as_mut();
+        memory.poll(host).map_err(Stop::fault)?;
+        if view.len() != slots || Location::of::<B>(address, view.as_ptr().addr()) != next.location
+        {
+            return Err(Fault::Capacity);
+        }
+        if let Some(old) = old {
+            let src = old.read();
+            memory.poll(host).map_err(Stop::fault)?;
+            let src = src.ok_or(Fault::Capacity)?;
+            let bytes = size_of_val(src);
+            view.get_mut(..src.len())
+                .ok_or(Fault::Capacity)?
+                .copy_from_slice(src);
+            drop(old);
+            memory.shrink(bytes)?;
+        }
+        Ok(view)
     }
 
-    /// End both checked mutable views before either stack can grow.
-    fn step<H, F>(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        frames: &mut Scratch<F>,
-        index: usize,
-        cursor: &mut Cursor<'_>,
-    ) -> Result<(Action, Context, Option<Node>), ParseError<Infallible>>
+    fn read(&self) -> Option<&[T]>
     where
-        H: Cancellation,
-        F: AsMut<[ParseFrame]>,
+        B: AsRef<[T]>,
     {
-        budget.spend(host, Resource::ParseWork, 1)?;
-        let frame = frames.view(host, budget, index)?;
-        let parsed = self.nodes.view(host, budget, ..self.used)?;
-        let (action, pending) = frame.step(cursor, parsed)?;
-        Ok((action, frame.context, pending))
+        let owner = core::ptr::from_ref(&self.buffer).addr();
+        let view = self.buffer.as_ref();
+        if view.len() != self.slots
+            || Location::of::<B>(owner, view.as_ptr().addr()) != self.location
+        {
+            return None;
+        }
+        Some(view)
+    }
+}
+
+/// Inline slots move with the host buffer. Separately allocated slots
+/// must keep their address. Neither address is ever dereferenced.
+#[derive(PartialEq)]
+enum Location {
+    Inline(usize),
+    External(usize),
+}
+
+impl Location {
+    const fn of<B>(owner: usize, start: usize) -> Self {
+        if let Some(offset) = start.checked_sub(owner)
+            && offset < size_of::<B>()
+        {
+            return Self::Inline(offset);
+        }
+        Self::External(start)
     }
 }
 
@@ -436,12 +340,99 @@ where
     let source = text.spelling;
     budget.spend(host, Resource::ParseWork, source.len())?;
     u32::try_from(source.len()).map_err(|_| Fault::Overflow)?;
-    let mut memory = budget.reserve_live(host, Resource::MemoryBytes, 0)?;
-    let mut forest = pin!(Forest::read(host, &mut memory, source, module, strict)).await?;
-    let nodes = forest
-        .nodes
-        .view(host, &mut memory, ..forest.used)
-        .map_err(Fault::widen)?;
+    let mut memory = budget.reserve_live(host, live::MemoryBytes, 0)?;
+    let mut cursor = Cursor::new(source, module);
+    let initial = source.len().clamp(1, 8);
+    let nodes = |slots| host.node_provider().parse_nodes(slots);
+    let stack = |slots| host.parse_frame_provider().parse_frames(slots);
+    let mut output = None;
+    let mut control = None;
+    let mut used = 0_usize;
+    let mut peak_frames = 0;
+    let mut patterns = false;
+    let mut parsed = pin!(Scratch::allocate(
+        &mut output,
+        host,
+        &mut memory,
+        initial,
+        nodes
+    ))
+    .await?;
+    let mut frames = pin!(Scratch::allocate(
+        &mut control,
+        host,
+        &mut memory,
+        initial,
+        stack
+    ))
+    .await?;
+    let context = Context {
+        module,
+        strict: strict || module,
+        ..Context::default()
+    };
+    let mut call = Some((Rule::Program, context));
+    let mut depth = 0_usize;
+    loop {
+        if let Some((rule, context)) = call {
+            if depth == frames.len() {
+                frames = pin!(Scratch::allocate(
+                    &mut control,
+                    host,
+                    &mut memory,
+                    initial,
+                    stack
+                ))
+                .await?;
+            }
+            *frames.get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context);
+            depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
+            peak_frames = peak_frames.max(depth);
+        }
+        let Some(index) = depth.checked_sub(1) else {
+            break;
+        };
+        memory.guest_step(host).await?;
+        memory.spend(host, Resource::ParseWork, 1)?;
+        let frame = frames.get_mut(index).ok_or(Fault::Capacity)?;
+        let (action, pending) =
+            frame.step(&mut cursor, parsed.get_mut(..used).ok_or(Fault::Capacity)?)?;
+        let context = frame.context;
+        if let Some(node) = pending {
+            patterns |= node.kind == Kind::RegExp;
+            if used == parsed.len() {
+                parsed = pin!(Scratch::allocate(
+                    &mut output,
+                    host,
+                    &mut memory,
+                    initial,
+                    nodes
+                ))
+                .await?;
+            }
+            *parsed.get_mut(used).ok_or(Fault::Capacity)? = node;
+            used = used.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        call = match action {
+            Action::Done => {
+                depth = index;
+                None
+            }
+            Action::Next => None,
+            Action::Call(rule) => Some((rule, context)),
+            Action::CallIn(rule, context) => Some((rule, context)),
+        };
+    }
+    let size = size_of_val(frames);
+    let last = control.ok_or(Fault::InvalidState)?;
+    let valid = last.read().is_some();
+    memory.poll(host)?;
+    if !valid {
+        return Err(Fault::Capacity.into());
+    }
+    drop(last);
+    memory.shrink(size)?;
+    let nodes = parsed.get_mut(..used).ok_or(Fault::Capacity)?;
     check_syntax(host, &mut memory, source, nodes, eval).map_err(ParseError::widen)?;
     pin!(jillclimb_parse_stmt::check(
         host,
@@ -453,15 +444,15 @@ where
     .map_err(ParseError::widen)?;
     jillclimb_parse_scope::check_in(host, &mut memory, source, nodes, private)?;
     let tree = Tree {
-        buffer: forest.nodes.buffer,
-        used: forest.used,
-        peak_frames: forest.peak_frames,
-        bytes: memory.storage_bytes().ok_or(Fault::InvalidState)?,
+        nodes: output.ok_or(Fault::InvalidState)?,
+        used,
+        peak_frames,
+        bytes: memory.storage_bytes(),
     };
     let syntax = tree
         .syntax(host, &mut memory, module)
         .map_err(Fault::widen)?;
-    if forest.patterns {
+    if patterns {
         pin!(jillclimb_parse_regexp::check(
             host,
             &mut memory,

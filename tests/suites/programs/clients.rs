@@ -9,16 +9,17 @@ use jillclimb_compile_fail::check;
 #[test]
 fn cannot_forge_adapter() {
     check(
-        r#"
-        use jillclimb_programs::{AdapterId, CodeId};
+        include_str!("clients_cases/cannot_forge_adapter.pass.rs"),
+        include_str!("clients_cases/cannot_forge_adapter.fail.rs"),
+    );
+}
 
-        fn client(adapter: AdapterId) -> AdapterId {
-            let _code: CodeId = adapter.code();
-            adapter
-        }
-        "#,
-        "            adapter",
-        "            AdapterId(_code)",
-        "E0423",
+/// A verified image alone cannot authorize an entry without a module
+/// instance or an inherited eval context.
+#[test]
+fn require_script_for_adapter() {
+    check(
+        include_str!("clients_cases/require_script_for_adapter.pass.rs"),
+        include_str!("clients_cases/require_script_for_adapter.fail.rs"),
     );
 }

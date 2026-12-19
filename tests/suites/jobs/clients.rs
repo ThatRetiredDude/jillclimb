@@ -8,11 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn disposal_reaction_needs_an_owner() {
     check(
-        "use jillclimb_jobs::{Disposal, Reactions};
-         pub fn reaction(owner: Disposal) -> Reactions { Reactions::Dispose(owner) }",
-        "Dispose(owner)",
-        "Dispose(owner.output())",
-        "E0308",
+        include_str!("clients_cases/disposal_reaction_needs_an_owner.pass.rs"),
+        include_str!("clients_cases/disposal_reaction_needs_an_owner.fail.rs"),
     );
 }
 
@@ -20,15 +17,8 @@ fn disposal_reaction_needs_an_owner() {
 #[test]
 fn resolver_is_not_disposal_output() {
     check(
-        "use jillclimb_jobs::Resolver;
-         use jillclimb_promise_objects::DisposalOutput;
-         pub fn take(output: DisposalOutput, pair: Resolver) -> DisposalOutput {
-             let _ = pair;
-             output
-         }",
-        "    output",
-        "    pair",
-        "E0308",
+        include_str!("clients_cases/resolver_is_not_disposal_output.pass.rs"),
+        include_str!("clients_cases/resolver_is_not_disposal_output.fail.rs"),
     );
 }
 
@@ -36,10 +26,42 @@ fn resolver_is_not_disposal_output() {
 #[test]
 fn disposal_output_has_no_public_constructor() {
     check(
-        "use jillclimb_promise_objects::DisposalOutput;
-         pub fn take(output: DisposalOutput) -> DisposalOutput { output }",
-        "{ output }",
-        "{ DisposalOutput(output.promise()) }",
-        "E0423",
+        include_str!("clients_cases/disposal_output_has_no_public_constructor.pass.rs"),
+        include_str!("clients_cases/disposal_output_has_no_public_constructor.fail.rs"),
+    );
+}
+
+/// The traced queue cannot move or admit a second source during collection.
+#[test]
+fn collection_borrows_the_issuing_queue() {
+    check(
+        include_str!("clients_cases/collection_borrows_the_issuing_queue.pass.rs"),
+        include_str!("clients_cases/collection_borrows_the_issuing_queue.fail.rs"),
+    );
+    check(
+        include_str!("clients_cases/collection_borrows_the_issuing_queue.pass.rs"),
+        include_str!("clients_cases/collection_borrows_the_issuing_queue_2.fail.rs"),
+    );
+    check(
+        include_str!("clients_cases/collection_borrows_the_issuing_queue.pass.rs"),
+        include_str!("clients_cases/collection_borrows_the_issuing_queue_3.fail.rs"),
+    );
+}
+
+/// A queue's layout cannot be reused as its permanent arena identity.
+#[test]
+fn layout_is_distinct_from_permanent_ownership() {
+    check(
+        include_str!("clients_cases/layout_is_distinct_from_permanent_ownership.pass.rs"),
+        include_str!("clients_cases/layout_is_distinct_from_permanent_ownership.fail.rs"),
+    );
+}
+
+/// A checked reaction cursor cannot move without the job table it borrows.
+#[test]
+fn records_keep_the_checked_queue() {
+    check(
+        include_str!("clients_cases/records_keep_the_checked_queue.pass.rs"),
+        include_str!("clients_cases/records_keep_the_checked_queue.fail.rs"),
     );
 }

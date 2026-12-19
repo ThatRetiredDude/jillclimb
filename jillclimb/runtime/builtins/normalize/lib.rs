@@ -6,8 +6,8 @@ use core::array;
 use core::fmt;
 use core::str::Chars;
 
-use jillclimb_language_tag::{Work, synchronous};
-use jillclimb_utf16::CodePoint;
+use jillclimb_language_tag::{Immediate, Work, synchronous};
+use jillclimb_utf16::{CodePoint, PointWriter, WrittenPoint};
 
 // Records contain a little-endian code point and its class, two composition
 // operands and their result, or a code point and two spans into SEQUENCES.
@@ -65,9 +65,9 @@ impl Form {
     pub fn length<E>(
         self,
         input: &[u16],
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        synchronous(self.run(input, None, &mut step)).unwrap_or(Err(Error::Capacity))
+        synchronous(self.run(input, None, &mut Immediate(step))).unwrap_or(Err(Error::Capacity))
     }
 
     /// Write into an unpublished host buffer. Discard partial writes on error.
@@ -75,21 +75,49 @@ impl Form {
         self,
         input: &[u16],
         output: &mut [u16],
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        synchronous(self.run(input, Some(output), &mut step)).unwrap_or(Err(Error::Capacity))
+        synchronous(self.run(input, Some(output), &mut Immediate(step)))
+            .unwrap_or(Err(Error::Capacity))
+    }
+
+    /// Stream to a measured destination that independently requires complete output.
+    pub fn emit<E>(
+        self,
+        input: &[u16],
+        output: PointWriter<'_, '_>,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), Error<E>> {
+        synchronous(self.normalize(input, Some(output), &mut Immediate(step)))
+            .unwrap_or(Err(Error::Capacity))?;
+        Ok(())
     }
 
     /// Size or render a normalized spelling, parking between visits.
     pub async fn run<E>(
         self,
         input: &[u16],
-        output: Option<&mut [u16]>,
+        mut output: Option<&mut [u16]>,
+        step: &mut impl Work<Error = E>,
+    ) -> Result<usize, Error<E>> {
+        // A render reports only what the initialized cursor consumed.
+        let capacity = output.as_deref().map(<[u16]>::len);
+        let writer = output.as_mut().map(PointWriter::new);
+        let measured = core::pin::pin!(self.normalize(input, writer, step)).await?;
+        if let Some((capacity, tail)) = capacity.zip(output) {
+            return capacity.checked_sub(tail.len()).ok_or(Error::Overflow);
+        }
+        Ok(measured)
+    }
+
+    async fn normalize<E>(
+        self,
+        input: &[u16],
+        mut output: Option<PointWriter<'_, '_>>,
         step: &mut impl Work<Error = E>,
     ) -> Result<usize, Error<E>> {
         step.step().await.map_err(Error::Step)?;
         let mut writer = Writer {
-            output,
             length: 0,
             compose: matches!(self, Self::Nfc | Self::Nfkc),
             starter: None,
@@ -97,8 +125,8 @@ impl Form {
         };
         let mut points = char::decode_utf16(input.iter().copied())
             .flat_map(|item| match item {
-                Ok(scalar) => self.decompose(u32::from(scalar)),
-                Err(error) => Expansion::Single(Some(u32::from(error.unpaired_surrogate()))),
+                Ok(scalar) => self.decompose(scalar),
+                Err(error) => Expansion::Single(Some(error.into())),
             })
             .map(|point| (point, combining_class(point)))
             .peekable();
@@ -107,7 +135,7 @@ impl Form {
             if class == 0 {
                 points.next();
                 step.step().await.map_err(Error::Step)?;
-                writer.push(point, 0)?;
+                writer.push(point, output.as_mut())?;
                 continue;
             }
             // Count widths by canonical class. Reserve each class a span
@@ -132,9 +160,10 @@ impl Form {
                     };
                     active |= bit;
                 }
-                let width = CodePoint::new(point).ok_or(Error::Overflow)?.width();
-                state.offset = state.offset.checked_add(width).ok_or(Error::Overflow)?;
+                let width = point.width();
+                state.width = state.width.checked_add(width).ok_or(Error::Overflow)?;
             }
+            let mut groups = output.as_mut().map(PointWriter::groups::<CLASS_COUNT>);
             while active != 0 {
                 step.step().await.map_err(Error::Step)?;
                 let index =
@@ -142,9 +171,9 @@ impl Form {
                 active &= active.wrapping_sub(1);
                 let state = classes.get_mut(index).ok_or(Error::Overflow)?;
                 let class = combining_class(state.first);
-                let mut retained = state.offset;
+                let mut retained = state.width;
                 if writer.try_compose(state.first, class)? {
-                    let width = CodePoint::new(state.first).ok_or(Error::Overflow)?.width();
+                    let width = state.first.width();
                     retained = retained.checked_sub(width).ok_or(Error::Overflow)?;
                     state.skip = 1;
                     if retained != 0 {
@@ -161,13 +190,15 @@ impl Form {
                             if !writer.try_compose(next, class)? {
                                 break;
                             }
-                            let width = CodePoint::new(next).ok_or(Error::Overflow)?.width();
+                            let width = next.width();
                             retained = retained.checked_sub(width).ok_or(Error::Overflow)?;
                             state.skip = state.skip.checked_add(1).ok_or(Error::Overflow)?;
                         }
                     }
                 }
-                state.offset = writer.length;
+                if let Some(groups) = &mut groups {
+                    groups.reserve(index, retained).ok_or(Error::Capacity)?;
+                }
                 writer.length = writer.length.checked_add(retained).ok_or(Error::Overflow)?;
                 if retained != 0 {
                     writer.previous_class = class;
@@ -175,25 +206,32 @@ impl Form {
             }
             for (point, class) in marks {
                 step.step().await.map_err(Error::Step)?;
-                let state = classes.get_mut(class_index(class)).ok_or(Error::Overflow)?;
+                let index = class_index(class);
+                let state = classes.get_mut(index).ok_or(Error::Overflow)?;
                 if state.skip == 0 {
-                    state.offset = writer.put(state.offset, point)?;
+                    if let Some(groups) = &mut groups {
+                        groups.append(index, point).ok_or(Error::Capacity)?;
+                    }
                 } else {
                     state.skip = state.skip.checked_sub(1).ok_or(Error::Overflow)?;
                 }
+            }
+            if let Some(groups) = groups {
+                groups.commit().ok_or(Error::Overflow)?;
             }
         }
         Ok(writer.length)
     }
 
-    fn decompose(self, point: u32) -> Expansion {
+    fn decompose(self, scalar: char) -> Expansion {
+        let point = u32::from(scalar);
         if let Some(jamo) = hangul_decomposition(point) {
             return Expansion::Hangul(jamo.into_iter());
         }
         if let Some(mapping) = self.mapping(point) {
             return Expansion::Mapped(mapping.chars());
         }
-        Expansion::Single(Some(point))
+        Expansion::Single(Some(scalar.into()))
     }
 
     fn mapping(self, point: u32) -> Option<&'static str> {
@@ -240,79 +278,92 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct MarkClass {
-    offset: usize,
-    first: u32,
+    width: usize,
+    first: CodePoint,
     skip: u32,
 }
 
+impl Default for MarkClass {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            first: '\0'.into(),
+            skip: 0,
+        }
+    }
+}
+
 struct Writer<'a> {
-    output: Option<&'a mut [u16]>,
     length: usize,
     compose: bool,
-    starter: Option<(usize, u32)>,
+    starter: Option<(Option<WrittenPoint<'a>>, char)>,
     previous_class: u8,
 }
 
-impl Writer<'_> {
-    fn try_compose<E>(&mut self, point: u32, class: u8) -> Result<bool, Error<E>> {
+impl<'a> Writer<'a> {
+    fn try_compose<E>(&mut self, point: CodePoint, class: u8) -> Result<bool, Error<E>> {
         // D115-D117: only retained characters can block composition.
-        if let Some((index, starter)) = self.starter
+        if let Some((destination, starter)) = &mut self.starter
             && (self.previous_class == 0 || self.previous_class < class)
-            && let Some(composite) = compose(starter, point)
+            && let Some(scalar) = point.scalar()
+            && let Some(composite) = compose(*starter, scalar)
         {
-            // The generator verifies that composition preserves the
-            // starter's UTF-16 width. Hangul starters always occupy one unit.
-            self.put(index, composite)?;
-            self.starter = Some((index, composite));
+            let composite = char::from_u32(composite).ok_or(Error::Overflow)?;
+            if let Some(destination) = destination {
+                destination.replace(composite).ok_or(Error::Overflow)?;
+            }
+            *starter = composite;
             return Ok(true);
         }
         Ok(false)
     }
 
-    fn push<E>(&mut self, point: u32, class: u8) -> Result<(), Error<E>> {
+    fn push<E>(
+        &mut self,
+        point: CodePoint,
+        output: Option<&mut PointWriter<'_, 'a>>,
+    ) -> Result<(), Error<E>> {
+        if self.try_compose(point, 0)? {
+            return Ok(());
+        }
+        self.length = self
+            .length
+            .checked_add(point.width())
+            .ok_or(Error::Overflow)?;
+        let destination = if let Some(output) = output {
+            Some(output.append(point).ok_or(Error::Capacity)?)
+        } else {
+            None
+        };
         if self.compose {
-            if self.try_compose(point, class)? {
-                return Ok(());
-            }
-            if class == 0 {
-                self.starter = Some((self.length, point));
-            }
-            self.previous_class = class;
+            // Lone surrogates break a sequence and cannot start another.
+            self.starter = point.scalar().map(|scalar| (destination, scalar));
+            self.previous_class = 0;
         }
-        self.length = self.put(self.length, point)?;
         Ok(())
-    }
-
-    fn put<E>(&mut self, index: usize, point: u32) -> Result<usize, Error<E>> {
-        let point = CodePoint::new(point).ok_or(Error::Overflow)?;
-        let mut units = [0; 2];
-        let encoded = point.encode(&mut units);
-        let end = index.checked_add(encoded.len()).ok_or(Error::Overflow)?;
-        if let Some(output) = &mut self.output {
-            let destination = output.get_mut(index..end).ok_or(Error::Capacity)?;
-            destination.copy_from_slice(encoded);
-        }
-        Ok(end)
     }
 }
 
 #[derive(Clone)]
 enum Expansion {
-    Single(Option<u32>),
+    Single(Option<CodePoint>),
     Mapped(Chars<'static>),
-    Hangul(array::IntoIter<u32, 3>),
+    Hangul(array::IntoIter<char, 3>),
 }
 
 impl Iterator for Expansion {
-    type Item = u32;
+    type Item = CodePoint;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(value) => value.take(),
-            Self::Mapped(sequence) => sequence.next().map(u32::from),
-            Self::Hangul(jamo) => jamo.next().filter(|&point| point != T_BASE),
+            Self::Mapped(sequence) => sequence.next().map(CodePoint::from),
+            Self::Hangul(jamo) => jamo
+                .next()
+                .filter(|&point| u32::from(point) != T_BASE)
+                .map(CodePoint::from),
         }
     }
 }
@@ -344,8 +395,8 @@ fn class_index(class: u8) -> usize {
 }
 
 /// Canonical combining class, also needed for UTS #10 discontiguous matches.
-pub fn combining_class(point: u32) -> u8 {
-    let index = CLASSES.binary_search_by_key(&point, |&[low, mid, high, top, _]| {
+pub fn combining_class(point: CodePoint) -> u8 {
+    let index = CLASSES.binary_search_by_key(&point.value(), |&[low, mid, high, top, _]| {
         u32::from_le_bytes([low, mid, high, top])
     });
     if let Ok(index) = index
@@ -356,19 +407,21 @@ pub fn combining_class(point: u32) -> u8 {
     0
 }
 
-fn hangul_decomposition(point: u32) -> Option<[u32; 3]> {
+fn hangul_decomposition(point: u32) -> Option<[char; 3]> {
     let index = point.checked_sub(S_BASE)?;
     if index >= S_COUNT {
         return None;
     }
     Some([
-        L_BASE.checked_add(index.checked_div(N_COUNT)?)?,
-        V_BASE.checked_add(index.checked_rem(N_COUNT)?.checked_div(T_COUNT)?)?,
-        T_BASE.checked_add(index.checked_rem(T_COUNT)?)?,
+        char::from_u32(L_BASE.checked_add(index.checked_div(N_COUNT)?)?)?,
+        char::from_u32(V_BASE.checked_add(index.checked_rem(N_COUNT)?.checked_div(T_COUNT)?)?)?,
+        char::from_u32(T_BASE.checked_add(index.checked_rem(T_COUNT)?)?)?,
     ])
 }
 
-fn compose(first: u32, second: u32) -> Option<u32> {
+fn compose(first: char, second: char) -> Option<u32> {
+    let first = u32::from(first);
+    let second = u32::from(second);
     if (L_BASE..L_BASE + L_COUNT).contains(&first) && (V_BASE..V_BASE + V_COUNT).contains(&second) {
         let leading = first.checked_sub(L_BASE)?.checked_mul(N_COUNT)?;
         let vowel = second.checked_sub(V_BASE)?.checked_mul(T_COUNT)?;

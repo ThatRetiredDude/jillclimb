@@ -1,0 +1,4 @@
+(module (import "" "a" (global $a i32)) {padding}
+        (import "" "b" (global $b i32))
+        (global $g i32 global.get $a global.get $b i32.add {additions})
+        (func (export "read") (result i32) global.get $g))

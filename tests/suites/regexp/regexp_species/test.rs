@@ -47,7 +47,7 @@ fn slots(heap: &Heap<Local>, id: ObjectId) -> (StringId, StringId) {
 
 fn stage<'h>(
     heap: &'h mut Heap<Local>,
-    budget: &mut Budget,
+    budget: &'h mut Budget,
     receiver: ObjectId,
     sticky: bool,
 ) -> Result<PendingMatcher<'h, Local>, Rejection> {
@@ -64,7 +64,7 @@ fn publish(
     let subject = Text::converted::<std::convert::Infallible>(Value::String(source)).unwrap();
     let pending = stage(heap, budget, receiver, sticky).unwrap();
     let modes = pending.modes();
-    let iterator = pending.commit(&Local, budget, &subject).unwrap().unwrap();
+    let iterator = pending.commit(&subject).unwrap().unwrap();
     let ObjectKind::RegExpStringIterator {
         regexp,
         global,
@@ -401,20 +401,24 @@ fn ask_before_flags() {
     let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
     install_getter(&mut heap, &mut budget, id, flags, func);
     define(&mut heap, &mut budget, id, ctor, Value::Object(id));
-    for kind in [
-        ObjectKind::Function {
-            program: 0,
-            function: 0,
-            environment: 0,
-            home: None,
-        },
-        ObjectKind::BoundFunction {
-            target: func,
-            count: 0,
-        },
-    ] {
-        run(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
-        let target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    run(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let function = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Function {
+                program: 0,
+                function: 0,
+                environment: 0,
+                home: None,
+            },
+            None,
+        )
+        .unwrap();
+    let bound = heap
+        .create_bound_function(&Local, &mut budget, func, None, Value::Undefined, &[])
+        .unwrap();
+    for target in [function, bound] {
         define(&mut heap, &mut budget, id, species, Value::Object(target));
         assert!(matches!(
             run(begin(&Local, &mut budget, &mut heap, id)),
@@ -484,4 +488,31 @@ fn ask_before_flags() {
         ));
         assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
     }
+}
+
+/// Exhaustion after staging leaves the matcher unpublished and the work charged.
+#[test]
+fn publication_fuel() {
+    let mut policy = Policy::permissive();
+    let mut probe = Budget::new(&policy);
+    let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut probe)).unwrap();
+    let receiver = instance(&mut heap, &mut probe, b"vg");
+    drop(stage(&mut heap, &mut probe, receiver, false).unwrap());
+    let fuel = probe.used(Resource::Fuel);
+
+    policy.set(Resource::Fuel, Limit::Finite(fuel));
+    let mut budget = Budget::new(&policy);
+    let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let receiver = instance(&mut heap, &mut budget, b"vg");
+    let original = slots(&heap, receiver);
+    let subject = Text::converted::<std::convert::Infallible>(Value::String(original.0)).unwrap();
+    let before = heap.slot_count().unwrap();
+    let pending = stage(&mut heap, &mut budget, receiver, false).unwrap();
+    assert!(matches!(
+        pending.commit(&subject),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(heap.slot_count().unwrap(), before);
+    assert_eq!(slots(&heap, receiver), original);
 }

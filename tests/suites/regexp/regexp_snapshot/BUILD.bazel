@@ -1,12 +1,20 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "snapshot_test",
     src = "test.rs",
     deps = [
+        "//jillclimb/runtime/builtins/regexp",
         "//jillclimb/runtime/builtins/regexp/regexp_host",
         "//jillclimb/runtime/builtins/regexp/regexp_snapshot",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
     ],
+)
+
+compile_fail_test(
+    name = "validation_clients_test",
+    src = "clients.rs",
+    deps = ["//jillclimb/runtime/builtins/regexp"],
 )

@@ -8,11 +8,11 @@ use jillclimb_bytecode::{
     Function, FunctionId, FunctionKind, Instruction, Program, Register, Target,
 };
 use jillclimb_call::{ErrorKind, Source};
-use jillclimb_cursor::{Cursor, Receiver};
+use jillclimb_cursor::{Cursor, FrameReturn, Receiver};
 use jillclimb_derived::Fields;
 use jillclimb_environment::EnvironmentAccess;
 use jillclimb_functions::{Closure, Heritage};
-use jillclimb_heap::{ClassField, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{ClassField, FunctionHome, Heap, HeapHost, ObjectKind};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::{Definition, FunctionName};
 use jillclimb_policy::{Budget, Fault, Host};
@@ -56,13 +56,13 @@ impl FunctionAction {
                 {
                     return Ok(Step::Error(ErrorKind::Type));
                 }
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let closure = capture(context, function)?;
+                let closure = capture(programs, budget, context, function)?;
                 let name = if let Some(key) = key {
                     FunctionName::Inferred(key)
-                } else if let Some(id) = meta.name {
+                } else if let Some(id) = closure.meta().name {
+                    let program = programs.invocation(budget, heap, closure.code())?;
                     let text = pin!(jillclimb_lexical::intern_name(
-                        host, budget, heap, program, id
+                        host, budget, heap, &program, id
                     ))
                     .await?;
                     FunctionName::Fixed(Some(text))
@@ -70,23 +70,23 @@ impl FunctionAction {
                     FunctionName::Fixed(None)
                 };
                 let id = pin!(jillclimb_method::create_function(
-                    host, budget, heap, closure, meta, name, heritage
+                    host, budget, heap, closure, name, heritage
                 ))
                 .await?;
                 Step::Write(dst, Value::Object(id))
             }
             Self::Method(function, definition) => {
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let closure = capture(context, function)?;
-                if pin!(definition.install(host, budget, heap, closure, meta)).await? {
+                let closure = capture(programs, budget, context, function)?;
+                if pin!(definition.install(host, budget, heap, closure)).await? {
                     Step::Next
                 } else {
                     Step::Error(ErrorKind::Type)
                 }
             }
             Self::Initialize(function, class, initializer) => {
-                let closure = capture(context, function)?;
-                pin!(initializer.attach(host, budget, heap, program, closure, class)).await?
+                let closure = capture(programs, budget, context, function)?;
+                let program = programs.invocation(budget, heap, closure.code())?;
+                pin!(initializer.attach(host, budget, heap, &program, closure, class)).await?
             }
             Self::RunField(index) => run_field(host, budget, heap, context, index)?,
             Self::Rest(dst, start) => {
@@ -104,18 +104,16 @@ impl FunctionAction {
                         program.instruction(meta.entry),
                         Some(Instruction::EnterScope)
                     );
-                if bindings.scope != context.current {
+                if context.callee.is_none() || bindings.scope != context.current {
                     return Err(Fault::InvalidState);
                 }
                 context.check_parameters(bindings.env, separate)?;
-                let callee = context.callee.ok_or(Fault::InvalidState)?;
                 let object = pin!(jillclimb_arguments::create(
                     &mut bindings,
-                    program,
+                    programs,
                     function,
-                    callee,
                     args,
-                    mapped,
+                    mapped.then_some(context.pc),
                 ))
                 .await?;
                 Step::Write(dst, Value::Object(object))
@@ -138,7 +136,7 @@ impl Initializer {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         program: &Program<B>,
-        closure: Closure,
+        closure: Closure<'_>,
         object: ObjectId,
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
@@ -154,12 +152,12 @@ impl Initializer {
         else {
             return Err(Fault::InvalidState);
         };
-        if code != closure.code.0 || environment != closure.environment.index() {
+        if code != closure.code().0 || environment != closure.environment().index() {
             return Err(Fault::InvalidState);
         }
         let class = FunctionId(function);
         let instance = matches!(self, Self::Instance(_));
-        let meta = initializer_meta(program, class, closure.function, instance)
+        let meta = initializer_meta(program, class, closure.function(), instance)
             .ok_or(Fault::InvalidState)?;
         let (slots, units) = Closure::capacity(meta.kind);
         let slots = slots
@@ -167,10 +165,10 @@ impl Initializer {
             .ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
-        let initializer = closure.create_reserved(host, budget, &mut batch, meta, None)?;
+        let initializer = closure.create_reserved(host, budget, &mut batch, None)?;
         match self {
             Self::Instance(key) => {
-                batch.set_home(initializer, home)?;
+                batch.set_home(initializer, FunctionHome::Method(home))?;
                 let field = ClassField {
                     class: object,
                     key,
@@ -180,7 +178,7 @@ impl Initializer {
                 Ok(Step::Next)
             }
             Self::Static(dst) => {
-                batch.set_home(initializer, object)?;
+                batch.set_home(initializer, FunctionHome::Method(object))?;
                 budget.check(host)?;
                 batch.commit();
                 Ok(Step::Write(dst, Value::Object(initializer)))
@@ -220,19 +218,29 @@ where
     H: HeapHost,
 {
     let class = context.callee.ok_or(Fault::InvalidState)?;
-    let Some(Receiver::Base(object)) = context.construct else {
+    let FrameReturn::Construct(Receiver::Base(object), _) = context.returns else {
         return Err(Fault::InvalidState);
     };
     let (target, args) = Fields::at(host, budget, heap, class, object, index)?;
     Ok(Step::Call(target, Input::Native(Source::Values(args))))
 }
 
-fn capture<E>(context: &Cursor, function: FunctionId) -> Result<Closure, Fault<E>> {
-    Ok(Closure {
-        code: context.code.ok_or(Fault::InvalidState)?,
+fn capture<'a, H>(
+    programs: &'a Programs<H>,
+    budget: &Budget,
+    context: &Cursor,
+    function: FunctionId,
+) -> Result<Closure<'a>, Fault<H::Error>>
+where
+    H: ProgramHost,
+{
+    Closure::capture(
+        programs,
+        budget,
+        context.code.ok_or(Fault::InvalidState)?,
         function,
-        environment: context.current,
-    })
+        context.current,
+    )
 }
 
 /// Roles and ordinal must match the retained, verified program both at

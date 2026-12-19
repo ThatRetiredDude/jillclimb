@@ -3,9 +3,9 @@
 #![cfg(test)]
 
 use jillclimb::{CompileOptions, compile};
-use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
+use jillclimb_activation_site::{Site, SuspendedAt, SyncReceiver, SyncResume, YieldSource, site};
 use jillclimb_bytecode::{FunctionId, Instruction, Register, Target};
-use jillclimb_cursor::{Cursor, Receiver};
+use jillclimb_cursor::{Cursor, FrameReturn, Receiver};
 use jillclimb_heap::{GeneratorState, Heap, ObjectKind};
 use jillclimb_host::{Local, run};
 use jillclimb_policy::{Budget, Fault, Policy};
@@ -103,10 +103,8 @@ fn check_sites(policy: &Policy) {
                 Some((dst, Some(_))) => returns.record(dst),
                 None => {}
             }
-            let start = kind.sync_resume(GeneratorState::SuspendedStart);
-            let yielded = kind.sync_resume(GeneratorState::SuspendedYield);
-            assert_eq!(kind.sync_resume(GeneratorState::Executing), None);
-            assert_eq!(kind.sync_resume(GeneratorState::Completed), None);
+            let start = kind.sync_resume(SuspendedAt::Start);
+            let yielded = kind.sync_resume(SuspendedAt::Yield);
             if info.kind.is_async() {
                 assert_eq!((start, yielded), (None, None));
             } else {
@@ -132,7 +130,7 @@ fn check_sites(policy: &Policy) {
                 reject(Cursor { callee, ..cursor });
             }
             reject(Cursor {
-                construct: Some(Receiver::Base(object)),
+                returns: FrameReturn::Construct(Receiver::Base(object), None),
                 ..cursor
             });
             for code in [None, Some(CodeId(u32::MAX)), Some(other)] {
@@ -188,30 +186,38 @@ const fn category(kind: Site) -> usize {
         } => 0,
         Site::Start { asynchronous: true } => 1,
         Site::Yield {
-            asynchronous: false,
             src: YieldSource::Value(_),
             ..
         } => 2,
         Site::Yield {
-            asynchronous: false,
             src: YieldSource::IteratorResult(_),
             ..
         } => 3,
-        Site::Yield {
-            asynchronous: true,
-            src: YieldSource::Value(_),
-            ..
-        } => 4,
+        Site::AsyncYield { .. } => 4,
         Site::Await {
             generator: false, ..
         } => 5,
         Site::Await {
             generator: true, ..
         } => 6,
-        Site::Yield {
-            asynchronous: true,
-            src: YieldSource::IteratorResult(_),
-            ..
-        } => panic!("invalid site"),
+    }
+}
+
+/// Only suspended states have a continuation, and executing receivers fail validation.
+#[test]
+fn sync_receiver() {
+    for (state, receiver) in [
+        (GeneratorState::Executing, None),
+        (GeneratorState::Completed, Some(SyncReceiver::Completed)),
+        (
+            GeneratorState::SuspendedStart,
+            Some(SyncReceiver::Suspended(SuspendedAt::Start)),
+        ),
+        (
+            GeneratorState::SuspendedYield,
+            Some(SyncReceiver::Suspended(SuspendedAt::Yield)),
+        ),
+    ] {
+        assert_eq!(SyncReceiver::from_state(state), receiver);
     }
 }

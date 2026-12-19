@@ -4,22 +4,23 @@
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_builtin::{Resume, begin, to_bigint, to_biguint64, to_i128};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_property::Partial;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
     host: Provider,
-    budget: Budget,
-    heap: Heap<Provider>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Provider>,
     integers: BigInts<Provider>,
 }
 
@@ -85,11 +86,17 @@ impl Realm {
         let mut r = Self::new();
         r.budget = Budget::new(policy);
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-        finish(r.heap.reserve(&r.host, &mut r.budget, roots + 6, 0)).unwrap();
+        finish(r.heap.reserve(
+            &r.host,
+            &mut r.budget,
+            roots + 7,
+            WellKnownSymbol::ToPrimitive.description().len(),
+        ))
+        .unwrap();
         r.heap.initialize_roots(&r.host, &mut r.budget).unwrap();
-        let key = r.heap.create_symbol(&r.host, &mut r.budget, None).unwrap();
-        r.heap
-            .install_symbol(WellKnownSymbol::ToPrimitive, key)
+        let key = r
+            .heap
+            .create_well_known(&r.host, &mut r.budget, WellKnownSymbol::ToPrimitive)
             .unwrap();
         let hook = r
             .heap
@@ -161,7 +168,9 @@ impl Realm {
 #[derive(Default)]
 struct Provider {
     delay: AtomicUsize,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
+    stop_on_read: Arc<AtomicBool>,
+    shorten: bool,
 }
 
 impl Host for Provider {
@@ -183,8 +192,33 @@ impl HeapHost for Provider {
     }
 }
 
+struct Buffer {
+    limbs: Vec<u32>,
+    stop_on_read: Arc<AtomicBool>,
+    shorten: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AsRef<[u32]> for Buffer {
+    fn as_ref(&self) -> &[u32] {
+        if self.stop_on_read.swap(false, Relaxed) {
+            self.cancelled.store(true, Relaxed);
+            if self.shorten {
+                return &[];
+            }
+        }
+        &self.limbs
+    }
+}
+
+impl AsMut<[u32]> for Buffer {
+    fn as_mut(&mut self) -> &mut [u32] {
+        &mut self.limbs
+    }
+}
+
 impl BigIntHost for Provider {
-    type BigIntBuffer = Vec<u32>;
+    type BigIntBuffer = Buffer;
     async fn bigint_buffer(&self, words: usize) -> Result<Self::BigIntBuffer, Self::Error> {
         if words > 128 {
             return Err(fmt::Error);
@@ -196,7 +230,12 @@ impl BigIntHost for Provider {
         {
             pending::<()>().await;
         }
-        Ok(vec![0; words])
+        Ok(Buffer {
+            limbs: vec![0; words],
+            stop_on_read: Arc::clone(&self.stop_on_read),
+            shorten: self.shorten,
+            cancelled: Arc::clone(&self.cancelled),
+        })
     }
 }
 
@@ -477,9 +516,11 @@ fn staged_width() {
 /// very long string requires no host storage or intermediate identity.
 #[test]
 fn typed_bits() {
+    const FUEL: usize = 1_000_000;
     let mut realm = Realm::new();
     let negative = realm.integer(Value::Number(-2.0));
-    let long = realm.text(&format!("0x1{}ff", "0".repeat(4096)));
+    let digits = format!("0x1{}ff", "0".repeat(4096));
+    let long = realm.text(&digits);
     let negative_text = realm.text("-18446744073709551617");
     let invalid = realm.text("z0000000000000000000000000000000000000000");
     let memory = realm.budget.used(Resource::MemoryBytes);
@@ -511,12 +552,19 @@ fn typed_bits() {
     assert!(!realm.integers.contains(BigIntId::new(2)));
 
     let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(10));
-    let mut limited = Budget::new(&policy);
+    policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(FUEL));
+    let mut realm = Realm::new();
+    realm.budget = Budget::new(&policy);
+    let long = realm.text(&digits);
+    let spent = realm.budget.used(Resource::Fuel);
+    realm
+        .budget
+        .spend(&realm.host, Resource::Fuel, FUEL - spent - 10)
+        .unwrap();
     assert_eq!(
         jillclimb_bigint_builtin::to_biguint64(
             &realm.host,
-            &mut limited,
+            &mut realm.budget,
             &realm.heap,
             &realm.integers,
             long
@@ -785,5 +833,157 @@ fn primitive_entry_errors_are_terminal() {
         assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(r.host.delay.load(Relaxed), 1);
         assert!(!r.integers.contains(BigIntId::new(1)));
+    }
+}
+
+/// Converting a radix or a width can run guest code, but must not
+/// change which integer an already evaluated operand denotes.
+#[test]
+fn retained_integer() {
+    let (mut realm, hooks) = Realm::with_hooks();
+    let integer = realm.integer(Value::Number(255.0));
+    let mut peer = BigInts::new();
+    assert_eq!(
+        Value::BigInt(finish(peer.intern_i128(&realm.host, &mut realm.budget, 16)).unwrap()),
+        integer
+    );
+    let radix = realm
+        .start(
+            BigIntMethod::ToString,
+            Call {
+                receiver: integer,
+                new_target: None,
+                args: &hooks,
+            },
+        )
+        .unwrap();
+    let radix = realm.requested(radix, hooks[0]);
+    let bits = realm
+        .start(
+            BigIntMethod::AsUintN,
+            Call {
+                receiver: Value::Undefined,
+                new_target: None,
+                args: &[hooks[0], integer],
+            },
+        )
+        .unwrap();
+    let bits = realm.requested(bits, hooks[0]);
+    // Growth, including a replacement backing, must preserve the issuing table.
+    realm.integer(Value::Number(37.0));
+    for (next, value) in [(radix, 16.0), (bits, 8.0)] {
+        let fuel = realm.budget.used(Resource::Fuel);
+        let result = finish(jillclimb_bigint_builtin::resume(
+            &realm.host,
+            &mut realm.budget,
+            &mut realm.heap,
+            &mut peer,
+            next,
+            Ok(Value::Number(value)),
+        ));
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    }
+    assert_eq!(
+        complete(realm.resume(radix, Ok(Value::Number(16.0)))),
+        BuiltinStep::Return(realm.text("ff"))
+    );
+    assert_eq!(
+        complete(realm.resume(bits, Ok(Value::Number(8.0)))),
+        BuiltinStep::Return(integer)
+    );
+}
+
+/// Equal local IDs cannot authorize primitive conversion against another payer's storage.
+#[test]
+fn primitive_conversion_keeps_both_stores_with_their_payer() {
+    let mut owner = Realm::new();
+    let mut peer = Realm::new();
+    let text = owner.text("12");
+    assert_eq!(text, peer.text("37"));
+    let integer = owner.integer(Value::Number(12.0));
+    assert_eq!(integer, peer.integer(Value::Number(37.0)));
+
+    let fuel = owner.budget.used(Resource::Fuel);
+    let bytes = owner.budget.used(Resource::MemoryBytes);
+    for (heap, integers, value) in [
+        (&owner.heap, &mut peer.integers, integer),
+        (&peer.heap, &mut owner.integers, text),
+    ] {
+        assert_eq!(
+            to_i128(&owner.host, &mut owner.budget, heap, integers, value),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            to_biguint64(&owner.host, &mut owner.budget, heap, integers, value),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            finish(to_bigint(
+                &owner.host,
+                &mut owner.budget,
+                heap,
+                integers,
+                value
+            )),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(owner.budget.used(Resource::Fuel), fuel);
+    assert_eq!(owner.budget.used(Resource::MemoryBytes), bytes);
+    for (r, expected) in [(&mut owner, 12), (&mut peer, 37)] {
+        for value in [text, integer] {
+            assert_eq!(
+                to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, value),
+                Ok(Ok(expected))
+            );
+        }
+    }
+}
+
+/// Even a canonical primitive can lose admission as its host lends the limbs.
+#[test]
+fn canonical_operand_stop() {
+    for (method, shorten) in [
+        (BigIntMethod::Constructor, false),
+        (BigIntMethod::ValueOf, false),
+        (BigIntMethod::ToString, true),
+    ] {
+        let mut r = Realm::new();
+        r.host.shorten = shorten;
+        let initial = r.integer(Value::Number(13.0));
+        let live = r.budget.used(Resource::MemoryBytes);
+        assert_eq!(r.integer(initial), initial);
+        r.host.stop_on_read.store(true, Relaxed);
+        let got = r.invoke(
+            method,
+            Call {
+                receiver: initial,
+                new_target: None,
+                args: &[initial],
+            },
+        );
+        assert!(matches!(got, Err(Fault::Cancelled)));
+        r.host.cancelled.store(false, Relaxed);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), live);
+        assert!(matches!(r.budget.check(&r.host), Err(Fault::Cancelled)));
+    }
+}
+
+/// A cancelled lookup cannot provide bits for an external storage write.
+#[test]
+fn fixed_operand_stop() {
+    for shorten in [false, true] {
+        let mut r = Realm::new();
+        r.host.shorten = shorten;
+        let initial = r.integer(Value::Number(13.0));
+        r.host.stop_on_read.store(true, Relaxed);
+        assert_eq!(
+            to_biguint64(&r.host, &mut r.budget, &r.heap, &r.integers, initial),
+            Err(Fault::Cancelled)
+        );
+        // Repairing the loan cannot clear a stop observed through that loan.
+        r.host.cancelled.store(false, Relaxed);
+        assert_eq!(r.budget.check(&r.host), Err(Fault::Cancelled));
     }
 }

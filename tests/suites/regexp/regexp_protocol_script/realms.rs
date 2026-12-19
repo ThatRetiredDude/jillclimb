@@ -5,8 +5,8 @@
 use std::collections::TryReserveError;
 
 use jillclimb::{
-    CompileOptions, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Policy,
-    Realm, RealmSetup, Value, compile,
+    CompileOptions, ExtensionHost, ExtensionId, Host, HostBinding, HostDispatch, HostResult,
+    Policy, Realm, RealmSetup, Value, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -35,10 +35,9 @@ jillclimb_host::implement_storage!(Services; realms);
 
 impl ExtensionHost for Services {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        _: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, _) = request.into_parts();
         Ok((service == OTHER).then_some(HostResult::CreateRealm(&EMPTY)))
     }
 }

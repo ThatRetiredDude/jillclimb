@@ -8,14 +8,15 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
-use jillclimb_policy::{Budget, Fault, Host, Reservation};
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_property::Partial;
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{Match, MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, read, reset};
 use jillclimb_regexp_result::List;
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const ZERO: Value = Value::Number(0.0);
@@ -80,18 +81,19 @@ impl Operation {
             return Ok(TYPE_ERROR);
         };
         let last = LastIndex::get(host, budget, heap, receiver)?;
-        if !last.writable && (matches!(self, Self::Collect { .. }) || !last.value.same_value(ZERO))
+        if !last.writable()
+            && (matches!(self, Self::Collect { .. }) || !last.value.same_value(ZERO))
         {
             return Ok(TYPE_ERROR);
         }
         native_exec(host, budget, heap, receiver)?;
         let original = PatternSource::original(heap, source, flags)?;
-        let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-        let pattern = match pin!(original.parse_original(host, &mut guard, slots.as_mut())).await {
-            Ok(pattern) => pattern,
-            Err(error) => return Err(error.widen()),
-        };
-        let mut stack = MatchStack::empty();
+        let mut slots = None;
+        let prepared = pin!(original.reserve(host, budget, &mut slots)).await?;
+        let (pattern, guard) = pin!(prepared.parse_original(host))
+            .await
+            .map_err(Fault::widen)?;
+        let mut stack = MatchStack::new(host, guard)?;
         let mut scan = Scan {
             pattern,
             tracking: Tracking::receiver(heap, receiver, input)?,
@@ -99,36 +101,27 @@ impl Operation {
             unicode: matches!(self, Self::Collect { unicode: true }),
         };
         let result = if matches!(self, Self::Search) {
-            let found =
-                pin!(stack.run(host, &mut guard, size.subject(heap)?, scan.pattern, 0)).await?;
+            let (found, guard) =
+                pin!(stack.run(host, size.subject(heap)?, scan.pattern, 0)).await?;
             // A native g or y exec writes lastIndex on a miss as well as a hit.
-            if !last.writable && (scan.pattern.flags().global() || scan.pattern.flags().sticky()) {
+            if !last.writable() && (scan.pattern.flags().global() || scan.pattern.flags().sticky())
+            {
                 Outcome::ReadOnly
             } else {
-                let position = scan.position(host, &mut guard, found)?;
+                let position = scan.position(host, guard, found)?;
                 Outcome::Position(heap, position)
             }
         } else {
-            pin!(scan.collect(host, &mut guard, heap, &mut stack, &mut size, 0)).await?;
+            let reset = (receiver, last.key());
+            pin!(scan.collect(host, &mut stack, &mut size.count(heap)?)).await?;
             if size.length() == 0 {
-                Outcome::Empty(heap)
+                Outcome::Empty(heap, reset)
             } else {
-                pin!(size.reserve(host, &mut guard, heap)).await?;
-                let mut batch = heap.batch();
-                let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
-                pin!(scan.collect(
-                    host,
-                    &mut guard,
-                    &mut batch,
-                    &mut stack,
-                    &mut writer,
-                    size.length(),
-                ))
-                .await?;
-                if size.length() != writer.length() {
-                    return Err(Fault::InvalidState);
-                }
-                Outcome::Array(batch, array)
+                pin!(size.reserve(host, stack.budget(), heap)).await?;
+                let mut writer = size.write(host, stack.budget(), heap)?;
+                pin!(scan.collect(host, &mut stack, &mut writer.pass())).await?;
+                let (batch, array) = writer.finish()?;
+                Outcome::Array(batch, array, reset)
             }
         };
         let history = scan.history;
@@ -136,8 +129,7 @@ impl Operation {
         // checks the budget after release and before publishing effects.
         drop(stack);
         drop(slots);
-        drop(guard);
-        result.publish(host, budget, receiver, &last, history.as_ref())
+        result.publish(host, budget, history.as_ref())
     }
 }
 
@@ -147,8 +139,8 @@ where
     H: HeapHost,
 {
     Position(&'h mut Heap<H>, f64),
-    Array(Batch<'h, H>, ObjectId),
-    Empty(&'h mut Heap<H>),
+    Array(Batch<'h, H>, ObjectId, (ObjectId, PropertyKey)),
+    Empty(&'h mut Heap<H>, (ObjectId, PropertyKey)),
     ReadOnly,
 }
 
@@ -160,19 +152,18 @@ where
         self,
         host: &H,
         budget: &mut Budget,
-        receiver: ObjectId,
-        last: &LastIndex,
         history: Option<&History>,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
         let (batch, value, write) = match self {
             Self::Position(heap, position) => (heap.batch(), Value::Number(position), None),
-            Self::Array(batch, array) => (
-                batch,
-                Value::Object(array),
-                Some((receiver, last.key, ZERO)),
-            ),
-            Self::Empty(heap) => {
-                if !last.set(host, budget, heap, receiver, ZERO)? {
+            Self::Array(batch, array, (receiver, key)) => {
+                (batch, Value::Object(array), Some((receiver, key, ZERO)))
+            }
+            Self::Empty(heap, (receiver, key)) => {
+                // The writable check and native scan retained this heap,
+                // with no intervening guest call or result allocation.
+                budget.check(host)?;
+                if !heap.define(host, budget, receiver, key, Partial::value(ZERO))? {
                     return Ok(TYPE_ERROR);
                 }
                 return Ok(BuiltinStep::Return(Value::Null));
@@ -223,7 +214,7 @@ impl Scan<'_> {
         let Some(found) = found else {
             return Ok(-1.0);
         };
-        let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
+        let index = found.whole().start;
         self.remember(host, budget, &found)?;
         Ok(f64::from(
             u32::try_from(index).map_err(|_| Fault::Overflow)?,
@@ -235,31 +226,28 @@ impl Scan<'_> {
     async fn collect<H>(
         &mut self,
         host: &H,
-        guard: &mut Reservation<'_>,
-        heap: &mut Heap<H>,
-        stack: &mut MatchStack<H::MatchBuffer>,
-        list: &mut List,
-        total: u32,
+        stack: &mut MatchStack<'_, H::MatchBuffer>,
+        list: &mut jillclimb_regexp_result::Pass<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let mut index = 0;
         loop {
-            let Some(matched) =
-                pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, index,)).await?
+            let (Some(matched), guard) =
+                pin!(stack.run(host, list.subject()?, self.pattern, index,)).await?
             else {
                 return Ok(());
             };
-            let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+            let whole = matched.whole();
             if self.pattern.flags().global() || self.pattern.flags().sticky() {
                 index = whole.end;
             }
             if whole.is_empty() {
-                index = advance(list.subject(heap)?, index, self.unicode).ok_or(Fault::Overflow)?;
+                index = advance(list.subject()?, index, self.unicode).ok_or(Fault::Overflow)?;
             }
-            pin!(list.push(host, guard, heap, Some(whole))).await?;
-            if list.length() == total {
+            pin!(list.push(host, guard, Some(whole))).await?;
+            if Some(list.length()) == list.measured() {
                 self.remember(host, guard, &matched)?;
             }
         }
@@ -283,7 +271,7 @@ where
     if !matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
         return Err(Fault::Unsupported);
     }
-    let subject = List::primitive(input)?.ok_or(Fault::InvalidState)?;
+    let subject = List::primitive(heap, input)?.ok_or(Fault::InvalidState)?;
     let operation = Operation::Collect { unicode };
     pin!(operation.run(host, budget, heap, receiver, input, subject)).await
 }
@@ -331,14 +319,14 @@ where
         ))
         .await;
     }
-    let Some(subject) = List::primitive(input)? else {
+    let Some(subject) = List::primitive(heap, input)? else {
         return Ok(TYPE_ERROR);
     };
     let operation = if method == RegExpMethod::Match {
         let Some(flags) = jillclimb_regexp_get::native_flags(host, budget, heap, id)? else {
             return Ok(TYPE_ERROR);
         };
-        let modes = Modes::scan(host, budget, flags.units(heap)?)?;
+        let modes = Modes::scan(host, budget, flags.units()?)?;
         if !modes.global {
             native_exec(host, budget, heap, id)?;
             let step = pin!(jillclimb_regexp_exec::begin_primitive(

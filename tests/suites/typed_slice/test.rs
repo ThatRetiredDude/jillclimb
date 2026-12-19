@@ -4,7 +4,7 @@
 
 use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Limit, Policy, Pristine, Realm, Resource, Value,
-    compile,
+    ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -65,13 +65,13 @@ fn conversion_fuel() {
         let template = run(Pristine::new(&Local, &policy)).unwrap();
         let prepare = |limits: &Policy| {
             let realm = Realm::from_template(&Local, limits, &template);
-            let Value::Object(method) = run(realm.execute(&setup)).unwrap() else {
+            let Some(method) = run(realm.execute_object(&setup)).unwrap() else {
                 panic!("expected a bound slice method");
             };
             (realm, method)
         };
         let type_error = |realm: &Realm<'_, Local>, method| {
-            let result = run(realm.call(method, Value::Undefined, &[]));
+            let result = run(realm.call(method, ValueHandle::Undefined, &[]));
             let Err(ExecutionError::Exception(error)) = result else {
                 panic!("invalid end returned {result:?}");
             };
@@ -86,7 +86,7 @@ fn conversion_fuel() {
         for limit in before..after {
             restricted.set(Resource::Fuel, Limit::Finite(limit));
             let (realm, method) = prepare(&restricted);
-            let result = jillclimb_host::poll(realm.call(method, Value::Undefined, &[]));
+            let result = jillclimb_host::poll(realm.call(method, ValueHandle::Undefined, &[]));
             assert!(
                 result.is_pending(),
                 "fuel {limit}/{after} returned {result:?}"
@@ -189,4 +189,11 @@ fn resized_species_result() {
 #[test]
 fn intrinsic_after_coercion() {
     cases(&[include_str!("cases/intrinsic_after_coercion.js")]);
+}
+
+/// Start coercion can replace the caller's argument slot and change the
+/// original end object's value. Read that object's new value exactly once.
+#[test]
+fn original_end_after_start() {
+    cases(&[include_str!("cases/original_end_after_start.js")]);
 }

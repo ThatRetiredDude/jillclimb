@@ -18,7 +18,7 @@ fn historical_script_constructors() {
     // converts options. The old alias must still lack that authority.
     let module = run(compile(
         &Local,
-        "new savedModule(new Uint8Array())",
+        include_str!("cases/legacy_module_alias.raw.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -36,7 +36,7 @@ fn historical_script_constructors() {
         assert_eq!(realm.used(Resource::Fuel).unwrap(), saved.fuel);
         if let Some(id) = binding {
             assert!(matches!(
-                realm.trusted_rebind_extension(id, SERVICE),
+                realm.claim_restored_extension(header.trusted_object(id), SERVICE, || Ok(())),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
         }

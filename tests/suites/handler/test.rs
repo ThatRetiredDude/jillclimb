@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    Builder, CompileOptions, ImageHost, Instruction, Layout, Program, Register, Target,
-    VerificationHost,
+    Builder, CompileOptions, Function, FunctionId, FunctionKind, ImageHost, Instruction, Layout,
+    Program, Register, Sections, Target, VerificationHost,
 };
-use jillclimb_handler::Handler;
+use jillclimb_handler::{FrameSite, Handler};
 use jillclimb_policy::{Budget, Cancellation, Host, Limit, Policy, Resource, Stop};
 
 const FIRST: Register = Register(0);
@@ -70,12 +70,23 @@ impl VerificationHost for Storage {
 
 fn nested() -> Program<Vec<u8>> {
     let layout = Layout {
-        instructions: 7,
+        instructions: 8,
         registers: 2,
         constants: 0,
     };
     let mut budget = Budget::new(&Policy::default());
-    let future = Builder::new(&ACTIVE, &mut budget, "", CompileOptions::default(), layout);
+    let sections = Sections {
+        functions: 1,
+        ..Sections::default()
+    };
+    let future = Builder::with_sections(
+        &ACTIVE,
+        &mut budget,
+        "",
+        CompileOptions::default(),
+        layout,
+        sections,
+    );
     let Poll::Ready(Ok((mut builder, mut memory))) =
         pin!(future).poll(&mut Context::from_waker(Waker::noop()))
     else {
@@ -100,6 +111,19 @@ fn nested() -> Program<Vec<u8>> {
     ] {
         builder.emit(instruction).unwrap();
     }
+    builder
+        .function(Function {
+            entry: Target(7),
+            registers: 1,
+            kind: FunctionKind::Normal,
+            strict: true,
+            name: None,
+            length: 0,
+            source_start: 0,
+            source_end: 0,
+        })
+        .unwrap();
+    builder.emit(Instruction::Return { src: FIRST }).unwrap();
     let future = builder.finish(&ACTIVE, &mut memory);
     let Poll::Ready(Ok(program)) = pin!(future).poll(&mut Context::from_waker(Waker::noop()))
     else {
@@ -112,19 +136,12 @@ fn nested() -> Program<Vec<u8>> {
 /// An instruction outside this frame cannot provide a handler.
 #[test]
 fn nearest_region() {
-    let program = nested();
+    let image = nested();
+    let program = image.borrowed().unwrap();
     let mut budget = Budget::new(&Policy::default());
-    let mut find = |start, end, at| {
-        Handler::find(
-            &ACTIVE,
-            &mut budget,
-            &program,
-            Target(start)..Target(end),
-            Target(at),
-        )
-    };
+    let mut find = |at| FrameSite::new(&program, None, Target(at))?.handler(&ACTIVE, &mut budget);
     assert_eq!(
-        find(0, 7, 3).unwrap(),
+        find(3).unwrap(),
         Some(Handler {
             target: Target(4),
             dst: SECOND,
@@ -132,36 +149,42 @@ fn nearest_region() {
         })
     );
     assert_eq!(
-        find(0, 7, 4).unwrap(),
+        find(4).unwrap(),
         Some(Handler {
             target: Target(6),
             dst: FIRST,
             scopes: 0
         })
     );
-    assert_eq!(find(0, 7, 6).unwrap(), None);
-    assert_eq!(find(1, 7, 4).unwrap(), None);
-    for (start, end, at) in [(1, 7, 0), (0, 7, 7), (0, 4, 3), (0, 8, 3)] {
-        assert_eq!(find(start, end, at), Err(Stop::InvalidState));
-    }
+    assert_eq!(find(6).unwrap(), None);
+    assert_eq!(find(7), Err(Stop::InvalidState));
+    let function = Some(FunctionId(0));
+    assert!(matches!(
+        FrameSite::new(&program, function, Target(4)),
+        Err(Stop::InvalidState)
+    ));
+    let entry = FrameSite::new(&program, function, Target(7)).unwrap();
+    assert_eq!(entry.handler(&ACTIVE, &mut budget), Ok(None));
+    let absent = Some(FunctionId(1));
+    assert!(matches!(
+        FrameSite::new(&program, absent, Target(3)),
+        Err(Stop::InvalidState)
+    ));
 }
 
 /// Looking past an expired region charges every inspected instruction.
 /// Exhaustion is terminal even when a valid guest handler exists.
 #[test]
 fn fuel() {
-    let program = nested();
+    let image = nested();
+    let program = image.borrowed().unwrap();
     let mut policy = Policy::permissive();
     for fuel in [0, 3, 4] {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut budget = Budget::new(&policy);
-        let result = Handler::find(
-            &ACTIVE,
-            &mut budget,
-            &program,
-            Target(0)..Target(7),
-            Target(4),
-        );
+        let result = FrameSite::new(&program, None, Target(4))
+            .unwrap()
+            .handler(&ACTIVE, &mut budget);
         if fuel == 4 {
             assert_eq!(result.unwrap().unwrap().target, Target(6));
         } else {
@@ -175,16 +198,17 @@ fn fuel() {
 /// and still honors cancellation.
 #[test]
 fn empty_search() {
-    let program = nested();
+    let image = nested();
+    let program = image.borrowed().unwrap();
     for at in [Target(0), Target(6)] {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(0));
         let mut budget = Budget::new(&policy);
-        let bounds = Target(0)..Target(7);
-        let result = Handler::find(&ACTIVE, &mut budget, &program, bounds.clone(), at);
+        let site = FrameSite::new(&program, None, at).unwrap();
+        let result = site.handler(&ACTIVE, &mut budget);
         assert_eq!(result.unwrap(), None);
         let host = Storage { cancelled: true };
-        let result = Handler::find(&host, &mut budget, &program, bounds, at);
+        let result = site.handler(&host, &mut budget);
         assert_eq!(result, Err(Stop::Cancelled));
     }
 }
@@ -201,18 +225,15 @@ fn cancellation_during_search() {
         }
     }
 
-    let program = nested();
+    let image = nested();
+    let program = image.borrowed().unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
         let signal = Signal(AtomicUsize::new(0));
         let mut budget = Budget::new(&policy);
         for _ in 0..2 {
-            let result = Handler::find(
-                &signal,
-                &mut budget,
-                &program,
-                Target(0)..Target(7),
-                Target(4),
-            );
+            let result = FrameSite::new(&program, None, Target(4))
+                .unwrap()
+                .handler(&signal, &mut budget);
             assert_eq!(result, Err(Stop::Cancelled));
             assert_eq!(budget.used(Resource::Fuel), 2);
             assert_eq!(signal.0.load(Ordering::Relaxed), 4);

@@ -3,9 +3,14 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "snapshot",
     src = "lib.rs",
-    visibility = ["//willclimb:__subpackages__"],
+    visibility = [
+        "//tests/suites/wasm_snapshot:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
     deps = [
         "//lib/runtime/credit",
+        "//lib/runtime/mirror",
+        "//willclimb/module/types",
         "//willclimb/runtime/task",
         "//willclimb/runtime/value",
     ],

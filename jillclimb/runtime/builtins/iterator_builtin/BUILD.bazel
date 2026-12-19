@@ -3,7 +3,12 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "iterator_builtin",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/heap:__pkg__",
+        "//tests/suites/iterator_record:__pkg__",
+        "//tests/suites/iterator_record/clients:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/iterator_lazy",
         "//jillclimb/runtime/builtins/iterator_visit",

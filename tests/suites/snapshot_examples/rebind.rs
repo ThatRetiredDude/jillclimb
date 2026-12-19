@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostFunctionKey, HostResult, Policy, Realm, Resource, SnapshotError,
+    HostBinding, HostDispatch, HostFunctionKey, HostResult, Policy, Realm, Resource, SnapshotError,
     Value, compile,
 };
 use jillclimb_host::{Local, run};
@@ -31,19 +31,20 @@ jillclimb_host::implement_storage!(Recorder);
 
 impl ExtensionHost for Recorder {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
-        if service != self.service {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
+        if service != host.service {
             return Ok(None);
         }
         let [Value::Number(n)] = call.arguments() else {
-            return Ok(Some(HostResult::Throw(Value::Null)));
+            return Ok(Some(HostResult::Throw(jillclimb::Immediate::Null)));
         };
-        let mut digits = self.digits.lock().unwrap();
+        let mut digits = host.digits.lock().unwrap();
         *digits = 10.0 * *digits + n;
-        Ok(Some(HostResult::Return(Value::Number(n + 1.0))))
+        Ok(Some(HostResult::Return(jillclimb::Immediate::Number(
+            n + 1.0,
+        ))))
     }
 }
 
@@ -93,9 +94,10 @@ fn check_rebinding(source: &str, parked: usize) {
             };
             // Retain this authorized identity separately from the guest stream.
             let id = run(original.install(None, "record", method)).unwrap();
+            let id = original.retain_object(id).unwrap();
             assert_eq!(
                 run(original.execute(&setup)).unwrap(),
-                Value::Object(id.get().unwrap())
+                Value::Object(original.object_handle(&id).unwrap().id())
             );
             let mut saved = Output::new(encoding);
             let checkpoint = original.snapshot(&mut saved).unwrap();
@@ -127,9 +129,13 @@ fn check_rebinding(source: &str, parked: usize) {
                 &mut saved.input(),
             ))
             .unwrap();
-            let restored_id = resumed.trusted_restored_object(id.id()).unwrap();
+            let restored_id = resumed
+                .restored_object(checkpoint.object(id.key()).unwrap())
+                .unwrap();
             for (realm, service, id) in [(&original, &old, id), (&resumed, &new, restored_id)] {
-                realm.bind_function(&id, Some(service.service)).unwrap();
+                realm
+                    .bind_function(realm.object_handle(&id).unwrap(), Some(service.service))
+                    .unwrap();
                 assert!(run(realm.run_next_job()).unwrap());
                 assert_eq!(*service.digits.lock().unwrap(), 3.0);
                 assert!(run(realm.run_next_job()).unwrap());
@@ -171,6 +177,7 @@ fn rebind_web_callable() {
             service: host.service,
         };
         let id = run(original.install(None, "legacy", binding)).unwrap();
+        let id = original.retain_object(id).unwrap();
         run(original.execute(&init)).unwrap();
         let mut saved = Output::new(encoding);
         let checkpoint = original.snapshot(&mut saved).unwrap();
@@ -193,8 +200,12 @@ fn rebind_web_callable() {
         ));
         assert_eq!(*host.digits.lock().unwrap(), 0.0);
         let resumed = restore();
-        let id = resumed.trusted_restored_object(id.id()).unwrap();
-        resumed.bind_function(&id, Some(host.service)).unwrap();
+        let id = resumed
+            .restored_object(checkpoint.object(id.key()).unwrap())
+            .unwrap();
+        resumed
+            .bind_function(resumed.object_handle(&id).unwrap(), Some(host.service))
+            .unwrap();
         for realm in [&original, &resumed] {
             assert_eq!(run(realm.execute(&shape)).unwrap(), Value::Boolean(true));
             assert_eq!(run(realm.execute(&call)).unwrap(), Value::Number(5.0));
@@ -226,6 +237,7 @@ fn collection_capabilities() {
                 },
             ))
             .unwrap();
+            let id = realm.retain_object(id).unwrap();
             run(realm.execute(&setup)).unwrap();
             let mut saved = Output::new(encoding);
             let cp = realm.snapshot(&mut saved).unwrap();
@@ -240,8 +252,12 @@ fn collection_capabilities() {
             ));
             assert_eq!(*host.digits.lock().unwrap(), 0.0);
             let resumed = restore();
-            let id = resumed.trusted_restored_object(id.id()).unwrap();
-            resumed.bind_function(&id, Some(host.service)).unwrap();
+            let id = resumed
+                .restored_object(cp.object(id.key()).unwrap())
+                .unwrap();
+            resumed
+                .bind_function(resumed.object_handle(&id).unwrap(), Some(host.service))
+                .unwrap();
             for inst in [&realm, &resumed] {
                 assert_eq!(run(inst.execute(&check)).unwrap(), Value::Boolean(true));
                 assert!(run(inst.run_next_job()).unwrap());
@@ -356,7 +372,8 @@ fn reject_incomplete_authorization() {
         },
     ))
     .unwrap();
-    realm.bind_function(&id, None).unwrap();
+    realm.bind_function(id, None).unwrap();
+    let id = realm.retain_object(id).unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let cp = realm.snapshot(&mut out).unwrap();
     let truncated = &out.bytes()[..out.bytes().len() - 1];
@@ -391,9 +408,109 @@ fn reject_incomplete_authorization() {
         },
     ))
     .unwrap();
-    let id = resumed.trusted_restored_object(id.id()).unwrap();
-    resumed.bind_function(&id, Some(service)).unwrap();
+    let id = resumed
+        .restored_object(cp.object(id.key()).unwrap())
+        .unwrap();
+    resumed
+        .bind_function(resumed.object_handle(&id).unwrap(), Some(service))
+        .unwrap();
     let mut again = Output::new(Encoding::Fixed);
     resumed.snapshot(&mut again).unwrap();
     assert_eq!(out.bytes(), again.bytes());
+}
+
+/// Keep a revocation handle available before the host creates a namespace.
+/// Reentry fails while the initializer is suspended. Abandoning it retires
+/// the partial realm, and a fresh realm can still install and revoke.
+#[test]
+fn reserve_before_initializer() {
+    use std::future::{Future, pending};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::task::{Context, Poll, Waker};
+
+    struct Initializer(AtomicUsize);
+
+    impl Host for Initializer {
+        type Error = TryReserveError;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    jillclimb_host::implement_storage!(Initializer);
+
+    impl ExtensionHost for Initializer {
+        fn native_service(&self, service: ExtensionId) -> bool {
+            service == ExtensionId::new(1)
+        }
+
+        async fn extension(
+            request: HostDispatch<'_, Self>,
+        ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+            let (host, _, call) = request.into_parts();
+            if host.0.fetch_add(1, Relaxed) == 0 {
+                pending::<()>().await;
+            }
+            let mut call = call.native().unwrap();
+            let fresh = call.object(None).await.unwrap();
+            Ok(Some(call.finish(jillclimb::NativeResult::Return(
+                Value::Object(fresh),
+            ))))
+        }
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Initializer(AtomicUsize::new(0));
+        let binding = HostBinding::Function {
+            arity: 0,
+            service: ExtensionId::new(1),
+        };
+        let name = "namespace";
+        // An ordinary grant fits, but there is no room for the root.
+        let probe = Realm::new(&host, &policy);
+        run(probe.install(None, name, binding)).unwrap();
+        let bytes = probe.used(Resource::MemoryBytes).unwrap();
+        let mut tight = policy.clone();
+        tight.set(Resource::MemoryBytes, jillclimb::Limit::Finite(bytes));
+        let refused = Realm::new(&host, &tight);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            pin!(refused.install_extension(name, binding)).poll(&mut cx),
+            Poll::Ready(Err(ExecutionError::Fault(Fault::Exhausted(
+                Resource::MemoryBytes
+            ))))
+        ));
+        assert_eq!(host.0.load(Relaxed), 0);
+        assert_eq!(refused.used(Resource::Fuel).unwrap(), 0);
+        let ordinary = Realm::new(&host, &tight);
+        run(ordinary.install(None, name, binding)).unwrap();
+        assert_eq!(ordinary.used(Resource::MemoryBytes).unwrap(), bytes);
+
+        let interrupted = Realm::new(&host, &policy);
+        {
+            let attempt = pin!(interrupted.install_extension(name, binding));
+            assert!(attempt.poll(&mut cx).is_pending());
+            assert!(matches!(
+                run(interrupted.install_extension(name, binding)),
+                Err(ExecutionError::Busy)
+            ));
+        }
+        assert_eq!(host.0.load(Relaxed), 1);
+        assert!(matches!(
+            interrupted.used(Resource::Fuel),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+
+        let fresh = Realm::new(&host, &policy);
+        let grant = run(fresh.install_extension(name, binding)).unwrap();
+        assert_eq!(host.0.load(Relaxed), 2);
+        assert_eq!(fresh.used(Resource::Fuel).unwrap(), 0);
+        let checkpoint = fresh.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        assert!(checkpoint.object(grant.key()).is_some());
+        fresh
+            .bind_function(fresh.object_handle(&grant).unwrap(), None)
+            .unwrap();
+    }
 }

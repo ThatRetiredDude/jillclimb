@@ -1,0 +1,5 @@
+var mem = new WebAssembly.Memory({initial: 1, maximum: 2});
+var old = new Uint8Array(mem.buffer);
+old[0] = 42;
+try { mem.grow(1); throw 1; } catch (e) { if (!(expected)) throw e; }
+old.byteLength

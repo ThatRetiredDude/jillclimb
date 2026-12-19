@@ -1,0 +1,1 @@
+var bytes = new Uint8Array({bytes:?}); new WebAssembly.Module(bytes); var m = new WebAssembly.Module(bytes); new WebAssembly.Instance(m); 0

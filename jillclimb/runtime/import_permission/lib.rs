@@ -19,6 +19,26 @@ pub trait ImportHost: Sync {
     fn imports(&self) -> &Self::Imports;
 }
 
+/// Attribute recognition is static. Execution and conversion continuations
+/// need this information even when no loader is available, but must never
+/// consult the host's permission provider again.
+pub trait ImportAttributes {
+    const SUPPORTS_TYPE: bool;
+}
+
+impl<H: ImportHost> ImportAttributes for H {
+    const SUPPORTS_TYPE: bool = H::IMPORT_TYPE;
+}
+
+/// Consent sampled at creation or restore. No guest record can grant it.
+pub struct ImportGrant(());
+
+impl ImportGrant {
+    pub fn sample(host: &impl ImportHost) -> Option<Self> {
+        host.imports().granted().then_some(Self(()))
+    }
+}
+
 /// Use in realms that cannot ask for dynamic module loads.
 pub struct NoImports;
 

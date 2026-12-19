@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::ops::Range;
 
 use jillclimb_regexp::{Error, Flags, Pattern, Slot, capacity, parse};
-use jillclimb_regexp_match::{Frame, Matcher, Outcome};
+use jillclimb_regexp_match::{Frame, InvalidCapture, Matcher, Outcome, Progress, Work, advance_in};
 
 const UNMETERED: fn() -> Result<(), Infallible> = || Ok(());
 
@@ -40,14 +40,14 @@ fn run(pattern: Pattern<'_>, subject: &[u16], last: usize, room: usize) -> (Capt
             Outcome::Matched(found) => {
                 let mut result = Vec::new();
                 for i in 0..=pattern.captures() {
-                    result.push(found.capture(i));
+                    result.push(found.capture(i).unwrap());
                 }
-                assert_eq!(found.capture(u32::MAX), None);
+                assert_eq!(found.capture(u32::MAX).unwrap(), None);
                 return (Some(result), charged);
             }
             Outcome::NeedSpace(n) => {
-                assert!(n > stack.len());
-                stack.resize(n, Frame::default());
+                assert!(n.need(stack.len()).unwrap() > stack.len());
+                stack.resize(n.need(stack.len()).unwrap(), Frame::default());
             }
         }
     }
@@ -279,7 +279,7 @@ fn storage_growth() {
     let mut matcher = Matcher::new(re, &input, 0);
     assert!(matches!(
         matcher.run(&mut [], UNMETERED),
-        Ok(Outcome::NeedSpace(2))
+        Ok(Outcome::NeedSpace(need)) if need.need(0) == Some(2)
     ));
     assert!(matches!(
         matcher.run(&mut [Frame::default()], UNMETERED),
@@ -387,7 +387,9 @@ fn every_step_can_be_refused() {
         let mut stack = Vec::new();
         loop {
             match matcher.run(&mut stack, &mut step) {
-                Ok(Outcome::NeedSpace(n)) => stack.resize(n, Frame::default()),
+                Ok(Outcome::NeedSpace(n)) => {
+                    stack.resize(n.need(stack.len()).unwrap(), Frame::default())
+                }
                 Ok(Outcome::Matched(_)) => {
                     assert_eq!(allowance, total);
                     break;
@@ -407,20 +409,48 @@ fn every_step_can_be_refused() {
 /// A partial prefix must never masquerade as unmatched groups.
 #[test]
 fn reborrow_capture_prefix() {
+    struct Unlimited;
+    impl Work<()> for Unlimited {
+        type Error = Infallible;
+        fn step(&self, _: &mut ()) -> Result<bool, Infallible> {
+            Ok(true)
+        }
+        async fn refill(&self, _: &mut ()) -> Result<(), Infallible> {
+            unreachable!()
+        }
+    }
+
     let mut slots = Vec::new();
     let re = pattern("(a)?()(b)", "", &mut slots);
     let mut frames = vec![Frame::default(); 64];
     let input = units("!b");
-    let mut matcher = Matcher::new(re, &input, 0);
-    let Outcome::Matched(found) = matcher.run(&mut frames, UNMETERED).unwrap() else {
-        panic!("expected a match");
-    };
-    let matched = found.descriptor().bind(&frames[..3]).unwrap();
-    assert_eq!(matched.capture(0), Some(1..2));
-    assert_eq!(matched.capture(1), None);
-    assert_eq!(matched.capture(2), Some(1..1));
-    assert_eq!(matched.capture(3), Some(1..2));
-    assert!(matched.descriptor().bind(&frames[..2]).is_none());
+    for len in [2, 3] {
+        let mut matcher = Matcher::new(re, &input, 0);
+        let mut budget = ();
+        let future = advance_in(
+            &mut matcher,
+            (&mut frames, &mut budget),
+            |(frames, budget)| Ok((frames.as_mut_slice(), *budget)),
+            Unlimited,
+            |(frames, budget)| Ok((&frames[..len], budget)),
+        );
+        let std::task::Poll::Ready(result) = std::pin::pin!(future)
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        else {
+            panic!("unexpected refill")
+        };
+        if len == 2 {
+            assert!(matches!(result, Err(Error::Capacity)));
+            continue;
+        }
+        let Progress::Matched(matched, _) = result.unwrap() else {
+            panic!("expected a match");
+        };
+        assert_eq!(matched.capture(0).unwrap(), Some(1..2));
+        assert_eq!(matched.capture(1).unwrap(), None);
+        assert_eq!(matched.capture(2).unwrap(), Some(1..1));
+        assert_eq!(matched.capture(3).unwrap(), Some(1..2));
+    }
 }
 
 /// Repeating a character needs bounded scratch even when the whole
@@ -442,7 +472,7 @@ fn long_character_repeat() {
     let Outcome::Matched(found) = outcome else {
         panic!("expected bounded match")
     };
-    assert_eq!(found.capture(0), Some(0..input.len()));
+    assert_eq!(found.capture(0).unwrap(), Some(0..input.len()));
     assert!((196_608..197_000).contains(&steps));
     let mut left = 100;
     let mut matcher = Matcher::new(re, &input, 0);
@@ -508,11 +538,21 @@ fn negated_character_runs() {
 /// every capture and the exact amount of work across growth and backtracking.
 #[test]
 fn one_transition_at_a_time() {
+    // Roll back the successful lookahead's capture, then retry the
+    // shorter class string after the longer one exhausts the input.
+    let retry = r"^(?:(?=(ab))x|([[\q{ab|a}]--[\q{ac}]]))b$";
+    assert_eq!(
+        exec(retry, "v", "ab", 0),
+        Some(vec![Some(0..2), None, Some(0..1)])
+    );
     for (source, flags, text) in [
+        (retry, "v", "ab"),
         (r"^(a+)+$", "", "aaaaaab"),
         (r"^(?<x>a+)\k<x>$", "", "aaaa"),
         (r"(?<=\1(a{2}))b", "", "aaaab"),
         (r"([\q{🐛a|🐛}])\1", "v", "🐛a🐛a"),
+        (r"^(?=ab)(?!ac)([\q{ab|a}])b$", "v", "ab"),
+        (r"^(?:(?!a)b|(?=a)a)+?$", "", "aba"),
     ] {
         let mut slots = Vec::new();
         let re = pattern(source, flags, &mut slots);
@@ -531,11 +571,13 @@ fn one_transition_at_a_time() {
             };
             match matcher.advance(&mut frames, step).unwrap() {
                 None => credit = true,
-                Some(Outcome::NeedSpace(n)) => frames.resize(n, Frame::default()),
+                Some(Outcome::NeedSpace(n)) => {
+                    frames.resize(n.need(frames.len()).unwrap(), Frame::default())
+                }
                 Some(Outcome::Matched(m)) => {
                     break Some(
                         (0..=re.captures())
-                            .map(|n| m.capture(n))
+                            .map(|n| m.capture(n).unwrap())
                             .collect::<Vec<_>>(),
                     );
                 }
@@ -543,5 +585,29 @@ fn one_transition_at_a_time() {
             }
         };
         assert_eq!((found, charged), expected, "{source}");
+    }
+}
+
+/// A cleared or misplaced row cannot report an unmatched group.
+#[test]
+fn resumed_groups_keep_their_ordinals() {
+    let mut slots = Vec::new();
+    let re = pattern("(a)(b|c)+", "", &mut slots);
+    let text = units("ab");
+    for clear in [false, true] {
+        let mut matcher = Matcher::new(re, &text, 0);
+        let mut stack = vec![Frame::default(); 4];
+        let Outcome::NeedSpace(growth) = matcher.run(&mut stack, UNMETERED).unwrap() else {
+            panic!("expected growth")
+        };
+        assert!(growth.need(stack.len()).unwrap() <= 32);
+        stack[0] = if clear { Frame::default() } else { stack[1] };
+        stack.resize(32, Frame::default());
+        let Outcome::Matched(result) = matcher.run(&mut stack, UNMETERED).unwrap() else {
+            panic!("expected whole match")
+        };
+        assert_eq!(result.whole(), 0..2);
+        assert_eq!(result.capture(1), Err(InvalidCapture));
+        assert_eq!(result.capture(2).unwrap(), Some(1..2));
     }
 }

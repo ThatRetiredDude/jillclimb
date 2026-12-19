@@ -4,17 +4,17 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp_instance::{LastIndex, create};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Fixture {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Fixture {
@@ -221,7 +221,7 @@ fn original_and_splitter() {
     );
     let last = LastIndex::get(&Local, &mut f.budget, &f.heap, id).unwrap();
     assert_eq!(last.value, symbol);
-    assert!(!last.writable);
+    assert!(!last.writable());
 
     let proto = f.heap.intrinsic(Intrinsic::RegExpPrototype).unwrap();
     f.define(proto, "exec", Descriptor::data(ctor));

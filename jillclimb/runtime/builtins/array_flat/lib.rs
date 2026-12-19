@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_binary::to_integer_saturating;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
@@ -16,7 +16,7 @@ use jillclimb_value::{ObjectId, Value};
 const WIDTH: usize = 3;
 const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
-type Step = WorkStep<Resume>;
+type Step = WorkStep<Phase>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
@@ -27,11 +27,50 @@ pub enum Method {
 /// Only a guest call or a checked growth of the work window suspends
 /// the traversal. All state survives by value.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
+
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Flat(Value),
+    FlatMap { mapper: Value, this_arg: Value },
+}
+
+// Finish argument and species conversion before polling the traversal.
+enum Ready {
+    Create(Input, Traversal),
+    Step(Step),
+    Walk(Walk, Action),
+}
+
+impl Ready {
+    async fn run<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let step = loop {
+            match self {
+                Self::Create(input, traversal) => {
+                    self = pin!(input.create(host, budget, heap, traversal)).await?;
+                }
+                Self::Step(step) => break step,
+                Self::Walk(walk, action) => {
+                    break pin!(walk.run(host, budget, heap, registers, action)).await?;
+                }
+            }
+        };
+        step.try_map_resume(|next| heap.suspend_getter(next).map(Resume))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Length(Method, Value, jillclimb_array_length::Resume),
+    Length(Operation, Value, jillclimb_array_length::Resume),
     Depth(Input, jillclimb_primitive::Resume),
     Species(Source, Traversal, jillclimb_array_species::Resume),
     Walk(Walk, Pending),
@@ -59,28 +98,28 @@ struct Input {
 }
 
 impl Input {
-    async fn depth<H>(
+    fn depth<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        heap: &Heap<H>,
         step: CallStep<jillclimb_primitive::Resume>,
-    ) -> Result<Step, Fault<H::Error>>
+    ) -> Result<Ready, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(Step::Run(
-                step.map_resume(|r| Resume(Phase::Depth(self, r))),
-            ));
+            return Ok(Ready::Step(Step::Run(
+                step.map_resume(|r| Phase::Depth(self, r)),
+            )));
         };
         let Some(n) = jillclimb_coerce::to_number(host, budget, heap, value)? else {
-            return Ok(TYPE_ERROR);
+            return Ok(Ready::Step(TYPE_ERROR));
         };
         // Positive infinity and larger finite depths saturate beyond
         // the number of parent triples a 64-bit work window can hold.
         let depth = usize::try_from(to_integer_saturating(n)).unwrap_or(0);
-        pin!(self.create(host, budget, heap, Traversal::Flat(depth))).await
+        Ok(Ready::Create(self, Traversal::Flat(depth)))
     }
 
     async fn create<H>(
@@ -89,7 +128,7 @@ impl Input {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         traversal: Traversal,
-    ) -> Result<Step, Fault<H::Error>>
+    ) -> Result<Ready, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -104,7 +143,7 @@ impl Input {
                 host, budget, heap, 0, None
             ))
             .await?;
-            return Ok(Step::Run(CallStep::Complete(result)));
+            return Ok(Ready::Step(Step::Run(CallStep::Complete(result))));
         } else {
             pin!(heap.reserve(host, budget, 2, 0)).await?;
             let mut batch = heap.batch();
@@ -122,7 +161,7 @@ impl Input {
             length: self.length,
             index: 0,
         };
-        pin!(constructed(host, budget, heap, source, traversal, step)).await
+        constructed(source, traversal, step)
     }
 }
 
@@ -178,7 +217,7 @@ impl Walk {
             self.slots = slots;
             return Ok(Action::Yield(Step::Prepare {
                 slots,
-                resume: Resume(Phase::Walk(*self, Pending::Grow(child))),
+                resume: Phase::Walk(*self, Pending::Grow(child)),
             }));
         }
         self.push(registers, child)?;
@@ -234,7 +273,7 @@ impl Walk {
     {
         let Source { object, index, .. } = self.source;
         let step = if let Some((next, value)) = returned {
-            pin!(next.resume(host, budget, heap, object, index, value)).await?
+            pin!(next.resume(host, budget, heap, value)).await?
         } else {
             pin!(jillclimb_array_read::begin(
                 host,
@@ -248,7 +287,7 @@ impl Walk {
         };
         if let jillclimb_array_read::Step::Invoke(step) = step {
             return Ok(Action::Yield(Step::Run(
-                step.map_resume(|r| Resume(Phase::Walk(*self, Pending::Read(r)))),
+                step.map_resume(|r| Phase::Walk(*self, Pending::Read(r))),
             )));
         }
         self.source.index = index.checked_add(1).ok_or(Fault::Overflow)?;
@@ -263,7 +302,7 @@ impl Walk {
                 callee,
                 receiver,
                 args: Arguments::Three([value, Value::Number(i.number()), Value::Object(object)]),
-                resume: Resume(Phase::Walk(*self, Pending::Mapper)),
+                resume: Phase::Walk(*self, Pending::Mapper),
             })));
         }
         Ok(Action::Element(value))
@@ -306,7 +345,7 @@ impl Walk {
         self.output = self.output.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(if let Some(step) = step {
             Action::Yield(Step::Run(
-                step.map_resume(|r| Resume(Phase::Walk(*self, Pending::Write(r)))),
+                step.map_resume(|r| Phase::Walk(*self, Pending::Write(r))),
             ))
         } else {
             Action::Read(None)
@@ -340,7 +379,7 @@ impl Walk {
         match step {
             jillclimb_array_length::Step::Invoke(step) => {
                 Ok(Action::Yield(Step::Run(step.map_resume(|r| {
-                    Resume(Phase::Walk(*self, Pending::Child(object, r)))
+                    Phase::Walk(*self, Pending::Child(object, r))
                 }))))
             }
             jillclimb_array_length::Step::Length(length) => self.descend(registers, object, length),
@@ -410,44 +449,73 @@ pub async fn begin<H>(
     heap: &mut Heap<H>,
     method: Method,
     call: Call<'_>,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    let ready = pin!(start(host, budget, heap, method, call)).await?;
+    pin!(ready.run(host, budget, heap, &mut [])).await
+}
+
+async fn start<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: Method,
+    call: Call<'_>,
+) -> Result<Ready, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
+        return Ok(Ready::Step(TYPE_ERROR));
     }
     let Some(mut object) = Receiver::new(call.receiver) else {
-        return Ok(TYPE_ERROR);
+        return Ok(Ready::Step(TYPE_ERROR));
+    };
+    let operation = match method {
+        Method::Flat => Operation::Flat(call.arg(0)),
+        Method::FlatMap => Operation::FlatMap {
+            mapper: call.arg(0),
+            this_arg: call.arg(1),
+        },
     };
     let step = pin!(jillclimb_array_length::of(host, budget, heap, &mut object)).await?;
-    pin!(length(
-        host,
-        budget,
-        heap,
-        method,
-        object.value(),
-        call,
-        step
-    ))
-    .await
+    pin!(length(host, budget, heap, operation, object.value(), step)).await
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    let phase = resume.0.enter(heap)?;
+    let ready = pin!(advance(host, budget, heap, registers, phase, result)).await?;
+    pin!(ready.run(host, budget, heap, registers)).await
+}
+
+async fn advance<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    registers: &mut [Value],
+    phase: Phase,
+    result: Result<Value, Value>,
+) -> Result<Ready, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
-    let slots = match resume.0 {
+    let slots = match phase {
         Phase::Walk(walk, _) => walk.slots,
         Phase::Length(..) | Phase::Depth(..) | Phase::Species(..) => 0,
     };
@@ -458,12 +526,14 @@ where
         Ok(value) => value,
         Err(reason) => {
             heap.check_value(reason)?;
-            return Ok(Step::Run(CallStep::Complete(BuiltinStep::Throw(reason))));
+            return Ok(Ready::Step(Step::Run(CallStep::Complete(
+                BuiltinStep::Throw(reason),
+            ))));
         }
     };
     heap.check_value(value)?;
-    let (mut walk, pending) = match resume.0 {
-        Phase::Length(method, object, next) => {
+    let (mut walk, pending) = match phase {
+        Phase::Length(operation, object, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
                 budget,
@@ -472,7 +542,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(length(host, budget, heap, method, object, call, step)).await;
+            return pin!(length(host, budget, heap, operation, object, step)).await;
         }
         Phase::Depth(input, next) => {
             let step = pin!(jillclimb_primitive::resume(
@@ -483,7 +553,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(input.depth(host, budget, heap, step)).await;
+            return input.depth(host, budget, heap, step);
         }
         Phase::Species(source, traversal, next) => {
             let step = pin!(jillclimb_array_species::resume(
@@ -494,7 +564,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(constructed(host, budget, heap, source, traversal, step)).await;
+            return constructed(source, traversal, step);
         }
         Phase::Walk(walk, pending) => (walk, pending),
     };
@@ -504,7 +574,7 @@ where
         Pending::Child(object, next) => Action::Child(object, Some((next, value))),
         Pending::Write(next) => {
             if !next.accepted(value)? {
-                return Ok(TYPE_ERROR);
+                return Ok(Ready::Step(TYPE_ERROR));
             }
             Action::Read(None)
         }
@@ -516,41 +586,42 @@ where
             Action::Read(None)
         }
     };
-    pin!(walk.run(host, budget, heap, registers, action)).await
+    Ok(Ready::Walk(walk, action))
 }
 
 async fn length<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: Method,
+    operation: Operation,
     receiver: Value,
-    call: Call<'_>,
     step: jillclimb_array_length::Step,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<Ready, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let length = match step {
         jillclimb_array_length::Step::Length(n) => n,
         jillclimb_array_length::Step::Invoke(step) => {
-            return Ok(Step::Run(
-                step.map_resume(|r| Resume(Phase::Length(method, receiver, r))),
-            ));
+            return Ok(Ready::Step(Step::Run(
+                step.map_resume(|r| Phase::Length(operation, receiver, r)),
+            )));
         }
     };
     let input = Input { receiver, length };
-    let arg = call.arg(0);
-    if let Method::FlatMap = method {
-        let Value::Object(callee) = arg else {
-            return Ok(TYPE_ERROR);
-        };
-        if !heap.kind(callee)?.is_callable() {
-            return Ok(TYPE_ERROR);
+    let arg = match operation {
+        Operation::Flat(depth) => depth,
+        Operation::FlatMap { mapper, this_arg } => {
+            let Value::Object(callee) = mapper else {
+                return Ok(Ready::Step(TYPE_ERROR));
+            };
+            if !heap.kind(callee)?.is_callable() {
+                return Ok(Ready::Step(TYPE_ERROR));
+            }
+            let traversal = Traversal::Map(callee, this_arg);
+            return Ok(Ready::Create(input, traversal));
         }
-        let traversal = Traversal::Map(callee, call.arg(1));
-        return pin!(input.create(host, budget, heap, traversal)).await;
-    }
+    };
     let step = if matches!(arg, Value::Undefined) {
         CallStep::Complete(BuiltinStep::Return(Value::Number(1.0)))
     } else {
@@ -563,24 +634,18 @@ where
         ))
         .await?
     };
-    pin!(input.depth(host, budget, heap, step)).await
+    input.depth(host, budget, heap, step)
 }
 
-async fn constructed<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+fn constructed<E>(
     source: Source,
     traversal: Traversal,
     step: CallStep<jillclimb_array_species::Resume>,
-) -> Result<Step, Fault<H::Error>>
-where
-    H: HeapHost,
-{
+) -> Result<Ready, Fault<E>> {
     let CallStep::Complete(BuiltinStep::Return(result)) = step else {
-        return Ok(Step::Run(
-            step.map_resume(|r| Resume(Phase::Species(source, traversal, r))),
-        ));
+        return Ok(Ready::Step(Step::Run(
+            step.map_resume(|r| Phase::Species(source, traversal, r)),
+        )));
     };
     let Value::Object(target) = result else {
         return Err(Fault::InvalidState);
@@ -593,5 +658,5 @@ where
         level: 0,
         slots: 0,
     };
-    pin!(walk.run(host, budget, heap, &mut [], Action::Read(None))).await
+    Ok(Ready::Walk(walk, Action::Read(None)))
 }

@@ -1,6 +1,7 @@
 //! Stable typed-array sorting with numeric default order. A checked
 //! native frame owns all input values across guest comparator calls.
 #![no_std]
+#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;
@@ -10,22 +11,21 @@ use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_heap::{HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Role, TypedArrayMethod};
+use jillclimb_intrinsic::{Role, SortMethod};
 use jillclimb_policy::{Fault, Resource};
-use jillclimb_typed_create::{Creation, Source, constructor};
+use jillclimb_typed_create::{Layout, constructor};
 use jillclimb_typed_index::Index;
-use jillclimb_typed_write::Update;
+use jillclimb_typed_write::{Target, Update};
 use jillclimb_value::{ObjectId, Value};
-use jillclimb_view_access::Views;
+use jillclimb_view_access::{PendingElement, Views};
 
 const TYPE: WorkStep<Resume> =
     WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    object: ObjectId,
+    output: Output,
     length: usize,
-    copy: bool,
     comparator: Option<ObjectId>,
     comparison: Option<Comparison>,
 }
@@ -40,6 +40,8 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        let object = self.output.object(state)?;
+        check_payers(state)?;
         let host = state.host;
         state.budget.charge_fuel(host, 1).await?;
         let size = jillclimb_stable_sort::slots(self.length).ok_or(Fault::Overflow)?;
@@ -67,7 +69,7 @@ impl Resume {
             // No guest callbacks before the complete original list is captured.
             let input = slots.get_mut(..self.length).ok_or(Fault::Capacity)?;
             for (index, dest) in (0..self.length).zip(input) {
-                *dest = pin!(state.get(self.object, Index::At(index)))
+                *dest = pin!(state.get(object, Index::At(index)))
                     .await?
                     .ok_or(Fault::InvalidState)?;
             }
@@ -75,11 +77,8 @@ impl Resume {
         };
         loop {
             match step {
-                jillclimb_stable_sort::Step::Compare {
-                    left,
-                    right,
-                    resume: merge,
-                } => {
+                jillclimb_stable_sort::Step::Compare(merge) => {
+                    let [left, right] = merge.pair();
                     let order = if self.comparator.is_some() {
                         let compared = pin!(jillclimb_array_compare::begin(
                             host,
@@ -136,26 +135,46 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let indexed = state.indexed(self.object)?;
-        if !self.copy {
-            // Use live bounds. A detached or out-of-bounds view accepts no
-            // writes, while a shrunk tracking view accepts a sorted prefix.
-            let update = Update::prefix(indexed, values, Value::Object(self.object));
-            return pin!(update.finish(state)).await;
-        }
+        let object = match self.output {
+            Output::InPlace(target) => {
+                // Detached or out-of-bounds views accept no writes.
+                // Shrunk tracking views accept a sorted prefix.
+                let update = Update::Prefix(target, values);
+                return pin!(update.finish(state)).await;
+            }
+            Output::Copy(object) => object.enter(state)?,
+        };
+        let indexed = state.indexed(object)?;
         // Same-type creation never reads constructor or @@species. The
         // result is invisible until return, so publish only after callbacks.
         let element = indexed.view.element();
         let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
             return Err(Fault::InvalidState.into());
         };
-        let creation = Creation::Allocate {
+        let creation = Layout {
             prototype: state.heap.intrinsic(prototype)?,
             element,
-            length: self.length,
-            source: Source::List(values),
-        };
+        }
+        .list(state, values)?;
         Ok(Value::Object(pin!(creation.finish(state)).await?))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Output {
+    InPlace(Target),
+    Copy(PendingElement),
+}
+
+impl Output {
+    fn object<H>(self, state: &Views<'_, H>) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        match self {
+            Self::InPlace(target) => target.id(state),
+            Self::Copy(object) => object.enter(state),
+        }
     }
 }
 
@@ -165,22 +184,16 @@ struct Comparison {
     next: jillclimb_array_compare::Resume,
 }
 
-pub const fn handles(method: TypedArrayMethod) -> bool {
-    matches!(method, TypedArrayMethod::Sort | TypedArrayMethod::ToSorted)
-}
-
 pub fn begin<H>(
     state: &mut Views<'_, H>,
-    method: TypedArrayMethod,
+    method: SortMethod,
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    check_payers(state)?;
     state.budget.charge(state.host, Resource::Fuel, 1)?;
-    if !handles(method) {
-        return Err(Fault::Unsupported);
-    }
     let value = call.arg(0);
     let comparator = if matches!(value, Value::Undefined) {
         None
@@ -199,20 +212,29 @@ where
     {
         return Ok(TYPE);
     }
-    let indexed = state.indexed(object)?;
+    let (output, indexed) = match method {
+        SortMethod::Sort => {
+            let Some((target, indexed)) = Target::new(state, object)? else {
+                return Ok(TYPE);
+            };
+            (Output::InPlace(target), indexed)
+        }
+        SortMethod::ToSorted => {
+            let indexed = state.indexed(object)?;
+            let source = PendingElement::new(state, object, indexed.view.element())?;
+            (Output::Copy(source), indexed)
+        }
+    };
     let shape = indexed.backing.shape;
-    if (method == TypedArrayMethod::Sort && shape.is_immutable())
-        || indexed.view.bounds(shape).is_err()
-    {
+    if indexed.view.bounds(shape).is_err() {
         return Ok(TYPE);
     }
     let length = indexed.view.length(shape);
     Ok(WorkStep::Prepare {
         slots: jillclimb_stable_sort::slots(length).ok_or(Fault::Overflow)?,
         resume: Resume {
-            object,
+            output,
             length,
-            copy: method == TypedArrayMethod::ToSorted,
             comparator,
             comparison: None,
         },
@@ -231,6 +253,15 @@ where
     Ok(WorkStep::Run(
         pin!(next.run(state, registers, result)).await?,
     ))
+}
+
+fn check_payers<H>(state: &Views<'_, H>) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    state.heap.check_payer(state.budget)?;
+    state.buffers.check_payer(state.budget)?;
+    state.integers.check_account(state.budget)
 }
 
 /// `CompareTypedArrayElements` orders negative zero before positive zero

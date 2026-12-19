@@ -5,7 +5,7 @@
 use core::num::NonZeroU32;
 
 use jillclimb_policy::Host;
-use jillclimb_private_element::{Member, PrivateElement};
+use jillclimb_private_element::{Member, PrivateDeclaration, PrivateElement, PrivateFunctions};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::ObjectId;
@@ -55,13 +55,16 @@ where
             out.named_u8("member_kind", 0)?;
             out.named_value("value", value)
         }
-        Member::Own(PrivateElement::Method(function))
-        | Member::Definition(PrivateElement::Method(function)) => {
-            out.named_u8("member_kind", if definition { 3 } else { 1 })?;
-            out.named_u32("method_id", function.index())
-        }
-        Member::Own(PrivateElement::Accessor { get, set })
-        | Member::Definition(PrivateElement::Accessor { get, set }) => {
+        Member::Own(PrivateElement::Functions(f)) | Member::Definition(f) => {
+            let (get, set) = match f {
+                PrivateFunctions::Single(PrivateDeclaration::Method(function)) => {
+                    out.named_u8("member_kind", if definition { 3 } else { 1 })?;
+                    return out.named_u32("method_id", function.index());
+                }
+                PrivateFunctions::Single(PrivateDeclaration::Get(id)) => (Some(id), None),
+                PrivateFunctions::Single(PrivateDeclaration::Set(id)) => (None, Some(id)),
+                PrivateFunctions::Pair(pair) => (Some(pair.getter()), Some(pair.setter())),
+            };
             out.named_u8("member_kind", if definition { 4 } else { 2 })?;
             Accessors { get, set }.write(out)
         }
@@ -69,7 +72,6 @@ where
             out.named_u8("member_kind", 5)?;
             out.named_u32("origin", origin.get())
         }
-        Member::Definition(PrivateElement::Field(_)) => Err(SnapshotError::Invalid),
     }
 }
 
@@ -84,15 +86,17 @@ where
         0 => Member::Own(PrivateElement::Field(input.named_value("value")?)),
         tag @ 1..=4 => {
             let element = if matches!(tag, 1 | 3) {
-                PrivateElement::Method(ObjectId::new(input.named_u32("method_id")?))
+                PrivateFunctions::Single(PrivateDeclaration::Method(ObjectId::new(
+                    input.named_u32("method_id")?,
+                )))
             } else {
                 let Accessors { get, set } = Accessors::read(input)?;
-                PrivateElement::Accessor { get, set }
+                PrivateFunctions::accessors(get, set).ok_or(SnapshotError::Invalid)?
             };
             if matches!(tag, 3 | 4) {
                 Member::Definition(element)
             } else {
-                Member::Own(element)
+                Member::Own(PrivateElement::Functions(element))
             }
         }
         5 => Member::Instance(

@@ -6,9 +6,9 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_collection::{CollectionAccess, CollectionId, Collections, Kind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_iterable_entries::{Entry, Mode, Progress};
+use jillclimb_iterable_entries::{Entry, Progress, Source};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::Value;
 
@@ -30,6 +30,7 @@ impl Resume {
     where
         H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
+        heap.check_collections(tables)?;
         let progress = self.items.resume(host, budget, heap, result)?;
         if let Progress::Step(step) = progress {
             return Ok(step.map_resume(|items| Self { items, ..self }));
@@ -76,10 +77,10 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    let Some(mode) = Mode::group_by(heap, call.arg(0), call.arg(1))? else {
+    let Some(source) = Source::group_by(heap, call.arg(0), call.arg(1))? else {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
-    let step = pin!(mode.open(host, budget, heap, call.arg(0))).await?;
+    let step = pin!(source.open(host, budget, heap)).await?;
     Ok(step.map_resume(|items| Resume { map: None, items }))
 }
 
@@ -119,21 +120,8 @@ where
     )
     .await?;
     let mut batch = heap.batch();
-    let group = Value::Object(jillclimb_array_like::array_from_list(
-        host,
-        budget,
-        &mut batch,
-        &[item],
-    )?);
-    let id = if let Some(id) = map {
-        tables.set_reserved(host, budget, id, key, group)?;
-        id
-    } else {
-        let proto = batch.intrinsic(Intrinsic::MapPrototype)?;
-        tables.map_entry(host, budget, key, group, |id, meter| {
-            batch.create_object(host, meter, ObjectKind::Collection(id), Some(proto))
-        })?
-    };
-    batch.commit();
-    Ok(id)
+    let group = jillclimb_array_like::array_from_list(host, budget, &mut batch, &[item])?;
+    batch
+        .collections(tables)?
+        .map_group(host, budget, map, key, group)
 }

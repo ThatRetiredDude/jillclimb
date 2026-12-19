@@ -2,10 +2,10 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
-use jillclimb_forward::Resume;
+use jillclimb_forward::{Method, Resume};
 use jillclimb_heap::{ObjectKind, ProxyKind};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intrinsic::{FunctionMethod, Intrinsic};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -64,7 +64,7 @@ fn sources() {
         args: Source::Skip(1),
         new_target: None,
         ..
-    } = begin(FunctionMethod::Call, &[receiver, Value::Null])
+    } = begin(Method::Call, &[receiver, Value::Null])
     else {
         panic!("expected call");
     };
@@ -74,7 +74,7 @@ fn sources() {
         let CallStep::Forward {
             args: Source::Values(args),
             ..
-        } = begin(FunctionMethod::Apply, &[receiver, list])
+        } = begin(Method::Apply, &[receiver, list])
         else {
             panic!("expected empty list");
         };
@@ -82,11 +82,11 @@ fn sources() {
     }
     let list = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
     assert!(
-        matches!(begin(FunctionMethod::Apply, &[receiver,Value::Object(list)]),
+        matches!(begin(Method::Apply, &[receiver,Value::Object(list)]),
         CallStep::Forward {args: Source::ArrayLike(id), ..} if id == list)
     );
     assert_eq!(
-        done(begin(FunctionMethod::Apply, &[receiver, receiver])),
+        done(begin(Method::Apply, &[receiver, receiver])),
         BuiltinStep::Error(ErrorKind::Type)
     );
 }
@@ -94,8 +94,15 @@ fn sources() {
 /// Read indices in order, including inherited getters, holes and later mutations.
 #[test]
 fn observable_order() {
-    let mut meter = Budget::new(&Policy::default());
-    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut meter)).unwrap();
+    const FUEL: usize = 4096;
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(FUEL));
+    let mut meter = Budget::new(&policy);
+    let mut heap = ready(jillclimb_bootstrap::initialize(
+        &Local,
+        meter.host_setup().budget(),
+    ))
+    .unwrap();
     ready(heap.reserve(&Local, &mut meter, 16, 32)).unwrap();
     let parent = heap
         .create_object(&Local, &mut meter, ObjectKind::Ordinary, None)
@@ -130,8 +137,25 @@ fn observable_order() {
         &mut window,
     ))
     .unwrap();
+    let mut peer = ready(heap.duplicate(&Local, meter.host_setup().budget())).unwrap();
     let resume = getter(step, callee, list);
     let key = PropertyKey::String(heap.intern_str(&Local, &mut meter, "2").unwrap());
+    // Both stores have the same numeric list id and payer, but only the
+    // issuing list can consume the getter before writing any arguments.
+    let fuel = meter.used(Resource::Fuel);
+    for result in [Ok(Value::Number(42.0)), Err(Value::Object(object))] {
+        let wrong = ready(jillclimb_forward::resume(
+            &Local,
+            &mut meter,
+            &mut peer,
+            &mut window,
+            resume,
+            result,
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        assert_eq!(window, [Value::Null; 3]);
+        assert_eq!(meter.used(Resource::Fuel), fuel);
+    }
     let changed = Value::Object(object);
     assert!(
         heap.define(
@@ -177,13 +201,25 @@ fn observable_order() {
     assert_eq!(done(step), BuiltinStep::Return(Value::Undefined));
     assert_eq!(window, [Value::Number(42.0), Value::Undefined, changed]);
 
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    let mut limited = Budget::new(&policy);
+    let mut other = Budget::new(&policy);
     assert!(matches!(
         ready(jillclimb_forward::resume(
             &Local,
-            &mut limited,
+            &mut other,
+            &mut heap,
+            &mut window,
+            resume,
+            Err(changed)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), 0);
+    let remaining = FUEL - meter.used(Resource::Fuel);
+    meter.charge(&Local, Resource::Fuel, remaining).unwrap();
+    assert!(matches!(
+        ready(jillclimb_forward::resume(
+            &Local,
+            &mut meter,
             &mut heap,
             &mut window,
             resume,
@@ -200,9 +236,13 @@ fn inherited_proxy() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 4, 1)).unwrap();
+    let handler = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
     let kind = ObjectKind::Proxy {
         kind: ProxyKind::Object,
-        slots: None,
+        slots: Some(jillclimb_heap::ProxySlots {
+            target: handler,
+            handler,
+        }),
     };
     let parent = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     let list = heap

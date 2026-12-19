@@ -36,23 +36,18 @@ where
 {
     let separator = Text::new(separator)?.ok_or(Fault::InvalidState)?;
     pin!(heap.reserve(host, budget, 1, width)).await?;
-    let id = heap.create_string(host, budget, width, |strings, mut dest, budget| {
+    let id = heap.create_exact_string(host, budget, width, |strings, output, budget| {
         let separator = separator.units(strings)?;
         for (index, &value) in elements.iter().enumerate() {
             budget.charge(host, Resource::Fuel, 1)?;
             if index != 0 {
-                jillclimb_heap::copy(host, budget, separator, dest)?;
-                dest = dest.get_mut(separator.len()..).ok_or(Fault::Capacity)?;
+                output.copy(host, budget, separator)?;
             }
             let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
             let units = text.units(strings)?;
-            jillclimb_heap::copy(host, budget, units, dest)?;
-            dest = dest.get_mut(units.len()..).ok_or(Fault::Capacity)?;
+            output.copy(host, budget, units)?;
         }
-        if !dest.is_empty() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(width)
+        Ok(())
     })?;
     Ok(Value::String(id))
 }

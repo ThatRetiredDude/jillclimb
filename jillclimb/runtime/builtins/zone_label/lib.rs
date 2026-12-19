@@ -3,7 +3,7 @@
 #![no_std]
 
 use jillclimb_date_style::{Language, TimeZone, ZoneName};
-use jillclimb_time_zone::Zone;
+use jillclimb_time_zone::{Primary, Zone};
 use jillclimb_zone_rules::Rules;
 
 static TABLES: Tables = include!("tables.in");
@@ -15,7 +15,7 @@ pub const WIDTH: usize = TABLES.width;
 
 struct Tables {
     width: usize,
-    zones: &'static [&'static [Period]],
+    zones: &'static [&'static [Period]; Primary::COUNT],
     en: Translations,
     de: Translations,
     fr: Translations,
@@ -28,7 +28,7 @@ struct Tables {
 }
 
 struct Translations {
-    locations: &'static [Option<&'static str>],
+    locations: &'static [Option<&'static str>; Primary::COUNT],
     forms: &'static [Option<Forms>],
 }
 
@@ -77,8 +77,8 @@ pub fn label(
     let TimeZone::Named(id) = zone else {
         return None;
     };
-    let primary = id.primary()?;
-    if primary == Zone::UTC {
+    let primary = id.primary();
+    if primary == Zone::UTC.primary() {
         return None;
     }
     let generic = match width {
@@ -86,16 +86,14 @@ pub fn label(
         ZoneName::ShortGeneric | ZoneName::LongGeneric => true,
         ZoneName::Short | ZoneName::Long => false,
     };
-    let token = usize::from(primary.token());
     let names = Translations::get(language);
     let fallback = if generic {
-        *names.locations.get(token)?
+        *primary.select(names.locations)
     } else {
         None
     };
-    let Some(period) = TABLES
-        .zones
-        .get(token)?
+    let Some(period) = primary
+        .select(TABLES.zones)
         .iter()
         .find(|p| (p.start..p.end).contains(&millis))
     else {

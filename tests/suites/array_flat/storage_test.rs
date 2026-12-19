@@ -3,7 +3,7 @@
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, Policy, Resource};
 use jillclimb_value::Value;
 
 /// Require the requested extent and exact parent indices after
@@ -54,12 +54,29 @@ fn cursor_windows() {
             panic!("initial window")
         };
         assert_eq!(slots, 3);
+        // A work window is writable only by its own heap and budget.
+        let mut foreign = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut other = Budget::new(&policy);
+        let mut window = [Value::Null; 3];
+        for (payer, owner) in [(&mut budget, &mut foreign), (&mut other, &mut heap)] {
+            let fuel = payer.used(Resource::Fuel);
+            let reply = ready(jillclimb_array_flat::resume(
+                &Local,
+                payer,
+                owner,
+                &mut window,
+                first,
+                Ok(Value::Undefined),
+            ));
+            assert!(matches!(reply, Err(Fault::InvalidState)), "{reply:?}");
+            assert_eq!(window, [Value::Null; 3]);
+            assert_eq!(payer.used(Resource::Fuel), fuel);
+        }
         let mut next = |window: &mut [Value], resume, value| {
             ready(jillclimb_array_flat::resume(
                 &Local,
                 &mut budget,
                 &mut heap,
-                call,
                 window,
                 resume,
                 Ok(value),

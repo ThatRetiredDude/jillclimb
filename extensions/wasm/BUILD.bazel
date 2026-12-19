@@ -31,5 +31,6 @@ extension_library(
         "//jillclimb",
         "//lib/runtime/float",
         "//willclimb",
+        "//willclimb/runtime/engine",
     ],
 )

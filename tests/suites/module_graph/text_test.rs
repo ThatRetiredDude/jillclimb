@@ -17,6 +17,9 @@ use jillclimb_host::run;
 
 const JSON: &str = r#"{"k":["v",-0]}"#;
 
+// Admission and one continuous borrow for source, records and verification.
+const WRITABLE_VIEWS: usize = 2;
+
 struct Control {
     calls: AtomicUsize,
     live: AtomicUsize,
@@ -170,11 +173,13 @@ impl<T> AsRef<[T]> for Buffer<'_, T> {
 impl<T: Default> AsMut<[T]> for Buffer<'_, T> {
     fn as_mut(&mut self) -> &mut [T] {
         self.writes += 1;
-        if self.writes == 2 && matches!(self.action, Some(Action::Grow)) {
+        assert!(self.writes <= WRITABLE_VIEWS);
+        if self.writes == WRITABLE_VIEWS && matches!(self.action, Some(Action::Grow)) {
             self.items.push(T::default());
         }
         if matches!(self.action, Some(Action::Shorten(at)) if self.writes == at)
-            || (self.writes == 2 && matches!(self.action, Some(Action::ShortenThenCancel)))
+            || (self.writes == WRITABLE_VIEWS
+                && matches!(self.action, Some(Action::ShortenThenCancel)))
         {
             self.items.pop().unwrap();
         }
@@ -234,9 +239,6 @@ fn json_retry(host: &Storage<'_>, scratch: &Scratch<'_>, policy: &Policy) {
 fn recover_after_bad_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         for at in [1, 2] {
-            // Initial check and source. In the final buffer, ten UTF-16
-            // units, ten records and the final verifier each borrow again.
-            let writes = if at == 1 { 2 } else { 23 };
             for action in [
                 Action::Refuse,
                 Action::Oversize,
@@ -244,7 +246,7 @@ fn recover_after_bad_storage() {
                 Action::ShortenThenCancel,
             ]
             .into_iter()
-            .chain((1..=writes).map(Action::Shorten))
+            .chain((1..=WRITABLE_VIEWS).map(Action::Shorten))
             {
                 let control = Control::new(at, action);
                 let host = Storage { control: &control };
@@ -331,9 +333,6 @@ fn pending_storage() {
 fn json_recovers_after_bad_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         for at in 1..=4 {
-            // The final buffer has 10 text units, 8 constants, 2 module
-            // entries, 13 instructions, two initial views and verification.
-            let writes = if at == 4 { 36 } else { 2 };
             for action in [
                 Action::Refuse,
                 Action::Oversize,
@@ -341,7 +340,7 @@ fn json_recovers_after_bad_storage() {
                 Action::ShortenThenCancel,
             ]
             .into_iter()
-            .chain((1..=writes).map(Action::Shorten))
+            .chain((1..=WRITABLE_VIEWS).map(Action::Shorten))
             {
                 let control = Control::new(at, action);
                 let host = Storage { control: &control };

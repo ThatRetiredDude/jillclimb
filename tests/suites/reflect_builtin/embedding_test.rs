@@ -63,7 +63,7 @@ fn exceptions() {
     else {
         panic!("expected guest throw");
     };
-    assert_eq!(thrown, sentinel);
+    assert_eq!(thrown.raw(), sentinel);
     assert_eq!(
         execute(include_str!("embedding_cases/exceptions_3.js")).unwrap(),
         Value::Boolean(false)

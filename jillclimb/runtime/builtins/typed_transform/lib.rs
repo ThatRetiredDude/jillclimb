@@ -19,6 +19,7 @@ use jillclimb_typed_items::{Items, Source};
 use jillclimb_typed_species::Request;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
+use jillclimb_view_reference::Pending;
 
 const TYPE_ERROR: WorkStep<Resume> = WorkStep::Run(Complete(Error(ErrorKind::Type)));
 
@@ -56,42 +57,51 @@ impl Method {
         if !views.heap.kind(callback)?.is_callable() {
             return Ok(TYPE_ERROR);
         }
-        match self {
-            Self::Filter => Ok(WorkStep::Prepare {
+        let mapper = Callback {
+            callee: callback,
+            receiver: call.arg(1),
+        };
+        let phase = match self {
+            Self::Filter => WorkStep::Prepare {
                 slots: length.get(),
-                resume: Resume(Phase::Filter(Filter {
+                resume: Phase::Filter(Filter {
+                    mapper,
                     indices: Indices::new(object, length, false),
                     kept: 0,
                     pending: None,
-                })),
-            }),
+                }),
+            },
             Self::Map => {
                 let plan = Output {
                     object,
-                    method: self,
+                    mapper: Some(mapper),
                     length,
                 };
-                let step = pin!(plan.create(views, call, &[])).await?;
-                Ok(WorkStep::Run(step))
+                WorkStep::Run(pin!(plan.create(views, &[])).await?)
             }
+        };
+        if let WorkStep::Run(Complete(done)) = phase {
+            return Ok(WorkStep::Run(Complete(done)));
         }
+        let owner = Pending::new(views, ())?;
+        Ok(phase.map_resume(|next| Resume(owner, next)))
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Pending<()>, Phase);
 
 impl Resume {
     pub async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         registers: &mut [Value],
         result: Result<Value, Value>,
     ) -> Result<WorkStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        self.0.enter(views)?;
         views.budget.charge_fuel(views.host, 1).await?;
         let value = match result {
             Ok(value) => value,
@@ -100,23 +110,24 @@ impl Resume {
                 return Ok(WorkStep::Run(Complete(Throw(error))));
             }
         };
-        let step = match self.0 {
-            Phase::Filter(filter) => pin!(filter.advance(views, call, registers, value)).await?,
+        let step = match self.1 {
+            Phase::Filter(filter) => pin!(filter.advance(views, registers, value)).await?,
             Phase::Create(plan, next) => {
                 let step = pin!(next.resume(views, Ok(value))).await?;
-                pin!(plan.created(views, call, registers, step)).await?
+                pin!(plan.created(views, registers, step)).await?
             }
-            Phase::Map(next) => {
-                let Value::Object(callee) = call.arg(0) else {
-                    return Err(Fault::InvalidState);
-                };
-                let step =
-                    pin!(next.resume(views, &[], Some((callee, call.arg(1))), Ok(value))).await?;
-                step.map_resume(|next| Self(Phase::Map(next)))
-            }
+            Phase::Map(next) => pin!(next.resume(views, &[], Ok(value)))
+                .await?
+                .map_resume(Phase::Map),
         };
-        Ok(WorkStep::Run(step))
+        Ok(WorkStep::Run(step.map_resume(|next| Self(self.0, next))))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Callback {
+    callee: ObjectId,
+    receiver: Value,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +139,7 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug)]
 struct Filter {
+    mapper: Callback,
     indices: Indices,
     kept: usize,
     pending: Option<Value>,
@@ -137,10 +149,9 @@ impl Filter {
     async fn advance<H>(
         mut self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         registers: &mut [Value],
         value: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
@@ -155,26 +166,23 @@ impl Filter {
             let length = Length::new(self.kept).ok_or(Fault::Overflow)?;
             let plan = Output {
                 object,
-                method: Method::Filter,
+                mapper: None,
                 length,
             };
-            return pin!(plan.create(views, call, registers)).await;
-        };
-        let Value::Object(callee) = call.arg(0) else {
-            return Err(Fault::InvalidState);
+            return pin!(plan.create(views, registers)).await;
         };
         let item = pin!(views.get(object, Index::At(index.get())))
             .await?
             .unwrap_or(Value::Undefined);
         self.pending = Some(item);
         let (receiver, args) = Visit::ForEach
-            .arguments(object, index, item, &mut Some(call.arg(1)))
+            .arguments(object, index, item, &mut Some(self.mapper.receiver))
             .ok_or(Fault::InvalidState)?;
         Ok(CallStep::Call {
-            callee,
+            callee: self.mapper.callee,
             receiver,
             args,
-            resume: Resume(Phase::Filter(self)),
+            resume: Phase::Filter(self),
         })
     }
 }
@@ -182,7 +190,7 @@ impl Filter {
 #[derive(Clone, Copy, Debug)]
 struct Output {
     object: ObjectId,
-    method: Method,
+    mapper: Option<Callback>,
     length: Length,
 }
 
@@ -190,9 +198,8 @@ impl Output {
     async fn create<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         registers: &[Value],
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
@@ -202,32 +209,29 @@ impl Output {
             Request::Length(self.length)
         ))
         .await?;
-        pin!(self.created(views, call, registers, step)).await
+        pin!(self.created(views, registers, step)).await
     }
 
     async fn created<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         registers: &[Value],
         step: CallStep<jillclimb_typed_species::Resume>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         let Complete(Return(Value::Object(target))) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Create(self, next))));
+            return Ok(step.map_resume(|next| Phase::Create(self, next)));
         };
-        match self.method {
-            Method::Map => {
-                let Value::Object(callee) = call.arg(0) else {
-                    return Err(Fault::InvalidState);
-                };
+        match self.mapper {
+            Some(mapper) => {
                 let items = Items::new(target, 0, self.length, Source::Typed(self.object));
-                let step = pin!(items.begin(views, &[], Some((callee, call.arg(1))))).await?;
-                Ok(step.map_resume(|next| Resume(Phase::Map(next))))
+                let step =
+                    pin!(items.begin(views, &[], Some((mapper.callee, mapper.receiver)))).await?;
+                Ok(step.map_resume(Phase::Map))
             }
-            Method::Filter => {
+            None => {
                 // Every captured value is numeric or undefined. Writing
                 // a missing BigInt value can throw, but cannot call guest code.
                 let values = registers.get(..self.length.get()).ok_or(Fault::Capacity)?;

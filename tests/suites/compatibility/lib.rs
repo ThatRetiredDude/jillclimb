@@ -3,8 +3,8 @@
 
 use jillclimb::bytecode::BYTECODE_VERSION;
 use jillclimb::{
-    Budget, Checkpoint, CompileOptions, Goal, HandleId, Policy, Program, Realm, Resource,
-    SNAPSHOT_VERSION, Value, compile,
+    Budget, CapturedCheckpoint, Checkpoint, CompileOptions, Goal, HandleId, Policy, Program, Realm,
+    Resource, SNAPSHOT_VERSION, StoredCheckpoint, Value, ValueHandle, compile,
 };
 use jillclimb_fixture_text::Text;
 use jillclimb_host::{Local, run};
@@ -51,6 +51,8 @@ pub const CASES: &[Case] = &[
     script!("builtins", (26, 18)),
     script!("callbacks", (26, 22), CHECK_JOBS),
     script!("capture_cost", (26, 22)),
+    script!("cases/iterator_limits", (36, 25)),
+    script!("cases/private_counter", (36, 25)),
     script!("collisions", (34, 24)),
     script!("continuations", (26, 18), CHECK_JOBS),
     Case {
@@ -124,97 +126,97 @@ pub const HOST_CASES: &[HostCase] = &[
         name: "parameters",
         first: (26, 22),
         record: jillclimb_shared::record_parameters,
-        restore: jillclimb_shared::restore_parameters,
+        restore: |saved, data| jillclimb_shared::restore_parameters(saved, data),
     },
     HostCase {
         name: "reused_name",
         first: (29, 24),
         record: jillclimb_shared::record_reused_name,
-        restore: jillclimb_shared::restore_reused_name,
+        restore: |saved, data| jillclimb_shared::restore_reused_name(saved, data),
     },
     HostCase {
         name: "protected",
         first: (26, 22),
         record: jillclimb_shared::record_protected,
-        restore: jillclimb_shared::restore_protected,
+        restore: |saved, data| jillclimb_shared::restore_protected(saved, data),
     },
     HostCase {
         name: "settled",
         first: (26, 22),
         record: jillclimb_imports::settled_record,
-        restore: jillclimb_imports::settled_restore,
+        restore: |saved, data| jillclimb_imports::settled_restore(saved, data),
     },
     HostCase {
         name: "waiting",
         first: (26, 22),
         record: jillclimb_imports::waiting_record,
-        restore: jillclimb_imports::waiting_restore,
+        restore: |saved, data| jillclimb_imports::waiting_restore(saved, data),
     },
     HostCase {
         name: "history",
         first: (26, 22),
         record: jillclimb_imports::history_record,
-        restore: jillclimb_imports::history_restore,
+        restore: |saved, data| jillclimb_imports::history_restore(saved, data),
     },
     HostCase {
         name: "growth",
         first: (26, 22),
         record: jillclimb_shared::record_growth,
-        restore: jillclimb_shared::restore_growth,
+        restore: |saved, data| jillclimb_shared::restore_growth(saved, data),
     },
     HostCase {
         name: "children",
         first: (26, 22),
         record: jillclimb_shared::record_children,
-        restore: jillclimb_shared::restore_children,
+        restore: |saved, data| jillclimb_shared::restore_children(saved, data),
     },
     HostCase {
         name: "private",
         first: (26, 22),
         record: jillclimb_imports::private_record,
-        restore: jillclimb_imports::private_restore,
+        restore: |saved, data| jillclimb_imports::private_restore(saved, data),
     },
     HostCase {
         name: "aliases",
         first: (26, 22),
         record: jillclimb_shared::record_aliases,
-        restore: jillclimb_shared::restore_aliases,
+        restore: |saved, data| jillclimb_shared::restore_aliases(saved, data),
     },
     HostCase {
         name: "shared",
         first: (26, 22),
         record: jillclimb_shared::record,
-        restore: jillclimb_shared::restore,
+        restore: |saved, data| jillclimb_shared::restore(saved, data),
     },
     HostCase {
         name: "imports",
         first: (26, 22),
         record: jillclimb_imports::record,
-        restore: jillclimb_imports::restore,
+        restore: |saved, data| jillclimb_imports::restore(saved, data),
     },
     HostCase {
         name: "graph",
         first: (26, 22),
         record: jillclimb_imports::graph_record,
-        restore: jillclimb_imports::graph_restore,
+        restore: |saved, data| jillclimb_imports::graph_restore(saved, data),
     },
     HostCase {
         name: "mirrors",
         first: (34, 24),
         record: jillclimb_shared::record_mirrors,
-        restore: jillclimb_shared::restore_mirrors,
+        restore: |saved, data| jillclimb_shared::restore_mirrors(saved, data),
     },
     HostCase {
         name: "magnitudes",
         first: (34, 24),
         record: jillclimb_shared::record_magnitudes,
-        restore: jillclimb_shared::restore_compact,
+        restore: |saved, data| jillclimb_shared::restore_compact(saved, data),
     },
     HostCase {
         name: "compact",
         first: (34, 24),
         record: jillclimb_shared::record_compact,
-        restore: jillclimb_shared::restore_compact,
+        restore: |saved, data| jillclimb_shared::restore_compact(saved, data),
     },
     HostCase {
         name: "protected_local",
@@ -224,13 +226,13 @@ pub const HOST_CASES: &[HostCase] = &[
                 fixture(include_bytes!("fixtures/protected/realm-29-24.textproto"));
             jillclimb_shared::resave_protected(&checkpoint, data)
         },
-        restore: jillclimb_shared::restore_protected,
+        restore: |saved, data| jillclimb_shared::restore_protected(saved, data),
     },
     HostCase {
         name: "adapter",
         first: (34, 24),
         record: jillclimb_imports::adapter_record,
-        restore: jillclimb_imports::adapter_restore,
+        restore: |saved, data| jillclimb_imports::adapter_restore(saved, data),
     },
     HostCase {
         name: "owned_roots",
@@ -242,21 +244,21 @@ pub const HOST_CASES: &[HostCase] = &[
         name: "host_methods",
         first: (37, 25),
         record: jillclimb_shared::record_host_methods,
-        restore: jillclimb_shared::restore_host_methods,
+        restore: |saved, data| jillclimb_shared::restore_host_methods(saved, data),
     },
     HostCase {
         name: "function_key",
         first: (37, 25),
         record: jillclimb_shared::record_function_key,
-        restore: jillclimb_shared::restore_function_key,
+        restore: |saved, data| jillclimb_shared::restore_function_key(saved, data),
     },
 ];
 
 pub struct HostCase {
     pub name: &'static str,
     pub first: (u32, u32),
-    record: fn() -> (Checkpoint, Text),
-    pub restore: fn(&Checkpoint, &[u8]),
+    record: fn() -> (CapturedCheckpoint, Text),
+    pub restore: fn(&StoredCheckpoint, &[u8]),
 }
 
 pub struct Case {
@@ -363,7 +365,7 @@ pub fn record(mut emit: impl FnMut(&str, &[u8])) {
 /// # Panics
 ///
 /// Panics on missing or unknown metadata. Only use with checked-in test fixtures.
-pub fn fixture(bytes: &[u8]) -> (Checkpoint, &[u8]) {
+pub fn fixture(bytes: &[u8]) -> (StoredCheckpoint, &[u8]) {
     let (fields, body) = jillclimb_fixture_text::split(bytes);
     let mut header = fields
         .lines()
@@ -388,7 +390,7 @@ pub fn fixture(bytes: &[u8]) -> (Checkpoint, &[u8]) {
 
 /// Keep a function reachable only through a host handle, with a mixture
 /// of live and transferred references in a partly occupied root table.
-fn record_roots() -> (Checkpoint, Text) {
+fn record_roots() -> (CapturedCheckpoint, Text) {
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
     let code = run(compile(
@@ -398,19 +400,40 @@ fn record_roots() -> (Checkpoint, Text) {
         &policy,
     ))
     .unwrap();
-    let method = run(realm.execute_object(&code)).unwrap().unwrap();
+    let method = run(realm.execute_owned_object(&code)).unwrap().unwrap();
     let result = run(realm.call_owned(method.as_value(), None, &[])).unwrap();
     assert_eq!(method.id(), HandleId::new(0));
-    assert_eq!(result.persist().unwrap(), HandleId::new(1));
-    let number = realm.retain(Value::Number(42.0)).unwrap();
+    assert_eq!(realm.persist(result).unwrap().id(), HandleId::new(1));
+    let number = realm.retain(ValueHandle::Number(42.0)).unwrap();
     assert_eq!(number.id(), HandleId::new(2));
-    let temporary = realm.retain(Value::Null).unwrap();
+    let temporary = realm.retain(ValueHandle::Null).unwrap();
     // Zero has no backing limbs. Leave a gap in the saved handle IDs.
-    let zero = realm
-        .retain(Value::BigInt(jillclimb::BigIntId::new(0)))
-        .unwrap();
+    let zero = run(compile(
+        &Local,
+        include_str!("cases/zero_root.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let zero = run(realm.execute_owned(&zero)).unwrap();
     assert_eq!(zero.id(), HandleId::new(4));
     drop(temporary);
+    for (id, value) in [
+        (5, ValueHandle::Undefined),
+        (6, ValueHandle::Null),
+        (7, ValueHandle::Boolean(true)),
+    ] {
+        let root = realm.retain(value).unwrap();
+        assert_eq!(realm.persist(root).unwrap().id(), HandleId::new(id));
+    }
+    for (id, source) in [
+        (8, include_str!("cases/string_root.js")),
+        (9, include_str!("cases/symbol_root.js")),
+    ] {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let root = run(realm.execute_owned(&code)).unwrap();
+        assert_eq!(realm.persist(root).unwrap().id(), HandleId::new(id));
+    }
     let mut output = Text::default();
     let checkpoint = realm.snapshot(&mut output).unwrap();
     (checkpoint, output)
@@ -418,7 +441,8 @@ fn record_roots() -> (Checkpoint, Text) {
 
 /// Reclaim the saved identities, invoke the original closure and compare
 /// its result to a `BigInt` in the compacted store.
-fn restore_roots(checkpoint: &Checkpoint, data: &[u8]) {
+fn restore_roots(checkpoint: &StoredCheckpoint, data: &[u8]) {
+    use jillclimb::{Atom, SnapshotReader};
     let mut input = jillclimb_fixture_text::Input::new(data);
     let realm = run(Realm::restore(
         &Local,
@@ -427,24 +451,65 @@ fn restore_roots(checkpoint: &Checkpoint, data: &[u8]) {
         &mut input,
     ))
     .unwrap();
-    let method = realm.trusted_restored_object(HandleId::new(0)).unwrap();
-    let expected = realm.claim(HandleId::new(1)).unwrap();
-    let number = realm.claim(HandleId::new(2)).unwrap();
-    assert_eq!(number.get().unwrap(), Value::Number(42.0));
+    let method = realm
+        .restored_object(checkpoint.trusted_object(HandleId::new(0)))
+        .unwrap();
+    let claim = |index| realm.restored_value(checkpoint.trusted_object(HandleId::new(index)));
+    // A numeric root cannot turn into a function or consume a reclaimable
+    // transfer through a failed object selection.
     assert!(matches!(
-        realm.claim(HandleId::new(3)),
+        realm.restored_object(checkpoint.trusted_object(HandleId::new(2))),
         Err(jillclimb::ExecutionError::Fault(
             jillclimb::Fault::InvalidState
         ))
     ));
-    let zero = realm.claim(HandleId::new(4)).unwrap();
+    let expected = claim(1).unwrap();
+    let number = claim(2).unwrap();
+    assert_eq!(number.get().unwrap(), Value::Number(42.0));
+    assert!(matches!(
+        claim(3),
+        Err(jillclimb::ExecutionError::Fault(
+            jillclimb::Fault::InvalidState
+        ))
+    ));
+    let zero = claim(4).unwrap();
     assert_eq!(
         zero.get().unwrap(),
         Value::BigInt(jillclimb::BigIntId::new(0))
     );
+    // The v38 writer additionally retained each primitive across compaction.
+    if matches!(
+        jillclimb_fixture_text::Input::new(data).read().unwrap(),
+        Some(Atom::U32(38..))
+    ) {
+        for (index, expected) in [
+            (5, Value::Undefined),
+            (6, Value::Null),
+            (7, Value::Boolean(true)),
+        ] {
+            assert_eq!(claim(index).unwrap().get().unwrap(), expected);
+        }
+        let text = claim(8).unwrap();
+        let ValueHandle::String(id) = realm.value_handle(&text).unwrap() else {
+            panic!("expected a string")
+        };
+        assert_eq!(
+            realm.with_string(id, String::from_utf16_lossy).unwrap(),
+            "yzxyzxy"
+        );
+        let symbol = claim(9).unwrap();
+        let code = run(compile(
+            &Local,
+            include_str!("cases/symbol_root.js"),
+            CompileOptions::default(),
+            &Policy::permissive(),
+        ))
+        .unwrap();
+        assert_eq!(symbol, run(realm.execute_owned(&code)).unwrap());
+    }
     let actual = run(realm.call_owned(method.as_value(), None, &[])).unwrap();
     assert_eq!(actual, expected);
-    let Value::BigInt(id) = actual.get().unwrap() else {
+    let ValueHandle::BigInt(id) = realm.value_handle(&actual).unwrap() else {
         panic!("expected a bigint")
     };
     realm

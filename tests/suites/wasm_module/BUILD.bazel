@@ -1,12 +1,29 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "wasm_module",
     src = "test.rs",
-    compile_data = glob(["cases/*.wat"]),
+    compile_data = glob([
+        "cases/*.wat",
+        "cases/*.wat.in",
+    ]),
     deps = [
+        "//lib/runtime/byte_location",
         "//tests/suites/wasm_host",
         "//willclimb",
+        "//willclimb/module/sections",
         "@crates//wasmparser",
+    ],
+)
+
+compile_fail_test(
+    name = "bounds_clients",
+    src = "bounds_clients.rs",
+    deps = [
+        "//lib/runtime/byte_location",
+        "//willclimb",
+        "//willclimb/module/sections",
+        "//willclimb/module/validation",
     ],
 )

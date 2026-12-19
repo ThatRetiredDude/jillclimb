@@ -8,6 +8,7 @@ use jillclimb_duration_style::{Options, Style, UnitStyle};
 use jillclimb_number_localize::Localized;
 use jillclimb_number_round::{Magnitude, WIDTH};
 use jillclimb_number_style::{DigitOptions, Grouping, Precision, Range, RoundingMode, UnitDisplay};
+use jillclimb_number_unit::SingleUnit;
 use jillclimb_numbering_system::System;
 use jillclimb_policy::Fault;
 
@@ -141,22 +142,37 @@ pub fn parts<E>(
         // Only the first displayed unit carries the sign, even when zero.
         let negative = previous.is_none() && duration.sign() < 0;
         previous = Some(numeric);
-        let name = unit.plural().trim_end_matches('s');
+        let measure = measurement(unit);
         let number =
-            number_options(options, name, field.style, fractional).ok_or(Fault::InvalidState)?;
+            number_options(options, measure, field.style, fractional).ok_or(Fault::InvalidState)?;
         let mut digits = [0; DIGITS];
         let magnitude = magnitude(value, places, &mut digits).ok_or(Fault::InvalidState)?;
         let mut rounded = [0; WIDTH];
         let formatted = Localized::decimal(magnitude, negative, number, &mut rounded)
             .map_err(|_| Fault::InvalidState)?;
-        formatted.parts(|kind, text| emit(kind, text, Some(name)))?;
+        formatted.parts(|kind, text| emit(kind, text, Some(measure.name())))?;
     }
     Ok(())
 }
 
+const fn measurement(unit: Unit) -> SingleUnit {
+    match unit {
+        Unit::Year => SingleUnit::Year,
+        Unit::Month => SingleUnit::Month,
+        Unit::Week => SingleUnit::Week,
+        Unit::Day => SingleUnit::Day,
+        Unit::Hour => SingleUnit::Hour,
+        Unit::Minute => SingleUnit::Minute,
+        Unit::Second => SingleUnit::Second,
+        Unit::Millisecond => SingleUnit::Millisecond,
+        Unit::Microsecond => SingleUnit::Microsecond,
+        Unit::Nanosecond => SingleUnit::Nanosecond,
+    }
+}
+
 fn number_options(
     options: Options,
-    name: &str,
+    measure: SingleUnit,
     style: UnitStyle,
     fractional: bool,
 ) -> Option<jillclimb_number_style::Options> {
@@ -174,7 +190,7 @@ fn number_options(
     };
     if let Some(display) = display {
         number.style = jillclimb_number_style::Style::Unit {
-            unit: jillclimb_number_unit::Unit::single(name)?,
+            unit: jillclimb_number_unit::Unit::single(measure),
             display,
         };
     } else {

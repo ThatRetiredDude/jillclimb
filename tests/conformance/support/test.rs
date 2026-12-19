@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
 
-use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
+use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, ValueHandle, compile};
 use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_support::{Support, frontmatter_lines, skipped_checks, skipped_checks_with};
 
@@ -359,8 +359,9 @@ fn language_prerequisites() -> Result<(), Box<dyn Error>> {
         );
         let realm = Realm::new(&Local, &policy);
         let code = run(compile(&Local, &source, CompileOptions::default(), &policy))?;
-        let result = run(realm.execute(&code)).map_err(|e| format!("{service}({tag}): {e}"))?;
-        let Value::String(id) = result else {
+        let result =
+            run(realm.execute_value(&code)).map_err(|e| format!("{service}({tag}): {e}"))?;
+        let ValueHandle::String(id) = result else {
             return Err("missing language result".into());
         };
         Ok(realm.with_string(id, String::from_utf16)??)

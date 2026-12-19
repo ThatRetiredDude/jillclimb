@@ -5,13 +5,13 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, Integrity};
-use jillclimb_intrinsic::ReflectMethod;
+use jillclimb_call::{CallStep, ErrorKind};
+use jillclimb_heap::{Heap, HeapHost, Integrity, KeyInquiry};
 use jillclimb_key_list::Array;
+use jillclimb_key_scope::{KeyOwner, Retained};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{AttributeKind, Change, Partial};
-use jillclimb_proxy_trap::reflect;
+use jillclimb_proxy_trap::{Reflect, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
@@ -49,15 +49,11 @@ impl Request {
         };
         if jillclimb_descriptor_value::requires_dispatch(heap.kind(id)?) {
             let method = match self {
-                Self::IsExtensible | Self::Test(_) => ReflectMethod::IsExtensible,
-                Self::Prevent | Self::Set(_) => ReflectMethod::PreventExtensions,
+                Self::IsExtensible | Self::Test(_) => Reflect::IsExtensible,
+                Self::Prevent | Self::Set(_) => Reflect::PreventExtensions,
             };
-            return reflect(
-                heap,
-                method,
-                Arguments::One(target),
-                Resume(Phase::Status(id, self)),
-            );
+            let step = reflect(heap, id, method, Phase::Status(id, self))?;
+            return inquire(host, budget, heap, step);
         }
         let result = match self {
             Self::IsExtensible => Value::Boolean(heap.extensible(id)?),
@@ -99,17 +95,20 @@ impl Request {
             Self::Test(level) => (level, true),
             Self::Set(level) => (level, false),
         };
-        reflect(
-            heap,
-            ReflectMethod::OwnKeys,
-            Arguments::One(Value::Object(id)),
-            Resume(Phase::Keys(Plan { id, level, test })),
-        )
+        let next = Phase::Keys(Plan { id, level, test });
+        let step = reflect(heap, id, Reflect::OwnKeys, next)?;
+        inquire(host, budget, heap, step)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(KeyInquiry, Phase);
+
+impl KeyOwner for Resume {
+    fn retained(&self) -> Retained {
+        Retained::inquiry(self.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -154,12 +153,9 @@ impl Scan {
             // Sealing defines every listed key, even if it disappeared.
             return pin!(self.define(host, budget, heap, key, false)).await;
         }
-        jillclimb_proxy_trap::own_attributes(
-            heap,
-            self.plan.id,
-            key,
-            Resume(Phase::Attributes(self, key)),
-        )
+        let next = Phase::Attributes(self, key);
+        let step = jillclimb_proxy_trap::own_attributes(heap, self.plan.id, key, next)?;
+        inquire(host, budget, heap, step)
     }
 
     async fn define<H>(
@@ -177,44 +173,77 @@ impl Scan {
             configurable: Some(false),
             enumerable: None,
             change: if read_only {
-                Change::Data {
-                    value: None,
-                    writable: Some(false),
-                }
+                Change::Writable(false)
             } else {
                 Change::Generic
             },
         };
-        pin!(jillclimb_descriptor_value::request(
+        let next = Phase::Defined(self);
+        let step = pin!(jillclimb_descriptor_value::request(
             host,
             budget,
             heap,
             self.plan.id,
             key,
             update,
-            Resume(Phase::Defined(self))
+            next
         ))
-        .await
+        .await?;
+        inquire(host, budget, heap, step)
     }
 }
 
-pub async fn resume<H>(
+/// An integrity scan can suspend repeatedly on the same object. Associate
+/// each answer with the specific question, only after preparing the call.
+fn inquire<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    step: CallStep<Phase>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Complete(done) = step {
+        return Ok(Complete(done));
+    }
+    let owner = KeyInquiry::begin(host, budget, heap)?;
+    Ok(step.map_resume(|phase| Resume(owner, phase)))
+}
+
+/// Claim the answer even if the host drops the unpolled future.
+pub fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     next: Resume,
     result: Result<Value, Value>,
+) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    let phase = next.0.release(budget, heap).map(|()| next.1);
+    advance(host, budget, heap, phase, result)
+}
+
+async fn advance<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    phase: Result<Phase, Fault<H::Error>>,
+    result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let phase = phase?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
         return Ok(Complete(Throw(value)));
     }
-    let scan = match next.0 {
+    let scan = match phase {
         Phase::Status(id, request) => {
             let Value::Boolean(status) = value else {
                 return Err(Fault::InvalidState);

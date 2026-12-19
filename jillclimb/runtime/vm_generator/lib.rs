@@ -3,14 +3,14 @@
 
 use core::pin::pin;
 
-use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
+use jillclimb_activation_site::{Site, SuspendedAt, SyncReceiver, SyncResume, YieldSource, site};
 use jillclimb_bytecode::Register;
 use jillclimb_call::ErrorKind;
-use jillclimb_cursor::Cursor;
+use jillclimb_cursor::{Cursor, FrameReturn, GeneratorCaller};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_frames::{Stack, StackHost};
 use jillclimb_functions::Invocation;
-use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{AsyncGenerator, GeneratorState, GeneratorStep, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::Resumption;
 use jillclimb_policy::{Budget, Fault, Host};
@@ -62,28 +62,26 @@ where
                 let Activation::Guest(cursor) = stack.pop()? else {
                     return Err(Fault::InvalidState);
                 };
-                let owner = cursor.generator.ok_or(Fault::InvalidState)?;
-                let kind = self.heap.kind(owner)?;
-                if matches!(
-                    kind,
-                    ObjectKind::AsyncGenerator(AsyncGenerator::Executing(_))
-                ) {
+                if let FrameReturn::AsyncGenerator(owner) = cursor.returns {
                     return Ok(Flow::Async(Async::Generator(Pull::Finish(
                         owner, completion,
                     ))));
                 }
-                if kind != ObjectKind::Generator(GeneratorState::Executing) {
-                    return Err(Fault::InvalidState);
-                }
-                self.heap
-                    .transition(self.host, stack.budget(), owner, |_| {
-                        Ok(ObjectKind::Generator(GeneratorState::Completed))
-                    })?;
+                let GeneratorCaller {
+                    owner,
+                    resumer,
+                    destination,
+                } = self.executing(cursor)?;
+                self.heap.step_generator(
+                    self.host,
+                    stack.budget(),
+                    owner,
+                    GeneratorStep::Finish,
+                )?;
                 // GeneratorStart removes the executing context before
                 // creating the completed result. The resuming method may
                 // belong to a different realm from its caller and receiver.
-                self.heap
-                    .enter_realm(cursor.resumer.ok_or(Fault::InvalidState)?)?;
+                self.heap.enter_realm(resumer)?;
                 let result = match completion {
                     Ok(value) => Ok(pin!(jillclimb_iterator_result::result(
                         self.host,
@@ -95,7 +93,7 @@ where
                     .await?),
                     Err(reason) => Err(reason),
                 };
-                Ok(Flow::Complete(cursor.destination, result))
+                Ok(Flow::Complete(destination, result))
             }
         }
     }
@@ -109,11 +107,11 @@ where
             return Err(Fault::InvalidState);
         };
         let instruction = site(self.heap, self.programs, cursor, view.registers.len())?;
-        let (owner, result) = match instruction {
+        let (owner, destination, result) = match instruction {
             Site::Start { asynchronous } => {
-                if cursor.generator.is_some() || cursor.async_body.is_some() {
+                let FrameReturn::Ordinary(destination) = cursor.returns else {
                     return Err(Fault::InvalidState);
-                }
+                };
                 let (root, kind) = if asynchronous {
                     (
                         Intrinsic::AsyncGeneratorPrototype,
@@ -137,15 +135,17 @@ where
                 let owner = self
                     .heap
                     .create_object(self.host, budget, kind, Some(parent))?;
-                cursor.generator = Some(owner);
-                (owner, Value::Object(owner))
+                cursor.returns = if asynchronous {
+                    FrameReturn::AsyncGenerator(owner)
+                } else {
+                    FrameReturn::SuspendedGenerator(owner)
+                };
+                (owner, destination, Value::Object(owner))
             }
-            Site::Yield {
-                asynchronous: false,
-                src,
-                ..
-            } => {
-                let owner = self.executing(cursor)?;
+            Site::Yield { src, .. } => {
+                let GeneratorCaller {
+                    owner, destination, ..
+                } = self.executing(cursor)?;
                 let result = match src {
                     YieldSource::Value(src) => {
                         let value = read(view.registers, src)?;
@@ -168,32 +168,22 @@ where
                     }
                 };
                 self.heap
-                    .transition(self.host, stack.budget(), owner, |_| {
-                        Ok(ObjectKind::Generator(GeneratorState::SuspendedYield))
-                    })?;
-                (owner, result)
+                    .step_generator(self.host, stack.budget(), owner, GeneratorStep::Yield)?;
+                cursor.returns = FrameReturn::SuspendedGenerator(owner);
+                (owner, destination, result)
             }
-            Site::Yield {
-                asynchronous: true,
-                src: YieldSource::Value(src),
-                ..
-            } => {
-                let owner = cursor.generator.ok_or(Fault::InvalidState)?;
+            Site::AsyncYield { src, .. } => {
+                let FrameReturn::AsyncGenerator(owner) = cursor.returns else {
+                    return Err(Fault::InvalidState);
+                };
                 let value = read(view.registers, src)?;
                 return Ok(Flow::Async(Async::Generator(Pull::Yield(owner, value))));
             }
-            Site::Yield {
-                asynchronous: true,
-                src: YieldSource::IteratorResult(_),
-                ..
-            }
-            | Site::Await { .. } => return Err(Fault::InvalidState),
+            Site::Await { .. } => return Err(Fault::InvalidState),
         };
         // Keep the PC at the suspension instruction. A later throw must
         // find its handler there. The old caller's register has no meaning
         // after suspension, even when the two callers share the same code.
-        let destination = cursor.destination.take();
-        cursor.resumer = None;
         *stack.top()?.context = Activation::Guest(cursor);
         pin!(self.suspensions.suspend(self.host, stack, owner)).await?;
         Ok(Flow::Complete(destination, Ok(result)))
@@ -207,17 +197,17 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         let owner = target.owner;
         let mut state = target.state;
-        if state == GeneratorState::SuspendedStart && !matches!(request, Resumption::Next(_)) {
-            self.heap
-                .transition(self.host, stack.budget(), owner, |budget| {
-                    self.suspensions
-                        .discard(self.host, budget, owner)
-                        .map_err(Fault::widen)?;
-                    Ok(ObjectKind::Generator(GeneratorState::Completed))
-                })?;
-            state = GeneratorState::Completed;
+        if state == SyncReceiver::Suspended(SuspendedAt::Start)
+            && !matches!(request, Resumption::Next(_))
+        {
+            self.suspensions.close(self.heap.prepare_generator_close(
+                self.host,
+                stack.budget(),
+                owner,
+            )?)?;
+            state = SyncReceiver::Completed;
         }
-        if state == GeneratorState::Completed {
+        let SyncReceiver::Suspended(at) = state else {
             let value = match request {
                 Resumption::Next(_) => Value::Undefined,
                 Resumption::Return(value) => value,
@@ -232,27 +222,30 @@ where
             ))
             .await?;
             return Ok(Flow::Complete(target.destination, Ok(result)));
-        }
+        };
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;
         let view = stack.top()?;
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
         };
-        if cursor.generator != Some(owner)
-            || cursor.destination.is_some()
-            || cursor.resumer.is_some()
-        {
+        if !matches!(cursor.returns, FrameReturn::SuspendedGenerator(id) if id == owner) {
             return Err(Fault::InvalidState);
         }
         let here = site(self.heap, self.programs, *cursor, view.registers.len())?;
-        let Some(continuation) = here.sync_resume(state) else {
+        let Some(continuation) = here.sync_resume(at) else {
             return Err(Fault::InvalidState);
         };
-        cursor.destination = target.destination;
-        cursor.resumer = Some(self.heap.realm());
-        self.heap.transition(self.host, view.budget, owner, |_| {
-            Ok(ObjectKind::Generator(GeneratorState::Executing))
-        })?;
+        let step = match at {
+            SuspendedAt::Start => GeneratorStep::Start,
+            SuspendedAt::Yield => GeneratorStep::Resume,
+        };
+        self.heap
+            .step_generator(self.host, view.budget, owner, step)?;
+        cursor.returns = FrameReturn::Generator(GeneratorCaller {
+            owner,
+            destination: target.destination,
+            resumer: self.heap.realm(),
+        });
         // The remaining register and PC operations cannot call the host.
         let delivery = match continuation {
             SyncResume::Start => cursor.advance(),
@@ -277,14 +270,14 @@ where
         }
     }
 
-    fn executing(&self, cursor: Cursor) -> Result<ObjectId, Fault<H::Error>> {
-        let owner = cursor.generator.ok_or(Fault::InvalidState)?;
-        if cursor.resumer.is_none()
-            || self.heap.kind(owner)? != ObjectKind::Generator(GeneratorState::Executing)
-        {
+    fn executing(&self, cursor: Cursor) -> Result<GeneratorCaller, Fault<H::Error>> {
+        let FrameReturn::Generator(caller) = cursor.returns else {
+            return Err(Fault::InvalidState);
+        };
+        if self.heap.kind(caller.owner)? != ObjectKind::Generator(GeneratorState::Executing) {
             return Err(Fault::InvalidState);
         }
-        Ok(owner)
+        Ok(caller)
     }
 
     /// `GeneratorValidate` checks the internal brand before execution state.
@@ -307,18 +300,14 @@ where
         ) {
             "generator method cannot resume an iterator helper"
         } else if let ObjectKind::Generator(state) = kind {
-            match state {
-                GeneratorState::Executing => "cannot resume a running generator",
-                GeneratorState::SuspendedStart
-                | GeneratorState::SuspendedYield
-                | GeneratorState::Completed => {
-                    return Ok(Validation::Ready(Receiver {
-                        owner,
-                        state,
-                        destination: target.destination,
-                    }));
-                }
+            if let Some(state) = SyncReceiver::from_state(state) {
+                return Ok(Validation::Ready(Receiver {
+                    owner,
+                    state,
+                    destination: target.destination,
+                }));
             }
+            "cannot resume a running generator"
         } else {
             return Ok(Validation::Incompatible);
         };
@@ -329,7 +318,7 @@ where
 
 struct Receiver {
     owner: ObjectId,
-    state: GeneratorState,
+    state: SyncReceiver,
     destination: Option<Register>,
 }
 

@@ -9,6 +9,7 @@ use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::WellKnownSymbol;
+use jillclimb_iterator_state::Limit;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
@@ -182,11 +183,11 @@ impl Subject<'_> {
 /// A nonnegative exact count or positive infinity. Only take and drop
 /// truncate fractional arguments. Includes performs no argument coercion.
 #[derive(Clone, Copy, Debug)]
-pub struct Count(f64);
+pub struct Count(Limit);
 
 impl Count {
     /// Use only after `ToNumber` has completed.
-    pub fn limit(number: f64) -> Result<Self, Diagnostic<'static>> {
+    pub fn limit(number: f64) -> Result<Limit, Diagnostic<'static>> {
         if number.is_nan() {
             return Err(Diagnostic::Range("limit must not be NaN"));
         }
@@ -199,12 +200,12 @@ impl Count {
 
     pub fn skipped(value: Value) -> Result<Self, Diagnostic<'static>> {
         if matches!(value, Value::Undefined) {
-            return Ok(Self(0.0));
+            return Ok(Self(Limit::ZERO));
         }
         if let Value::Number(n) = value
             && (n.is_infinite() || n % 1.0 == 0.0)
         {
-            Self::from_number(n).ok_or(if n < 0.0 {
+            Self::from_number(n).map(Self).ok_or(if n < 0.0 {
                 Diagnostic::Range("skippedElements must not be negative")
             } else {
                 Diagnostic::Range("skippedElements must be below 2^53 or Infinity")
@@ -216,16 +217,16 @@ impl Count {
         }
     }
 
-    fn from_number(n: f64) -> Option<Self> {
+    fn from_number(n: f64) -> Option<Limit> {
         if n == f64::INFINITY {
-            Some(Self(n))
+            Some(Limit::INFINITY)
         } else {
-            Some(Self(Length::from_index(n)?.number()))
+            Length::from_index(n).map(Limit::finite)
         }
     }
 
     pub const fn number(self) -> f64 {
-        self.0
+        self.0.number()
     }
 }
 

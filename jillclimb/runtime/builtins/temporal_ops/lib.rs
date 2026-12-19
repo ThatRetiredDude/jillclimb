@@ -15,6 +15,8 @@ use jillclimb_value::Value;
 /// Calendar and zone identities do not affect ordering. Split days and
 /// nanoseconds keep the suspended method aligned to a machine word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+// Leave room for the comparison phase beside this twelve-byte value.
+#[repr(Rust, packed(4))]
 pub struct Position {
     day: i32,
     ns: i64,

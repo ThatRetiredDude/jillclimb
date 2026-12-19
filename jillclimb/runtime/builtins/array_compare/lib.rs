@@ -165,7 +165,10 @@ where
         if let Value::BigInt(id) = value
             && id.index() != 0
         {
-            let count = jillclimb_bigint_format::capacity(integers.get(id)?, 10)?;
+            let count = jillclimb_bigint_format::capacity(
+                integers.get(id)?,
+                jillclimb_bigint_format::Radix::DECIMAL,
+            )?;
             slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
             units = units.checked_add(count).ok_or(Fault::Overflow)?;
         }
@@ -183,7 +186,7 @@ where
                 budget,
                 &mut temporary,
                 integers.get(id)?,
-                10,
+                jillclimb_bigint_format::Radix::DECIMAL,
             ))
             .await?;
             *value = Value::String(digits);

@@ -23,10 +23,9 @@ impl Host for Limited {
 
 impl jillclimb::ExtensionHost for Limited {
     async fn extension(
-        &self,
-        service: jillclimb::ExtensionId,
-        _: jillclimb::HostCall<'_, Self>,
-    ) -> Result<Option<jillclimb::HostResult>, Self::Error> {
+        request: jillclimb::HostDispatch<'_, Self>,
+    ) -> Result<Option<jillclimb::HostResult<'_, Self>>, Self::Error> {
+        let (_, service, _) = request.into_parts();
         Ok((service == GC).then_some(jillclimb::HostResult::CollectGarbage))
     }
 }

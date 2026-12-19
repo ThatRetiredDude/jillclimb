@@ -34,15 +34,17 @@ where
         out.named_u8("calendar_token", calendar.token())?;
     }
     if let Slots::ZonedDateTime(_, zone, _) = slots {
-        if let Some(minutes) = zone.minutes() {
-            out.named_u8("zone_kind", 1)?;
-            out.named_u16("offset_minutes", minutes.cast_unsigned())?;
-        } else if zone == Zone::UTC {
-            out.named_u8("zone_kind", 0)?;
-        } else {
-            out.named_u8("zone_kind", 2)?;
-            out.named_u32("zone_version", Zone::VERSION)?;
-            out.named_u16("zone_token", zone.token().ok_or(SnapshotError::Invalid)?)?;
+        match zone {
+            Zone::Offset(minutes) => {
+                out.named_u8("zone_kind", 1)?;
+                out.named_u16("offset_minutes", minutes.offset_minutes().cast_unsigned())?;
+            }
+            Zone::Named(_) if zone == Zone::UTC => out.named_u8("zone_kind", 0)?,
+            Zone::Named(name) => {
+                out.named_u8("zone_kind", 2)?;
+                out.named_u32("zone_version", Zone::VERSION)?;
+                out.named_u16("zone_token", name.token())?;
+            }
         }
     }
     Ok(())

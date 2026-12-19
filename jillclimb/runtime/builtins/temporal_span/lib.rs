@@ -6,7 +6,7 @@ use jillclimb_binary::from_int64;
 use jillclimb_calendar_math::DateDuration;
 use jillclimb_duration::{Duration, Unit};
 use jillclimb_temporal::{Calendar, Date, DateTime, Instant, NS_PER_DAY, Overflow, Zone};
-use jillclimb_temporal_math::{Rounding, fraction, round};
+use jillclimb_temporal_math::{Increment, Rounding, fraction, round};
 
 /// Epoch coordinates use the receiver's zone, or the plain ISO timeline.
 /// Plain date-times may extend past the corresponding Instant endpoints.
@@ -58,7 +58,7 @@ impl Span {
             diff.date.days = 0;
             diff.date.weeks = 0;
         }
-        if precision == rounding.unit && rounding.increment == 1 {
+        if precision == rounding.unit && rounding.increment == Increment::ONE {
             return diff.duration();
         }
         let nudge = if self.irregular(rounding.unit) {
@@ -84,7 +84,7 @@ impl Span {
             return fraction(self.elapsed()?, unit.nanoseconds()?);
         }
         let diff = self.split(unit)?;
-        let window = self.window(diff.date, unit, 1)?;
+        let window = self.window(diff.date, unit, Increment::ONE)?;
         if self.destination == window.inner.ns {
             return Some(from_int64(window.count));
         }
@@ -181,7 +181,7 @@ impl Span {
 
     /// `ComputeNudgeWindow` preserves larger calendar units. A constrained
     /// month end or a clock change can require shifting the window once.
-    fn window(&self, date: DateDuration, unit: Unit, increment: u32) -> Option<Window> {
+    fn window(&self, date: DateDuration, unit: Unit, increment: Increment) -> Option<Window> {
         let whole = if unit == Unit::Week {
             let months = DateDuration {
                 days: 0,
@@ -195,7 +195,7 @@ impl Span {
         } else {
             field(date, unit)?
         };
-        let increment = i64::from(increment);
+        let increment = i64::from(increment.get());
         let step = increment.checked_mul(self.sign())?;
         let mut count = whole.checked_sub(whole.checked_rem(increment)?)?;
         let mut inner = self.bound(date, unit, count)?;
@@ -266,7 +266,11 @@ impl Span {
         let window = self.window(date, rounding.unit, rounding.increment)?;
         let left = self.destination.abs_diff(window.inner.ns);
         let right = self.destination.abs_diff(window.outer.ns);
-        let odd = window.count.checked_div(i64::from(rounding.increment))? & 1 != 0;
+        let odd = window
+            .count
+            .checked_div(i64::from(rounding.increment.get()))?
+            & 1
+            != 0;
         // A skipped date can make the two bounds coincide. The exact
         // inner unit already describes the destination in that case.
         let up = left != 0

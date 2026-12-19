@@ -3,7 +3,10 @@ load("//extensions:rust.bzl", "extension_library")
 extension_library(
     name = "values",
     src = "lib.rs",
-    visibility = ["//extensions/wasm:__subpackages__"],
+    visibility = [
+        "//extensions/wasm:__subpackages__",
+        "//tests/suites/wasm_operands:__pkg__",
+    ],
     deps = [
         "//extensions/wasm/interface",
         "//extensions/wasm/metadata",
@@ -12,5 +15,6 @@ extension_library(
         "//jillclimb/runtime/binary",
         "//lib/runtime/float",
         "//willclimb",
+        "//willclimb/runtime/engine",
     ],
 )

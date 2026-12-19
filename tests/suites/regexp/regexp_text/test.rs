@@ -5,7 +5,9 @@ use std::convert::Infallible;
 use std::error;
 use std::io;
 
-use jillclimb_regexp_text::{Captures, Context, Cursor, Error, Escape, Flags, Quantifier, Syntax};
+use jillclimb_regexp_text::{
+    CaptureNumber, Captures, Context, Cursor, Error, Escape, Flags, Quantifier, Syntax,
+};
 
 /// Flags have exact ASCII spelling, no duplicates and mutually exclusive Unicode modes.
 #[test]
@@ -18,6 +20,15 @@ fn flags() {
         assert!(Flags::parse(&bad.encode_utf16().collect::<Vec<_>>()).is_none());
         assert!(Cursor::literal(&format!("/./{bad}")).is_none());
     }
+}
+
+/// The pattern retains its guest surrogate mapping and flags retain source order.
+#[test]
+fn literal_spelling() {
+    let source = jillclimb_utf16::SourceEncoding::Surrogates.text("/\u{f0000}/yg");
+    let literal = jillclimb_regexp_text::Literal::read(source).unwrap();
+    assert!(literal.pattern().eq([0xd800]));
+    assert!(literal.letters().eq("yg".encode_utf16()));
 }
 
 /// Scope modifiers never override the mode or admit duplicate modifiers.
@@ -79,7 +90,11 @@ fn legacy_escapes() {
         .unwrap();
     assert_eq!(captures.count, 2);
     assert!(captures.named);
-    for expected in [Escape::Backref(2), Escape::Point(16), Escape::Point(32)] {
+    for expected in [
+        Escape::Backref(CaptureNumber::new(2).unwrap()),
+        Escape::Point(16),
+        Escape::Point(32),
+    ] {
         assert!(cursor.eat(b'\\'));
         assert_eq!(
             cursor.escape(f, Context::Atom, captures, &mut || Ok::<_, Infallible>(())),
@@ -263,4 +278,12 @@ fn incomplete_escapes_and_delimiters() {
     }
     assert_eq!(cursor.quantifier(&mut || Ok::<_, Infallible>(())), Ok(None));
     assert!(cursor.eat(b'{') && cursor.eat(b'0') && cursor.eat(b'1'));
+}
+
+/// The whole match cannot enter group storage and a number cannot wrap.
+#[test]
+fn group_number_bounds() {
+    assert!(CaptureNumber::new(0).is_none());
+    assert_eq!(CaptureNumber::FIRST.index(), Some(0));
+    assert!(CaptureNumber::new(u32::MAX).unwrap().next().is_none());
 }

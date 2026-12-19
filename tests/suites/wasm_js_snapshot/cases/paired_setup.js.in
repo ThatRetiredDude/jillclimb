@@ -5,6 +5,7 @@
         var inst = new W.Instance(mod, bindings);
         var glob = new W.Global({{value:"externref"}}, obj);
         var unused = new W.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+        var constructUnused = new Proxy(W.Instance.bind(null, unused), {{}});
         var array = new Uint8Array(inst.exports.mem.buffer);
         var shared = new W.Memory({{shared:true,initial:1,maximum:3}});
         var before = new Int32Array(shared.buffer);

@@ -12,7 +12,7 @@ use jillclimb_call::{Arguments, CallStep, ErrorKind};
 use jillclimb_coerce::{PropertyName, to_number};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::{INVALID_ARRAY_LENGTH, is_array_length};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_property::{Change, Partial};
@@ -23,18 +23,38 @@ const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Phase);
 
+impl Resume {
+    /// Admit a suspended descriptor before a caller handles the reply.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Phase::Length(pending, _) => pending.enter(heap).map(|_| ()),
+            Phase::Attributes(_, _, next) => next.check(heap),
+            Phase::Proxy(next) => next.check_heap(heap),
+            Phase::Own(pending, _) | Phase::Defined(pending) => pending.enter(heap).map(|_| ()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Attributes(ObjectId, Value, jillclimb_descriptor_read::Resume),
-    Length(ObjectId, PropertyKey, Length, jillclimb_primitive::Resume),
+    Length(PendingGetter<Length>, jillclimb_primitive::Resume),
     Proxy(jillclimb_proxy_descriptor::Resume),
-    Own(ObjectId, PropertyKey, Value),
-    Defined,
+    Own(PendingGetter<(ObjectId, Value)>, PropertyKey),
+    Defined(PendingGetter<(ObjectId, Value)>),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Length {
-    update: Partial,
+    object: ObjectId,
+    key: PropertyKey,
+    original: ObjectId,
+    configurable: Option<bool>,
+    enumerable: Option<bool>,
+    writable: Option<bool>,
     first: Option<u32>,
 }
 
@@ -44,21 +64,12 @@ impl Length {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        object: ObjectId,
-        key: PropertyKey,
         mut returned: Option<(jillclimb_primitive::Resume, Value)>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        loop {
-            let Change::Data {
-                value: Some(original),
-                ..
-            } = &mut self.update.change
-            else {
-                return Err(Fault::InvalidState);
-            };
+        let length = loop {
             let step = if let Some((next, value)) = returned.take() {
                 pin!(jillclimb_primitive::resume(
                     host,
@@ -73,13 +84,17 @@ impl Length {
                     host,
                     budget,
                     heap,
-                    *original,
+                    Value::Object(self.original),
                     Hint::Number
                 ))
                 .await?
             };
             let Complete(Return(converted)) = step else {
-                return Ok(step.map_resume(|next| Resume(Phase::Length(object, key, self, next))));
+                if let Complete(done) = step {
+                    return Ok(Complete(done));
+                }
+                let pending = heap.suspend_getter(self)?;
+                return Ok(step.map_resume(|next| Resume(Phase::Length(pending, next))));
             };
             let Some(number) = to_number(host, budget, heap, converted)? else {
                 return Ok(TYPE_ERROR);
@@ -92,18 +107,24 @@ impl Length {
                     let id = pin!(INVALID_ARRAY_LENGTH.create(host, budget, heap)).await?;
                     return Ok(Complete(Throw(Value::Object(id))));
                 }
-                *original = Value::Number(length);
-                break;
+                break length;
             }
             self.first = Some(to_uint32(number));
-        }
+        };
         let result = pin!(jillclimb_descriptor_value::apply(
             host,
             budget,
             heap,
-            object,
-            key,
-            self.update
+            self.object,
+            self.key,
+            Partial {
+                configurable: self.configurable,
+                enumerable: self.enumerable,
+                change: Change::Data {
+                    value: Value::Number(length),
+                    writable: self.writable,
+                },
+            }
         ))
         .await?;
         Ok(Complete(result.reflected()))
@@ -155,16 +176,21 @@ where
         return Ok(step.map_resume(|next| Resume(Phase::Proxy(next))));
     }
     if let Change::Data {
-        value: Some(Value::Object(_)),
-        ..
+        value: Value::Object(original),
+        writable,
     } = update.change
         && is_array_length(heap, object, key)?
     {
         let length = Length {
-            update,
+            object,
+            key,
+            original,
+            configurable: update.configurable,
+            enumerable: update.enumerable,
+            writable,
             first: None,
         };
-        return pin!(length.advance(host, budget, heap, object, key, None)).await;
+        return pin!(length.advance(host, budget, heap, None)).await;
     }
     let result = pin!(jillclimb_descriptor_value::apply(
         host, budget, heap, object, key, update
@@ -176,7 +202,7 @@ where
 /// Inspect an exotic receiver during `OrdinarySetWithOwnDescriptor`. The
 /// caller has already established that the inherited property is writable.
 pub fn assign<H>(
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     object: ObjectId,
     key: PropertyKey,
     value: Value,
@@ -185,7 +211,33 @@ where
     H: HeapHost,
 {
     heap.check_value(value)?;
-    jillclimb_proxy_trap::own_attributes(heap, object, key, Resume(Phase::Own(object, key, value)))
+    let pending = heap.suspend_getter((object, value))?;
+    jillclimb_proxy_trap::own_attributes(heap, object, key, Resume(Phase::Own(pending, key)))
+}
+
+/// Publish the receiver lookup and its newly interned key together. Take
+/// the receiver identity before opening a batch that can recycle slots.
+pub fn assign_units<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    units: &[u16],
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    heap.check_value(value)?;
+    let pending = heap.suspend_getter((object, value))?;
+    let mut batch = heap.batch();
+    let key = PropertyKey::String(batch.intern(host, budget, units)?);
+    let next = Resume(Phase::Own(pending, key));
+    let step = jillclimb_proxy_trap::own_attributes(&batch, object, key, next)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(step)
 }
 
 pub async fn resume<H>(
@@ -198,13 +250,16 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    resume.check_heap(heap)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(value) => return Ok(Complete(Throw(value))),
     };
     match resume.0 {
-        Phase::Own(object, key, assigned) => {
+        Phase::Own(pending, key) => {
+            let (object, assigned) = pending.enter(heap)?;
             let own = jillclimb_proxy_trap::attributes(host, budget, heap, value)?;
             let Set::Define { descriptor, .. } = Set::receiver(object, assigned, own) else {
                 return Ok(Complete(Return(Value::Boolean(false))));
@@ -217,13 +272,13 @@ where
                     object,
                     key,
                     descriptor,
-                    Resume(Phase::Defined)
+                    Resume(Phase::Defined(pending))
                 ))
                 .await;
             }
             pin!(partial(host, budget, heap, object, key, descriptor)).await
         }
-        Phase::Defined => {
+        Phase::Defined(_) => {
             if !matches!(value, Value::Boolean(_)) {
                 return Err(Fault::InvalidState);
             }
@@ -244,8 +299,9 @@ where
             let read = next.read(host, budget, heap, value)?;
             pin!(attributes_read(host, budget, heap, object, name, read)).await
         }
-        Phase::Length(object, key, length, next) => {
-            pin!(length.advance(host, budget, heap, object, key, Some((next, value)))).await
+        Phase::Length(pending, next) => {
+            let length = pending.enter(heap)?;
+            pin!(length.advance(host, budget, heap, Some((next, value)))).await
         }
     }
 }
@@ -263,10 +319,9 @@ where
 {
     match read {
         Read::Invalid => Ok(TYPE_ERROR),
-        Read::Intercept(next) => {
-            let step = pin!(next.intercept(host, budget, heap)).await?;
-            Ok(step.map_resume(|next| Resume(Phase::Attributes(object, name, next))))
-        }
+        Read::Intercept(next) => pin!(next.intercept(host, budget, heap))
+            .await
+            .map(|step| step.map_resume(|next| Resume(Phase::Attributes(object, name, next)))),
         Read::Getter {
             callee,
             receiver,
@@ -313,18 +368,38 @@ pub async fn install_new<H>(
 where
     H: HeapHost,
 {
-    if matches!(heap.kind(object)?, ObjectKind::String(_))
-        && let Some(current) = heap.own_units(host, budget, object, units)?
-    {
-        return Ok(update
-            .apply(Some(current), false, |a, b| Ok(a.same_value(b)))?
-            .is_some());
-    }
-    if !heap.extensible(object)? {
-        return Ok(false);
+    if let Some(done) = without_storage(host, budget, heap, object, units, update)? {
+        return Ok(done);
     }
     pin!(heap.reserve(host, budget, 2, units.len())).await?;
     let mut batch = heap.batch();
     let key = PropertyKey::String(batch.intern(host, budget, units)?);
     batch.commit_define(host, budget, object, key, update)
+}
+
+/// Keep virtual character checks off the batch installation stack.
+fn without_storage<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+    units: &[u16],
+    update: Partial,
+) -> Result<Option<bool>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(heap.kind(object)?, ObjectKind::String(_))
+        && let Some(current) = heap.own_units(host, budget, object, units)?
+    {
+        return Ok(Some(
+            update
+                .apply(Some(current), false, |a, b| Ok(a.same_value(b)))?
+                .is_some(),
+        ));
+    }
+    if !heap.extensible(object)? {
+        return Ok(Some(false));
+    }
+    Ok(None)
 }

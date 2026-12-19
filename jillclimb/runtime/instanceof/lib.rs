@@ -4,9 +4,10 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, InstanceKey, ObjectKind};
-use jillclimb_intrinsic::{Builtin, FunctionMethod, ReflectMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_intrinsic::{Builtin, FunctionMethod};
+use jillclimb_policy::{Budget, Fault};
+use jillclimb_proxy_trap::Reflect;
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -14,7 +15,7 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 /// The getter or method may mutate either object's prototype. Keep only
 /// identities across a callback and read the prototype chain afterwards.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -36,7 +37,7 @@ enum Check {
 pub async fn operator<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     value: Value,
     constructor: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -55,7 +56,7 @@ where
 pub async fn ordinary<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     constructor: Value,
     value: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -72,13 +73,15 @@ where
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let phase = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -86,7 +89,7 @@ where
         Ok(input) => input,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    match resume.0 {
+    match phase {
         Phase::Method { target, value } => {
             pin!(check(
                 host,
@@ -119,7 +122,7 @@ where
 async fn check<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     mut target: ObjectId,
     value: Value,
     mut operation: Check,
@@ -127,16 +130,15 @@ async fn check<H>(
 where
     H: HeapHost,
 {
-    let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-    let mut paths = heap.instance_path();
+    let mut paths = heap.instance_path(host, budget)?;
     // OrdinaryHasInstance on a bound function delegates to the full
     // operator on its target, even when the instance is a primitive.
     loop {
         let handler = match operation {
             Check::Operator => {
-                if let Some((key, selection)) =
-                    pin!(paths.select(host, &mut memory, target, InstanceKey::Method)).await?
-                {
+                let (next, selected) = pin!(paths.method(target)).await?;
+                paths = next;
+                if let Some((key, selection)) = selected {
                     let step = jillclimb_proxy_trap::read_selected(
                         heap,
                         selection,
@@ -144,7 +146,11 @@ where
                         Value::Object(target),
                     )?;
                     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                        return Ok(step.map_resume(|()| Resume(Phase::Method { target, value })));
+                        drop(paths);
+                        return step.try_map_resume(|()| {
+                            heap.suspend_getter(Phase::Method { target, value })
+                                .map(Resume)
+                        });
                     };
                     Some(method)
                 } else {
@@ -170,11 +176,12 @@ where
                         ObjectKind::Builtin(Builtin::Function(FunctionMethod::HasInstance))
                     ) || heap.realm_of(callee)? != heap.realm()
                     {
+                        drop(paths);
                         return Ok(CallStep::Call {
                             callee,
                             receiver: Value::Object(target),
                             args: Arguments::One(value),
-                            resume: Resume(Phase::Result),
+                            resume: Resume(heap.suspend_getter(Phase::Result)?),
                         });
                     }
                 }
@@ -193,7 +200,7 @@ where
         let ObjectKind::BoundFunction { target: inner, .. } = kind else {
             break;
         };
-        memory.charge_fuel(host, 1).await?;
+        pin!(paths.delegate()).await?;
         if inner.index() >= target.index() {
             return Err(Fault::InvalidState);
         }
@@ -203,25 +210,21 @@ where
     let Value::Object(object) = value else {
         return Ok(boolean(false));
     };
-    let Some((key, selection)) =
-        pin!(paths.select(host, &mut memory, target, InstanceKey::Prototype)).await?
-    else {
+    let Some((key, selection)) = pin!(paths.prototype(target)).await? else {
         return Ok(TYPE_ERROR);
     };
-    drop(paths);
-    drop(memory);
     let step = jillclimb_proxy_trap::read_selected(heap, selection, key, Value::Object(target))?;
     if let CallStep::Complete(BuiltinStep::Return(prototype)) = step {
         pin!(contains(host, budget, heap, object, prototype)).await
     } else {
-        Ok(step.map_resume(|()| Resume(Phase::Prototype(object))))
+        step.try_map_resume(|()| heap.suspend_getter(Phase::Prototype(object)).map(Resume))
     }
 }
 
 async fn contains<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     mut object: ObjectId,
     prototype: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -236,12 +239,8 @@ where
     for _ in 0..heap.slot_count()? {
         budget.charge_fuel(host, 1).await?;
         if matches!(heap.kind(object)?, ObjectKind::Proxy { .. }) {
-            return jillclimb_proxy_trap::reflect(
-                heap,
-                ReflectMethod::GetPrototypeOf,
-                Arguments::One(Value::Object(object)),
-                Resume(Phase::Parent(prototype)),
-            );
+            let next = Resume(heap.suspend_getter(Phase::Parent(prototype))?);
+            return jillclimb_proxy_trap::reflect(heap, object, Reflect::GetPrototypeOf, next);
         }
         let Some(next) = heap.prototype(object)? else {
             return Ok(boolean(false));

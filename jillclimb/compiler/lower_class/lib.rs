@@ -7,7 +7,7 @@ use core::convert::Infallible;
 use jillclimb_lower_class_method::Home;
 use jillclimb_lower_core::{
     Constant, ConstantId, Declaration, Emitter, Function, FunctionId, FunctionKind, Instruction,
-    Pass, Register, Slot, Target, Task,
+    Pass, Register, ScopeEntry, ScopeExit, Slot, Target, Task,
 };
 use jillclimb_lower_function::{InferredName, Name};
 use jillclimb_policy::Fault;
@@ -15,6 +15,21 @@ use jillclimb_syntax::{Id, Kind, Node, Span};
 
 #[derive(Clone, Copy)]
 pub struct Step(Operation);
+
+impl Step {
+    /// Computed keys can suspend. Both handler depths and generator
+    /// returns see the same private scope that normal completion leaves.
+    pub const fn scope_exit(self) -> Option<ScopeExit> {
+        match self.0 {
+            Operation::Element(cursor) | Operation::Define(cursor) => cursor.private_scope,
+            Operation::Heritage(..)
+            | Operation::Finish(..)
+            | Operation::Initializer(..)
+            | Operation::EndInitializer(..)
+            | Operation::DefaultConstructor(..) => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -33,7 +48,7 @@ struct Elements {
     key: Register,
     completion: Completion,
     methods: Option<Id>,
-    private_scope: bool,
+    private_scope: Option<ScopeExit>,
 }
 
 #[derive(Clone, Copy)]
@@ -243,7 +258,7 @@ where
     if let Some(name) = binding {
         // Computed names run with the class binding uninitialized. Methods
         // retain this immutable inner binding even if the outer one changes.
-        pass.emit(Instruction::EnterScope)?;
+        let exit = pass.enter_scope(ScopeEntry::Lexical)?;
         pass.emit(Instruction::Declare {
             name,
             kind: Declaration::Const,
@@ -252,7 +267,7 @@ where
         if matches!(position, Position::Declaration) {
             pass.push(class, Task::Emit(initialize))?;
         }
-        pass.push(class, Task::Emit(Instruction::LeaveScope))?;
+        pass.push(class, Task::Leave(exit))?;
     }
     if definition.derived {
         let id = body.next.ok_or(Fault::InvalidState)?;
@@ -326,11 +341,6 @@ where
         statics: None,
     };
     if let Some(first) = body.first_child {
-        // Computed keys can suspend. Handler depths and generator returns
-        // must see the private scope as well as any class name scope.
-        if private_scope {
-            pass.push(class, Task::Emit(Instruction::LeaveScope))?;
-        }
         let prototype = pass.after(class)?;
         let key = pass.after(prototype)?;
         let constant = pass.string("prototype".encode_utf16())?;
@@ -360,7 +370,7 @@ fn prepare<W, F>(
     pass: &mut Pass<'_, W, F>,
     body: Node,
     definition: Definition,
-) -> Result<(FunctionId, bool), Fault<Infallible>>
+) -> Result<(FunctionId, Option<ScopeExit>), Fault<Infallible>>
 where
     W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -371,7 +381,7 @@ where
     // A closure made during heritage evaluation retains the enclosing
     // private environment, even after the new class shadows a name.
     let shared = !definition.derived && matches!(definition.name, Name::Binding(_));
-    let mut private_scope = false;
+    let mut private_scope = None;
     let mut accessors = Accessors::default();
     while let Some(id) = next {
         pass.charge(1)?;
@@ -385,9 +395,8 @@ where
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
             }
             let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
-            if !shared && !private_scope && key.kind == Kind::PrivateIdentifier {
-                pass.emit(Instruction::EnterScope)?;
-                private_scope = true;
+            if !shared && private_scope.is_none() && key.kind == Kind::PrivateIdentifier {
+                private_scope = Some(pass.enter_scope(ScopeEntry::Lexical)?);
             }
             if key.kind == Kind::PrivateIdentifier
                 && !accessors.paired(pass, id, member.kind, key)?
@@ -517,12 +526,8 @@ where
         if let Some(first) = cursor.methods {
             private_methods(pass, class, first)?;
         }
-        if cursor.private_scope {
-            let slot = pass.pop()?.ok_or(Fault::InvalidState)?;
-            let Some((_, Task::Emit(exit @ Instruction::LeaveScope))) = slot.extract() else {
-                return Err(Fault::InvalidState);
-            };
-            pass.emit(exit)?;
+        if let Some(exit) = cursor.private_scope {
+            exit.emit(pass)?;
         }
         cursor.completion.start(pass, class, cursor.key)?;
     }

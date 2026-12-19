@@ -22,12 +22,16 @@ host_library(
         "cases/check_jobs.js",
         "cases/check_trace.js",
         "cases/owned_roots.js",
+        "cases/string_root.js",
+        "cases/symbol_root.js",
+        "cases/zero_root.js",
         "fixtures/protected/realm-29-24.textproto",
         "resume.js",
         "setup.raw.js",
     ] + glob([
         "corpus/*.js",
         "corpus/*.mjs",
+        "corpus/cases/*.js",
     ]),
     visibility = ["//tests/suites/module_jobs:__pkg__"],
     deps = _DEPS + [
@@ -45,6 +49,7 @@ host_test(
         "cases/private_generator.raw.js",
         "cases/private_generator_resume.js",
         "cases/private_generator_suspend.js",
+        "cases/programless_buffer.js",
     ],
     data = glob(
         ["fixtures/**/*.textproto"],

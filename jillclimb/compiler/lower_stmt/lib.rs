@@ -11,8 +11,8 @@ use core::convert::Infallible;
 
 use jillclimb_lexer::identifier_chars;
 use jillclimb_lower_core::{
-    BinaryOp, Condition, Constant, Emitter, Exit, Forward, Instruction, Jump, Pass, Pending,
-    Register, Slot, Target, Task,
+    BinaryOp, Condition, Constant, Emitter, Forward, Instruction, Jump, Pass, Pending, Register,
+    ScopeEntry, Slot, Target, Task,
 };
 use jillclimb_lower_iteration::{Head, Tail};
 use jillclimb_lower_try::Resources;
@@ -77,6 +77,12 @@ struct Switch {
     default: Option<Target>,
 }
 
+#[derive(Clone, Copy)]
+enum Exit {
+    Return,
+    Jump { destination: usize, target: Target },
+}
+
 struct Flow<'p, 'a, W: Emitter, F: Slot<Task> + Slot<Step>> {
     pass: &'p mut Pass<'a, W, F>,
     dst: Register,
@@ -88,6 +94,7 @@ where
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>
+        + Slot<jillclimb_lower_pattern::Step>
         + Slot<jillclimb_lower_try::Step>,
 {
     fn start(&mut self, node: Node) -> Result<(), Fault<Infallible>> {
@@ -167,9 +174,8 @@ where
         match action {
             Action::With(body) => {
                 let object = self.pass.after(self.dst)?;
-                self.pass.emit(Instruction::EnterWith { object })?;
-                self.pass
-                    .push(self.dst, Task::Emit(Instruction::LeaveScope))?;
+                let exit = self.pass.enter_scope(ScopeEntry::With(object))?;
+                self.pass.push(self.dst, Task::Leave(exit))?;
                 self.pass.push(self.dst, Task::Node(body))
             }
             Action::If(then) => {
@@ -392,9 +398,8 @@ where
     }
 
     fn scope(&mut self) -> Result<(), Fault<Infallible>> {
-        self.pass.emit(Instruction::EnterScope)?;
-        self.pass
-            .push(self.dst, Task::Emit(Instruction::LeaveScope))
+        let exit = self.pass.enter_scope(ScopeEntry::Lexical)?;
+        self.pass.push(self.dst, Task::Leave(exit))
     }
 
     // Each case has two entries. The previous test's miss enters the
@@ -462,7 +467,8 @@ where
         let continuing = node.kind == Kind::Continue;
         let mut repeat = None;
         for index in (0..self.pass.depth()).rev() {
-            let Some((_, Step(action))) = self.pass.frame::<Step>(index)? else {
+            let mut frame = self.pass.frame(index)?;
+            let Some((_, &mut Step(action))) = Slot::<Step>::select(&mut frame) else {
                 continue;
             };
             let paths = if let Action::LoopEnd(paths) = action {
@@ -511,12 +517,15 @@ where
     }
 
     fn unwind(&mut self, destination: usize, target: Target) -> Result<(), Fault<Infallible>> {
-        self.pass.push(
+        // The destination was just found on this stack. Do not enqueue a
+        // frame index whose validity depends on the stack staying unchanged.
+        unwind(
+            self.pass,
             self.dst,
-            Task::Abrupt(Exit::Jump {
+            Exit::Jump {
                 destination,
                 target,
-            }),
+            },
         )
     }
 
@@ -548,6 +557,7 @@ where
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>
+        + Slot<jillclimb_lower_pattern::Step>
         + Slot<jillclimb_lower_try::Step>,
 {
     Flow { pass, dst }.start(node)
@@ -564,7 +574,60 @@ where
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>
+        + Slot<jillclimb_lower_pattern::Step>
         + Slot<jillclimb_lower_try::Step>,
 {
     Flow { pass, dst }.resume(step.0)
+}
+
+/// Return through all active scopes, patterns, iterators and finalizers.
+pub fn return_value<W, F>(pass: &mut Pass<'_, W, F>, dst: Register) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task>
+        + Slot<Step>
+        + Slot<jillclimb_lower_try::Step>
+        + Slot<jillclimb_lower_pattern::Step>,
+{
+    unwind(pass, dst, Exit::Return)
+}
+
+/// The destination loop itself handles a local break or continue. Only
+/// intervening loops close on the way out. Throws follow guest handlers.
+fn unwind<W, F>(
+    pass: &mut Pass<'_, W, F>,
+    mut dst: Register,
+    exit: Exit,
+) -> Result<(), Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task>
+        + Slot<Step>
+        + Slot<jillclimb_lower_try::Step>
+        + Slot<jillclimb_lower_pattern::Step>,
+{
+    for index in (0..pass.depth()).rev() {
+        if matches!(exit, Exit::Jump { destination, .. } if index == destination) {
+            break;
+        }
+        dst = pass.edit(index, |pass, mut frame| {
+            if let Some(scope) = frame.scope_exit() {
+                scope.emit(pass)?;
+            } else if let Some((outer, Step(Action::IterationEnd(tail)))) = frame.step::<Step>() {
+                return tail.unwind(pass, outer, dst);
+            } else if let Some((outer, step)) = frame.step::<jillclimb_lower_try::Step>() {
+                return step.unwind(pass, outer, dst);
+            } else if matches!(exit, Exit::Return)
+                && let Some((_, pattern)) = frame.step::<jillclimb_lower_pattern::Step>()
+            {
+                pattern.close_on_return(pass, dst)?;
+            }
+            Ok(dst)
+        })?;
+    }
+    pass.emit(match exit {
+        Exit::Return => Instruction::Return { src: dst },
+        Exit::Jump { target, .. } => Instruction::Jump { target },
+    })?;
+    Ok(())
 }

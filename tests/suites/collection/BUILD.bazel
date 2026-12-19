@@ -1,12 +1,24 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "collection_test",
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "resident_clients",
+    src = "resident_clients.rs",
+    deps = [
+        "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/policy",
     ],
 )

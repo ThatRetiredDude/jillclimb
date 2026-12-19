@@ -1,0 +1,14 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "charged_bytes",
+    src = "lib.rs",
+    visibility = [
+        "//extensions/wasm/metadata:__pkg__",
+        "//tests/suites/wasm_js:__pkg__",
+    ],
+    deps = [
+        "//lib/runtime/buffer_bytes",
+        "//willclimb",
+    ],
+)

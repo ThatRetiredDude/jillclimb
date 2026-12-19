@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::Modes;
@@ -24,7 +24,7 @@ pub struct Resume(After);
 enum After {
     Collect(Replace, Pending),
     Native(jillclimb_regexp_replace_native::Resume),
-    Results(jillclimb_regexp_replace_results::Resume),
+    Results(PendingGetter<()>, jillclimb_regexp_replace_results::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +36,7 @@ enum Pending {
 
 #[derive(Clone, Copy, Debug)]
 struct Replace {
+    owner: PendingGetter<()>,
     object: ObjectId,
     input: Value,
     replacement: Value,
@@ -165,8 +166,9 @@ impl Replace {
             Replacement::Template(self.replacement)
         };
         let subject = Subject { input, replacement };
+        let owner = self.owner;
         let step = jillclimb_regexp_replace_results::begin(subject, self.count)?;
-        Ok(step.map_resume(|next| Resume(After::Results(next))))
+        Ok(step.map_resume(|next| Resume(After::Results(owner, next))))
     }
 
     fn pending(self, step: CallStep<jillclimb_regexp_exec::Resume>) -> WorkStep<Resume> {
@@ -220,6 +222,7 @@ where
     let replacement = call.arg(1);
     let input = call.arg(0);
     let current = Replace {
+        owner: heap.suspend_getter(())?,
         object,
         input,
         replacement,
@@ -241,23 +244,45 @@ pub async fn resume<H>(
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
+    // Numeric handles in the saved state and in the returned result
+    // are meaningful only on the heap that started this operation.
+    match &resume.0 {
+        After::Collect(current, _) => current.owner.enter(heap)?,
+        After::Native(next) => next.check_heap(heap)?,
+        After::Results(owner, _) => owner.enter(heap)?,
+    }
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
         return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
     }
+    // Do not reserve a widened result for each inactive handler while
+    // collection polls observable property reads on the native stack.
+    let mut output = Err(Fault::InvalidState);
     match resume.0 {
-        After::Native(next) => pin!(jillclimb_regexp_replace_native::resume(
-            host, budget, heap, registers, next, result
-        ))
-        .await
-        .map(|step| step.map_resume(|next| Resume(After::Native(next)))),
-        After::Results(next) => pin!(jillclimb_regexp_replace_results::resume(
-            host, budget, heap, registers, next, result
-        ))
-        .await
-        .map(|step| step.map_resume(|next| Resume(After::Results(next)))),
+        After::Native(next) => {
+            pin!(jillclimb_call::map_into(
+                pin!(jillclimb_regexp_replace_native::resume(
+                    host, budget, heap, registers, next, result
+                )),
+                |step| step.map_resume(|next| Resume(After::Native(next))),
+                &mut output,
+            ))
+            .await;
+            output
+        }
+        After::Results(owner, next) => {
+            pin!(jillclimb_call::map_into(
+                pin!(jillclimb_regexp_replace_results::resume(
+                    host, budget, heap, registers, next, result
+                )),
+                |step| step.map_resume(|next| Resume(After::Results(owner, next))),
+                &mut output,
+            ))
+            .await;
+            output
+        }
         After::Collect(mut current, pending) => {
             // Finish the pending step before driving any more guest coercions.
             // Keeping both futures live would overlap their native stacks.
@@ -354,7 +379,7 @@ where
             }
             Action::Flags => match jillclimb_regexp_get::native_flags(host, budget, heap, object) {
                 Ok(Some(text)) => {
-                    current.modes = Modes::scan(host, budget, text.units(heap)?)?;
+                    current.modes = Modes::scan(host, budget, text.units()?)?;
                     Action::Match
                 }
                 Ok(None) => return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR))),
@@ -373,7 +398,7 @@ where
                 ))
                 .await?;
                 if let Some(plan) = plan {
-                    return planned(current, &plan);
+                    return planned(plan);
                 }
                 if current.modes.global {
                     Action::Read(Field::Assigned, Op::SetIndex(object, Value::Number(0.0)))
@@ -407,14 +432,11 @@ where
     }
 }
 
-fn planned<E>(current: Replace, plan: &Plan) -> Result<WorkStep<Resume>, Fault<E>> {
-    match *plan {
+fn planned<E>(plan: Plan) -> Result<WorkStep<Resume>, Fault<E>> {
+    match plan {
         Plan::Done(step) => Ok(WorkStep::Run(CallStep::Complete(step))),
         Plan::Matches(sequence) => {
-            let Value::Object(callee) = current.replacement else {
-                return Err(Fault::InvalidState);
-            };
-            let step = jillclimb_regexp_replace_native::begin(sequence, current.input, callee)?;
+            let step = jillclimb_regexp_replace_native::begin(sequence)?;
             Ok(step.map_resume(|next| Resume(After::Native(next))))
         }
     }

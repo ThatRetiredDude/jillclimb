@@ -3,11 +3,11 @@
 
 use std::collections::TryReserveError;
 
-use jillclimb_heap::{ClassField, Heap, ObjectKind, Render, Strings};
+use jillclimb_heap::{ClassField, Heap, ObjectKind, OwnedHeap, Render, Strings};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Partial;
-use jillclimb_string_index::{Index, Placement, Probe, Roots};
+use jillclimb_string_index::{Index, Placement, Probe, Roots, SearchRow};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{PropertyKey, StringId, Value};
 
@@ -34,6 +34,14 @@ impl Render<Local> for Fill<'_> {
         }
         Ok(self.0.len())
     }
+}
+
+// Each terminal cutoff needs its own storage payer. Exclude fixture setup
+// from the measured fuel while retaining the receiving account's live charge.
+fn funded_copy(heap: &Heap<Local>, policy: &Policy) -> (OwnedHeap<Local>, OwnedBudget) {
+    let mut meter = Budget::new(policy);
+    let copy = ready(heap.duplicate(&Local, meter.host_setup().budget())).unwrap();
+    (copy, meter)
 }
 
 fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
@@ -104,16 +112,19 @@ fn staged_spelling_rechecks_the_current_index() {
 
     let id = StringId::new(0);
     let work = |_| Ok::<_, Fault<std::convert::Infallible>>(());
-    assert_eq!(size_of::<Index>(), 64);
+    assert_eq!(size_of::<Index>(), 60);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<jillclimb_heap::HeapSlot>(), 80);
     let mut roots = Roots::EMPTY;
-    let Placement::Vacant(mut index) = Index::search(None, &a, roots, |_| None, work).unwrap()
+    let Placement::Vacant(vacancy) =
+        Index::search(None, &a, roots, |_| SearchRow::Missing, work).unwrap()
     else {
         panic!("empty index");
     };
-    roots.insert(id, &mut index, a.len(), a.len());
+    let (index, _) = roots.bind(id, vacancy, a.len(), a.len()).unwrap();
     let miss = || {
         let Probe::Copy(spelling) =
-            Index::probe(text, roots, |_| Some((&index, &a)), work).unwrap()
+            Index::probe(text, roots, |_| SearchRow::String(&index, &a), work).unwrap()
         else {
             panic!("collision reported as a match");
         };
@@ -121,12 +132,12 @@ fn staged_spelling_rechecks_the_current_index() {
     };
     let mut short = [0x1234];
     assert!(matches!(
-        miss().stage(&mut short, Roots::EMPTY, |_| None, work),
+        miss().stage(&mut short, Roots::EMPTY, |_| SearchRow::Missing, work),
         Err(Fault::Capacity)
     ));
     assert_eq!(short, [0x1234]);
     let mut dest = vec![0; b.len()];
-    let result = miss().stage(&mut dest, roots, |_| Some((&index, &b)), work);
+    let result = miss().stage(&mut dest, roots, |_| SearchRow::String(&index, &b), work);
     assert!(matches!(result, Ok(Placement::Existing(key)) if key == id));
     assert_eq!(dest, b);
 }
@@ -143,16 +154,16 @@ fn interrupted_literal_can_be_retried() {
         let mut heap = Heap::new();
         ready(heap.reserve(&Local, &mut budget, 2, a.len() + b.len())).unwrap();
         let first = heap.intern(&Local, &mut budget, &a).unwrap();
-        let mut stopped = Budget::new(&policy);
+        let (mut copy, mut stopped) = funded_copy(&heap, &policy);
         for signal in [Signal(true), Signal(false)] {
             assert_eq!(
-                heap.intern_literal(&signal, &mut stopped, text),
+                copy.intern_literal(&signal, &mut stopped, text),
                 Err(Fault::Cancelled)
             );
         }
         for fuel in [0, b.len(), 2 * b.len(), 3 * b.len()] {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
-            let mut meter = Budget::new(&policy);
+            let (mut heap, mut meter) = funded_copy(&heap, &policy);
             assert_eq!(
                 heap.intern_literal(&Signal(false), &mut meter, text),
                 Err(Fault::Exhausted(Resource::Fuel))
@@ -180,7 +191,7 @@ fn inconsistent_operand_lengths() {
     #[derive(Clone)]
     struct Reported {
         units: std::ops::Range<u16>,
-        length: usize,
+        bounds: (usize, Option<usize>),
     }
 
     impl Iterator for Reported {
@@ -191,7 +202,7 @@ fn inconsistent_operand_lengths() {
         }
 
         fn size_hint(&self) -> (usize, Option<usize>) {
-            (self.length, Some(self.length))
+            self.bounds
         }
     }
 
@@ -205,13 +216,31 @@ fn inconsistent_operand_lengths() {
     for (length, end) in [(1, 0), (1, 2), (2, 1), (2, 3)] {
         let units = Reported {
             units: 0..end,
-            length,
+            bounds: (length, Some(length)),
         };
         assert_eq!(
             view.find_iter(&Local, &mut budget, units),
             Err(Fault::InvalidState)
         );
     }
+    // Neither lookup nor insertion may panic on inconsistent host bounds.
+    for upper in [None, Some(3)] {
+        let units = Reported {
+            units: 0..2,
+            bounds: (2, upper),
+        };
+        assert_eq!(
+            heap.strings()
+                .unwrap()
+                .find_iter(&Local, &mut budget, units.clone()),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            heap.intern_iter(&Local, &mut budget, units),
+            Err(Fault::InvalidState)
+        );
+    }
+    let view = heap.strings().unwrap();
     assert_eq!(view.find_iter(&Local, &mut budget, 0..2), Ok(Some(first)));
     assert_eq!(heap.slot_count().unwrap(), 1);
 }
@@ -344,7 +373,7 @@ fn interrupted_render() {
     let cost = 1 + 2 * len + 2 * (1 + len);
     for limit in [0, 1, len + 1, 2 * len + 1, cost - 1, cost] {
         policy.set(Resource::Fuel, Limit::Finite(limit));
-        let mut attempt = Budget::new(&policy);
+        let (mut heap, mut attempt) = funded_copy(&heap, &policy);
         let result = ready(heap.create_string_async(&Local, &mut attempt, len, Fill(&left)));
         if limit == cost {
             assert_eq!(result, Ok(id));
@@ -429,7 +458,7 @@ fn colliding_prefixes_preserve_identity_at_every_fuel_cut() {
         for limit in 0..=cost {
             let mut limited = policy.clone();
             limited.set(Resource::Fuel, Limit::Finite(limit));
-            let mut attempt = Budget::new(&limited);
+            let (mut heap, mut attempt) = funded_copy(&heap, &limited);
             let result = append(&mut heap, &mut attempt);
             if limit < cost {
                 assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
@@ -568,14 +597,14 @@ fn exact_copy_budget() {
         let mut heap = Heap::new();
         ready(heap.reserve(&Local, &mut budget, 2, 2 * text.len())).unwrap();
         policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
-        let mut short = Budget::new(&policy);
+        let (mut heap, mut short) = funded_copy(&heap, &policy);
         assert_eq!(
             heap.intern_str(&Local, &mut short, &text),
             Err(Fault::Exhausted(Resource::Fuel))
         );
         assert_eq!(heap.slot_count().unwrap(), 0);
         policy.set(Resource::Fuel, Limit::Finite(fuel));
-        let mut exact = Budget::new(&policy);
+        let (mut heap, mut exact) = funded_copy(&heap, &policy);
         let id = heap.intern_str(&Local, &mut exact, &text).unwrap();
         assert_eq!(exact.used(Resource::Fuel), fuel);
         assert_eq!(heap.string(id).unwrap(), units);
@@ -584,17 +613,18 @@ fn exact_copy_budget() {
         // comparison. An arbitrary iterator must also fill the scratch tail.
         let borrowed = fuel + 1;
         policy.set(Resource::Fuel, Limit::Finite(borrowed - 1));
+        let (mut copy, mut short) = funded_copy(&heap, &policy);
         assert_eq!(
-            heap.intern(&Local, &mut Budget::new(&policy), &units),
+            copy.intern(&Local, &mut short, &units),
             Err(Fault::Exhausted(Resource::Fuel))
         );
         policy.set(Resource::Fuel, Limit::Finite(borrowed));
-        let mut exact = Budget::new(&policy);
+        let (mut heap, mut exact) = funded_copy(&heap, &policy);
         assert_eq!(heap.intern(&Local, &mut exact, &units).unwrap(), id);
         assert_eq!(exact.used(Resource::Fuel), borrowed);
         let duplicate = borrowed + units.len();
         policy.set(Resource::Fuel, Limit::Finite(duplicate));
-        let mut exact = Budget::new(&policy);
+        let (mut heap, mut exact) = funded_copy(&heap, &policy);
         assert_eq!(
             heap.intern_iter(&Local, &mut exact, units.iter().copied())
                 .unwrap(),
@@ -619,25 +649,27 @@ fn borrowed_spelling_commits_only_after_the_last_copy() {
         // Admission and one index visit, then a hash, comparison and copy.
         let required = 2 + 3 * b.len();
         policy.set(Resource::Fuel, Limit::Finite(required - 1));
-        let mut short = Budget::new(&policy);
+        let (mut copy, mut short) = funded_copy(&heap, &policy);
         assert_eq!(
-            heap.intern(&signal, &mut short, &b),
+            copy.intern(&signal, &mut short, &b),
             Err(Fault::Exhausted(Resource::Fuel))
         );
         assert_eq!(
-            heap.intern(&Signal(true), &mut short, &a),
+            copy.intern(&Signal(true), &mut short, &a),
             Err(Fault::Exhausted(Resource::Fuel))
         );
-        assert_eq!(heap.slot_count().unwrap(), 1);
+        assert_eq!(copy.slot_count().unwrap(), 1);
+        let (mut heap, mut budget) = funded_copy(&copy, budget.policy());
         assert_eq!(heap.find(&Local, &mut budget, &b), Ok(None));
         assert_eq!(heap.intern(&signal, &mut budget, &a), Ok(first));
         policy.set(Resource::Fuel, Limit::Finite(required));
-        let mut exact = Budget::new(&policy);
+        let (mut heap, mut exact) = funded_copy(&heap, &policy);
         let second = heap.intern(&signal, &mut exact, &b).unwrap();
         assert_ne!(first, second);
         assert_eq!(exact.used(Resource::Fuel), required);
         assert_eq!(heap.string(first).unwrap(), a);
         assert_eq!(heap.string(second).unwrap(), b);
+        let (mut heap, mut budget) = funded_copy(&heap, budget.policy());
         assert_eq!(heap.intern(&signal, &mut budget, &a), Err(Fault::Capacity));
         assert_eq!(heap.slot_count().unwrap(), 2);
     }
@@ -757,7 +789,7 @@ fn interleaved_prefix_at_every_fuel_cut() {
         assert!(cost >= 2 * 302);
         for fuel in 0..cost {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
-            let mut attempt = Budget::new(&policy);
+            let (mut heap, mut attempt) = funded_copy(&heap, &policy);
             assert_eq!(
                 append(&mut heap, &mut attempt),
                 Err(Fault::Exhausted(Resource::Fuel))
@@ -766,12 +798,96 @@ fn interleaved_prefix_at_every_fuel_cut() {
             assert!(heap.strings().unwrap().can_extend(old));
         }
         policy.set(Resource::Fuel, Limit::Finite(cost));
-        let id = append(&mut heap, &mut Budget::new(&policy)).unwrap();
+        let (mut heap, mut exact) = funded_copy(&heap, &policy);
+        let id = append(&mut heap, &mut exact).unwrap();
+        assert_eq!(exact.used(Resource::Fuel), cost);
+        let (mut heap, mut budget) = funded_copy(&heap, budget.policy());
         assert_eq!(id, expected);
         assert_eq!(append(&mut heap, &mut budget), Ok(id));
         assert_eq!(heap.slot_count().unwrap(), 3);
         assert_eq!(heap.string(prefix).unwrap(), &right[..302]);
         assert_eq!(heap.find(&Local, &mut budget, &left), Ok(Some(old)));
         assert_eq!(heap.find(&Local, &mut budget, &right), Ok(Some(id)));
+    }
+}
+
+/// Even a producer that ignores a fuel stop during a bulk copy cannot
+/// publish a partially initialized reservation. A retry overwrites every unit.
+#[test]
+fn interrupted_exact_copy_cannot_advance_the_cursor() {
+    const CHUNK: usize = 256;
+    const WIDTH: usize = CHUNK + 1;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        ready(heap.reserve(&Local, &mut budget, 1, WIDTH)).unwrap();
+        let result = heap.create_exact_string(&Local, &mut budget, WIDTH, |_, output, _| {
+            let mut limited = Policy::permissive();
+            limited.set(Resource::Fuel, Limit::Finite(CHUNK));
+            let mut meter = Budget::new(&limited);
+            let result = output.copy::<TryReserveError>(&Local, &mut meter, &[0xffff; WIDTH]);
+            assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+            assert_eq!(meter.used(Resource::Fuel), CHUNK);
+            assert_eq!(output.remaining(), WIDTH);
+            Ok(())
+        });
+        assert_eq!(result, Err(Fault::InvalidState));
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        let id = heap
+            .create_exact_string(&Local, &mut budget, WIDTH, |_, output, budget| {
+                output.copy(&Local, budget, &[0xd800; WIDTH])
+            })
+            .unwrap();
+        assert_eq!(heap.string(id).unwrap(), [0xd800; WIDTH]);
+    }
+}
+
+/// Shared views can exhaust the split credit and fall back to a chain.
+/// A host returning a newer row must not trap the search in a cycle.
+#[test]
+fn substituted_collision_backup_is_rejected() {
+    use std::convert::Infallible;
+    let mut text = [41727, 16531].repeat(8);
+    text.extend([0, 0xd800]);
+    text.extend([41727, 16531].repeat(256));
+    let view = |i: usize| &text[2 * i..2 * i + 512];
+    let mut rows: Vec<Index> = Vec::new();
+    let mut roots = Roots::EMPTY;
+    for i in 0..7 {
+        let read = |id: StringId| {
+            let at = usize::try_from(id.index()).unwrap();
+            SearchRow::String(&rows[at], view(at))
+        };
+        let Placement::Vacant(vacancy) = Index::search(None, view(i), roots, read, |_| {
+            Ok::<_, Fault<Infallible>>(())
+        })
+        .unwrap() else {
+            panic!("distinct views");
+        };
+        let id = StringId::new(u32::try_from(i).unwrap());
+        let (row, _) = roots.bind(id, vacancy, 0, 512).unwrap();
+        assert!(row.parent().is_none());
+        rows.push(row);
+    }
+    for substitute in [true, false] {
+        let read = |id: StringId| {
+            let at = usize::try_from(id.index()).unwrap();
+            let at = if substitute && at == 5 { 6 } else { at };
+            SearchRow::String(&rows[at], view(at))
+        };
+        let mut polls = 0;
+        let result = Index::search(None, view(7), roots, read, |_| {
+            polls += 1;
+            if polls > 128 {
+                return Err(Fault::<Infallible>::Capacity);
+            }
+            Ok(())
+        });
+        if substitute {
+            assert!(polls <= 128, "cyclic collision chain");
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        } else {
+            assert!(matches!(result, Ok(Placement::Vacant(_))));
+        }
     }
 }

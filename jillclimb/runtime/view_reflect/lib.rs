@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_access::Set;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffers::BufferHost;
-use jillclimb_call::BuiltinStep::{Error, Return, Throw};
+use jillclimb_call::BuiltinStep::{self, Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, OwnQuery};
 use jillclimb_descriptor_read::Read;
@@ -19,115 +19,77 @@ use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 use jillclimb_view_access::{Definition, Views};
 
-const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
+const TYPE_ERROR: CallStep<Phase> = Complete(Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(jillclimb_view_reference::Pending<Phase>);
+
+impl Resume {
+    fn capture<H>(
+        views: &mut Views<'_, H>,
+        step: CallStep<Phase>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let phase = match step {
+            Complete(result) => return Ok(Complete(result)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+        };
+        let saved = Self(jillclimb_view_reference::Pending::new(views, phase)?);
+        Ok(step.map_resume(|_| saved))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Key(Target, jillclimb_primitive::Resume),
+    Key(Property, jillclimb_primitive::Resume),
     Object(jillclimb_object_property::Resume),
     Reflect(jillclimb_reflect_builtin::Resume),
-    Descriptor(Target, Index, jillclimb_descriptor_read::Resume),
+    Descriptor(Mutation, Index, jillclimb_descriptor_read::Resume),
     Write(jillclimb_view_reference::Assignment),
     Receiver(jillclimb_property_definition::Resume),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Target {
-    object: ObjectId,
-    method: Method,
+/// Retain the selecting heap and its stores until the first guest call.
+/// Only an omitted receiver defaults to the target.
+pub struct Target<'v, 'a, H: HeapHost + BufferHost + BigIntHost> {
+    views: &'v mut Views<'a, H>,
+    selection: Selection,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Method {
-    Object(O),
-    Reflect(R),
-}
-
-impl Target {
-    pub fn select<H>(
-        heap: &Heap<H>,
+impl<'v, 'a, H: HeapHost + BufferHost + BigIntHost> Target<'v, 'a, H> {
+    pub fn select(
+        views: &'v mut Views<'a, H>,
         method: Builtin,
         call: Call<'_>,
-    ) -> Result<Option<Self>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let method = if let Builtin::Reflect(m) = method {
-            Method::Reflect(m)
-        } else if let Builtin::Object(m) = method {
-            Method::Object(m)
-        } else {
-            return Ok(None);
-        };
-        let value = match method {
-            Method::Reflect(
-                R::OwnKeys
-                | R::PreventExtensions
-                | R::Has
-                | R::Get
-                | R::Set
-                | R::DeleteProperty
-                | R::GetOwnPropertyDescriptor
-                | R::DefineProperty,
-            )
-            | Method::Object(
-                O::PreventExtensions | O::HasOwn | O::GetOwnPropertyDescriptor | O::DefineProperty,
-            ) => call.arg(0),
-            Method::Object(O::HasOwnProperty | O::PropertyIsEnumerable) => call.receiver,
-            Method::Reflect(_) | Method::Object(_) => return Ok(None),
-        };
-        if let Value::Object(object) = value
-            && matches!(heap.kind(object)?, ObjectKind::TypedArray { .. })
-        {
-            return Ok(Some(Self { object, method }));
-        }
-        Ok(None)
+    ) -> Result<Option<Self>, Fault<H::Error>> {
+        Ok(Selection::select(views.heap, method, call)?.map(|selection| Self { views, selection }))
     }
 
-    const fn key_arg(self) -> usize {
-        if matches!(
-            self.method,
-            Method::Object(O::HasOwnProperty | O::PropertyIsEnumerable)
-        ) {
-            0
-        } else {
-            1
-        }
-    }
-
-    pub async fn begin<H>(
-        self,
-        views: &mut Views<'_, H>,
-        call: Call<'_>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
-    where
-        H: HeapHost + BufferHost + BigIntHost,
-    {
+    pub async fn begin(self) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        let Self { views, selection } = self;
         views.budget.charge_fuel(views.host, 1).await?;
-        if call.new_target.is_some() {
-            return Ok(TYPE_ERROR);
+        if selection.constructing {
+            return Ok(Complete(Error(ErrorKind::Type)));
         }
-        if matches!(
-            self.method,
-            Method::Reflect(R::PreventExtensions) | Method::Object(O::PreventExtensions)
-        ) {
-            let shape = views.indexed(self.object)?.backing.shape;
-            let success = views.heap.prevent_typed_extensions(
-                views.host,
-                views.budget,
-                self.object,
-                shape,
-            )?;
-            return Ok(self.mutation(success));
-        }
-        if matches!(self.method, Method::Reflect(R::OwnKeys)) {
-            let keys = pin!(views.keys(self.object)).await?;
-            return Ok(Complete(Return(Value::Object(keys))));
-        }
-        let key = call.arg(self.key_arg());
+        let object = selection.object;
+        let (method, key) = match selection.operation {
+            Operation::PreventExtensions(origin) => {
+                let success = views.heap.prevent_typed_extensions(
+                    views.host,
+                    views.budget,
+                    object,
+                    views.buffers,
+                )?;
+                return Ok(Complete(Mutation { object, origin }.mutation(success)));
+            }
+            Operation::OwnKeys => {
+                let keys = pin!(views.keys(object)).await?;
+                return Ok(Complete(Return(Value::Object(keys))));
+            }
+            Operation::Property(method, key) => (method, key),
+        };
         let step = pin!(jillclimb_primitive::begin(
             views.host,
             views.budget,
@@ -136,70 +98,229 @@ impl Target {
             Hint::String
         ))
         .await?;
-        pin!(self.key(views, call, step)).await
+        let step = pin!(Property { object, method }.key(views, step)).await?;
+        Resume::capture(views, step)
     }
+}
 
+struct Selection {
+    object: ObjectId,
+    operation: Operation,
+    constructing: bool,
+}
+
+enum Operation {
+    OwnKeys,
+    PreventExtensions(Origin),
+    Property(Method, Value),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Origin {
+    Object,
+    Reflect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Property {
+    object: ObjectId,
+    method: Method,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Method {
+    Has,
+    HasOwn,
+    HasOwnProperty,
+    PropertyIsEnumerable,
+    Delete,
+    Get(Value),
+    Set(Write),
+    Describe(Origin),
+    Define(Origin, Value),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Write {
+    value: Value,
+    receiver: Value,
+}
+
+impl Selection {
+    fn select<H>(
+        heap: &Heap<H>,
+        method: Builtin,
+        call: Call<'_>,
+    ) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let prototype = matches!(
+            method,
+            Builtin::Object(O::HasOwnProperty | O::PropertyIsEnumerable)
+        );
+        let (object, key) = if prototype {
+            (call.receiver, call.arg(0))
+        } else {
+            (call.arg(0), call.arg(1))
+        };
+        let method = if let Builtin::Reflect(m) = method {
+            Ordinary::Reflect(m)
+        } else if let Builtin::Object(m) = method {
+            Ordinary::Object(m)
+        } else {
+            return Ok(None);
+        };
+        let operation = match method {
+            Ordinary::Reflect(R::OwnKeys) => Operation::OwnKeys,
+            Ordinary::Reflect(R::PreventExtensions) => {
+                Operation::PreventExtensions(Origin::Reflect)
+            }
+            Ordinary::Reflect(R::Has) => Operation::Property(Method::Has, key),
+            Ordinary::Reflect(R::Get) => Operation::Property(
+                Method::Get(call.args.get(2).copied().unwrap_or(object)),
+                key,
+            ),
+            Ordinary::Reflect(R::Set) => Operation::Property(
+                Method::Set(Write {
+                    value: call.arg(2),
+                    receiver: call.args.get(3).copied().unwrap_or(object),
+                }),
+                key,
+            ),
+            Ordinary::Reflect(R::DeleteProperty) => Operation::Property(Method::Delete, key),
+            Ordinary::Reflect(R::GetOwnPropertyDescriptor) => {
+                Operation::Property(Method::Describe(Origin::Reflect), key)
+            }
+            Ordinary::Reflect(R::DefineProperty) => {
+                Operation::Property(Method::Define(Origin::Reflect, call.arg(2)), key)
+            }
+
+            Ordinary::Object(O::PreventExtensions) => Operation::PreventExtensions(Origin::Object),
+            Ordinary::Object(O::HasOwn) => Operation::Property(Method::HasOwn, key),
+            Ordinary::Object(O::HasOwnProperty) => Operation::Property(Method::HasOwnProperty, key),
+            Ordinary::Object(O::PropertyIsEnumerable) => {
+                Operation::Property(Method::PropertyIsEnumerable, key)
+            }
+            Ordinary::Object(O::GetOwnPropertyDescriptor) => {
+                Operation::Property(Method::Describe(Origin::Object), key)
+            }
+            Ordinary::Object(O::DefineProperty) => {
+                Operation::Property(Method::Define(Origin::Object, call.arg(2)), key)
+            }
+            Ordinary::Reflect(_) | Ordinary::Object(_) => return Ok(None),
+        };
+        if let Value::Object(object) = object
+            && matches!(heap.kind(object)?, ObjectKind::TypedArray { .. })
+        {
+            return Ok(Some(Self {
+                object,
+                operation,
+                constructing: call.new_target.is_some(),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+impl Property {
     async fn key<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         step: CallStep<jillclimb_primitive::Resume>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         let Complete(Return(key)) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
+            return Ok(step.map_resume(|next| Phase::Key(self, next)));
         };
         let Some(index) = jillclimb_view_reference::index(views, key)? else {
-            return pin!(self.ordinary(views, call, key)).await;
+            return pin!(self.ordinary(views, key)).await;
         };
         let value = match self.method {
-            Method::Reflect(R::Has)
-            | Method::Object(O::HasOwn | O::HasOwnProperty | O::PropertyIsEnumerable) => {
-                Value::Boolean(views.has(self.object, index)?)
-            }
-            Method::Reflect(R::DeleteProperty) => Value::Boolean(!views.has(self.object, index)?),
-            Method::Reflect(R::Get) => pin!(views.get(self.object, index))
+            Method::Has
+            | Method::HasOwn
+            | Method::HasOwnProperty
+            | Method::PropertyIsEnumerable => Value::Boolean(views.has(self.object, index)?),
+            Method::Delete => Value::Boolean(!views.has(self.object, index)?),
+            Method::Get(_) => pin!(views.get(self.object, index))
                 .await?
                 .unwrap_or(Value::Undefined),
-            Method::Reflect(R::Set) => return pin!(self.set(views, call, index)).await,
-            Method::Reflect(R::GetOwnPropertyDescriptor)
-            | Method::Object(O::GetOwnPropertyDescriptor) => {
-                pin!(views.describe(self.object, index)).await?
+            Method::Set(write) => {
+                return pin!(self.set(views, write, index)).await;
             }
-            Method::Reflect(R::DefineProperty) | Method::Object(O::DefineProperty) => {
-                let Value::Object(attrs) = call.arg(2) else {
+            Method::Describe(_) => pin!(views.describe(self.object, index)).await?,
+            Method::Define(origin, attributes) => {
+                let Value::Object(attrs) = attributes else {
                     return Ok(TYPE_ERROR);
                 };
                 let read =
                     jillclimb_descriptor_read::read(views.host, views.budget, views.heap, attrs)?;
-                return pin!(self.define(views, index, read)).await;
+                return pin!(
+                    Mutation {
+                        object: self.object,
+                        origin
+                    }
+                    .define(views, index, read)
+                )
+                .await;
             }
-            Method::Reflect(_) | Method::Object(_) => return Err(Fault::InvalidState),
         };
         Ok(Complete(Return(value)))
     }
 
-    /// Preserve an omitted receiver and pass only a converted key to the
-    /// ordinary path. An object key must observe conversion exactly once.
+    /// Reconstruct a call from the captured operands and the converted key.
+    /// An object key must observe conversion exactly once.
     async fn ordinary<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         key: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let mut args = [call.arg(0), call.arg(1), call.arg(2), call.arg(3)];
-        *args.get_mut(self.key_arg()).ok_or(Fault::InvalidState)? = key;
-        let args = args
-            .get(..call.args.len().min(args.len()))
-            .ok_or(Fault::InvalidState)?;
-        let call = Call { args, ..call };
-        match self.method {
-            Method::Reflect(m) => {
+        let object = Value::Object(self.object);
+        let pair = Arguments::Two([object, key]);
+        let (method, args) = match self.method {
+            Method::Has => (Ordinary::Reflect(R::Has), pair),
+            Method::HasOwn => (Ordinary::Object(O::HasOwn), pair),
+            Method::HasOwnProperty => (Ordinary::Object(O::HasOwnProperty), Arguments::One(key)),
+            Method::PropertyIsEnumerable => (
+                Ordinary::Object(O::PropertyIsEnumerable),
+                Arguments::One(key),
+            ),
+            Method::Delete => (Ordinary::Reflect(R::DeleteProperty), pair),
+            Method::Get(receiver) => (
+                Ordinary::Reflect(R::Get),
+                Arguments::Three([object, key, receiver]),
+            ),
+            Method::Set(Write { value, receiver }) => (
+                Ordinary::Reflect(R::Set),
+                Arguments::Four([object, key, value, receiver]),
+            ),
+            Method::Describe(Origin::Object) => {
+                (Ordinary::Object(O::GetOwnPropertyDescriptor), pair)
+            }
+            Method::Describe(Origin::Reflect) => {
+                (Ordinary::Reflect(R::GetOwnPropertyDescriptor), pair)
+            }
+            Method::Define(Origin::Object, attrs) => (
+                Ordinary::Object(O::DefineProperty),
+                Arguments::Three([object, key, attrs]),
+            ),
+            Method::Define(Origin::Reflect, attrs) => (
+                Ordinary::Reflect(R::DefineProperty),
+                Arguments::Three([object, key, attrs]),
+            ),
+        };
+        let call = Call {
+            receiver: object,
+            args: args.as_ref(),
+            new_target: None,
+        };
+        match method {
+            Ordinary::Reflect(m) => {
                 let step = pin!(jillclimb_reflect_builtin::call(
                     views.host,
                     views.budget,
@@ -208,9 +329,9 @@ impl Target {
                     call
                 ))
                 .await?;
-                Ok(step.map_resume(|next| Resume(Phase::Reflect(next))))
+                Ok(step.map_resume(Phase::Reflect))
             }
-            Method::Object(m) => {
+            Ordinary::Object(m) => {
                 let step = pin!(jillclimb_object_property::begin(
                     views.host,
                     views.budget,
@@ -219,86 +340,22 @@ impl Target {
                     call
                 ))
                 .await?;
-                Ok(step.map_resume(|next| Resume(Phase::Object(next))))
+                Ok(step.map_resume(Phase::Object))
             }
-        }
-    }
-
-    async fn define<H>(
-        self,
-        views: &mut Views<'_, H>,
-        index: Index,
-        read: Read,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
-    where
-        H: HeapHost + BufferHost + BigIntHost,
-    {
-        let desc = match read {
-            Read::Invalid => return Ok(TYPE_ERROR),
-            Read::Intercept(next) => {
-                let step = pin!(next.intercept(views.host, views.budget, views.heap)).await?;
-                return Ok(step.map_resume(|next| Resume(Phase::Descriptor(self, index, next))));
-            }
-            Read::Getter {
-                callee,
-                receiver,
-                resume,
-            } => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(receiver),
-                    args: Arguments::None,
-                    resume: Resume(Phase::Descriptor(self, index, resume)),
-                });
-            }
-            Read::Complete(desc) => desc,
-        };
-        match views.prepare_define(self.object, index, desc)? {
-            Definition::Reject => Ok(self.mutation(false)),
-            Definition::Unchanged => Ok(self.mutation(true)),
-            Definition::Write(value) => {
-                let step = pin!(jillclimb_view_reference::assign(
-                    views,
-                    self.object,
-                    index,
-                    value,
-                    self.success()
-                ))
-                .await?;
-                Ok(step.map_resume(|next| Resume(Phase::Write(next))))
-            }
-        }
-    }
-
-    const fn success(self) -> Value {
-        match self.method {
-            Method::Object(_) => Value::Object(self.object),
-            Method::Reflect(_) => Value::Boolean(true),
-        }
-    }
-
-    const fn mutation(self, success: bool) -> CallStep<Resume> {
-        if success {
-            Complete(Return(self.success()))
-        } else if matches!(self.method, Method::Object(_)) {
-            TYPE_ERROR
-        } else {
-            Complete(Return(Value::Boolean(false)))
         }
     }
 
     async fn set<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
+        write: Write,
         index: Index,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let value = call.arg(2);
+        let Write { value, receiver } = write;
         let source = Value::Object(self.object);
-        let receiver = call.args.get(3).copied().unwrap_or(source);
         let mut target = self.object;
         if views.is_immutable(target)? {
             return Ok(Complete(Return(Value::Boolean(false))));
@@ -327,11 +384,97 @@ impl Target {
             target,
             index,
             value,
-            Value::Boolean(true)
+            jillclimb_view_reference::Success::True
         ))
         .await?;
-        Ok(step.map_resume(|next| Resume(Phase::Write(next))))
+        Ok(step.map_resume(Phase::Write))
     }
+}
+
+enum Ordinary {
+    Object(O),
+    Reflect(R),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mutation {
+    object: ObjectId,
+    origin: Origin,
+}
+
+impl Mutation {
+    async fn define<H>(
+        self,
+        views: &mut Views<'_, H>,
+        index: Index,
+        read: Read,
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let desc = match read {
+            Read::Invalid => return Ok(TYPE_ERROR),
+            Read::Intercept(next) => {
+                let step = pin!(next.intercept(views.host, views.budget, views.heap)).await?;
+                return Ok(step.map_resume(|next| Phase::Descriptor(self, index, next)));
+            }
+            Read::Getter {
+                callee,
+                receiver,
+                resume,
+            } => {
+                return Ok(CallStep::Call {
+                    callee,
+                    receiver: Value::Object(receiver),
+                    args: Arguments::None,
+                    resume: Phase::Descriptor(self, index, resume),
+                });
+            }
+            Read::Complete(desc) => desc,
+        };
+        match views.prepare_define(self.object, index, desc)? {
+            Definition::Reject => Ok(Complete(self.mutation(false))),
+            Definition::Unchanged => Ok(Complete(self.mutation(true))),
+            Definition::Write(value) => {
+                let step = pin!(jillclimb_view_reference::assign(
+                    views,
+                    self.object,
+                    index,
+                    value,
+                    match self.origin {
+                        Origin::Object => jillclimb_view_reference::Success::Receiver,
+                        Origin::Reflect => jillclimb_view_reference::Success::True,
+                    }
+                ))
+                .await?;
+                Ok(step.map_resume(Phase::Write))
+            }
+        }
+    }
+
+    const fn success(self) -> Value {
+        match self.origin {
+            Origin::Object => Value::Object(self.object),
+            Origin::Reflect => Value::Boolean(true),
+        }
+    }
+
+    const fn mutation(self, success: bool) -> BuiltinStep {
+        if success {
+            Return(self.success())
+        } else if matches!(self.origin, Origin::Object) {
+            Error(ErrorKind::Type)
+        } else {
+            Return(Value::Boolean(false))
+        }
+    }
+}
+
+pub fn handles<H>(heap: &Heap<H>, method: Builtin, call: Call<'_>) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(Selection::select(heap, method, call)?.is_some())
 }
 
 /// Use the receiver's own descriptor. A shadowing accessor rejects
@@ -341,7 +484,7 @@ async fn set_data<H>(
     receiver: ObjectId,
     index: usize,
     value: Value,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Phase>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
@@ -351,16 +494,21 @@ where
     let exotic = jillclimb_descriptor_value::requires_dispatch(views.heap.kind(receiver)?);
     let slots = if exotic { 1 } else { 2 };
     pin!(views.heap.reserve(host, views.budget, slots, units.len())).await?;
-    let mut batch = views.heap.batch();
-    let key = PropertyKey::String(batch.intern(host, views.budget, units)?);
     if exotic {
         // The receiver observes [[GetOwnProperty]] then [[DefineOwnProperty]].
         // A proxy's set trap is irrelevant to this inherited write.
-        let step = jillclimb_property_definition::assign(&batch, receiver, key, value)?;
-        views.budget.check(host)?;
-        batch.commit();
-        return Ok(step.map_resume(|next| Resume(Phase::Receiver(next))));
+        let step = jillclimb_property_definition::assign_units(
+            host,
+            views.budget,
+            views.heap,
+            receiver,
+            units,
+            value,
+        )?;
+        return Ok(step.map_resume(Phase::Receiver));
     }
+    let mut batch = views.heap.batch();
+    let key = PropertyKey::String(batch.intern(host, views.budget, units)?);
     let success = match jillclimb_access::prepare_descriptor(
         host,
         views.budget,
@@ -382,19 +530,19 @@ where
 pub async fn resume<H>(
     views: &mut Views<'_, H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    let phase = next.0.enter(views)?;
     views.budget.charge_fuel(views.host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(value) => return Ok(Complete(Throw(value))),
     };
     let mut output = Err(Fault::InvalidState);
-    match next.0 {
+    match phase {
         Phase::Key(target, next) => {
             let step = pin!(jillclimb_primitive::resume(
                 views.host,
@@ -404,11 +552,11 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(target.key(views, call, step)).await;
+            output = pin!(target.key(views, step)).await;
         }
         Phase::Descriptor(target, index, next) => {
             let read = next.read(views.host, views.budget, views.heap, value)?;
-            return pin!(target.define(views, index, read)).await;
+            output = pin!(target.define(views, index, read)).await;
         }
         Phase::Reflect(next) => {
             pin!(jillclimb_call::wrap(
@@ -419,7 +567,7 @@ where
                     next,
                     Ok(value)
                 )),
-                |next| Resume(Phase::Reflect(next)),
+                Phase::Reflect,
                 &mut output
             ))
             .await
@@ -431,10 +579,9 @@ where
                     views.budget,
                     views.heap,
                     next,
-                    call,
                     Ok(value)
                 )),
-                |next| Resume(Phase::Object(next)),
+                Phase::Object,
                 &mut output
             ))
             .await
@@ -448,7 +595,7 @@ where
                     next,
                     Ok(value)
                 )),
-                |next| Resume(Phase::Receiver(next)),
+                Phase::Receiver,
                 &mut output
             ))
             .await
@@ -456,13 +603,13 @@ where
         Phase::Write(next) => {
             pin!(jillclimb_call::wrap(
                 pin!(next.resume(views, Ok(value))),
-                |next| Resume(Phase::Write(next)),
+                Phase::Write,
                 &mut output
             ))
             .await
         }
     }
-    output
+    Resume::capture(views, output?)
 }
 
 /// Private query with a converted key. Do not manufacture a guest
@@ -498,5 +645,5 @@ where
         key,
     ))
     .await?;
-    Ok(step.map_resume(|next| Resume(Phase::Reflect(next))))
+    Resume::capture(views, step.map_resume(Phase::Reflect))
 }

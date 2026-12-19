@@ -1,0 +1,13 @@
+load("//lib:rust.bzl", "shared_library")
+
+shared_library(
+    name = "identity",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//lib:__subpackages__",
+        "//tests/suites/key_scope:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
+    deps = [],
+)

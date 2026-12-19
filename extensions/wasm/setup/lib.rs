@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    ExtensionHost, HostAttributes as Attr, HostCall, ObjectId, OutputError, Value as Js,
+    ExtensionHost, HostAttributes as Attr, NativeCall, ObjectId, OutputError, Value as Js,
 };
 use jillclimb_extension_execution as execution;
 use jillclimb_extension_interface as interface;
@@ -16,7 +16,7 @@ use jillclimb_extension_options as options;
 use jillclimb_extension_resources as resources;
 use jillclimb_extension_strings as strings;
 use jillclimb_extension_values as values;
-pub async fn capture<J>(call: &mut HostCall<'_, J>) -> Result<ObjectId, OutputError>
+pub async fn capture<J>(call: &mut NativeCall<'_, J>) -> Result<ObjectId, OutputError>
 where
     J: ExtensionHost,
 {
@@ -88,7 +88,9 @@ where
     }
     let items = call.method("items", 2, ctx, items::ID, false).await?;
     call.put(ctx, "items", Js::Object(items)).await?;
-    let deny = Js::Object(call.method("", 0, ctx, values::DENY, false).await?);
+    // This trap needs no private context. Reuse it as the grant's native
+    // method without keeping the namespace or its externrefs alive.
+    let deny = Js::Object(call.initializer_method(values::DENY).await?);
     // Non-callable write traps cause GetMethod to throw in the caller's realm.
     let opaque = call
         .state(&[
@@ -104,7 +106,7 @@ where
 }
 
 pub async fn namespace_object<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     ctx: ObjectId,
 ) -> Result<ObjectId, OutputError>
 where

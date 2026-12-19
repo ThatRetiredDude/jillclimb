@@ -4,9 +4,12 @@ interpreter_library(
     name = "realm_lease",
     src = "lib.rs",
     visibility = [
+        "//jillclimb/runtime/builtins/atomics_wait:__pkg__",
         "//jillclimb/runtime/host_roots:__pkg__",
         "//jillclimb/runtime/vm:__pkg__",
+        "//tests/suites/extension:__pkg__",
         "//tests/suites/realm_lease:__pkg__",
+        "//tests/suites/shared_wait:__pkg__",
     ],
     deps = ["//jillclimb/runtime/policy"],
 )

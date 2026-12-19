@@ -3,10 +3,13 @@
 
 use core::pin::pin;
 
-use jillclimb_bigint::{BigInt, Error};
+use jillclimb_bigint::BigInt;
+use jillclimb_bigint_convert::FormatError;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_value::StringId;
+
+pub use jillclimb_bigint_convert::Radix;
 
 // ceil(2^48 / log2(radix)), indexed from radix 2. Round up so a
 // synchronous digit conversion cannot exceed its admitted work.
@@ -50,15 +53,15 @@ const DIGITS_PER_BIT: [u64; 35] = [
 
 #[derive(Clone, Copy)]
 enum Style {
-    Radix(u8),
+    Radix(Radix),
     English,
 }
 
 impl Style {
-    const fn radix(self) -> u8 {
+    const fn radix(self) -> Radix {
         match self {
             Self::Radix(radix) => radix,
-            Self::English => 10,
+            Self::English => Radix::DECIMAL,
         }
     }
 
@@ -109,12 +112,8 @@ impl Style {
     }
 
     fn capacity<E>(self, value: BigInt<'_>) -> Result<usize, Fault<E>> {
-        let radix = self.radix();
-        let len = match jillclimb_bigint_convert::format_capacity(value, radix) {
-            Ok(len) => len,
-            Err(Error::SizeOverflow) => return Err(Fault::Overflow),
-            Err(_) => return Err(Fault::InvalidState),
-        };
+        let len = jillclimb_bigint_convert::format_capacity(value, self.radix())
+            .ok_or(Fault::Overflow)?;
         len.checked_add(self.separators(len, value.negative()))
             .ok_or(Fault::Overflow)
     }
@@ -130,7 +129,7 @@ impl Style {
         let mean = bits
             .checked_sub(n.saturating_sub(1).checked_mul(16).ok_or(Fault::Overflow)?)
             .ok_or(Fault::Overflow)?;
-        let radix = self.radix().checked_sub(2).ok_or(Fault::InvalidState)?;
+        let radix = self.radix().base().saturating_sub(2);
         let scale = DIGITS_PER_BIT
             .get(usize::from(radix))
             .ok_or(Fault::InvalidState)?;
@@ -174,10 +173,9 @@ impl Style {
         let mut tick = || budget.charge(host, Resource::Fuel, 1);
         let len = match jillclimb_bigint_convert::format(value, self.radix(), output, &mut tick) {
             Ok(text) => text.len(),
-            Err(Error::Interrupted(cause)) => return Err(cause),
-            Err(Error::SizeOverflow) => return Err(Fault::Overflow),
-            Err(Error::Capacity) => return Err(Fault::Capacity),
-            Err(_) => return Err(Fault::InvalidState),
+            Err(FormatError::Interrupted(cause)) => return Err(cause),
+            Err(FormatError::SizeOverflow) => return Err(Fault::Overflow),
+            Err(FormatError::Capacity) => return Err(Fault::Capacity),
         };
         let groups = self.separators(len, value.negative());
         let end = len.checked_add(groups).ok_or(Fault::Overflow)?;
@@ -203,14 +201,13 @@ impl Style {
     }
 }
 
-/// Shared by `ToString` and `BigInt.prototype.toString`. The caller checks
-/// the guest radix before narrowing it to a byte.
+/// Shared by `ToString` and `BigInt.prototype.toString`.
 pub async fn format<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     value: BigInt<'_>,
-    radix: u8,
+    radix: Radix,
 ) -> Result<StringId, Fault<H::Error>>
 where
     H: HeapHost,
@@ -219,7 +216,7 @@ where
 }
 
 /// UTF-16 capacity needed by `format_in`. The spelling may be shorter.
-pub fn capacity<E>(value: BigInt<'_>, radix: u8) -> Result<usize, Fault<E>> {
+pub fn capacity<E>(value: BigInt<'_>, radix: Radix) -> Result<usize, Fault<E>> {
     Style::Radix(radix).capacity(value)
 }
 
@@ -230,7 +227,7 @@ pub async fn format_in<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     value: BigInt<'_>,
-    radix: u8,
+    radix: Radix,
 ) -> Result<StringId, Fault<H::Error>>
 where
     H: HeapHost,
@@ -251,11 +248,11 @@ pub async fn decimal<'a, H>(
 where
     H: HeapHost,
 {
-    let work = Style::Radix(10).digit_work(value)?;
+    let work = Style::Radix(Radix::DECIMAL).digit_work(value)?;
     pin!(budget.admit_fuel(host, work))
         .await
         .map_err(Stop::fault)?;
-    let length = Style::Radix(10).write(host, budget, value, output)?;
+    let length = Style::Radix(Radix::DECIMAL).write(host, budget, value, output)?;
     output.get(..length).ok_or(Fault::Capacity)
 }
 
@@ -271,7 +268,7 @@ where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
-    let size = capacity(value, 10)?;
+    let size = capacity(value, Radix::DECIMAL)?;
     let (storage, mut guard) = pin!(budget.storage(host, size, || host.string_units(size))).await?;
     let mut buffer = storage;
     let units = buffer.as_mut();
@@ -313,7 +310,7 @@ where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
-    let style = Style::Radix(10);
+    let style = Style::Radix(Radix::DECIMAL);
     let capacity = style
         .capacity(value)?
         .checked_add(heap.string(other)?.len())

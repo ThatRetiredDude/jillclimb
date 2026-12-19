@@ -2,33 +2,46 @@
 
 #![no_std]
 
-use core::ops::Range;
-
 use jillclimb_date::{Time, full_year};
+use jillclimb_value::{ObjectId, Value};
 
-const EPOCH: [f64; 7] = [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+const EPOCH: [f64; 7] = midnight(1970.0, 0.0, 1.0);
 
 /// Partial numeric arguments. Month is zero-based. The original fields
 /// must survive guest callbacks, including changes to the same receiver.
 #[derive(Clone, Copy, Debug)]
-pub struct Fields {
-    values: [f64; 7],
-    setter: Option<Setter>,
-    valid: bool,
-    next: u8,
+pub struct Fields<D> {
+    operation: Operation<D>,
+    phase: Phase,
 }
 
-impl Fields {
-    pub const fn construct() -> Self {
+// A constructor can have six operands left, but needs no saved Date
+// defaults. The hour is overwritten before the last three are read.
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Year([Option<Value>; 6]),
+    Month(f64, [Option<Value>; 5]),
+    Day(f64, f64, [Option<Value>; 4]),
+    Hour([f64; 6], [Option<Value>; 3]),
+    Field(Setter, [f64; 7], [Option<Value>; 2]),
+}
+
+impl<D: Copy> Fields<D> {
+    pub fn construct(target: ObjectId, args: &[Value]) -> Self {
         Self {
-            values: EPOCH,
-            setter: None,
-            valid: true,
-            next: 0,
+            operation: Operation::Construct(target),
+            ..Self::utc(args)
         }
     }
 
-    pub fn set(setter: Setter, time: Option<Time>) -> Self {
+    pub fn utc(args: &[Value]) -> Self {
+        Self {
+            operation: Operation::Utc,
+            phase: Phase::Year(later(args)),
+        }
+    }
+
+    pub fn set(receiver: D, setter: Setter, time: Option<Time>, args: &[Value]) -> Self {
         let values = if let Some(time) = time {
             let parts = time.components();
             [
@@ -43,51 +56,103 @@ impl Fields {
         } else {
             EPOCH
         };
+        // Even invalid dates coerce optional arguments. Only setters that
+        // can revive the date may then overwrite a reentrant update.
+        let operation =
+            if time.is_some() || matches!(setter, Setter::Time | Setter::Year | Setter::FullYear) {
+                Operation::Set(receiver)
+            } else {
+                Operation::Unchanged
+            };
         Self {
-            values,
-            setter: Some(setter),
-            valid: time.is_some(),
-            next: 0,
+            operation,
+            phase: if matches!(setter, Setter::Hour) {
+                let [y, m, d, _, min, sec, ms] = values;
+                Phase::Hour([y, m, d, min, sec, ms], later(args))
+            } else {
+                Phase::Field(setter, values, later(args))
+            },
         }
     }
 
-    /// Consume one converted argument. The caller supplies undefined for
-    /// an absent first argument. Omitted trailing arguments keep defaults.
-    pub fn push(&mut self, number: f64, count: usize) -> Option<Update> {
-        let range = self.setter.map_or(0..7, Setter::range);
-        let target = self.values.get_mut(range)?;
-        *target.get_mut(usize::from(self.next))? = number;
-        self.next = self.next.checked_add(1)?;
-        let next = usize::from(self.next);
-        if next < count && next < target.len() {
-            return Some(Update::Next(next));
-        }
-        // Even invalid dates convert all optional arguments. Most setters
-        // then leave the slot alone, preserving any guest side effects.
-        if !self.valid
-            && !matches!(
-                self.setter,
-                Some(Setter::Time | Setter::Year | Setter::FullYear)
-            )
-        {
-            return Some(Update::Unchanged);
-        }
-        let [year, month, day, hour, minute, second, millisecond] = self.values;
-        let time = if matches!(self.setter, Some(Setter::Time)) {
-            Time::clip(year)
-        } else {
-            let year = if matches!(self.setter, None | Some(Setter::Year)) {
-                full_year(year)
-            } else {
-                year
-            };
-            Time::make(year, month, day, hour, minute, second, millisecond)
+    /// The caller supplies undefined for an absent first argument. Only a
+    /// supplied trailing argument advances the continuation to another field.
+    pub fn push(mut self, number: f64) -> Update<D> {
+        let (current, mut values, later) = match self.phase {
+            Phase::Year([Some(month), rest @ ..]) => {
+                self.phase = Phase::Month(number, rest);
+                return Update::Next(self, month);
+            }
+            Phase::Month(year, [Some(day), rest @ ..]) => {
+                self.phase = Phase::Day(year, number, rest);
+                return Update::Next(self, day);
+            }
+            Phase::Day(year, month, [Some(hour), rest @ ..]) => {
+                self.phase = Phase::Hour([year, month, number, 0.0, 0.0, 0.0], rest);
+                return Update::Next(self, hour);
+            }
+            Phase::Hour([y, m, d, min, sec, ms], later) => {
+                (Setter::Hour, [y, m, d, 0.0, min, sec, ms], later)
+            }
+            Phase::Year(_) => (Setter::FullYear, EPOCH, [None; 3]),
+            Phase::Month(year, _) => (Setter::Month, midnight(year, 0.0, 1.0), [None; 3]),
+            Phase::Day(year, month, _) => (Setter::Day, midnight(year, month, 1.0), [None; 3]),
+            Phase::Field(current, values, [a, b]) => (current, values, [a, b, None]),
         };
-        let number = time.map_or(f64::NAN, Time::number);
-        if self.setter.is_some() {
-            Some(Update::Set(number))
+        let [year, month, day, hour, minute, second, millisecond] = &mut values;
+        let constructing = matches!(self.operation, Operation::Utc | Operation::Construct(_));
+        let (field, next) = match current {
+            Setter::Time => return self.operation.finish(Time::clip(number)),
+            Setter::Year => (year, None),
+            Setter::FullYear => (year, Some(Setter::Month)),
+            Setter::Month => (month, Some(Setter::Day)),
+            Setter::Day => (day, None),
+            Setter::Hour => (hour, Some(Setter::Minute)),
+            Setter::Minute => (minute, Some(Setter::Second)),
+            Setter::Second => (second, Some(Setter::Millisecond)),
+            Setter::Millisecond => (millisecond, None),
+        };
+        *field = number;
+        if let (Some(next), [Some(arg), b, c]) = (next, later) {
+            self.phase = Phase::Field(next, values, [b, c]);
+            return Update::Next(self, arg);
+        }
+        if matches!(self.operation, Operation::Unchanged) {
+            return Update::Return(None);
+        }
+        let [year, month, day, hour, minute, second, millisecond] = values;
+        let year = if constructing || matches!(current, Setter::Year) {
+            full_year(year)
         } else {
-            Some(Update::Construct(number))
+            year
+        };
+        self.operation.finish(Time::make(
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Operation<D> {
+    Construct(ObjectId),
+    Utc,
+    Set(D),
+    Unchanged,
+}
+
+impl<D: Copy> Operation<D> {
+    const fn finish(self, time: Option<Time>) -> Update<D> {
+        match self {
+            Self::Construct(target) => Update::Construct(target, time),
+            Self::Utc => Update::Return(time),
+            Self::Set(receiver) => Update::Set(receiver, time),
+            Self::Unchanged => Update::Return(None),
         }
     }
 }
@@ -105,24 +170,20 @@ pub enum Setter {
     Time,
 }
 
-impl Setter {
-    const fn range(self) -> Range<usize> {
-        match self {
-            Self::Time | Self::Year => 0..1,
-            Self::FullYear => 0..3,
-            Self::Month => 1..3,
-            Self::Day => 2..3,
-            Self::Hour => 3..7,
-            Self::Minute => 4..7,
-            Self::Second => 5..7,
-            Self::Millisecond => 6..7,
-        }
-    }
+pub enum Update<D> {
+    Next(Fields<D>, Value),
+    Return(Option<Time>),
+    Set(D, Option<Time>),
+    Construct(ObjectId, Option<Time>),
 }
 
-pub enum Update {
-    Next(usize),
-    Unchanged,
-    Set(f64),
-    Construct(f64),
+const fn midnight(year: f64, month: f64, day: f64) -> [f64; 7] {
+    [year, month, day, 0.0, 0.0, 0.0, 0.0]
+}
+
+// Date.UTC and new Date take up to seven fields. Missing trailing
+// arguments preserve defaults, while explicit undefined is coerced.
+fn later<const N: usize>(args: &[Value]) -> [Option<Value>; N] {
+    let mut tail = args.iter().skip(1);
+    core::array::from_fn(|_| tail.next().copied())
 }

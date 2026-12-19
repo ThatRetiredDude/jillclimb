@@ -26,11 +26,14 @@ impl SourceEncoding {
         }
     }
 
-    pub fn point(self, scalar: char) -> u32 {
+    pub fn point(self, scalar: char) -> CodePoint {
         let value = u32::from(scalar);
         match (self, value) {
-            (Self::Surrogates, 0xf_0000..=0xf_07ff) => 0xd800 | (value & 0x7ff),
-            _ => value,
+            (Self::Surrogates, 0xf_0000..=0xf_07ff) => {
+                let [low, high, _, _] = value.to_le_bytes();
+                CodePoint(Repr::Surrogate(0xd800 | u16::from_le_bytes([low, high])))
+            }
+            _ => scalar.into(),
         }
     }
 
@@ -80,14 +83,99 @@ impl Iterator for SourceUnits<'_> {
             return Some(low);
         }
         let scalar = self.chars.next()?;
-        if let Ok(unit) = u16::try_from(self.encoding.point(scalar)) {
-            return Some(unit);
+        let (first, trailing) = self.encoding.point(scalar).units();
+        self.pending = trailing;
+        Some(first)
+    }
+}
+
+/// Append complete code points to a write-only cursor.
+#[expect(clippy::mut_mut, reason = "advance the caller's borrowed tail")]
+pub struct PointWriter<'w, 'a>(&'w mut &'a mut [u16]);
+
+impl<'w, 'a> PointWriter<'w, 'a> {
+    #[expect(clippy::mut_mut, reason = "advance the caller's borrowed tail")]
+    pub const fn new(tail: &'w mut &'a mut [u16]) -> Self {
+        Self(tail)
+    }
+
+    /// Write a run in bounded disjoint groups without exposing the tail.
+    /// Until the groups commit, the outer cursor has consumed nothing.
+    pub const fn groups<const N: usize>(&mut self) -> PointGroups<'_, 'a, N> {
+        PointGroups {
+            writer: PointWriter::new(self.0),
+            ends: [(0, 0); N],
+            len: 0,
         }
-        let mut pair = [0; 2];
-        scalar.encode_utf16(&mut pair);
-        let [high, low] = pair;
-        self.pending = Some(low);
-        Some(high)
+    }
+
+    pub fn append(&mut self, point: CodePoint) -> Option<WrittenPoint<'a>> {
+        let mut units = [0; 2];
+        let encoded = point.encode(&mut units);
+        let destination = self.0.split_off_mut(..encoded.len())?;
+        destination.copy_from_slice(encoded);
+        Some(WrittenPoint(destination))
+    }
+}
+
+/// A scatter destination. Groups may be filled in any order, but a
+/// short or abandoned write cannot advance the output cursor.
+pub struct PointGroups<'w, 'a, const N: usize> {
+    writer: PointWriter<'w, 'a>,
+    ends: [(usize, usize); N],
+    len: usize,
+}
+
+impl<const N: usize> PointGroups<'_, '_, N> {
+    /// Plan only the order. Check physical capacity on each append after
+    /// its work debit so short buffers cannot hide an interruption.
+    pub fn reserve(&mut self, group: usize, width: usize) -> Option<()> {
+        let span = self.ends.get_mut(group)?;
+        let end = self.len.checked_add(width)?;
+        if span.0 != span.1 {
+            return None;
+        }
+        *span = (self.len, end);
+        self.len = end;
+        Some(())
+    }
+
+    pub fn append(&mut self, group: usize, point: CodePoint) -> Option<()> {
+        let (at, limit) = self.ends.get_mut(group)?;
+        let mut units = [0; 2];
+        let encoded = point.encode(&mut units);
+        let end = at.checked_add(encoded.len())?;
+        if end > *limit {
+            return None;
+        }
+        self.writer.0.get_mut(*at..end)?.copy_from_slice(encoded);
+        *at = end;
+        Some(())
+    }
+
+    pub fn commit(self) -> Option<()> {
+        if self.ends.iter().any(|&(at, end)| at != end) {
+            return None;
+        }
+        self.writer.0.split_off_mut(..self.len)?;
+        Some(())
+    }
+}
+
+/// Exclusive access to exactly the units already written for one code point.
+/// Composition can replace this point without addressing any adjacent units.
+pub struct WrittenPoint<'a>(&'a mut [u16]);
+
+impl WrittenPoint<'_> {
+    /// A width change cannot overwrite a subsequent point or leave a stray unit.
+    pub const fn replace(&mut self, scalar: char) -> Option<()> {
+        let mut units = [0; 2];
+        let encoded = scalar.encode_utf16(&mut units);
+        if self.0.len() != encoded.len() {
+            return None;
+        }
+        self.0.copy_from_slice(encoded);
+        Some(())
     }
 }
 
@@ -109,10 +197,10 @@ impl CodePoint {
     pub fn at(units: &[u16], index: usize) -> Option<Self> {
         let suffix = units.get(index..)?;
         let point = char::decode_utf16(suffix.iter().copied()).next()?;
-        Some(Self(match point {
-            Ok(scalar) => Repr::Scalar(scalar),
-            Err(unpaired) => Repr::Surrogate(unpaired.unpaired_surrogate()),
-        }))
+        Some(match point {
+            Ok(scalar) => scalar.into(),
+            Err(unpaired) => unpaired.into(),
+        })
     }
 
     /// Decodes the last point in the prefix ending at the exclusive code unit index.
@@ -138,6 +226,15 @@ impl CodePoint {
         }
     }
 
+    /// Decoding a point always yields a first unit. Only astral scalars
+    /// yield a trailing unit.
+    pub fn units(self) -> (u16, Option<u16>) {
+        let mut buffer = [0; 2];
+        let pair = self.encode(&mut buffer).len() == buffer.len();
+        let [first, second] = buffer;
+        (first, pair.then_some(second))
+    }
+
     pub fn value(self) -> u32 {
         match self.0 {
             Repr::Scalar(scalar) => u32::from(scalar),
@@ -158,6 +255,18 @@ impl CodePoint {
             Repr::Scalar(scalar) => Some(scalar),
             Repr::Surrogate(_) => None,
         }
+    }
+}
+
+impl From<char> for CodePoint {
+    fn from(scalar: char) -> Self {
+        Self(Repr::Scalar(scalar))
+    }
+}
+
+impl From<core::char::DecodeUtf16Error> for CodePoint {
+    fn from(unpaired: core::char::DecodeUtf16Error) -> Self {
+        Self(Repr::Surrogate(unpaired.unpaired_surrogate()))
     }
 }
 

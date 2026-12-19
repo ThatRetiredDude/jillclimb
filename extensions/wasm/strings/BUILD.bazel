@@ -9,5 +9,6 @@ extension_library(
         "//jillclimb",
         "//jillclimb/runtime/binary",
         "//willclimb",
+        "//willclimb/runtime/engine",
     ],
 )

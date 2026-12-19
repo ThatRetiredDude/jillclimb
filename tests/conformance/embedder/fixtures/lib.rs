@@ -9,8 +9,8 @@ use jillclimb::bytecode::{Constant, ModuleEntry, ModuleEntryId};
 use jillclimb::{
     Budget, CompileError, CompileOptions, DynamicRequest, ErrorKind, ExecutionError, Fault, Goal,
     JsonModule, JsonModuleError, ModuleError, ModuleIdentity, ModuleKey, ModuleLoader,
-    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Runtime,
-    TextModule, Value, compile, module_specifier,
+    ModuleRequest, ModuleResolution, ModuleSlot, OwnedBudget, Policy, Program, Realm, Runtime,
+    TextModule, ValueHandle, compile, live, module_specifier,
 };
 use jillclimb_host::{Deadline, JsonScratch, run};
 
@@ -127,7 +127,7 @@ impl<'a> Fixtures<'a> {
         realm: &Realm<'_, H>,
         root: Program<Vec<u8>>,
         policy: &Policy,
-    ) -> Result<Value, ModuleError<TryReserveError>>
+    ) -> Result<ValueHandle, ModuleError<TryReserveError>>
     where
         H: Runtime<Error = TryReserveError>,
     {
@@ -162,7 +162,7 @@ impl<H: Runtime<Error = TryReserveError>> Requests<'_, '_, H> {
     pub fn execute(
         &mut self,
         root: Program<Vec<u8>>,
-    ) -> Result<Value, ModuleError<TryReserveError>> {
+    ) -> Result<ValueHandle, ModuleError<TryReserveError>> {
         self.registry.execute(self.realm, root)
     }
 
@@ -199,7 +199,7 @@ struct Registry<'a> {
     root_key: Option<ModuleKey>,
     root_text: Option<ModuleResolution>,
     programs: Vec<Program<Vec<u8>>>,
-    budget: Budget,
+    budget: OwnedBudget,
 }
 
 impl<'a> Registry<'a> {
@@ -221,7 +221,7 @@ impl<'a> Registry<'a> {
         &mut self,
         realm: &Realm<'_, H>,
         root: Program<Vec<u8>>,
-    ) -> Result<Value, ModuleError<TryReserveError>>
+    ) -> Result<ValueHandle, ModuleError<TryReserveError>>
     where
         H: Runtime<Error = TryReserveError>,
     {
@@ -232,7 +232,7 @@ impl<'a> Registry<'a> {
         let key = self.retain(root)?;
         self.root_key = Some(key);
         self.discover(start)?;
-        run(pin!(realm.execute_module(key, &self.programs, self)))
+        run(pin!(realm.execute_module_value(key, &self.programs, self)))
     }
 
     /// Keys distinguish names and types, even for byte-identical files.
@@ -406,8 +406,8 @@ impl<'a> Registry<'a> {
             .ok_or(Fault::Overflow)?;
         let mut modules = self
             .budget
-            .reserve(&self.fixtures.deadline, Resource::Modules, 1)?;
-        let memory = modules.reserve(&self.fixtures.deadline, Resource::MemoryBytes, bytes)?;
+            .reserve(&self.fixtures.deadline, live::Modules, 1)?;
+        let memory = modules.reserve(&self.fixtures.deadline, live::MemoryBytes, bytes)?;
         let key = u32::try_from(self.programs.len()).map_err(|_| Fault::Overflow)?;
         self.programs.try_reserve(1).map_err(Fault::Host)?;
         self.programs.push(program);

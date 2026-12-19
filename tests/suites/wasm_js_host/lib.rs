@@ -4,17 +4,17 @@
 use std::collections::TryReserveError;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jillclimb::{
-    Clock, ClockHost, Entropy, EntropyHost, ExtensionHost, ExtensionId, Host, HostCall, HostResult,
-    Value,
+    Clock, ClockHost, Entropy, EntropyHost, ExtensionHost, ExtensionId, Host, HostDispatch,
+    HostResult, Value,
 };
-use jillclimb_extension_wasm::{Bridge, Modules, RestoreModules};
+use jillclimb_extension_wasm::{Bridge, CatalogEntry, Modules, RestoreModules};
 use jillclimb_host::{SplitMix64, TickClock, storage};
 use jillclimb_wasm_host::{Local, Slots};
-use willclimb::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
+use willclimb::{self as wasm, Limits, Policy, PumpError, Request, Storage};
 
 macro_rules! js_storage {
     ($buffer:ident, $request:ident, $element:ty) => {
@@ -32,12 +32,20 @@ pub const ASSET: ExtensionId = ExtensionId::new(2);
 
 /// Install this service explicitly to expose a new global without the bridge.
 pub const CHILD: ExtensionId = ExtensionId::new(3);
+
+/// Install only for the pending Wasm import test.
+pub const REQUEST: ExtensionId = ExtensionId::new(4);
+
+/// Release a local transfer of the saved bridge callee.
+pub const RELEASE: ExtensionId = ExtensionId::new(5);
 const EMPTY: jillclimb::RealmSetup = jillclimb::RealmSetup::new(None, &[]);
 
 #[derive(Default)]
 pub struct Wasm {
     pub local: Local,
     pub max_callbacks: Option<usize>,
+    pub replay_module: std::sync::atomic::AtomicBool,
+    pub reject_modules: std::sync::atomic::AtomicBool,
     pub max_modules: Option<usize>,
     limits: Option<wasm::EmbeddingLimits>,
     occupied: AtomicUsize,
@@ -46,7 +54,7 @@ pub struct Wasm {
 
 #[derive(Default)]
 struct ModuleSlot {
-    value: OnceLock<Module<Wasm>>,
+    value: OnceLock<CatalogEntry<Wasm>>,
     next: OnceLock<Box<Self>>,
 }
 
@@ -77,6 +85,17 @@ impl Wasm {
             .map(|_| ())
             .map_err(|_| wasm::Error::Limit(wasm::Resource::Modules))
     }
+
+    pub fn retained_modules(&self) -> usize {
+        let mut slot = &self.modules;
+        let mut count = 0;
+        while slot.value.get().is_some() {
+            count += 1;
+            let Some(next) = slot.next.get() else { break };
+            slot = next;
+        }
+        count
+    }
 }
 
 impl Storage for Wasm {
@@ -90,7 +109,7 @@ impl Storage for Wasm {
     }
 
     fn limits(&self) -> Option<&wasm::EmbeddingLimits> {
-        self.limits.as_ref()
+        self.limits.as_ref().or_else(|| self.local.limits())
     }
 
     fn cancelled(&self) -> bool {
@@ -111,11 +130,34 @@ impl wasm::Host for Wasm {
     }
 }
 
+impl wasm::module::CatalogHost for Wasm {
+    const RETENTIONS: &'static wasm::module::Retentions = {
+        static IDS: wasm::module::Retentions = wasm::module::Retentions::new();
+        &IDS
+    };
+}
+
 impl Modules for Wasm {
-    fn retain(&self, module: Module<Self>) -> Result<&Module<Self>, wasm::Error> {
+    fn retain(&self, module: CatalogEntry<Self>) -> Result<&CatalogEntry<Self>, wasm::Error> {
+        if self
+            .reject_modules
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(wasm::Error::Allocation);
+        }
+        if self
+            .replay_module
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut slot = &self.modules;
+            while let Some(next) = slot.next.get() {
+                slot = next;
+            }
+            return slot.value.get().ok_or(wasm::Error::InvalidState);
+        }
         let mut slot = &self.modules;
         let mut value = module;
-        // Live compilation owns these slots until the host is dropped.
+        // Only a new permanent slot counts against the shared capacity.
         self.admit(1)?;
         loop {
             match slot.value.set(value) {
@@ -151,8 +193,15 @@ pub struct Javascript<'a> {
     clock: TickClock,
     random: SplitMix64,
     children: bool,
+    pub cancelled: Arc<AtomicBool>,
+    pub stop_native: AtomicBool,
+    /// Report storage faults as guest exceptions so the bridge stays live.
+    pub throw_invalid_state: bool,
     imports: jillclimb_host::Imports,
+    pub fault: Mutex<Option<RefreshFault>>,
     assets: Option<&'a [Vec<u8>]>,
+    pub request: Option<&'a OnceLock<jillclimb::PromiseKeys>>,
+    pub release: Option<&'a OnceLock<jillclimb::RootKey>>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
 }
 
@@ -162,7 +211,13 @@ impl<'a> Javascript<'a> {
             clock: TickClock::default(),
             random: SplitMix64::default(),
             children: false,
+            cancelled: Arc::default(),
+            stop_native: AtomicBool::new(false),
+            throw_invalid_state: false,
             imports: jillclimb_host::Imports::default(),
+            fault: Mutex::new(None),
+            request: None,
+            release: None,
             assets: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
@@ -175,7 +230,13 @@ impl<'a> Javascript<'a> {
             clock,
             random: SplitMix64::default(),
             children: false,
+            cancelled: Arc::default(),
+            stop_native: AtomicBool::new(false),
+            throw_invalid_state: false,
             imports: jillclimb_host::Imports::default(),
+            fault: Mutex::new(None),
+            request: None,
+            release: None,
             assets,
             bridge: Mutex::new(
                 assets.map(|_| Bridge::new(host, Policy::permissive(), Limits::default())),
@@ -198,7 +259,7 @@ impl Host for Javascript<'_> {
     type Error = Error;
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.load(SeqCst)
     }
 }
 
@@ -253,16 +314,47 @@ impl jillclimb::ImportHost for Javascript<'_> {
 jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy, realms, imports);
 
 impl ExtensionHost for Javascript<'_> {
+    const OWNERS: Option<&'static jillclimb::ExtensionOwners> = {
+        static OWNERS: jillclimb::ExtensionOwners = jillclimb::ExtensionOwners::new();
+        Some(&OWNERS)
+    };
+
+    fn native_service(&self, service: ExtensionId) -> bool {
+        if self.stop_native.swap(false, SeqCst) {
+            self.cancelled.store(true, SeqCst);
+        }
+        service == SERVICE
+    }
+
     async fn extension(
-        &self,
-        service: ExtensionId,
-        mut call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
-        if service == CHILD && self.children {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, mut call) = request.into_parts();
+        if service == REQUEST
+            && let Some(request) = host.request
+        {
+            let pending = std::pin::pin!(call.pending_promise()).await.unwrap();
+            let (reply, keys) = pending.persist().unwrap();
+            assert!(request.set(keys).is_ok());
+            return Ok(Some(HostResult::Forward(reply)));
+        }
+        if service == RELEASE
+            && let Some(key) = host.release.and_then(OnceLock::get)
+        {
+            let released = match call.release(*key) {
+                Ok(()) => true,
+                Err(jillclimb::Fault::InvalidState) => false,
+                Err(error) => panic!("{error:?}"),
+            };
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Boolean(
+                released,
+            ))));
+        }
+        if service == CHILD && host.children {
             return Ok(Some(HostResult::CreateRealm(&EMPTY)));
         }
         if service == ASSET
-            && let Some(assets) = self.assets
+            && let Some(assets) = host.assets
         {
             let Some(Value::Number(index)) = call.arguments().first() else {
                 return Err(Error::Wasm(wasm::Error::Argument));
@@ -275,31 +367,155 @@ impl ExtensionHost for Javascript<'_> {
                 })
                 .ok_or(Error::Wasm(wasm::Error::Argument))?;
             let Some(target) = call
-                .bytes_mut(1)
+                .prepare_write(1)
                 .map_err(|_| Error::Wasm(wasm::Error::Argument))?
             else {
                 return Err(Error::Wasm(wasm::Error::Argument));
             };
-            if source.len() != target.len() {
+            if source.len() != target.byte_length() {
                 return Err(Error::Wasm(wasm::Error::Argument));
             }
-            target.copy_from_slice(source);
-            return Ok(Some(HostResult::Return(Value::Undefined)));
+            target.into_mut().copy_from_slice(source);
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Undefined)));
         }
         if service != SERVICE {
             return Ok(None);
         }
+        // Select the immutable method, never a guest argument. A coercion
+        // can suspend the call and resume it several times.
+        let method = call.method_id();
+        let refused = host.fault.lock().unwrap().take_if(|fault| {
+            let before = matches!(
+                fault,
+                RefreshFault::Refused(_) | RefreshFault::Prototype(_) | RefreshFault::SkipGrowth
+            ) || matches!(fault, RefreshFault::SkipResume) && call.resumed().is_some();
+            before && Some(fault.method() as u32) == method
+        });
+        if matches!(refused, Some(RefreshFault::SkipResume)) {
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Number(0.0))));
+        }
+        if matches!(refused, Some(RefreshFault::SkipGrowth)) {
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Number(1.0))));
+        }
+        if matches!(refused, Some(RefreshFault::Prototype(_))) {
+            const PROTOTYPE: u32 = 2;
+            let native = call
+                .native()
+                .ok_or(Error::Wasm(wasm::Error::InvalidState))?;
+            let [_, state, Value::Object(callee)] = *native.arguments() else {
+                return Err(Error::Wasm(wasm::Error::Argument));
+            };
+            return Ok(Some(native.finish(jillclimb::NativeResult::Call {
+                callee,
+                receiver: Value::Undefined,
+                new_target: None,
+                args: jillclimb::HostArguments::None,
+                resume: jillclimb::HostResume {
+                    step: PROTOTYPE,
+                    state,
+                },
+            })));
+        }
+        if refused.is_some() {
+            let native = call
+                .native()
+                .ok_or(Error::Wasm(wasm::Error::InvalidState))?;
+            return Ok(Some(
+                native.finish(jillclimb::NativeResult::Throw(Value::Null)),
+            ));
+        }
         // A cancelled future retires the store. Never expose partially
         // committed guest work or hold the mutex while waiting for fuel.
-        let mut bridge = self
-            .bridge
-            .lock()
-            .unwrap()
-            .take()
+        // Move the store in place to avoid large copies on the poll stack.
+        let mut held = None;
+        std::mem::swap(&mut held, &mut *host.bridge.lock().unwrap());
+        let bridge = held
+            .as_mut()
             .ok_or(Error::Wasm(wasm::Error::InvalidState))?;
-        let result = bridge.dispatch(call).await;
-        *self.bridge.lock().unwrap() = Some(bridge);
+        let result = std::pin::pin!(bridge.dispatch(call)).await;
+        std::mem::swap(&mut *host.bridge.lock().unwrap(), &mut held);
+        // Target the completed return or deliberately replace the request
+        // for a guest callback. The VM must preserve that continuation.
+        if let Ok(reply) = &result {
+            let fault = host.fault.lock().unwrap().take_if(|fault| {
+                !matches!(
+                    fault,
+                    RefreshFault::Refused(_)
+                        | RefreshFault::Prototype(_)
+                        | RefreshFault::SkipGrowth
+                        | RefreshFault::SkipResume
+                ) && Some(fault.method() as u32) == method
+                    && matches!(fault, RefreshFault::LoseCallback) != reply.native_returned()
+            });
+            match fault {
+                Some(RefreshFault::Lost(_) | RefreshFault::LoseCallback) => {
+                    return Ok(Some(HostResult::Throw(jillclimb::Immediate::Null)));
+                }
+                Some(RefreshFault::RejectGrowth) => {
+                    return Ok(Some(HostResult::Error(jillclimb::ErrorKind::Range)));
+                }
+                Some(RefreshFault::JobsAfterTableWrite) => {
+                    return Ok(Some(HostResult::RunPromiseJobs));
+                }
+                Some(RefreshFault::ReplaceGrowth) => {
+                    return Ok(Some(HostResult::Return(jillclimb::Immediate::Number(0.0))));
+                }
+                Some(
+                    RefreshFault::Refused(_)
+                    | RefreshFault::Prototype(_)
+                    | RefreshFault::SkipGrowth
+                    | RefreshFault::SkipResume,
+                )
+                | None => {}
+            }
+        }
+        if host.throw_invalid_state && matches!(result, Err(wasm::Error::InvalidState)) {
+            return Ok(Some(HostResult::Throw(jillclimb::Immediate::Null)));
+        }
         result.map(Some).map_err(Error::Wasm)
+    }
+}
+
+/// Native method selectors persisted in the private bridge context.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum Method {
+    Module = 16,
+    Validate = 17,
+    Instance = 64,
+    Function = 65,
+    Global = 96,
+    GlobalValue = 97,
+    GlobalSet = 98,
+    Table = 99,
+    TableGrow = 101,
+    TableGet = 102,
+    TableSet = 103,
+    MemoryBuffer = 105,
+    MemoryGrow = 106,
+}
+
+#[derive(Clone, Copy)]
+pub enum RefreshFault {
+    Refused(Method),
+    Lost(Method),
+    LoseCallback,
+    Prototype(Method),
+    JobsAfterTableWrite,
+    RejectGrowth,
+    SkipGrowth,
+    SkipResume,
+    ReplaceGrowth,
+}
+
+impl RefreshFault {
+    const fn method(self) -> Method {
+        match self {
+            Self::Refused(method) | Self::Lost(method) | Self::Prototype(method) => method,
+            Self::LoseCallback | Self::SkipResume => Method::Function,
+            Self::JobsAfterTableWrite => Method::TableSet,
+            Self::RejectGrowth | Self::SkipGrowth | Self::ReplaceGrowth => Method::MemoryGrow,
+        }
     }
 }
 

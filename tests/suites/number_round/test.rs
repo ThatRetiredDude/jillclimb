@@ -4,9 +4,7 @@
 use std::convert::Infallible;
 use std::error::Error;
 
-use jillclimb_number_round::{
-    Invalid, Magnitude, Rounded, WIDTH, compact, compact_label, integer_capacity,
-};
+use jillclimb_number_round::{Invalid, Magnitude, Suffix, WIDTH, integer_capacity};
 use jillclimb_number_style::{
     CompactDisplay, DigitOptions, Notation, OptionError, Options, Precision, Range, RoundingMode,
     Style, TrailingZero,
@@ -39,15 +37,10 @@ fn signed_halfway() {
         for (sign, up) in [(false, positive), (true, negative)] {
             let rounded = amount.round(sign, options, &mut bytes).unwrap();
             let expected: &[u8] = if up { b"15" } else { b"1" };
-            assert_eq!(
-                rounded,
-                Rounded {
-                    digits: expected,
-                    exponent: -1,
-                    power: 0,
-                    fraction: 2
-                }
-            );
+            assert_eq!(rounded.digits(), expected);
+            assert_eq!(rounded.exponent(), -1);
+            assert_eq!(rounded.power(), 0);
+            assert_eq!(rounded.fraction(), 2);
         }
     }
     let options = Options {
@@ -56,7 +49,10 @@ fn signed_halfway() {
         ..Options::default()
     };
     let odd = Magnitude::new(b"175", -1, false).unwrap();
-    assert_eq!(odd.round(false, options, &mut bytes).unwrap().digits, b"2");
+    assert_eq!(
+        odd.round(false, options, &mut bytes).unwrap().digits(),
+        b"2"
+    );
 }
 
 /// Every integer correction, including borrows and carries across zeros,
@@ -80,11 +76,11 @@ fn exact_grid() {
                 .unwrap()
                 .round(false, options, &mut output)
                 .unwrap();
-            let coefficient = std::str::from_utf8(scaled.digits)
+            let coefficient = std::str::from_utf8(scaled.digits())
                 .unwrap()
                 .parse::<u32>()
                 .unwrap();
-            let zeros = scaled.exponent + 1 - i32::try_from(scaled.digits.len()).unwrap();
+            let zeros = scaled.exponent() + 1 - i32::try_from(scaled.digits().len()).unwrap();
             let actual = coefficient * 10_u32.pow(zeros.try_into().unwrap());
             let quantum = 10 * u32::from(step);
             let expected = (numerator + quantum / 2) / quantum * u32::from(step);
@@ -109,20 +105,19 @@ fn notation_carry() {
             digits,
             ..Options::default()
         };
-        assert_eq!(
-            amount.round(false, options, &mut bytes).unwrap(),
-            Rounded {
-                digits: b"1",
-                exponent: 0,
-                power: 3,
-                fraction: 2
-            }
-        );
+        let rounded = amount.round(false, options, &mut bytes).unwrap();
+        assert_eq!(rounded.digits(), b"1");
+        assert_eq!(rounded.exponent(), 0);
+        assert_eq!(rounded.power(), 3);
+        assert_eq!(rounded.fraction(), 2);
         let strip = Options {
             trailing: TrailingZero::StripIfInteger,
             ..options
         };
-        assert_eq!(amount.round(false, strip, &mut bytes).unwrap().fraction, 0);
+        assert_eq!(
+            amount.round(false, strip, &mut bytes).unwrap().fraction(),
+            0
+        );
     }
 }
 
@@ -145,10 +140,10 @@ fn widest_fixed() {
     for sticky in [false, true] {
         let amount = Magnitude::new(&input, 308, sticky).unwrap();
         let value = amount.round(false, options, &mut bytes).unwrap();
-        assert_eq!(value.exponent, 310);
-        assert_eq!(value.fraction, 100);
-        assert_eq!(value.digits.len(), if sticky { WIDTH - 1 } else { 1 });
-        assert_eq!(value.digits.last(), Some(&b'1'));
+        assert_eq!(value.exponent(), 310);
+        assert_eq!(value.fraction(), 100);
+        assert_eq!(value.digits().len(), if sticky { WIDTH - 1 } else { 1 });
+        assert_eq!(value.digits().last(), Some(&b'1'));
     }
 }
 
@@ -182,7 +177,10 @@ fn priority() {
             ..Options::default()
         };
         assert_eq!(
-            amount.round(false, options, &mut output).unwrap().fraction,
+            amount
+                .round(false, options, &mut output)
+                .unwrap()
+                .fraction(),
             expected
         );
     }
@@ -203,11 +201,11 @@ fn large_integer() {
     let exact = amount
         .round_into(false, Options::default(), &mut output, tick)
         .unwrap();
-    assert_eq!(exact.digits, input);
-    assert_eq!(exact.exponent, 2000);
+    assert_eq!(exact.digits(), input);
+    assert_eq!(exact.exponent(), 2000);
     let carry = amount.round_into(true, options, &mut output, tick).unwrap();
-    assert_eq!(carry.digits, [u16::from(b'1')]);
-    assert_eq!(carry.exponent, 2001);
+    assert_eq!(carry.digits(), [u16::from(b'1')]);
+    assert_eq!(carry.exponent(), 2001);
 
     input.fill(u16::from(b'0'));
     input[..3].copy_from_slice(&b"125".map(u16::from));
@@ -223,10 +221,10 @@ fn large_integer() {
             .unwrap()
             .round_into(false, options, &mut output, tick)
             .unwrap();
-        assert_eq!(value.power, 2000);
-        assert_eq!(value.exponent, 0);
-        assert_eq!(value.fraction, 1);
-        assert_eq!(value.digits, digits.map(u16::from));
+        assert_eq!(value.power(), 2000);
+        assert_eq!(value.exponent(), 0);
+        assert_eq!(value.fraction(), 1);
+        assert_eq!(value.digits(), digits.map(u16::from));
     }
 }
 
@@ -305,12 +303,11 @@ fn finite_magnitude_boundaries() {
     for (digit, exponent) in [(b"0", 0), (b"5", -324), (b"1", 308)] {
         let value = Magnitude::new(digit, exponent, false).unwrap();
         let rounded = value.round(false, scientific, &mut output).unwrap();
-        assert_eq!(rounded.digits, digit);
-        assert_eq!(rounded.exponent, 0);
-        assert_eq!(rounded.power, exponent);
-        assert!(compact_label(scientific, rounded.power, rounded.exponent).is_none());
+        assert_eq!(rounded.digits(), digit);
+        assert_eq!(rounded.exponent(), 0);
+        assert_eq!(rounded.power(), exponent);
+        assert_eq!(rounded.suffix(), Suffix::Exponent(exponent));
     }
-    assert!(compact(Options::default(), 6).is_none());
 }
 
 /// A disallowed increment fails before any incompatibility with significant
@@ -334,4 +331,31 @@ fn increment_error_precedence() {
         DigitOptions::new(1, precision, 1).unwrap().precision(),
         precision
     );
+}
+
+/// Signed rounding across a pattern threshold retains the final label even
+/// when the power from `ComputeExponent` did not change.
+#[test]
+fn compact_signed_pattern() {
+    let options = Options {
+        locale: jillclimb_number_style::Locale::Spanish,
+        mode: RoundingMode::Floor,
+        notation: Notation::Compact(CompactDisplay::Long),
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 0, max: 0 }), 1).unwrap(),
+        ..Options::default()
+    };
+    let mut buf = [0; WIDTH];
+    for (power, expected) in [(6, " millones"), (12, " billones")] {
+        let value = Magnitude::new(b"96", power, false).unwrap();
+        let rounded = value.round(true, options, &mut buf).unwrap();
+        assert_eq!(rounded.power(), power);
+        assert_eq!(rounded.exponent(), 1);
+        let Suffix::Compact(pattern) = rounded.suffix() else {
+            panic!("missing compact suffix")
+        };
+        assert_eq!(
+            pattern.label(jillclimb_number_style::PluralCategory::One),
+            expected
+        );
+    }
 }

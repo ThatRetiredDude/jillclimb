@@ -1,0 +1,1 @@
+e === null && old.byteLength === 65536 && mem.grow(1) === 1

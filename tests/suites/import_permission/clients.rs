@@ -8,24 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn standalone_provider() {
     check(
-        "use jillclimb_import_permission::{ImportHost, ImportPermission};
-        use jillclimb_policy::Host;
-        pub struct Grant(bool);
-        impl ImportPermission for Grant {
-            fn granted(&self) -> bool { self.0 }
-        }
-        pub struct Access(Grant);
-        impl ImportHost for Access {
-            type Imports = Grant;
-            fn imports(&self) -> &Grant { &self.0 }
-        }
-        pub fn check(host: &Access) -> bool {
-            host.imports().granted()
-        }
-        pub fn unrelated<T: Host>(_host: &T) {}",
-        "host.imports().granted()",
-        "unrelated(host.imports()); host.imports().granted()",
-        "E0277",
+        include_str!("clients_cases/standalone_provider.pass.rs"),
+        include_str!("clients_cases/standalone_provider.fail.rs"),
     );
 }
 
@@ -33,13 +17,52 @@ fn standalone_provider() {
 #[test]
 fn host_has_no_import_authority() {
     check(
-        "use jillclimb_import_permission::{ImportHost, ImportPermission};
-        use jillclimb_policy::Host;
-        pub fn check<T: Host, P: ImportHost>(_host: &T, provider: &P) -> bool {
-            provider.imports().granted()
-        }",
-        "provider.imports()",
-        "_host.imports()",
-        "E0599",
+        include_str!("clients_cases/host_has_no_import_authority.pass.rs"),
+        include_str!("clients_cases/host_has_no_import_authority.fail.rs"),
+    );
+}
+
+/// Execution cannot resample permission after guest callbacks or suspension.
+#[test]
+fn only_creation_and_restore_can_sample() {
+    check(
+        include_str!("clients_cases/only_creation_and_restore_can_sample.pass.rs"),
+        include_str!("clients_cases/only_creation_and_restore_can_sample.fail.rs"),
+    );
+}
+
+/// A raw or restored queue record cannot expose its specifier to a loader.
+#[test]
+fn request_requires_admission() {
+    check(
+        include_str!("clients_cases/request_requires_admission.pass.rs"),
+        include_str!("clients_cases/request_requires_admission.fail.rs"),
+    );
+}
+
+/// Admission stops being usable as soon as the queue can change.
+#[test]
+fn admission_borrows_the_queue() {
+    check(
+        include_str!("clients_cases/admission_borrows_the_queue.pass.rs"),
+        include_str!("clients_cases/admission_borrows_the_queue.fail.rs"),
+    );
+}
+
+/// No module completion can target a secondary realm.
+#[test]
+fn module_completion_has_no_callback_realm() {
+    check(
+        include_str!("clients_cases/module_completion_has_no_callback_realm.pass.rs"),
+        include_str!("clients_cases/module_completion_has_no_callback_realm.fail.rs"),
+    );
+}
+
+/// Publishing metadata never grants permission to reset a module's identity.
+#[test]
+fn metadata_cannot_be_reset() {
+    check(
+        include_str!("clients_cases/metadata_cannot_be_reset.pass.rs"),
+        include_str!("clients_cases/metadata_cannot_be_reset.fail.rs"),
     );
 }

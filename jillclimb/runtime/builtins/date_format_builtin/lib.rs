@@ -5,7 +5,7 @@
 use core::fmt::{Display, Write};
 use core::pin::pin;
 
-use jillclimb_date_locale::{Locale, Resolved};
+use jillclimb_date_locale::{Constructor, Locale};
 use jillclimb_date_style::{Options, TimeZone};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_record::{Data, publish_record};
@@ -19,19 +19,20 @@ pub async fn construct<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     prototype: ObjectId,
-    resolved: Resolved,
+    resolved: Constructor,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let mut buffer = [0; Locale::MAX_UNITS];
-    let spelling = spelling(&mut buffer, resolved.locale)?;
+    let (locale, options) = resolved.parts();
+    let spelling = spelling(&mut buffer, locale)?;
     pin!(heap.reserve(host, budget, 2, spelling.len())).await?;
     let mut batch = heap.batch();
     let locale = batch.intern(host, budget, spelling)?;
     let kind = ObjectKind::DateTimeFormat {
         locale,
-        options: resolved.options,
+        options,
         bound: None,
     };
     let id = batch.create_object(host, budget, kind, Some(prototype))?;

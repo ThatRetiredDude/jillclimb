@@ -1,0 +1,18 @@
+load("//lib:rust.bzl", "shared_library")
+
+shared_library(
+    name = "buffer_bytes",
+    src = "lib.rs",
+    visibility = [
+        "//extensions/wasm/charged_bytes:__pkg__",
+        "//jillclimb/runtime/buffers:__pkg__",
+        "//tests/suites/atomics_builtin:__pkg__",
+        "//tests/suites/buffers:__pkg__",
+        "//tests/suites/compatibility/shared:__pkg__",
+        "//tests/suites/wasm_aggregate:__pkg__",
+        "//tests/suites/wasm_js:__pkg__",
+        "//tests/suites/wasm_snapshot:__pkg__",
+        "//willclimb/runtime/engine:__pkg__",
+    ],
+    deps = ["//lib/runtime/mirror"],
+)

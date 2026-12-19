@@ -8,14 +8,14 @@ use core::pin::pin;
 use jillclimb_calendar::Calendar;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, Render, Strings};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, Render, SegmentStep, Strings};
 use jillclimb_inputs::{Method, Step};
 use jillclimb_intl_record::{Size, record};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_normalize::{Error, Form};
 use jillclimb_policy::{Budget, Fault, Host, Resource};
-use jillclimb_segment::{Locale, Segment, Segments};
+use jillclimb_segment::{Locale, Segment};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 pub use jillclimb_inputs::Resume;
@@ -61,10 +61,7 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    fn prepare(&mut self, method: &Method, receiver: Value) -> Result<Action, Fault<H::Error>> {
-        let Value::Object(id) = receiver else {
-            return Ok(Action::Complete(TYPE_ERROR));
-        };
+    fn prepare(&mut self, method: &Method, id: ObjectId) -> Result<Action, Fault<H::Error>> {
         let kind = self.heap.kind(id)?;
         let result = match *method {
             Method::ResolvedOptions => {
@@ -115,29 +112,16 @@ where
                 let Some(index) = Length::from_index(number).filter(|i| i.get() < length) else {
                     return Ok(Action::Complete(BuiltinStep::Return(Value::Undefined)));
                 };
-                ResultObject::Containing(self.find(segmenter, input, index.get())?)
+                let segment =
+                    self.heap
+                        .segment_at(self.host, self.budget, segmenter, input, index.get())?;
+                ResultObject::Containing(Data::new(input, segment)?)
             }
             Method::Next => {
-                let ObjectKind::SegmentIterator { segments, index } = kind else {
+                if !matches!(kind, ObjectKind::SegmentIterator { .. }) {
                     return Ok(Action::Complete(TYPE_ERROR));
-                };
-                let ObjectKind::Segments { segmenter, input } = self.heap.kind(segments)? else {
-                    return Err(Fault::InvalidState);
-                };
-                let advance = if index == self.heap.string(input)?.len() {
-                    None
-                } else {
-                    let data = self.find(segmenter, input, index)?;
-                    if data.segment.start() != index {
-                        return Err(Fault::InvalidState);
-                    }
-                    Some(Advance {
-                        iterator: id,
-                        segments,
-                        data,
-                    })
-                };
-                ResultObject::Iteration(advance)
+                }
+                ResultObject::Iteration(self.heap.segment_step(self.host, self.budget, id)?)
             }
         };
         Ok(Action::Allocate(result))
@@ -164,44 +148,6 @@ where
         };
         let size = Size::strings(self.host, self.budget, values.names())?;
         Ok(Action::Allocate(ResultObject::Values { values, size }))
-    }
-
-    fn find(
-        &mut self,
-        segmenter: ObjectId,
-        input: StringId,
-        index: usize,
-    ) -> Result<Data, Fault<H::Error>> {
-        let ObjectKind::Segmenter {
-            locale,
-            granularity,
-        } = self.heap.kind(segmenter)?
-        else {
-            return Err(Fault::InvalidState);
-        };
-        let text = self.heap.string(input)?;
-        // Rebuild the boundary context from the immutable input. Only the
-        // UTF-16 cursor needs to survive suspension or a snapshot.
-        let mut cursor =
-            Segments::from_slots(self.heap.string(locale)?, self.heap.string(granularity)?)
-                .ok_or(Fault::InvalidState)?;
-        loop {
-            let segment = match cursor
-                .next_segment(text, || self.budget.spend(self.host, Resource::Fuel, 1))
-            {
-                Ok(Some(segment)) => segment,
-                Ok(None) => return Err(Fault::InvalidState),
-                Err(stop) => return Err(stop.fault()),
-            };
-            if index < segment.end() {
-                let start = Length::new(segment.start()).ok_or(Fault::Overflow)?;
-                return Ok(Data {
-                    input,
-                    segment,
-                    start,
-                });
-            }
-        }
     }
 }
 
@@ -230,7 +176,7 @@ enum ResultObject {
     },
     Iterator(ObjectId),
     Containing(Data),
-    Iteration(Option<Advance>),
+    Iteration(Option<SegmentStep>),
 }
 
 impl ResultObject {
@@ -271,7 +217,17 @@ impl ResultObject {
                 size.units = jillclimb_iterator_result::UNITS;
             }
         }
-        if let Self::Containing(data) | Self::Iteration(Some(Advance { data, .. })) = self {
+        let data = match self {
+            Self::Containing(data) => Some(*data),
+            Self::Iteration(Some(step)) => Some(Data::from_step(step)?),
+            Self::Values { .. }
+            | Self::Segmenter { .. }
+            | Self::Options(_)
+            | Self::Segments { .. }
+            | Self::Iterator(_)
+            | Self::Iteration(None) => None,
+        };
+        if let Some(data) = data {
             size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
             size.units = size.units.checked_add(data.len()?).ok_or(Fault::Overflow)?;
             size.record(data.fields(Value::Undefined))?;
@@ -291,15 +247,7 @@ impl ResultObject {
         let mut batch = heap.batch();
         let value = self.stage(host, budget, &mut batch)?;
         if let Self::Iteration(Some(advance)) = self {
-            batch.commit_kind(
-                host,
-                budget,
-                advance.iterator,
-                ObjectKind::SegmentIterator {
-                    segments: advance.segments,
-                    index: advance.data.segment.end(),
-                },
-            )?;
+            batch.commit_segment(host, budget, advance)?;
         } else {
             if let Err(stop) = budget.poll(host) {
                 return Err(stop.fault());
@@ -326,7 +274,7 @@ impl ResultObject {
             Self::Containing(data) => return data.create(host, budget, batch),
             Self::Iteration(ref advance) => {
                 let item = if let Some(next) = advance {
-                    next.data.create(host, budget, batch)?
+                    Data::from_step(next)?.create(host, budget, batch)?
                 } else {
                     Value::Undefined
                 };
@@ -366,23 +314,15 @@ impl ResultObject {
             }
             Self::Iterator(segments) => {
                 let prototype = batch.intrinsic(Intrinsic::SegmentIteratorPrototype)?;
-                (
-                    ObjectKind::SegmentIterator { segments, index: 0 },
-                    prototype,
-                )
+                return batch
+                    .create_segment_iterator(host, budget, segments, Some(prototype))
+                    .map(Value::Object);
             }
         };
         batch
             .create_object(host, budget, kind, Some(prototype))
             .map(Value::Object)
     }
-}
-
-/// A nonterminal result and the cursor movement committed with it.
-struct Advance {
-    iterator: ObjectId,
-    segments: ObjectId,
-    data: Data,
 }
 
 /// Lexicographic, duplicate-free values from the same data as the formatters.
@@ -411,6 +351,20 @@ struct Data {
 }
 
 impl Data {
+    fn new<E>(input: StringId, segment: Segment) -> Result<Self, Fault<E>> {
+        let start = Length::new(segment.start()).ok_or(Fault::Overflow)?;
+        Ok(Self {
+            input,
+            segment,
+            start,
+        })
+    }
+
+    fn from_step<E>(step: &SegmentStep) -> Result<Self, Fault<E>> {
+        let (input, segment) = step.data();
+        Self::new(input, segment)
+    }
+
     fn create<H>(
         self,
         host: &H,
@@ -464,6 +418,7 @@ pub async fn normalize<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     if matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
@@ -489,6 +444,7 @@ pub async fn normalize_text<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let form = if let Some(arg) = form {
         budget.charge_fuel(host, 1).await?;
@@ -553,7 +509,7 @@ where
     H: HeapHost,
 {
     let step = pin!(jillclimb_inputs::begin(host, budget, heap, method, call)).await?;
-    pin!(finish(host, budget, heap, call, step)).await
+    pin!(finish(host, budget, heap, step)).await
 }
 
 pub async fn resume<H>(
@@ -561,24 +517,19 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let step = pin!(jillclimb_inputs::resume(
-        host, budget, heap, next, call, result
-    ))
-    .await?;
-    pin!(finish(host, budget, heap, call, step)).await
+    let step = pin!(jillclimb_inputs::resume(host, budget, heap, next, result)).await?;
+    pin!(finish(host, budget, heap, step)).await
 }
 
 async fn finish<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
     step: Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -596,19 +547,15 @@ where
             prototype,
             granularity,
         })),
-        Step::Locales(kind) => {
+        Step::Locales(input, kind) => {
             let value = pin!(jillclimb_locale_list::array(
-                host,
-                budget,
-                heap,
-                call.arg(0),
-                kind
+                host, budget, heap, input, kind
             ))
             .await?;
             return Ok(CallStep::Complete(value));
         }
         Step::Values(key) => Context { host, budget, heap }.values(key),
-        Step::Method(method) => Context { host, budget, heap }.prepare(&method, call.receiver),
+        Step::Method(id, method) => Context { host, budget, heap }.prepare(&method, id),
     };
     let result = match action? {
         Action::Complete(step) => return Ok(CallStep::Complete(step)),

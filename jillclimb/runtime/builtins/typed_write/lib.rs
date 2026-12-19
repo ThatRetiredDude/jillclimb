@@ -6,16 +6,45 @@ use core::pin::pin;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::Numeric;
 use jillclimb_buffer_builtin::Failure;
-use jillclimb_buffer_span::{Overlap, Span};
+use jillclimb_buffer_span::{Overlap, Span, Within};
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::HeapHost;
 use jillclimb_length::Length;
 use jillclimb_policy::Fault;
-use jillclimb_value::Value;
-use jillclimb_view_access::{Indexed, Views, numeric};
+use jillclimb_value::{ObjectId, Value};
+use jillclimb_view_access::{Indexed, PendingElement, Views, encode};
 
-pub struct Update<'a> {
+/// Identity of a typed array whose backing admitted mutation before
+/// operand conversion or comparator callbacks. Bounds must be read again.
+#[derive(Clone, Copy, Debug)]
+pub struct Target(PendingElement);
+
+impl Target {
+    pub fn new<H>(
+        state: &mut Views<'_, H>,
+        object: ObjectId,
+    ) -> Result<Option<(Self, Indexed)>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let indexed = state.indexed(object)?;
+        if indexed.backing.shape.is_immutable() {
+            return Ok(None);
+        }
+        let pending = PendingElement::new(state, object, indexed.view.element())?;
+        Ok(Some((Self(pending), indexed)))
+    }
+
+    pub fn id<H>(self, state: &Views<'_, H>) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        self.0.enter(state)
+    }
+}
+
+struct Plan<'a> {
     target: Indexed,
     start: usize,
     count: usize,
@@ -23,21 +52,36 @@ pub struct Update<'a> {
     result: Value,
 }
 
-impl<'a> Update<'a> {
+impl<'a> Plan<'a> {
     /// Write collected values after the last guest callback. Integer-indexed
     /// writes outside the current bounds have no effect.
-    pub fn prefix(target: Indexed, values: &'a [Value], result: Value) -> Self {
+    fn prefix<H>(
+        state: &Views<'_, H>,
+        receiver: Target,
+        values: &'a [Value],
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let object = receiver.id(state)?;
+        let target = state.indexed(object)?;
         let length = target.view.length(target.backing.shape);
-        Self {
+        Ok(Self {
             target,
             start: 0,
             count: length.min(values.len()),
             operation: Operation::Write(Values::List(values)),
-            result,
-        }
+            result: Value::Object(object),
+        })
     }
 
-    pub fn reverse<E>(target: Indexed, result: Value) -> Result<Self, Failure<E>> {
+    fn reverse<H>(state: &Views<'_, H>, receiver: Target) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let object = receiver.id(state)?;
+        let target = state.indexed(object)?;
+        let result = Value::Object(object);
         target.view.bounds(target.backing.shape)?;
         let length = target.view.length(target.backing.shape);
         Ok(Self {
@@ -51,14 +95,20 @@ impl<'a> Update<'a> {
 
     /// Indices were clamped before the last guest call. Recheck bounds
     /// against a fresh witness and clip to the longest surviving prefix.
-    pub fn edit<E>(
-        target: Indexed,
-        result: Value,
+    fn edit<H>(
+        state: &Views<'_, H>,
+        receiver: Target,
         operation: Edit,
         length: Length,
         first: usize,
         end: usize,
-    ) -> Result<Self, Failure<E>> {
+    ) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let object = receiver.id(state)?;
+        let target = state.indexed(object)?;
+        let result = Value::Object(object);
         let shape = target.backing.shape;
         let current = target.view.length(shape);
         let (start, count, operation) = match operation {
@@ -77,11 +127,7 @@ impl<'a> Update<'a> {
                     target.view.bounds(shape)?;
                 }
                 let count = count.min(current.saturating_sub(first.max(start)));
-                (
-                    start,
-                    count,
-                    Operation::Copy(target, first, Overlap::Within),
-                )
+                (start, count, Operation::Within(first))
             }
         };
         Ok(Self {
@@ -95,7 +141,18 @@ impl<'a> Update<'a> {
 
     /// Typed sources bypass their public length and integer properties.
     /// A shared source and target can alias even with distinct identities.
-    pub fn set<E>(target: Indexed, start: usize, source: Indexed) -> Result<Self, Failure<E>> {
+    fn set<H>(
+        state: &Views<'_, H>,
+        receiver: Target,
+        start: usize,
+        source: ObjectId,
+    ) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let object = receiver.id(state)?;
+        let target = state.indexed(object)?;
+        let source = state.indexed(source)?;
         target.view.bounds(target.backing.shape)?;
         source.view.bounds(source.backing.shape)?;
         let length = target.view.length(target.backing.shape);
@@ -110,74 +167,111 @@ impl<'a> Update<'a> {
             target,
             start,
             count,
-            operation: Operation::Copy(source, 0, Overlap::Clone),
+            operation: Operation::Set(source),
             result: Value::Undefined,
         })
     }
+}
 
+/// Only operands may escape. Resolve current bounds and write under one
+/// borrow so a prepared span cannot outlive its backing or change owners.
+pub enum Update<'a> {
+    Prefix(Target, &'a [Value]),
+    Reverse(Target),
+    Edit(Target, Edit, Length, usize, usize),
+    Set(Target, usize, ObjectId),
+}
+
+impl Update<'_> {
     pub async fn finish<H>(self, state: &mut Views<'_, H>) -> Result<Value, Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        if self.target.backing.shape.is_immutable() {
+        let plan = match self {
+            Self::Prefix(target, values) => Plan::prefix(state, target, values)?,
+            Self::Reverse(target) => Plan::reverse(state, target)?,
+            Self::Edit(target, edit, length, first, end) => {
+                Plan::edit(state, target, edit, length, first, end)?
+            }
+            Self::Set(target, offset, source) => Plan::set(state, target, offset, source)?,
+        };
+        if plan.target.backing.shape.is_immutable() {
             return Err(Failure::Guest(ErrorKind::Type));
         }
-        if self.count == 0 {
-            return Ok(self.result);
+        if plan.count == 0 {
+            return Ok(plan.result);
         }
         let host = state.host;
-        let target = self.target;
-        let element = target.view.element();
+        let target = plan.target;
         let id = target.backing.id;
-        let span = Span::elements(
-            id,
-            target.view,
-            target.backing.shape,
-            self.start,
-            self.count,
-        )?;
-        match self.operation {
-            Operation::Copy(from, first, overlap) => {
+        let span = || {
+            Span::elements(
+                id,
+                target.view,
+                target.backing.shape,
+                plan.start,
+                plan.count,
+            )
+        };
+        match plan.operation {
+            Operation::Within(first) => {
+                let copy = Within::new(
+                    id,
+                    target.view,
+                    target.backing.shape,
+                    plan.start,
+                    first,
+                    plan.count,
+                )?;
+                pin!(copy.copy(host, state.budget, state.buffers)).await?;
+            }
+            Operation::Set(from) => {
+                let span = span()?;
                 let input = Span::elements(
                     from.backing.id,
                     from.view,
                     from.backing.shape,
-                    first,
-                    self.count,
+                    0,
+                    plan.count,
                 )?;
-                pin!(span.copy_from(host, state.budget, state.buffers, input, overlap)).await?;
+                pin!(span.copy_from(host, state.budget, state.buffers, input, Overlap::Clone))
+                    .await?;
             }
             Operation::Reverse => {
+                let span = span()?;
                 pin!(span.reverse(host, state.budget, state.buffers)).await?;
             }
             Operation::Write(Values::Fill(value)) => {
-                pin!(span.fill(host, state.budget, state.buffers, value)).await?;
+                pin!(span()?.fill(host, state.budget, state.buffers, value)).await?;
             }
             Operation::Write(Values::List(items)) => {
-                let error =
-                    pin!(
-                        span.assign(host, state.budget, state.buffers, |budget, index| {
-                            let item = *items.get(index).ok_or(Fault::InvalidState)?;
-                            match numeric(host, budget, state.heap, state.integers, element, item) {
-                                Ok(n) => Ok(Ok(n)),
-                                Err(Failure::Guest(error)) => Ok(Err(error)),
-                                Err(Failure::Fault(fault)) => Err(fault),
-                            }
-                        })
-                    )
-                    .await?;
+                let error = pin!(span()?.assign(
+                    host,
+                    state.budget,
+                    state.buffers,
+                    |budget, index, slot| {
+                        let item = *items.get(index).ok_or(Fault::InvalidState)?;
+                        match encode(host, budget, state.heap, state.integers, slot, item) {
+                            Ok(()) => Ok(Ok(())),
+                            Err(Failure::Guest(error)) => Ok(Err(error)),
+                            Err(Failure::Fault(fault)) => Err(fault),
+                        }
+                    }
+                ))
+                .await?;
                 if let Some(error) = error {
                     return Err(Failure::Guest(error));
                 }
             }
         }
-        Ok(self.result)
+        Ok(plan.result)
     }
 }
 
 enum Operation<'a> {
     Reverse,
-    Copy(Indexed, usize, Overlap),
+    Within(usize),
+    Set(Indexed),
     Write(Values<'a>),
 }
 

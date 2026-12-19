@@ -4,7 +4,7 @@
 
 use jillclimb::{
     BigIntId, CompileOptions, ErrorKind, ExecutionError, Fault, Policy, Pristine, Realm, Value,
-    compile,
+    ValueHandle, compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -22,7 +22,7 @@ fn compile_once_intern_per_realm() {
     let pristine = run(Pristine::new(&Local, &policy)).unwrap();
     let first = Realm::from_template(&Local, &policy, &pristine);
     let second = Realm::from_template(&Local, &policy, &pristine);
-    let Value::BigInt(id) = run(first.execute(&program)).unwrap() else {
+    let ValueHandle::BigInt(id) = run(first.execute_value(&program)).unwrap() else {
         panic!("expected a BigInt");
     };
     assert!(matches!(
@@ -38,7 +38,7 @@ fn compile_once_intern_per_realm() {
     .unwrap();
     let previous = run(second.execute(&other)).unwrap();
     for realm in [&first, &second] {
-        let Value::BigInt(value) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::BigInt(value) = run(realm.execute_value(&program)).unwrap() else {
             panic!("expected a BigInt");
         };
         realm
@@ -51,10 +51,16 @@ fn compile_once_intern_per_realm() {
                 ));
             })
             .unwrap();
-        assert_eq!(run(realm.execute(&program)).unwrap(), Value::BigInt(value));
+        assert_eq!(
+            run(realm.execute_value(&program)).unwrap(),
+            ValueHandle::BigInt(value)
+        );
     }
     assert_eq!(run(second.execute(&other)).unwrap(), previous);
-    assert_eq!(run(first.execute(&program)).unwrap(), Value::BigInt(id));
+    assert_eq!(
+        run(first.execute_value(&program)).unwrap(),
+        ValueHandle::BigInt(id)
+    );
 }
 
 /// Equal integers with different literal spellings compare strictly equal.
@@ -156,7 +162,7 @@ fn cache_integer_ranges_and_provenance() {
             assert_eq!(error.to_string(), "invalid bytecode constant");
         }
         let realm = Realm::new(&Local, limits);
-        let Value::BigInt(id) = run(realm.execute(&loaded)).unwrap() else {
+        let ValueHandle::BigInt(id) = run(realm.execute_value(&loaded)).unwrap() else {
             panic!("expected exact integer")
         };
         realm
@@ -165,7 +171,10 @@ fn cache_integer_ranges_and_provenance() {
                 assert_eq!(limbs, [0x00ff_00aa, 0, 1]);
             })
             .unwrap();
-        assert_eq!(run(realm.execute(&fresh)).unwrap(), Value::BigInt(id));
+        assert_eq!(
+            run(realm.execute_value(&fresh)).unwrap(),
+            ValueHandle::BigInt(id)
+        );
         let reader = &mut Changed(export_cache(&fresh), Edit::Replace);
         let other = run(import_cache(&Local, expected, options, limits, reader)).unwrap();
         assert_eq!(
@@ -194,22 +203,30 @@ fn host_call_checks_integer_handles() {
         &policy,
     ))
     .unwrap();
-    let Value::Object(function) = run(realm.execute(&program)).unwrap() else {
+    let Some(function) = run(realm.execute_object(&program)).unwrap() else {
         panic!("missing BigInt constructor");
     };
-    let invalid = Value::BigInt(BigIntId::new(1));
-    let input = Value::Number(-3.0);
+    let peer = Realm::new(&Local, &policy);
+    let foreign = run(compile(
+        &Local,
+        include_str!("bigint_cases/host_call_checks_integer_handles.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let invalid = run(peer.execute_value(&foreign)).unwrap();
+    let input = ValueHandle::Number(-3.0);
     for (receiver, args) in [
         (invalid, &[input][..]),
-        (Value::Undefined, &[input, invalid][..]),
+        (ValueHandle::Undefined, &[input, invalid][..]),
     ] {
         assert!(matches!(
             run(realm.call(function, receiver, args)),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
-    let value = run(realm.call(function, Value::Undefined, &[input])).unwrap();
-    let Value::BigInt(id) = value else {
+    let value = run(realm.call(function, ValueHandle::Undefined, &[input])).unwrap();
+    let ValueHandle::BigInt(id) = value else {
         panic!("missing integer")
     };
     realm

@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "fuel_pump_test",
@@ -9,16 +10,44 @@ host_test(
     ],
 )
 
+# Reuse the exact inputs next to the generated crate root.
+genrule(
+    name = "small_stack_inputs",
+    testonly = True,
+    srcs = [
+        "//tests/suites/relative_call:cases/observable_inputs.js",
+        "//tests/suites/stack:cases/intl_numeric.js",
+        "//tests/suites/stack:cases/json_callbacks.js",
+    ],
+    outs = [
+        "guest_work_cases/intl_numeric.js",
+        "guest_work_cases/json_callbacks.js",
+        "guest_work_cases/observable_inputs.js",
+    ],
+    cmd = "cp $(SRCS) $(RULEDIR)/guest_work_cases/",
+)
+
 host_test(
     name = "guest_work",
     src = "guest_work.rs",
     compile_data = glob([
         "guest_work_cases/*.js",
         "guest_work_cases/*.js.in",
-    ]),
+    ]) + [":small_stack_inputs"],
+    # Reused larger pthread stacks can hide poll stack overflows.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "fuel_pump_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb",
+        "//willclimb",
     ],
 )

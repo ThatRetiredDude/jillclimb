@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
 
 use jillclimb::{
-    CompileOptions, ExtensionHost, Host, Policy, Program, Realm, Resource, Timeout, Value, compile,
+    CompileOptions, ExtensionHost, Host, Policy, Program, Realm, Resource, Timeout, Value,
+    ValueHandle, compile,
 };
 use jillclimb_host::{Local, implement_storage, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -88,7 +89,7 @@ fn same_agent_notification_orders_reactions() {
                     assert!(run(realm.run_next_job()).unwrap());
                 }
                 assert!(!run(realm.run_next_job()).unwrap());
-                let Value::String(id) = run(realm.execute(&trace)).unwrap() else {
+                let ValueHandle::String(id) = run(realm.execute_value(&trace)).unwrap() else {
                     panic!("expected the ordered job trace");
                 };
                 let observed = realm

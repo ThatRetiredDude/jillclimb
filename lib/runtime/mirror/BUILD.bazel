@@ -6,6 +6,9 @@ shared_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//lib:__subpackages__",
+        "//tests/suites/atomics_builtin:__pkg__",
+        "//tests/suites/buffers:__pkg__",
+        "//tests/suites/compatibility/shared:__pkg__",
         "//willclimb:__subpackages__",
     ],
     deps = [],

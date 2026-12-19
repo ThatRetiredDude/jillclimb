@@ -6,7 +6,7 @@
 use core::fmt;
 use core::str::Chars;
 
-use jillclimb_utf16::SourceEncoding;
+use jillclimb_utf16::{CodePoint, SourceEncoding, SourceText};
 
 /// One complete literal token, including its delimiters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,6 +14,7 @@ pub struct Token<'a> {
     raw: &'a str,
     kind: Kind,
     escapes: Escapes,
+    encoding: SourceEncoding,
 }
 
 impl<'a> Token<'a> {
@@ -62,7 +63,7 @@ impl<'a> Token<'a> {
             chars,
             raw,
             pending: None,
-            encoding: SourceEncoding::Utf8,
+            encoding: self.encoding,
         }
     }
 }
@@ -91,13 +92,6 @@ pub struct Units<'a> {
     encoding: SourceEncoding,
 }
 
-impl Units<'_> {
-    pub const fn with_encoding(mut self, encoding: SourceEncoding) -> Self {
-        self.encoding = encoding;
-        self
-    }
-}
-
 impl Iterator for Units<'_> {
     type Item = u16;
 
@@ -113,18 +107,13 @@ impl Iterator for Units<'_> {
                 },
                 '\r' => {
                     eat(&mut self.chars, '\n');
-                    u32::from('\n')
+                    '\n'.into()
                 }
                 _ => self.encoding.point(c),
             };
-            if let Ok(unit) = u16::try_from(point) {
-                return Some(unit);
-            }
-            let mut pair = [0; 2];
-            char::from_u32(point)?.encode_utf16(&mut pair);
-            let [high, low] = pair;
-            self.pending = Some(low);
-            return Some(high);
+            let (first, trailing) = point.units();
+            self.pending = trailing;
+            return Some(first);
         }
         None
     }
@@ -150,15 +139,19 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 enum Escape {
-    Point(u32),
-    Legacy(u32),
+    Point(CodePoint),
+    Legacy(CodePoint),
     Continuation,
 }
 
 /// Scan one token. Pass a leading `}` only in a template substitution tail
 /// lexical goal. The parser decides whether a template is tagged and whether
 /// a string is in strict code, including a directive prologue.
-pub fn scan(source: &str) -> Result<Token<'_>, Error> {
+pub fn scan(text: SourceText<'_>) -> Result<Token<'_>, Error> {
+    let SourceText {
+        spelling: source,
+        encoding,
+    } = text;
     let mut chars = source.chars();
     let Some(open @ ('\'' | '"' | '`' | '}')) = chars.next() else {
         return Err(Error::Delimiter);
@@ -183,7 +176,7 @@ pub fn scan(source: &str) -> Result<Token<'_>, Error> {
             }
             c if !template && c == open => break Kind::String,
             '\r' | '\n' if !template => return Err(Error::Unterminated),
-            '\\' => match escape(&mut chars, SourceEncoding::Utf8) {
+            '\\' => match escape(&mut chars, encoding) {
                 Some(Escape::Legacy(_)) | None if template => escapes = Escapes::Invalid,
                 Some(Escape::Legacy(_)) => escapes = Escapes::Legacy,
                 None => return Err(Error::Escape),
@@ -197,14 +190,19 @@ pub fn scan(source: &str) -> Result<Token<'_>, Error> {
         .checked_sub(chars.as_str().len())
         .ok_or(Error::Unterminated)?;
     let raw = source.get(..end).ok_or(Error::Unterminated)?;
-    Ok(Token { raw, kind, escapes })
+    Ok(Token {
+        raw,
+        kind,
+        escapes,
+        encoding,
+    })
 }
 
 /// Decode after the `\u` prefix. Braced escapes, like four-digit escapes,
 /// can denote surrogate code points, which are invalid in identifiers.
-pub fn unicode_escape(chars: &mut Chars<'_>) -> Option<u32> {
+pub fn unicode_escape(chars: &mut Chars<'_>) -> Option<CodePoint> {
     if !eat(chars, '{') {
-        return hex(chars, 4);
+        return CodePoint::new(hex(chars, 4)?);
     }
     let mut value = digit(chars, 16)?;
     while let Some(n) = digit(chars, 16) {
@@ -213,7 +211,7 @@ pub fn unicode_escape(chars: &mut Chars<'_>) -> Option<u32> {
             return None;
         }
     }
-    eat(chars, '}').then_some(value)
+    CodePoint::new(eat(chars, '}').then_some(value)?)
 }
 
 fn escape(chars: &mut Chars<'_>, encoding: SourceEncoding) -> Option<Escape> {
@@ -223,15 +221,15 @@ fn escape(chars: &mut Chars<'_>, encoding: SourceEncoding) -> Option<Escape> {
             return Some(Escape::Continuation);
         }
         '\n' | '\u{2028}' | '\u{2029}' => return Some(Escape::Continuation),
-        'x' => hex(chars, 2)?,
+        'x' => CodePoint::new(hex(chars, 2)?)?,
         'u' => unicode_escape(chars)?,
-        'b' => 8,
-        't' => 9,
-        'n' => 10,
-        'v' => 11,
-        'f' => 12,
-        'r' => 13,
-        '0' if !chars.as_str().starts_with(|c: char| c.is_ascii_digit()) => 0,
+        'b' => '\x08'.into(),
+        't' => '\t'.into(),
+        'n' => '\n'.into(),
+        'v' => '\x0b'.into(),
+        'f' => '\x0c'.into(),
+        'r' => '\r'.into(),
+        '0' if !chars.as_str().starts_with(|c: char| c.is_ascii_digit()) => '\0'.into(),
         c @ '0'..='7' => {
             let mut value = c.to_digit(8)?;
             let count = if value < 4 { 2 } else { 1 };
@@ -239,9 +237,9 @@ fn escape(chars: &mut Chars<'_>, encoding: SourceEncoding) -> Option<Escape> {
                 let Some(n) = digit(chars, 8) else { break };
                 value = (value << 3) | n;
             }
-            return Some(Escape::Legacy(value));
+            return Some(Escape::Legacy(CodePoint::new(value)?));
         }
-        c @ ('8' | '9') => return Some(Escape::Legacy(u32::from(c))),
+        c @ ('8' | '9') => return Some(Escape::Legacy(c.into())),
         c => encoding.point(c),
     };
     Some(Escape::Point(point))

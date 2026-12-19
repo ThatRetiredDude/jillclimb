@@ -4,16 +4,16 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -413,38 +413,76 @@ fn reentrant_element() {
 /// or undo the index advancement visible to guest code.
 #[test]
 fn interrupted_getter() {
+    let prepare = |policy: &Policy| {
+        let mut r = Realm::new(policy);
+        let array = r.array(1);
+        let getter = r.getter(array, "0");
+        let iterator = r.object(ArrayMethod::Entries, Value::Object(array));
+        let resume = r.callback(iterator, array, getter);
+        ready(r.heap.reserve(&Local, &mut r.budget, 16, 16)).unwrap();
+        (r, iterator, resume)
+    };
     let mut policy = Policy::permissive();
-    let mut r = Realm::new(&policy);
-    let array = r.array(1);
-    let getter = r.getter(array, "0");
-    let iterator = r.object(ArrayMethod::Entries, Value::Object(array));
-    let resume = r.callback(iterator, array, getter);
+    let (mut reference, iter, callback) = prepare(&policy);
+    policy.set(
+        Resource::Fuel,
+        Limit::Finite(reference.budget.used(Resource::Fuel)),
+    );
+    let (mut r, iterator, resume) = prepare(&policy);
     let advanced = r.heap.kind(iterator).unwrap();
-    let next = r
-        .heap
-        .batch()
-        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
-        .unwrap();
-    policy.set(Resource::Fuel, Limit::Finite(0));
+    let before = r.heap.slot_count().unwrap();
     let interrupted = ready(jillclimb_array_iterator::resume(
         &Local,
-        &mut Budget::new(&policy),
+        &mut r.budget,
         &mut r.heap,
         resume,
         Ok(Value::Null),
     ));
     assert!(matches!(interrupted, Err(Fault::Exhausted(Resource::Fuel))));
-    assert!(matches!(r.heap.kind(next), Err(Fault::InvalidState)));
+    assert_eq!(r.heap.slot_count().unwrap(), before);
     assert_eq!(r.heap.kind(iterator).unwrap(), advanced);
-    assert_eq!(r.next(iterator), None);
+    // A fresh meter cannot issue the result even if it fits existing storage.
+    let mut peer = Budget::new(&Policy::permissive());
+    assert!(matches!(
+        ready(jillclimb_array_iterator::resume(
+            &Local,
+            &mut peer,
+            &mut r.heap,
+            resume,
+            Ok(Value::Null)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(jillclimb_array_iterator::begin(
+            &Local,
+            &mut peer,
+            &mut r.heap,
+            ArrayMethod::Next,
+            Call {
+                receiver: Value::Object(iterator),
+                new_target: None,
+                args: &[]
+            }
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(r.heap.kind(iterator).unwrap(), advanced);
+    assert_eq!(peer.used(Resource::Fuel), 0);
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    assert!(matches!(
+        reference.resume(callback, Ok(Value::Null)),
+        BuiltinStep::Return(_)
+    ));
+    assert_eq!(reference.next(iter), None);
 }
 
 /// An intercepted element Get carries the original receiver and the
 /// already advanced cursor even when the proxy is on the prototype chain.
 #[test]
 fn inherited_index_trap() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut r = Realm::new(&policy);
+    let prepare = |policy: &Policy| {
+        let mut r = Realm::new(policy);
         let get = r
             .heap
             .create_object(
@@ -485,36 +523,52 @@ fn inherited_index_trap() {
             new_target: None,
             args: &[],
         };
-        let mut kind = r.heap.kind(iter).unwrap();
-        let ObjectKind::ArrayIterator { index, .. } = &mut kind else {
-            panic!("iterator")
-        };
-        *index = 4123;
-        r.heap.set_kind(iter, kind).unwrap();
-        let before = r.heap.slot_count().unwrap();
-        let initial = r.heap.kind(iter).unwrap();
-        let mut limited = policy;
-        let mut step = None;
-        for fuel in 0..1024 {
-            limited.set(Resource::Fuel, Limit::Finite(fuel));
-            match ready(jillclimb_array_iterator::begin(
-                &Local,
-                &mut Budget::new(&limited),
-                &mut r.heap,
-                ArrayMethod::Next,
-                call,
-            )) {
-                Err(Fault::Exhausted(Resource::Fuel)) => {
-                    assert_eq!(r.heap.slot_count().unwrap(), before, "fuel {fuel}");
-                    assert_eq!(r.heap.kind(iter).unwrap(), initial);
-                }
-                result => {
-                    step = Some(result.unwrap());
-                    break;
-                }
-            }
+        let length = jillclimb_length::Length::new(4124).unwrap();
+        for _ in 0..4123 {
+            let step = r
+                .heap
+                .array_cursor(iter)
+                .unwrap()
+                .advance(&r.heap, length)
+                .unwrap();
+            r.heap
+                .batch()
+                .commit_array_step(&Local, &mut r.budget, step)
+                .unwrap();
         }
-        let step = step.expect("expected success within test budget");
+        (r, get, array, proxy, iter, call)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut r, get, array, proxy, iter, call) = prepare(&policy);
+        let first = r.budget.used(Resource::Fuel);
+        let step = ready(jillclimb_array_iterator::begin(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            ArrayMethod::Next,
+            call,
+        ))
+        .unwrap();
+        // Each cutoff belongs to the payer that issued that iterator.
+        for fuel in first..r.budget.used(Resource::Fuel) {
+            let mut limited = policy.clone();
+            limited.set(Resource::Fuel, Limit::Finite(fuel));
+            let (mut probe, _, _, _, cursor, call) = prepare(&limited);
+            let before = probe.heap.slot_count().unwrap();
+            let initial = probe.heap.kind(cursor).unwrap();
+            assert!(matches!(
+                ready(jillclimb_array_iterator::begin(
+                    &Local,
+                    &mut probe.budget,
+                    &mut probe.heap,
+                    ArrayMethod::Next,
+                    call,
+                )),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+            assert_eq!(probe.heap.slot_count().unwrap(), before, "fuel {fuel}");
+            assert_eq!(probe.heap.kind(cursor).unwrap(), initial);
+        }
         let CallStep::Call {
             callee,
             args: Arguments::Three([owner, Value::String(name), receiver]),
@@ -534,5 +588,51 @@ fn inherited_index_trap() {
             BuiltinStep::Throw(Value::Null)
         );
         assert_eq!(r.next(iter), None);
+    }
+}
+
+/// A detached getter must return to the issuing heap before it advances
+/// the iterator or publishes an entry. Matching slot numbers cannot prove it.
+#[test]
+fn iterator_getter_owner() {
+    for length in [true, false] {
+        let prepare = || {
+            let mut r = Realm::new(&Policy::default());
+            let (source, getter, method) = if length {
+                let source = r
+                    .heap
+                    .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+                    .unwrap();
+                (source, r.getter(source, "length"), ArrayMethod::Keys)
+            } else {
+                let source = r.array(2);
+                let parent = r.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+                (source, r.getter(parent, "0"), ArrayMethod::Entries)
+            };
+            let iterator = r.object(method, Value::Object(source));
+            let next = r.callback(iterator, source, getter);
+            (r, iterator, next)
+        };
+        let (mut one, iterator, pending) = prepare();
+        let (mut peer, other, local) = prepare();
+        assert_eq!(iterator, other);
+        let before = peer.heap.kind(other).unwrap();
+        let slots = peer.heap.slot_count().unwrap();
+        let fuel = peer.budget.used(Resource::Fuel);
+        let result = Ok(Value::Number(1.0));
+        assert!(matches!(
+            ready(jillclimb_array_iterator::resume(
+                &Local,
+                &mut peer.budget,
+                &mut peer.heap,
+                pending,
+                result
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+        assert_eq!(peer.heap.slot_count().unwrap(), slots);
+        assert_eq!(peer.heap.kind(other).unwrap(), before);
+        assert_eq!(one.resume(pending, result), peer.resume(local, result));
     }
 }

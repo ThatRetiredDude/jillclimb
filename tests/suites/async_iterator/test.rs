@@ -3,7 +3,8 @@
 #![cfg(test)]
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Goal, Limit, ObjectHandle, Policy, Realm, Resource,
+    Value, ValueHandle, compile,
 };
 use jillclimb_bytecode::{Builder, Constant, Instruction, Layout, Register, Text};
 use jillclimb_host::{Local, run};
@@ -21,6 +22,20 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     run(realm.execute(&code)).unwrap_or_else(|error| panic!("execute {source}: {error}"))
 }
 
+fn object(realm: &Realm<'_, Local>, source: &str) -> ObjectHandle {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let ValueHandle::Object(id) = run(realm.execute_value(&code)).unwrap() else {
+        panic!("expected an object");
+    };
+    id
+}
+
 /// Disposing one iterator need not search unrelated parked async functions.
 #[test]
 fn disposal_cost_with_parked_functions() {
@@ -33,14 +48,13 @@ fn disposal_cost_with_parked_functions() {
             include_str!("cases/disposal_cost_with_parked_functions.js.in"),
             parked = parked
         );
-        let Value::Object(close) = eval(&realm, &source) else {
-            panic!("missing close")
-        };
+        let close = object(&realm, &source);
         // Use the cheapest call to exclude the cost of resizing a shared arena.
         (0..SAMPLES)
             .map(|_| {
                 let before = realm.used(Resource::Fuel).unwrap();
-                let Value::Object(promise) = run(realm.call(close, Value::Undefined, &[])).unwrap()
+                let ValueHandle::Object(promise) =
+                    run(realm.call(close, ValueHandle::Undefined, &[])).unwrap()
                 else {
                     panic!("missing result")
                 };
@@ -49,7 +63,7 @@ fn disposal_cost_with_parked_functions() {
                 assert!(!run(realm.run_next_job()).unwrap());
                 assert_eq!(
                     realm.promise_result(promise).unwrap(),
-                    Some(Value::Undefined)
+                    Some(ValueHandle::Undefined)
                 );
                 realm.used(Resource::Fuel).unwrap() - before
             })
@@ -78,27 +92,30 @@ fn restore_between_nested_disposals() {
                     include_str!("cases/restore_between_nested_disposals.js.in"),
                     inner_first = inner_first
                 );
-                let outer = realm.retain(eval(&realm, &setup)).unwrap();
-                let inner = realm
-                    .retain(eval(
-                        &realm,
-                        include_str!("cases/restore_between_nested_disposals_2.js"),
-                    ))
-                    .unwrap();
-                assert_ne!(inner.get().unwrap(), outer.get().unwrap());
-                let results = [inner.persist().unwrap(), outer.persist().unwrap()];
+                let outer = realm.retain_object(object(&realm, &setup)).unwrap();
+                let inner = object(
+                    &realm,
+                    include_str!("cases/restore_between_nested_disposals_2.js"),
+                );
+                assert_ne!(inner, realm.object_handle(&outer).unwrap());
+                let inner = realm.retain_object(inner).unwrap();
                 let restore = |realm: &Realm<'_, Local>| {
                     let mut image = Output::new(encoding);
                     let saved = realm.snapshot(&mut image).unwrap();
-                    run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap()
+                    let copy =
+                        run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap();
+                    (copy, saved)
                 };
-                realm = restore(&realm);
+                let (copy, saved) = restore(&realm);
+                let promises = [inner, outer].map(|h| saved.object(h.key()).unwrap());
+                realm = copy;
+                let [inner, outer] = promises.map(|h| realm.restored_object(h).unwrap());
                 assert!(!run(realm.run_next_job()).unwrap());
-                let reason = eval(
+                let reason = object(
                     &realm,
                     include_str!("cases/restore_between_nested_disposals_3.js"),
                 );
-                let reason = realm.retain(reason).unwrap().persist().unwrap();
+                let reason = realm.retain_object(reason).unwrap();
                 eval(
                     &realm,
                     if fail {
@@ -107,20 +124,26 @@ fn restore_between_nested_disposals() {
                         include_str!("cases/restore_between_nested_disposals_5.js")
                     },
                 );
-                for next in results {
-                    realm = restore(&realm);
-                    let next = realm.trusted_restored_object(next).unwrap();
-                    assert_eq!(realm.promise_result(next.get().unwrap()).unwrap(), None);
+                let (copy, saved) = restore(&realm);
+                let mut tickets = [inner, outer, reason].map(|h| saved.object(h.key()).unwrap());
+                realm = copy;
+                for index in 0..2 {
+                    let handles = tickets.map(|h| realm.restored_object(h).unwrap());
+                    let next = realm.object_handle(&handles[index]).unwrap();
+                    assert_eq!(realm.promise_result(next).unwrap(), None);
                     assert!(run(realm.run_next_job()).unwrap());
-                    let result = realm.promise_result(next.get().unwrap());
+                    let next = realm.object_handle(&handles[index]).unwrap();
+                    let reason = ValueHandle::Object(realm.object_handle(&handles[2]).unwrap());
+                    let result = realm.promise_result(next);
                     if fail {
-                        let expected = realm.claim(reason).unwrap();
-                        assert!(
-                            matches!(result, Err(ExecutionError::Exception(e)) if e == expected.get().unwrap())
-                        );
-                        expected.persist().unwrap();
+                        assert!(matches!(result, Err(ExecutionError::Exception(e)) if e == reason));
                     } else {
-                        assert_eq!(result.unwrap(), Some(Value::Undefined));
+                        assert_eq!(result.unwrap(), Some(ValueHandle::Undefined));
+                    }
+                    if index == 0 {
+                        let (copy, saved) = restore(&realm);
+                        tickets = handles.map(|h| saved.object(h.key()).unwrap());
+                        realm = copy;
                     }
                 }
                 assert!(!run(realm.run_next_job()).unwrap());
@@ -148,7 +171,7 @@ fn wrap(realm: &Realm<'_, Local>, setup: &str) {
         &Local,
         &mut budget,
         "",
-        options,
+        options.into(),
         layout,
         6,
     ))
@@ -196,7 +219,10 @@ fn wrap(realm: &Realm<'_, Local>, setup: &str) {
     ] {
         code.emit(op).unwrap();
     }
-    let module = run(code.finish(&Local, &mut reservation)).unwrap();
+    let module = run(code.finish(&Local, &mut reservation))
+        .unwrap()
+        .into_top_level()
+        .unwrap();
     run(realm.execute(&module)).unwrap();
 }
 

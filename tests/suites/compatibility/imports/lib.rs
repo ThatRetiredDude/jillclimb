@@ -4,9 +4,10 @@
 use std::collections::TryReserveError;
 
 use jillclimb::{
-    Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError, ExtensionHost, Goal,
-    Host, ImportHost, ModuleError, ModuleIdentity, ModuleKey, ModuleLoader, ModuleRequest,
-    ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Value, compile,
+    AdapterSource, CapturedCheckpoint, Checkpoint, CompileOptions, DynamicRequest, ErrorKind,
+    ExecutionError, ExtensionHost, Goal, Host, ImportHost, ModuleError, ModuleIdentity, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource,
+    Value, ValueHandle, compile,
 };
 use jillclimb_fixture_text::{Input, Text};
 use jillclimb_host::{AllowImports, Local, ScriptGrant, run};
@@ -162,7 +163,7 @@ fn program(goal: Goal, source: &str) -> Program<Vec<u8>> {
 ///
 /// # Panics
 /// A different order of evaluation would capture the wrong queue.
-pub fn record() -> (Checkpoint, Text) {
+pub fn record() -> (CapturedCheckpoint, Text) {
     let modules = [
         program(Goal::Module, include_str!("parked.mjs")),
         program(Goal::Module, include_str!("ready.mjs")),
@@ -243,15 +244,15 @@ fn resave(host: &'static Services, realm: &Realm<'_, Services>) -> Realm<'static
 ///
 /// # Panics
 /// Both awaits must park before the checkpoint.
-pub fn waiting_record() -> (Checkpoint, Text) {
+pub fn waiting_record() -> (CapturedCheckpoint, Text) {
     let modules = [
         include_str!("waiting.mjs"),
         include_str!("cases/waiting_leaf.raw.js"),
     ]
     .map(|source| program(Goal::Module, source));
     let realm = Realm::new(&Loader, &Policy::permissive());
-    let Value::Object(promise) =
-        run(realm.execute_module(ModuleKey(0), &modules, &Loader)).unwrap()
+    let ValueHandle::Object(promise) =
+        run(realm.execute_module_value(ModuleKey(0), &modules, &Loader)).unwrap()
     else {
         panic!("missing evaluation promise");
     };
@@ -285,7 +286,7 @@ fn failing_module() -> Program<Vec<u8>> {
 ///
 /// # Panics
 /// The import must run before saving either module's metadata.
-pub fn history_record() -> (Checkpoint, Text) {
+pub fn history_record() -> (CapturedCheckpoint, Text) {
     let realm = Realm::new(&Loader, &Policy::permissive());
     // Retain leaf first, then expose the two namespaces in the opposite order.
     let modules = [
@@ -334,15 +335,15 @@ pub fn history_restore(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The root must still be waiting for the leaf.
-pub fn private_record() -> (Checkpoint, Text) {
+pub fn private_record() -> (CapturedCheckpoint, Text) {
     let modules = [
         include_str!("cases/private_root.raw.js"),
         include_str!("cases/private_leaf.raw.js"),
     ]
     .map(|source| program(Goal::Module, source));
     let realm = Realm::new(&Loader, &Policy::permissive());
-    let Value::Object(promise) =
-        run(realm.execute_module(ModuleKey(0), &modules, &Loader)).unwrap()
+    let ValueHandle::Object(promise) =
+        run(realm.execute_module_value(ModuleKey(0), &modules, &Loader)).unwrap()
     else {
         panic!("missing evaluation promise");
     };
@@ -375,7 +376,7 @@ fn settled_leaf() -> Program<Vec<u8>> {
 ///
 /// # Panics
 /// The graph must finish before the script queues an untyped import.
-pub fn settled_record() -> (Checkpoint, Text) {
+pub fn settled_record() -> (CapturedCheckpoint, Text) {
     let realm = Realm::new(&Loader, &Policy::permissive());
     // Retain the request's script before the shared module identities.
     let setup = program(Goal::Script, include_str!("cases/settled_setup.raw.js"));
@@ -385,14 +386,15 @@ pub fn settled_record() -> (Checkpoint, Text) {
         program(Goal::Module, include_str!("cases/settled_root.raw.js")),
         program(Goal::Module, include_str!("cases/settled_child.raw.js")),
     ];
-    let Value::Object(promise) = run(realm.execute_module(ModuleKey(1), &modules, &Graph)).unwrap()
+    let ValueHandle::Object(promise) =
+        run(realm.execute_module_value(ModuleKey(1), &modules, &Graph)).unwrap()
     else {
         panic!("missing evaluation promise");
     };
     while run(realm.run_next_job()).unwrap() {}
     assert_eq!(
         realm.promise_result(promise).unwrap(),
-        Some(Value::Undefined)
+        Some(ValueHandle::Undefined)
     );
     run(realm.execute(&program(
         Goal::Script,
@@ -425,7 +427,7 @@ pub fn settled_restore(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// The initial throw must preserve identity and the second entry must suspend.
-pub fn graph_record() -> (Checkpoint, Text) {
+pub fn graph_record() -> (CapturedCheckpoint, Text) {
     let modules = [
         include_str!("cases/graph_root.raw.js"),
         include_str!("cases/graph_failure.raw.js"),
@@ -435,7 +437,7 @@ pub fn graph_record() -> (Checkpoint, Text) {
     ]
     .map(|source| program(Goal::Module, source));
     let realm = Realm::new(&Loader, &Policy::permissive());
-    let marker = run(realm.execute(&program(
+    let marker = run(realm.execute_value(&program(
         Goal::Script,
         include_str!("cases/graph_setup.raw.js"),
     )))
@@ -444,7 +446,8 @@ pub fn graph_record() -> (Checkpoint, Text) {
         run(realm.execute_module(ModuleKey(0), &modules, &Graph)),
         Err(ModuleError::Execution(ExecutionError::Exception(v))) if v == marker
     ));
-    let Value::Object(promise) = run(realm.execute_module(ModuleKey(3), &modules, &Graph)).unwrap()
+    let ValueHandle::Object(promise) =
+        run(realm.execute_module_value(ModuleKey(3), &modules, &Graph)).unwrap()
     else {
         panic!("missing cycle promise");
     };
@@ -482,10 +485,10 @@ pub fn graph_restore(checkpoint: &Checkpoint, data: &[u8]) {
 ///
 /// # Panics
 /// Both calls must suspend before either import runs.
-pub fn adapter_record() -> (Checkpoint, Text) {
+pub fn adapter_record() -> (CapturedCheckpoint, Text) {
     let realm = Realm::new(&Adapter, &Policy::permissive());
     let api = program(Goal::Script, include_str!("adapter.raw.js"));
-    run(realm.install_adapter(&api)).unwrap();
+    run(realm.install_adapter(AdapterSource::new(&api).unwrap())).unwrap();
     // Resolve both awaits from a third script. Losing a replaced caller
     // must not be masked by a job that already carries the same identity.
     for script in [

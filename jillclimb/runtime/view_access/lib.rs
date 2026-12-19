@@ -4,21 +4,122 @@
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_binary::{ByteOrder, ElementType, Numeric};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
+use jillclimb_binary::{ByteOrder, Element, ElementType, Input, Numeric};
 use jillclimb_buffer_builtin::{Backing, Failure, Inputs};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::{Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_property::{Change, Descriptor, Element, Kind, Partial};
+use jillclimb_property::{Change, Element as ElementAttributes, Partial};
 use jillclimb_typed_array::TypedArray;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 
 /// All agents use little-endian order for typed arrays on every platform.
 pub const ORDER: ByteOrder = ByteOrder::Little;
+
+/// Retain the object, numeric representation and any required integer table
+/// together across observable guest conversions. Bounds remain live.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingElement {
+    object: PendingGetter<Target>,
+    element: ElementType,
+}
+
+impl PendingElement {
+    pub fn new<H>(
+        state: &mut Views<'_, H>,
+        object: ObjectId,
+        element: ElementType,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let target = if element.is_bigint() {
+            state.integers.check_account(state.budget)?;
+            Target::BigInt(state.integers.suspend(object)?)
+        } else {
+            Target::Number(object)
+        };
+        Ok(Self {
+            object: state.heap.suspend_getter(target)?,
+            element,
+        })
+    }
+
+    pub const fn element(&self) -> ElementType {
+        self.element
+    }
+
+    pub fn enter<H>(&self, state: &Views<'_, H>) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        // An unallocated replacement has no payer to distinguish it.
+        state.heap.check_buffers(state.buffers)?;
+        state.buffers.check_payer(state.budget)?;
+        match self.object.enter(state.heap)? {
+            Target::Number(object) => Ok(object),
+            Target::BigInt(pending) => {
+                state.integers.check_account(state.budget)?;
+                pending.enter(state.integers)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Number(ObjectId),
+    BigInt(PendingIntegers<ObjectId>),
+}
+
+/// A branded unsigned byte view. Its bounds can change across guest calls.
+#[derive(Clone, Copy, Debug)]
+pub struct Uint8Receiver(ObjectId);
+
+impl Uint8Receiver {
+    pub fn new<H>(heap: &Heap<H>, value: Value) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Value::Object(object) = value
+            && let ObjectKind::TypedArray { view, .. } = heap.kind(object)?
+            && view.element() == ElementType::Uint8
+        {
+            return Ok(Self(object));
+        }
+        Err(Failure::Guest(ErrorKind::Type))
+    }
+
+    pub const fn id(self) -> ObjectId {
+        self.0
+    }
+}
+
+/// Reject immutable backing before any guest effects. Bounds still need
+/// to be sampled after argument conversions or option getters.
+#[derive(Clone, Copy, Debug)]
+pub struct WritableUint8(Uint8Receiver);
+
+impl WritableUint8 {
+    pub fn new<H>(state: &Views<'_, H>, value: Value) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let receiver = Uint8Receiver::new(state.heap, value)?;
+        if state.indexed(receiver.id())?.backing.shape.is_immutable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        Ok(Self(receiver))
+    }
+
+    pub const fn id(self) -> ObjectId {
+        self.0.id()
+    }
+}
 
 pub struct Views<'a, H: HeapHost + BufferHost + BigIntHost> {
     pub host: &'a H,
@@ -38,13 +139,18 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         }
     }
 
+    fn charge(&mut self) -> Result<(), Fault<H::Error>> {
+        self.heap.check_payer(self.budget)?;
+        self.budget.charge(self.host, Resource::Fuel, 1)
+    }
+
     /// Validate a typed array method receiver before any guest effects.
     /// Capture only its initial length. Later element reads need fresh bounds.
     pub fn receiver(
         &mut self,
         call: Call<'_>,
     ) -> Result<Option<(ObjectId, Length)>, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.charge()?;
         let Value::Object(object) = call.receiver else {
             return Ok(None);
         };
@@ -67,7 +173,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let ObjectKind::ArrayBuffer(id) = self.heap.kind(buffer)? else {
             return Err(Fault::InvalidState);
         };
-        let shape = self.buffers.shape(self.host, id)?;
+        let shape = self.heap.buffer_shape(self.host, self.buffers, id)?;
         Ok(Indexed {
             view,
             backing: Backing {
@@ -82,9 +188,11 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
     /// Values and accessors remain unevaluated during this operation.
     pub async fn keys(&mut self, object: ObjectId) -> Result<ObjectId, Fault<H::Error>> {
         let host = self.host;
-        let shape = self.indexed(object)?.backing.shape;
-        let (count, mut keys) =
-            pin!(self.heap.typed_keys(host, self.budget, object, shape)).await?;
+        let (count, mut keys) = pin!(
+            self.heap
+                .typed_keys(host, self.budget, object, self.buffers)
+        )
+        .await?;
         // Each virtual name is also its result position's name. Leave
         // room for the last spelling while the interner checks for reuse.
         let (slots, units) = jillclimb_array_like::list_capacity(count).ok_or(Fault::Overflow)?;
@@ -123,7 +231,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
 
     /// Numeric [[Delete]] returns the inverse of this result.
     pub fn has(&mut self, object: ObjectId, index: Index) -> Result<bool, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.charge()?;
         Ok(self.indexed(object)?.range(index).is_some())
     }
 
@@ -137,6 +245,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         object: ObjectId,
         index: Index,
     ) -> Result<Option<Value>, Fault<H::Error>> {
+        self.heap.check_payer(self.budget)?;
         self.budget.charge_fuel(self.host, 1).await?;
         let Some(numeric) = self.read(object, index)? else {
             return Ok(None);
@@ -152,6 +261,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
     ) -> Result<Value, Fault<H::Error>> {
         let host = self.host;
+        self.heap.check_payer(self.budget)?;
         self.budget.charge_fuel(host, 1).await?;
         let Some(numeric) = self.read(object, index)? else {
             return Ok(Value::Undefined);
@@ -164,40 +274,20 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             jillclimb_descriptor_value::UNITS
         ))
         .await?;
-        let mut batch = self.heap.batch();
-        let mut stage = |budget: &mut Budget, value| {
-            let desc = jillclimb_descriptor_value::from_descriptor(
-                host,
-                budget,
-                &mut batch,
-                Descriptor {
-                    configurable: writable,
-                    enumerable: true,
-                    kind: Kind::Data { value, writable },
-                },
-            )?;
-            budget.check(host)?;
-            Ok(Value::Object(desc))
-        };
         let (bits, signed) = match numeric {
             Numeric::Number(n) => {
-                let result = stage(self.budget, Value::Number(n))?;
-                batch.commit();
-                return Ok(result);
+                return jillclimb_bigint_result::Element::Immediate(
+                    host,
+                    self.budget,
+                    Value::Number(n),
+                )
+                .descriptor(self.heap, writable);
             }
             Numeric::BigInt64(bits) => (bits.cast_unsigned(), true),
             Numeric::BigUint64(bits) => (bits, false),
         };
-        let result = pin!(self.integers.intern64_with(
-            host,
-            self.budget,
-            bits,
-            signed,
-            |budget, id| stage(budget, Value::BigInt(id))
-        ))
-        .await?;
-        batch.commit();
-        Ok(result)
+        let prepared = pin!(self.integers.prepare64(host, self.budget, bits, signed)).await?;
+        jillclimb_bigint_result::Element::Integer(prepared).descriptor(self.heap, writable)
     }
 
     /// Retrieve one element after the caller meters an indexed operation.
@@ -206,16 +296,10 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let Some(range) = indexed.range(index) else {
             return Ok(None);
         };
-        let mut bytes = [0; 8];
-        let raw = bytes.get_mut(..range.len()).ok_or(Fault::InvalidState)?;
+        let mut raw = indexed.view.element().zero();
         self.buffers
-            .read(self.host, indexed.backing.id, range, raw)?;
-        let value = indexed
-            .view
-            .element()
-            .get(raw, ORDER)
-            .map_err(|_| Fault::InvalidState)?;
-        Ok(Some(value))
+            .read(self.host, indexed.backing.id, range, raw.bytes_mut())?;
+        Ok(Some(raw.decode(ORDER)))
     }
 
     /// Direct receiver [[Set]] coerces even when the element does not exist.
@@ -225,23 +309,25 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
         value: Value,
     ) -> Result<(), Failure<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.charge()?;
         let indexed = self.indexed(object)?;
         if indexed.backing.shape.is_immutable() {
             return Err(Failure::Guest(ErrorKind::Type));
         }
         let element = indexed.view.element();
-        let numeric = self.numeric(element, value)?;
+        let mut raw = element.zero();
+        self.encode(&mut raw, value)?;
         let Some(range) = indexed.range(index) else {
             return Ok(());
         };
-        let mut bytes = [0; 8];
-        let raw = bytes.get_mut(..range.len()).ok_or(Fault::InvalidState)?;
-        element
-            .set(raw, ORDER, numeric)
-            .map_err(|_| Fault::InvalidState)?;
-        self.buffers
-            .write(self.host, self.budget, indexed.backing.id, range, raw)?;
+        raw.reorder(ORDER);
+        self.buffers.write(
+            self.host,
+            self.budget,
+            indexed.backing.id,
+            range,
+            raw.bytes(),
+        )?;
         Ok(())
     }
 
@@ -271,7 +357,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
         desc: Partial,
     ) -> Result<Definition, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.charge()?;
         let indexed = self.indexed(object)?;
         if indexed.range(index).is_none() {
             return Ok(Definition::Reject);
@@ -283,7 +369,11 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         }
         let value = match desc.change {
             Change::Generic => None,
-            Change::Accessor { .. } => return Ok(Definition::Reject),
+            Change::Writable(flag) if flag == writable => None,
+            Change::Writable(_)
+            | Change::Getter(_)
+            | Change::Setter(_)
+            | Change::Accessors { .. } => return Ok(Definition::Reject),
             Change::Data {
                 value,
                 writable: flag,
@@ -291,7 +381,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
                 if flag.is_some_and(|flag| flag != writable) {
                     return Ok(Definition::Reject);
                 }
-                value
+                Some(value)
             }
         };
         let Some(value) = value else {
@@ -325,19 +415,35 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             && self.integers.bits64(id)? == bits)
     }
 
+    /// Coerce directly into one little-endian element. Both input slots
+    /// borrow only the local bytes, never the backing store.
+    pub fn encode(&mut self, element: &mut Element, value: Value) -> Result<(), Failure<H::Error>> {
+        encode(
+            self.host,
+            self.budget,
+            self.heap,
+            self.integers,
+            element.input(),
+            value,
+        )
+    }
+
     pub fn numeric(
         &mut self,
         element: ElementType,
         value: Value,
     ) -> Result<Numeric, Failure<H::Error>> {
-        numeric(
-            self.host,
-            self.budget,
-            self.heap,
-            self.integers,
-            element,
-            value,
-        )
+        if element.is_bigint() {
+            let bits = bigint(self.host, self.budget, self.heap, self.integers, value)?;
+            Ok(Numeric::BigUint64(bits))
+        } else {
+            Ok(Numeric::Number(number(
+                self.host,
+                self.budget,
+                self.heap,
+                value,
+            )?))
+        }
     }
 
     /// Intern the result of a read only after all bounds checks have passed.
@@ -372,12 +478,12 @@ pub struct Indexed {
 impl Indexed {
     /// The witness contains bounds and buffer flags. Computing attributes
     /// here cannot read an element or intern its value in the `BigInt` store.
-    pub fn attributes(self, index: Index) -> Option<Element> {
+    pub fn attributes(self, index: Index) -> Option<ElementAttributes> {
         self.range(index)?;
         Some(if self.backing.shape.is_immutable() {
-            Element::Immutable
+            ElementAttributes::Immutable
         } else {
-            Element::Mutable
+            ElementAttributes::Mutable
         })
     }
 
@@ -391,23 +497,46 @@ impl Indexed {
 
 /// Primitive conversion cannot suspend, call guest code or allocate. The
 /// caller may hold provisional destination bytes in a different store.
-pub fn numeric<H>(
+pub fn encode<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
     integers: &BigInts<H>,
-    element: ElementType,
+    slot: Input<'_>,
     value: Value,
-) -> Result<Numeric, Failure<H::Error>>
+) -> Result<(), Failure<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    if element.is_bigint() {
-        let bits = jillclimb_bigint_builtin::to_biguint64(host, budget, heap, integers, value)?
-            .map_err(Failure::Guest)?;
-        return Ok(Numeric::BigUint64(bits));
+    match slot {
+        Input::Number(slot) => slot.set(number(host, budget, heap, value)?),
+        Input::BigInt(slot) => slot.set(bigint(host, budget, heap, integers, value)?),
     }
-    let n = jillclimb_coerce::to_number(host, budget, heap, value)?
-        .ok_or(Failure::Guest(ErrorKind::Type))?;
-    Ok(Numeric::Number(n))
+    Ok(())
+}
+
+fn number<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<f64, Failure<H::Error>>
+where
+    H: HeapHost,
+{
+    jillclimb_coerce::to_number(host, budget, heap, value)?.ok_or(Failure::Guest(ErrorKind::Type))
+}
+
+fn bigint<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    value: Value,
+) -> Result<u64, Failure<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    jillclimb_bigint_builtin::to_biguint64(host, budget, heap, integers, value)?
+        .map_err(Failure::Guest)
 }

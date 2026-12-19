@@ -2,26 +2,30 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use jillclimb_math_sum::Resume;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     close: ObjectId,
 }
 
 impl Realm {
     fn new() -> Self {
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
         let mut heap = Heap::new();
-        let mut budget = Budget::new(&Policy::default());
+        let mut budget = Budget::new(policy);
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-        ready(heap.reserve(&Local, &mut budget, roots + 16, 16)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, roots + 16, 64)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
         for name in [
             Intrinsic::ObjectPrototype,
@@ -33,8 +37,8 @@ impl Realm {
                 .unwrap();
             heap.install_intrinsic(name, id).unwrap();
         }
-        let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::Iterator, symbol)
+        let symbol = heap
+            .create_well_known(&Local, &mut budget, WellKnownSymbol::Iterator)
             .unwrap();
         let next = heap.intern_str(&Local, &mut budget, "next").unwrap();
         let ret = heap.intern_str(&Local, &mut budget, "return").unwrap();
@@ -226,6 +230,35 @@ fn consumer_failure() {
     assert_eq!(complete(running(step)), BuiltinStep::Error(ErrorKind::Type));
 }
 
+/// Rejecting the first element closes the iterator without allocating scratch.
+#[test]
+fn first_element_failure() {
+    let mut r = Realm::new();
+    let mut sum = Vec::new();
+    let step = r.start(&mut sum, &[Value::Null]);
+    let CallStep::Call {
+        callee,
+        receiver,
+        resume,
+        ..
+    } = r.run(&mut sum, step, ArrayMethod::Next)
+    else {
+        panic!()
+    };
+    assert!(sum.is_empty());
+    assert_eq!(callee, r.close);
+    let step = jillclimb_math_sum::resume(
+        &Local,
+        &mut r.budget,
+        &r.heap,
+        &mut sum,
+        resume,
+        Err(receiver),
+    )
+    .unwrap();
+    assert_eq!(complete(running(step)), BuiltinStep::Error(ErrorKind::Type));
+}
+
 /// Abrupt iterator steps propagate without closing. Terminal budget
 /// failure bypasses guest processing, even during a pending throw.
 #[test]
@@ -238,15 +271,24 @@ fn iterator_failure() {
     else {
         panic!()
     };
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(r.budget.used(Resource::Fuel)));
+    let mut bounded = Realm::with_policy(&policy);
+    let CallStep::Call {
+        receiver: value,
+        resume: next,
+        ..
+    } = bounded.start(&mut sum, &[])
+    else {
+        panic!()
+    };
     let limited = jillclimb_math_sum::resume(
         &Local,
-        &mut Budget::new(&policy),
-        &r.heap,
+        &mut bounded.budget,
+        &bounded.heap,
         &mut sum,
-        resume,
-        Err(receiver),
+        next,
+        Err(value),
     );
     assert!(matches!(limited, Err(Fault::Exhausted(Resource::Fuel))));
     let step = jillclimb_math_sum::resume(
@@ -342,6 +384,22 @@ fn malformed_scratch() {
     .unwrap() else {
         panic!()
     };
+    // An already accumulated sum still requires the entire window on resume.
+    for len in [0, slots - 1, slots + 1] {
+        let mut wrong = registers.clone();
+        wrong.resize(len, Value::Null);
+        assert!(matches!(
+            jillclimb_math_sum::resume(
+                &Local,
+                &mut r.budget,
+                &r.heap,
+                &mut wrong,
+                resume,
+                Ok(done)
+            ),
+            Err(Fault::Capacity)
+        ));
+    }
     for bad in [
         Value::Undefined,
         Value::Number(-1.0),
@@ -370,4 +428,50 @@ fn running(step: WorkStep<Resume>) -> CallStep<Resume> {
         panic!("unexpected scratch allocation")
     };
     step
+}
+
+/// A foreign heap with matching iterator slots cannot accept the first write.
+#[test]
+fn prepared_sum_stays_with_its_iterator() {
+    let mut r = Realm::new();
+    let mut other = Realm::new();
+    let mut registers = Vec::new();
+    let step = r.start(&mut registers, &[Value::Number(1.0)]);
+    let foreign_step = other.start(&mut registers, &[Value::Number(2.0)]);
+    let WorkStep::Prepare { slots, resume } = r.invoke(&mut registers, step, ArrayMethod::Next)
+    else {
+        panic!()
+    };
+    let WorkStep::Prepare { .. } = other.invoke(&mut registers, foreign_step, ArrayMethod::Next)
+    else {
+        panic!()
+    };
+    registers.resize(slots, Value::Null);
+    let fuel = other.budget.used(Resource::Fuel);
+    for heap in [&other.heap, &r.heap] {
+        let moved = jillclimb_math_sum::resume(
+            &Local,
+            &mut other.budget,
+            heap,
+            &mut registers,
+            resume,
+            Ok(Value::Undefined),
+        );
+        assert!(matches!(moved, Err(Fault::InvalidState)), "{moved:?}");
+        assert_eq!(other.budget.used(Resource::Fuel), fuel);
+        assert!(registers.iter().all(|v| *v == Value::Null));
+    }
+    let step = running(
+        jillclimb_math_sum::resume(
+            &Local,
+            &mut r.budget,
+            &r.heap,
+            &mut registers,
+            resume,
+            Ok(Value::Undefined),
+        )
+        .unwrap(),
+    );
+    let done = r.run(&mut registers, step, ArrayMethod::Next);
+    assert_eq!(complete(done), BuiltinStep::Return(Value::Number(1.0)));
 }

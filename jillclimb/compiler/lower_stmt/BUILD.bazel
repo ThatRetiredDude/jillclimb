@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/compiler/lower_core",
         "//jillclimb/compiler/lower_function",
         "//jillclimb/compiler/lower_iteration",
+        "//jillclimb/compiler/lower_pattern",
         "//jillclimb/compiler/lower_try",
         "//jillclimb/compiler/syntax",
         "//jillclimb/runtime/policy",

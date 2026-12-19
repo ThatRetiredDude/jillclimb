@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intrinsic::WellKnownSymbol;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -39,7 +39,20 @@ impl Hint {
 /// Stored in a guest frame while the getter or conversion method executes.
 /// No descriptor or heap borrow survives the callback.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
+pub struct Resume(PendingGetter<Conversion>);
+
+impl Resume {
+    /// Outer methods must check a thrown reply even if they skip conversion.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0.enter(heap).map(|_| ())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Conversion {
     object: ObjectId,
     method: Method,
     after: After,
@@ -115,6 +128,7 @@ where
     let Value::Object(object) = value else {
         return Ok(CallStep::Complete(BuiltinStep::Return(value)));
     };
+    heap.check_payer(budget)?;
     let method = Method::Exotic(hint);
     pin!(advance(host, budget, heap, object, method, None)).await
 }
@@ -130,6 +144,7 @@ pub async fn ordinary<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     let method = hint.ordinary();
     pin!(advance(host, budget, heap, object, method, None)).await
 }
@@ -146,6 +161,8 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let resume = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -184,11 +201,14 @@ where
         } else {
             let step = pin!(method.get(host, budget, heap, object)).await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|()| Resume {
-                    object,
-                    method,
-                    after: After::Getter,
-                }));
+                return step.try_map_resume(|()| {
+                    heap.suspend_getter(Conversion {
+                        object,
+                        method,
+                        after: After::Getter,
+                    })
+                    .map(Resume)
+                });
             };
             value
         };
@@ -206,11 +226,11 @@ where
                 callee,
                 receiver: Value::Object(object),
                 args,
-                resume: Resume {
+                resume: Resume(heap.suspend_getter(Conversion {
                     object,
                     method,
                     after: After::Invocation,
-                },
+                })?),
             });
         }
         // GetMethod rejects non-callable values except null and undefined.

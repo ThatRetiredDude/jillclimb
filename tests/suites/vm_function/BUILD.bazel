@@ -5,6 +5,8 @@ host_test(
     size = "small",
     src = "test.rs",
     compile_data = glob(["cases/*.js"]),
+    # A cached larger pthread stack would hide overflows on the requested stack.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",
@@ -20,5 +22,24 @@ host_test(
         "//jillclimb",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "derived_test",
+    size = "small",
+    src = "derived_test.rs",
+    compile_data = glob(["derived_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/derived",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
     ],
 )

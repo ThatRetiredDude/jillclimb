@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_access_vm::{Action, Resume, begin, resolved, resume_resolved};
+use jillclimb_access_vm::{Action, begin, resolved, resume_resolved};
 use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
@@ -19,34 +19,33 @@ fn proxy(heap: &mut Heap<Local>, budget: &mut Budget) -> (ObjectId, ObjectId) {
     let target = heap
         .create_object(&Local, budget, ObjectKind::Ordinary, None)
         .unwrap();
-    let slots = Some(ProxySlots {
-        target,
-        handler: target,
-    });
-    let kind = ObjectKind::Proxy {
-        kind: ProxyKind::Object,
-        slots,
-    };
-    let id = heap.create_object(&Local, budget, kind, None).unwrap();
-    let revoke = heap
-        .create_object(&Local, budget, ObjectKind::ProxyRevoker(Some(id)), None)
-        .unwrap();
-    (id, revoke)
+    heap.create_revocable_proxy(
+        &Local,
+        budget,
+        ProxyKind::Object,
+        ProxySlots {
+            target,
+            handler: target,
+        },
+        None,
+    )
+    .unwrap()
 }
 
-fn complete(step: CallStep<Resume>) -> BuiltinStep {
+fn complete<R>(step: CallStep<R>) -> BuiltinStep
+where
+    R: Copy + core::fmt::Debug,
+{
     let CallStep::Complete(done) = step else {
         panic!("unexpected {step:?}")
     };
     done
 }
 
-fn requested(
-    heap: &Heap<Local>,
-    step: CallStep<Resume>,
-    method: Intrinsic,
-    expected: &[Value],
-) -> Resume {
+fn requested<R>(heap: &Heap<Local>, step: CallStep<R>, method: Intrinsic, expected: &[Value]) -> R
+where
+    R: Copy + core::fmt::Debug,
+{
     let CallStep::Call {
         callee,
         receiver,
@@ -190,6 +189,16 @@ fn protected_methods() {
             }
         }
         for resume in [read, write, delete] {
+            let before = budget.used(Resource::Fuel);
+            let wrong = ready(resume_resolved(
+                &Local,
+                &mut budget,
+                &mut Heap::new(),
+                resume,
+                Ok(Value::Boolean(true)),
+            ));
+            assert!(matches!(wrong, Err(Fault::InvalidState)));
+            assert_eq!(budget.used(Resource::Fuel), before);
             let step = ready(resume_resolved(
                 &Local,
                 &mut budget,
@@ -272,11 +281,19 @@ fn staged_primitive_receiver() {
         for fuel in 0..4096 {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
             let mut constrained = Budget::new(&policy);
+            let mut heap =
+                ready(heap.duplicate(&Local, constrained.host_setup().budget())).unwrap();
+            // The fresh instance owns both the heap and its input integer.
+            let mut integers = BigInts::new();
+            let key = Value::BigInt(
+                ready(integers.intern64(&Local, constrained.host_setup().budget(), 123_456, false))
+                    .unwrap(),
+            );
             let result = ready(begin(
                 &Local,
                 &mut constrained,
                 &mut heap,
-                &integers,
+                &mut integers,
                 receiver,
                 key,
                 Action::Get,
@@ -302,13 +319,24 @@ fn staged_primitive_receiver() {
             }
         }
         assert!(finished);
+        // Publish the same key on the continuing payer before revocation.
+        let _ = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut integers,
+            receiver,
+            key,
+            Action::Get,
+        ))
+        .unwrap();
         heap.revoke_proxy(&Local, &mut budget, revoke).unwrap();
         let invalid = Value::Number(998_877.0);
         let step = ready(begin(
             &Local,
             &mut budget,
             &mut heap,
-            &integers,
+            &mut integers,
             receiver,
             invalid,
             Action::Get,

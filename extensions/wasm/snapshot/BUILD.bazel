@@ -3,9 +3,16 @@ load("//extensions:rust.bzl", "extension_library")
 extension_library(
     name = "snapshot",
     src = "lib.rs",
-    visibility = ["//extensions/wasm:__pkg__"],
+    visibility = [
+        "//extensions/wasm:__pkg__",
+        "//tests/suites/wasm_js_snapshot:__pkg__",
+        "//tests/suites/wasm_operands:__pkg__",
+    ],
     deps = [
+        "//extensions/wasm/metadata",
+        "//extensions/wasm/operands",
         "//jillclimb",
         "//willclimb",
+        "//willclimb/runtime/engine",
     ],
 )

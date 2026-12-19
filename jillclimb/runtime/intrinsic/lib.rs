@@ -1,6 +1,40 @@
 //! Identities and property definitions of per-realm ECMAScript intrinsics.
 #![no_std]
 
+// Keep installation and internal dispatch on the same identity table.
+macro_rules! retained_reflect {
+    ($($method:ident => $intrinsic:ident,)+) => {
+        /// Reflect functions retained even if the public Reflect object changes.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum RetainedReflect {
+            $($method,)+
+        }
+
+        impl RetainedReflect {
+            pub const fn method(self) -> ReflectMethod {
+                match self {
+                    $(Self::$method => ReflectMethod::$method,)+
+                }
+            }
+
+            pub const fn intrinsic(self) -> Intrinsic {
+                match self {
+                    $(Self::$method => Intrinsic::$intrinsic,)+
+                }
+            }
+        }
+
+        impl ReflectMethod {
+            const fn original(self) -> Option<Intrinsic> {
+                match self {
+                    Self::Construct => None,
+                    $(Self::$method => Some(Intrinsic::$intrinsic),)+
+                }
+            }
+        }
+    };
+}
+
 // List prototypes before their users so installation needs no recursive traversal.
 macro_rules! intrinsics {
     ($($id:literal $name:ident $(=> $parent:ident)?;)+) => {
@@ -183,6 +217,51 @@ macro_rules! builtins {
     };
 }
 
+// Invert the same declarations used by snapshot validation. Allocating
+// in intrinsic order preserves parent links, slot numbers and fuel.
+const ORIGINALS: &[Option<Builtin>] = &{
+    let mut originals = [None; Intrinsic::ALL.len()];
+    let mut methods = Builtin::ALL;
+    while let Some((&method, tail)) = methods.split_first() {
+        if let Some(name) = method.original()
+            && let Some((_, slots)) = originals.split_at_mut_checked(name.index())
+            && let Some(slot) = slots.first_mut()
+        {
+            *slot = Some(method);
+        }
+        methods = tail;
+    }
+    originals
+};
+
+impl Intrinsic {
+    /// The native method and its original slot are one installation decision.
+    pub fn function(self) -> Option<OriginalFunction> {
+        let builtin = (*ORIGINALS.get(self.index())?)?;
+        Some(OriginalFunction {
+            name: self,
+            builtin,
+        })
+    }
+}
+
+/// A method retained at a specific root, not just any native function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OriginalFunction {
+    name: Intrinsic,
+    builtin: Builtin,
+}
+
+impl OriginalFunction {
+    pub const fn name(self) -> Intrinsic {
+        self.name
+    }
+
+    pub const fn builtin(self) -> Builtin {
+        self.builtin
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Definition {
     pub owner: Intrinsic,
@@ -213,6 +292,13 @@ pub enum Role {
 pub enum Key {
     String(&'static str),
     Symbol(WellKnownSymbol),
+}
+
+/// Arrays and typed arrays share sort destinations, but not indexed access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortMethod {
+    Sort,
+    ToSorted,
 }
 
 /// Iterator protocol keys whose storage must be available even during
@@ -1726,24 +1812,17 @@ builtins! {
     }
 }
 
-impl ReflectMethod {
-    /// Internal methods on nested proxies run on the guest frame stack.
-    /// Their dispatch must survive changes to the global Reflect object.
-    const fn original(self) -> Option<Intrinsic> {
-        Some(match self {
-            Self::Construct => return None,
-            Self::Apply => Intrinsic::ReflectApply,
-            Self::DefineProperty => Intrinsic::ReflectDefineProperty,
-            Self::DeleteProperty => Intrinsic::ReflectDeleteProperty,
-            Self::Get => Intrinsic::ReflectGet,
-            Self::GetOwnPropertyDescriptor => Intrinsic::ReflectGetOwnPropertyDescriptor,
-            Self::GetPrototypeOf => Intrinsic::ReflectGetPrototypeOf,
-            Self::Has => Intrinsic::ReflectHas,
-            Self::IsExtensible => Intrinsic::ReflectIsExtensible,
-            Self::OwnKeys => Intrinsic::ReflectOwnKeys,
-            Self::PreventExtensions => Intrinsic::ReflectPreventExtensions,
-            Self::Set => Intrinsic::ReflectSet,
-            Self::SetPrototypeOf => Intrinsic::ReflectSetPrototypeOf,
-        })
-    }
+retained_reflect! {
+    Apply => ReflectApply,
+    DefineProperty => ReflectDefineProperty,
+    DeleteProperty => ReflectDeleteProperty,
+    Get => ReflectGet,
+    GetOwnPropertyDescriptor => ReflectGetOwnPropertyDescriptor,
+    GetPrototypeOf => ReflectGetPrototypeOf,
+    Has => ReflectHas,
+    IsExtensible => ReflectIsExtensible,
+    OwnKeys => ReflectOwnKeys,
+    PreventExtensions => ReflectPreventExtensions,
+    Set => ReflectSet,
+    SetPrototypeOf => ReflectSetPrototypeOf,
 }

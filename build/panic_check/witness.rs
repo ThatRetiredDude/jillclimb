@@ -26,7 +26,7 @@ macro_rules! request {
 }
 
 macro_rules! storage {
-    ($($service:path $(=> $error:ty)? { $($method:ident, $buffer:ident, $element:ty;)+ })+) => {
+    ($($service:path $(=> $error:ty)? $(, [$($extra:item)*])? { $($method:ident, $buffer:ident, $element:ty;)+ })+) => {
         pub struct Callbacks {
             $($($method: Allocate<$element>,)+)+
             buffer_bytes: Allocate<u8>,
@@ -41,14 +41,15 @@ macro_rules! storage {
             suspend: Response<Option<()>>,
             shared: fn(js::SharedId) -> Option<&'static js::SharedMemory<'static>>,
             wake_waiters: fn(),
-            escrow: fn(js::SharedId) -> Result<Option<js::SharedToken>, Error>,
+            escrow: fn(js::SharedId) -> Result<Option<js::SharedEscrow<'static>>, Error>,
             authorize: fn(js::SharedToken) -> Result<Option<js::SharedId>, Error>,
-            extension: Response<Option<js::HostResult>>,
+            extension: for<'call> fn(&'call Self, &mut Context<'_>) -> Poll<Result<Option<js::HostResult<'call,Self>>,Error>>,
             resolve: Response<js::ModuleResolution>,
         }
 
         $(impl $service for Callbacks {
             $(type Error = $error;)?
+            $($($extra)*)?
             $(request!($method, $buffer, $element);)+
         })+
     };
@@ -94,7 +95,14 @@ storage! {
     js::EnvironmentHost => Error { environment_buffer, EnvironmentBuffer, js::EnvironmentSlot; }
     js::ModuleStateHost { module_state_buffer, ModuleStateBuffer, js::ModuleStateSlot; }
     js::ProgramHost { program_buffer, ProgramBuffer, js::ProgramSlot<Buffer<u8>>; }
-    js::JobHost { job_buffer, JobBuffer, js::JobSlot; }
+    js::JobHost, [
+        type RequestOwner = js::RequestOwner;
+
+        fn request_arenas() -> &'static js::RequestArenas {
+            static ARENAS: js::RequestArenas = js::RequestArenas::new();
+            &ARENAS
+        }
+    ] { job_buffer, JobBuffer, js::JobSlot; }
     js::JsonHost { json_buffer, JsonBuffer, js::JsonRecord; }
     js::FrameHost<js::Activation> => Error {
         frames, Frames, js::Frame<js::Activation>;
@@ -174,12 +182,11 @@ impl js::Entropy for Callbacks {
 
 impl js::ExtensionHost for Callbacks {
     fn extension(
-        &self,
-        service: js::ExtensionId,
-        call: js::HostCall<'_, Self>,
-    ) -> impl Future<Output = Result<Option<js::HostResult>, Error>> + Send {
+        request: js::HostDispatch<'_, Self>,
+    ) -> impl Future<Output = Result<Option<js::HostResult<'_, Self>>, Error>> + Send {
+        let (host, service, call) = request.into_parts();
         black_box((service, call));
-        poll_fn(self.extension)
+        poll_fn(move |cx| (host.extension)(host, cx))
     }
 }
 
@@ -204,7 +211,7 @@ impl js::BufferHost for Callbacks {
         (self.wake_waiters)();
     }
 
-    fn escrow_shared(&self, key: js::SharedId) -> Result<Option<js::SharedToken>, Error> {
+    fn escrow_shared(&self, key: js::SharedId) -> Result<Option<js::SharedEscrow<'_>>, Error> {
         (self.escrow)(key)
     }
 
@@ -273,11 +280,10 @@ impl<T> js::Lock<T> for Slot<T> {
         })
     }
 
-    fn with<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
+    fn with(&self, edit: impl FnOnce(&mut T)) {
         let mut value = (self.acquire)();
-        let result = edit(&mut value);
+        edit(&mut value);
         (self.release)(value);
-        result
     }
 }
 
@@ -314,16 +320,18 @@ pub struct RealmInputs<'h> {
     host: &'h Callbacks,
     policy: &'h js::Policy,
     template: &'h js::Pristine<Callbacks>,
-    parent: Option<js::ObjectHandle<'h>>,
-    object: js::ObjectHandle<'h>,
+    parent: Option<js::ObjectHandle>,
+    object: js::ObjectHandle,
+    owned: js::OwnedObject<'h>,
+    saved: js::SavedObject,
     name: &'h str,
     key: &'h [u16],
     binding: js::HostBinding,
     service: Option<js::ExtensionId>,
     shared: js::SharedId,
-    string: js::StringId,
+    string: js::StringHandle,
     resource: js::Resource,
-    bigint: js::BigIntId,
+    bigint: js::BigIntHandle,
 }
 
 pub fn observe<T>(value: T) {
@@ -380,8 +388,8 @@ pub fn vm_root(
     realm: &js::Realm<'_, Callbacks>,
     program: &Program,
     inputs: &RealmInputs<'_>,
-    receiver: js::Value,
-    args: &[js::Value],
+    receiver: js::ValueHandle,
+    args: &[js::ValueHandle],
     bytes: &[u8],
 ) {
     expose(drive, js::Pristine::new(inputs.host, inputs.policy));
@@ -393,41 +401,45 @@ pub fn vm_root(
     ));
     expose(
         drive,
-        realm.install(inputs.parent.as_ref(), inputs.name, inputs.binding),
+        realm.install(inputs.parent, inputs.name, inputs.binding),
     );
-    let object = &inputs.object;
-    let Ok(slot) = object.get() else { return };
+    let object = inputs.object;
     observe(realm.bind_function(object, inputs.service));
+    if let Some(service) = inputs.service {
+        observe(realm.claim_restored_function(inputs.saved, service, || Ok(())));
+    }
     expose(drive, realm.bind_shared(object, inputs.shared));
     expose(drive, realm.execute(program));
     expose(drive, realm.execute_owned(program));
+    expose(drive, realm.execute_owned_object(program));
     if let Ok(value) = realm.retain(receiver) {
         expose(drive, realm.call_owned(&value, Some(&value), &[&value]));
+        observe(realm.value_handle(&value));
         observe(value.try_clone());
-        if let Ok(id) = value.persist() {
+        if let Ok(id) = realm.persist(value) {
             observe(realm.claim(id));
         }
     }
     expose(drive, realm.execute_object(program));
-    expose(drive, realm.call(slot, receiver, args));
-    expose(drive, realm.call_object(object, receiver, args));
+    expose(drive, realm.execute_value(program));
+    expose(drive, realm.call(object, receiver, args));
+    expose(drive, realm.call_object(&inputs.owned, receiver, args));
     expose(drive, realm.parse_json(bytes));
     expose(drive, realm.run_next_job());
     expose(drive, realm.poll_timeout());
-    observe(realm.trusted_restored_object(object.id()));
+    observe(realm.restored_object(inputs.saved));
     observe(realm.used(inputs.resource));
     observe(realm.has_ready_job());
     observe(realm.has_unhandled_rejection());
     observe(realm.unhandled_rejections());
-    observe(realm.promise_result(slot));
+    observe(realm.promise_result(object));
     observe(realm.error_kind(receiver));
-    observe(realm.inspect_ordinary(slot, inputs.key));
     observe(realm.inspect_object(object, inputs.key));
     observe(realm.inspect_bindings(|name, kind, value| {
         observe((name, kind, value));
         core::ops::ControlFlow::Continue(())
     }));
-    observe(realm.preview_object(slot, bytes.len(), |key, value| {
+    observe(realm.preview_object(object, bytes.len(), |key, value| {
         observe((key, value));
         core::ops::ControlFlow::Continue(())
     }));
@@ -446,6 +458,7 @@ pub fn module_root<'h>(
 ) {
     observe(realm.join_wait_queue(queue));
     expose(drive, realm.execute_module(key, programs, loader));
+    expose(drive, realm.execute_module_value(key, programs, loader));
     observe(realm.pending_module(|request| observe(request)));
     expose(drive, realm.run_next_module_job(programs, loader));
 }
@@ -459,7 +472,7 @@ pub fn snapshot_root(
     checkpoint: &js::Checkpoint,
     codec: &mut Codec,
     resolve: fn(js::HostFunctionKey) -> Result<Option<js::ExtensionId>, Error>,
-) -> Result<js::Checkpoint, js::SnapshotError<Error, Error>> {
+) -> Result<js::CapturedCheckpoint, js::SnapshotError<Error, Error>> {
     expose(drive, js::Realm::restore(host, policy, checkpoint, codec));
     expose(
         drive,

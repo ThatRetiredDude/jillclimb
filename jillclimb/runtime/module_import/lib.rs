@@ -6,20 +6,53 @@ use core::pin::pin;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::ImportPhase;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_import_permission::ImportHost;
+use jillclimb_heap::{Heap, HeapHost, ImportShell, ObjectKind, PendingGetter};
+use jillclimb_import_permission::{ImportAttributes, ImportGrant};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_jobs::{Import, JobHost, Jobs, Promise};
+use jillclimb_jobs::{JobHost, Jobs};
 use jillclimb_own_properties::Properties;
-use jillclimb_policy::{Budget, Capability, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_value::{ModuleName, ObjectId, PropertyKey, StringId, Value};
 
 /// Resolve the caller before any conversion can run guest code. The
 /// caller's identity never grants permission to load a module.
 pub struct Caller<'a, H: JobHost> {
-    pub referrer: Option<u32>,
-    pub jobs: &'a mut Jobs<H>,
+    referrer: PendingGetter<Option<Origin>>,
+    jobs: &'a mut Jobs<H>,
 }
+
+impl<'a, H: JobHost + HeapHost + ProgramHost> Caller<'a, H> {
+    pub fn new(
+        jobs: &'a mut Jobs<H>,
+        heap: &mut Heap<H>,
+        budget: &Budget,
+        grant: Option<&ImportGrant>,
+        programs: &Programs<H>,
+        code: Option<CodeId>,
+    ) -> Result<Self, Fault<H::Error>> {
+        let referrer = if let Some(id) = code
+            && grant.is_some()
+            && heap.realm() == jillclimb_value::RealmId::PRIMARY
+        {
+            // Generated code can inherit a different origin at the same
+            // index in a sibling registry. Check before flattening that link.
+            heap.check_payer(budget)?;
+            heap.check_programs(programs.registry(budget)?)?;
+            programs.source_of(id)?.map(Origin)
+        } else {
+            None
+        };
+        Ok(Self {
+            referrer: heap.suspend_getter(referrer)?,
+            jobs,
+        })
+    }
+}
+
+/// Retain the admitted origin across guest conversions.
+#[derive(Clone, Copy, Debug)]
+struct Origin(CodeId);
 
 /// Evaluated operands and the phase specified by the instruction.
 pub struct Request {
@@ -31,8 +64,7 @@ pub struct Request {
 /// The promise is inaccessible to guest code until the import call returns.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    promise: ObjectId,
-    referrer: Option<u32>,
+    promise: ImportShell,
     phase: ImportPhase,
     conversion: Conversion,
 }
@@ -91,16 +123,15 @@ pub async fn begin<H>(
     request: Request,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost + JobHost + ImportHost,
+    H: HeapHost
+        + BigIntHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
+        + ImportAttributes,
 {
+    let referrer = caller.referrer.enter(heap)?.map(|Origin(code)| code.0);
     let prototype = heap.intrinsic(Intrinsic::PromisePrototype)?;
     pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let promise = {
-        let mut batch = heap.batch();
-        let pair = jillclimb_promise_objects::new_promise(host, budget, &mut batch, prototype)?;
-        batch.commit();
-        pair.promise()
-    };
+    let promise = heap.create_import_shell(host, budget, Some(prototype), referrer)?;
     let step = pin!(jillclimb_operand::begin_string(
         host,
         budget,
@@ -114,7 +145,7 @@ where
         budget,
         heap,
         promise,
-        caller,
+        caller.jobs,
         request.phase,
         Next::specifier(request.options, step)
     ))
@@ -131,8 +162,13 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost + JobHost + ImportHost,
+    H: HeapHost
+        + BigIntHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
+        + ImportAttributes,
 {
+    heap.check_payer(budget)?;
+    state.promise.check(heap)?;
     let next = match state.conversion {
         Conversion::Specifier(options, next) => {
             let step = pin!(jillclimb_operand::resume(
@@ -153,16 +189,12 @@ where
             Next::entries(name, step)
         }
     };
-    let caller = Caller {
-        referrer: state.referrer,
-        jobs,
-    };
     pin!(advance(
         host,
         budget,
         heap,
         state.promise,
-        caller,
+        jobs,
         state.phase,
         next
     ))
@@ -173,13 +205,13 @@ async fn advance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    promise: ObjectId,
-    caller: Caller<'_, H>,
+    promise: ImportShell,
+    jobs: &mut Jobs<H>,
     phase: ImportPhase,
     mut next: Next,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + JobHost + ImportHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner> + ImportAttributes,
 {
     let reason = loop {
         budget.charge_fuel(host, 1).await?;
@@ -217,7 +249,7 @@ where
                 };
                 match length {
                     0 => Next::Request(name.into()),
-                    1 if H::IMPORT_TYPE => typed_request(host, budget, heap, name, object)?,
+                    1 if H::SUPPORTS_TYPE => typed_request(host, budget, heap, name, object)?,
                     _ => Next::invalid(),
                 }
             }
@@ -229,28 +261,10 @@ where
             }
             Next::Request(name) => {
                 heap.string(name.specifier)?;
-                let Some(referrer) = caller.referrer else {
-                    return Err(Fault::MissingCapability(Capability::ModuleLoader));
-                };
-                // Conversion may have invoked a function from another
-                // realm. The initiating promise retains its original owner.
-                if heap.realm() != jillclimb_value::RealmId::PRIMARY
-                    || heap.realm_of(promise)? != jillclimb_value::RealmId::PRIMARY
-                {
-                    return Err(Fault::MissingCapability(Capability::ModuleLoader));
-                }
+                let request = promise.prepare(heap, name)?;
                 budget.check_charge(host, Resource::Jobs, 1)?;
-                pin!(caller.jobs.reserve(host, budget)).await?;
-                let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
-                    return Err(Fault::InvalidState);
-                };
-                let request = Import {
-                    promise,
-                    referrer,
-                    name,
-                };
-                caller.jobs.import(host, budget, &mut state, request)?;
-                heap.set_kind(promise, ObjectKind::Promise(state))?;
+                pin!(jobs.reserve(host, budget)).await?;
+                let promise = heap.enqueue_import(host, budget, jobs, request)?;
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
                     promise,
                 ))));
@@ -262,22 +276,13 @@ where
             Next::Step(step) => {
                 return Ok(step.map_resume(|conversion| Resume {
                     promise,
-                    referrer: caller.referrer,
                     phase,
                     conversion,
                 }));
             }
         };
     };
-    heap.check_value(reason)?;
-    if heap.kind(promise)? != ObjectKind::Promise(Promise::new(promise).0) {
-        return Err(Fault::InvalidState);
-    }
-    budget.check(host)?;
-    heap.set_kind(
-        promise,
-        ObjectKind::Promise(Promise::completed(promise, Err(reason))),
-    )?;
+    let promise = heap.reject_import(host, budget, promise, reason)?;
     Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
         promise,
     ))))

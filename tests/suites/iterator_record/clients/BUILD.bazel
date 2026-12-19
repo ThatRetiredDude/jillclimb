@@ -3,5 +3,10 @@ load("//build/compile_fail:test.bzl", "compile_fail_test")
 compile_fail_test(
     name = "iterator_closing_clients_test",
     src = "clients_test.rs",
-    deps = ["//jillclimb/runtime/builtins/iterator_record"],
+    deps = [
+        "//jillclimb/runtime/builtins/array_from",
+        "//jillclimb/runtime/builtins/iterator_builtin",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/builtins/iterator_state",
+    ],
 )

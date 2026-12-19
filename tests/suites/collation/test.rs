@@ -20,8 +20,8 @@ fn units(text: &str) -> Vec<u16> {
 }
 
 fn order(settings: Settings, a: &[u16], b: &[u16]) -> Ordering {
-    let size = capacity::<()>(a, b, || Ok(())).unwrap();
-    compare::<()>(settings, a, b, &mut vec![0; size], || Ok(())).unwrap()
+    let size = capacity(a, b, || Ok(())).unwrap();
+    compare(settings, a, b, &mut vec![0; size], || Ok(())).unwrap()
 }
 
 fn check(settings: Settings, a: &str, b: &str, expected: Ordering) {
@@ -998,15 +998,15 @@ fn interrupted(order: Order, data: &str) {
         ..Settings::default()
     };
     let text = units(data);
-    let size = capacity::<()>(&text, &text, || Ok(())).unwrap();
+    let size = capacity(&text, &text, || Ok(())).unwrap();
     let mut scratch = vec![0; size];
     assert_eq!(
-        compare::<()>(settings, &text, &text, &mut scratch[..size - 1], || Ok(())),
+        compare(settings, &text, &text, &mut scratch[..size - 1], || Ok(())),
         Err(Fault::Capacity)
     );
     let mut steps = 0;
     assert_eq!(
-        compare::<()>(settings, &text, &text, &mut scratch, || {
+        compare(settings, &text, &text, &mut scratch, || {
             steps += 1;
             Ok(())
         }),
@@ -1016,7 +1016,7 @@ fn interrupted(order: Order, data: &str) {
     for stop in 0..steps {
         let mut remaining = stop;
         assert_eq!(
-            compare::<()>(settings, &text, &text, &mut scratch, || {
+            compare(settings, &text, &text, &mut scratch, || {
                 if remaining == 0 {
                     return Err(Fault::Cancelled);
                 }
@@ -1092,9 +1092,9 @@ fn tibetan_run_visits() {
     for tail in [0, n] {
         let input = [vec![0x0f71; n], vec![0x0f72; tail]].concat();
         let mut visits = 0;
-        let mut output = vec![0; capacity::<()>(&input, &input, || Ok(())).unwrap()];
+        let mut output = vec![0; capacity(&input, &input, || Ok(())).unwrap()];
         assert_eq!(
-            compare::<()>(Settings::default(), &input, &input, &mut output, || {
+            compare(Settings::default(), &input, &input, &mut output, || {
                 visits += 1;
                 Ok(())
             })

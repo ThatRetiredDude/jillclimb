@@ -8,6 +8,7 @@ host_test(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",

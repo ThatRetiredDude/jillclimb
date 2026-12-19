@@ -8,17 +8,16 @@ use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep, ErrorKind, OwnQuery};
 use jillclimb_descriptor_read::Read;
-use jillclimb_descriptor_value::Exposure;
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Change, Element, Kind, Partial};
-use jillclimb_proxy_trap::{Current, Method, reflect};
+use jillclimb_proxy_trap::{Current, Method, Reflect, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
-const ABSENT: CallStep<Resume> = Complete(Return(Value::Undefined));
+const TYPE_ERROR: CallStep<Phase> = Complete(Error(ErrorKind::Type));
+const ABSENT: CallStep<Phase> = Complete(Return(Value::Undefined));
 
 /// The caller converts the key and any descriptor before checking revocation.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +42,7 @@ impl Action {
         slots: ProxySlots,
         key: PropertyKey,
         trap: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -51,7 +50,7 @@ impl Action {
         let callee = match jillclimb_proxy_trap::method(heap, trap)? {
             Method::Invalid => return Ok(TYPE_ERROR),
             Method::Absent => {
-                let next = Resume(Phase::Forward);
+                let next = Phase::Trap(Trap::Forward);
                 if let Self::Get(Some(query)) = self {
                     return jillclimb_proxy_trap::query(heap, query, slots.target, key, next);
                 }
@@ -69,8 +68,8 @@ impl Action {
                 } else {
                     reflect(
                         heap,
-                        self.method(),
-                        Arguments::Two([target, key.value()]),
+                        slots.target,
+                        Reflect::GetOwnPropertyDescriptor(key),
                         next,
                     )
                 };
@@ -79,11 +78,7 @@ impl Action {
         };
         let args = if let Self::Define(update) = self {
             let object = pin!(jillclimb_descriptor_value::publish(
-                host,
-                budget,
-                heap,
-                update,
-                Exposure::Guest
+                host, budget, heap, update
             ))
             .await?;
             Arguments::Three([target, key.value(), Value::Object(object)])
@@ -95,7 +90,7 @@ impl Action {
             receiver: Value::Object(slots.handler),
             args,
             // Mutating the guest descriptor cannot change the original request.
-            resume: Resume(Phase::Result(slots.target, key, self)),
+            resume: Phase::Trap(Trap::Result(slots.target, key, self)),
         })
     }
 
@@ -107,7 +102,7 @@ impl Action {
         target: ObjectId,
         key: PropertyKey,
         value: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -135,7 +130,7 @@ impl Action {
             let query = match answer {
                 Answer::Reported(_)
                 | Answer::Defined(Partial {
-                    change: Change::Data { value: Some(_), .. },
+                    change: Change::Data { .. },
                     ..
                 }) => OwnQuery::FixedValue,
                 Answer::Absent | Answer::Defined(_) => OwnQuery::Attributes,
@@ -145,7 +140,7 @@ impl Action {
                 query,
                 target,
                 key,
-                Resume(Phase::Own(target, answer)),
+                Phase::Trap(Trap::Own(target, answer)),
             );
         }
         let current = heap
@@ -156,16 +151,66 @@ impl Action {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Phase<PendingGetter<Trap>>);
+
+impl Resume {
+    /// Retain the heap identity, but read the target's live invariants after the trap.
+    fn suspend<H>(
+        heap: &mut Heap<H>,
+        step: CallStep<Phase>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match step {
+            Complete(outcome) => Ok(Complete(outcome)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => {
+                let pending = match resume {
+                    Phase::Trap(trap) => Phase::Trap(heap.suspend_getter(trap)?),
+                    Phase::Attributes(check, next) => Phase::Attributes(check, next),
+                };
+                Ok(step.map_resume(|_| Self(pending)))
+            }
+        }
+    }
+
+    /// A caller that propagates throws directly must still admit the reply.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.enter(heap)?;
+        Ok(())
+    }
+
+    fn enter<H>(self, heap: &Heap<H>) -> Result<Phase, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Phase::Trap(pending) => Ok(Phase::Trap(pending.enter(heap)?)),
+            Phase::Attributes(check, next) => {
+                next.check(heap)?;
+                Ok(Phase::Attributes(check, next))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
-enum Phase {
+enum Phase<T = Trap> {
+    Trap(T),
+    // Descriptor reads already retain the heap that dispatched this stage.
+    Attributes(Check, jillclimb_descriptor_read::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Trap {
     Lookup(ProxySlots, PropertyKey, Action),
     Forward,
     Result(ObjectId, PropertyKey, Action),
     Own(ObjectId, Answer),
     Extensible(Option<Current>, Answer),
-    Attributes(Check, jillclimb_descriptor_read::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,7 +228,7 @@ impl Answer {
         heap: &mut Heap<H>,
         target: ObjectId,
         current: Option<Current>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -198,16 +243,13 @@ impl Answer {
         if matches!(heap.kind(target)?, ObjectKind::Proxy { .. }) {
             return reflect(
                 heap,
-                ReflectMethod::IsExtensible,
-                Arguments::One(Value::Object(target)),
-                Resume(Phase::Extensible(current, self)),
+                target,
+                Reflect::IsExtensible,
+                Phase::Trap(Trap::Extensible(current, self)),
             );
         }
-        let check = Check {
-            current,
-            extensible: heap.extensible(target)?,
-        };
-        pin!(self.finish(host, budget, heap, check)).await
+        let extensible = heap.extensible(target)?;
+        pin!(self.finish(host, budget, heap, current, extensible)).await
     }
 
     async fn finish<H>(
@@ -215,13 +257,19 @@ impl Answer {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        check: Check,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+        current: Option<Current>,
+        extensible: bool,
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let check = match current {
+            Some(descriptor) => Check::Present(descriptor),
+            None if extensible => Check::Missing,
+            None => Check::NonExtensible,
+        };
         match self {
-            Self::Absent if check.extensible => Ok(ABSENT),
+            Self::Absent if extensible => Ok(ABSENT),
             Self::Absent => pin!(Violation::HiddenOnNonExtensible.reject(host, budget, heap)).await,
             Self::Defined(update) => match check.conflict(update) {
                 None => Ok(Complete(Return(Value::Boolean(true)))),
@@ -237,54 +285,41 @@ impl Answer {
 
 /// Both facts are captured after the trap, before any effects while
 /// converting the reported object with `ToPropertyDescriptor`.
+/// After the absent-trap checks, extensibility only affects a new property.
 #[derive(Clone, Copy, Debug)]
-struct Check {
-    current: Option<Current>,
-    extensible: bool,
+enum Check {
+    Present(Current),
+    Missing,
+    NonExtensible,
 }
 
 impl Check {
     /// Apply the shared compatibility rule first. A Proxy cannot report a
     /// stronger restriction until the trap has actually imposed it.
     fn conflict(self, update: Partial) -> Option<Conflict> {
-        let current = match self.current {
-            Some(Current::Element(Element::Mutable)) => {
+        let current = match self {
+            Self::Present(Current::Element(Element::Mutable)) => {
                 return (update.configurable == Some(false)).then_some(Conflict::Configurable);
             }
-            Some(Current::Element(Element::Immutable)) => {
+            Self::Present(Current::Element(Element::Immutable)) => {
                 // No value was proposed. A frozen indexed property may
                 // only reaffirm its existing data attributes.
                 let compatible = update.configurable != Some(true)
                     && update.enumerable != Some(false)
-                    && matches!(
-                        update.change,
-                        Change::Generic
-                            | Change::Accessor {
-                                get: None,
-                                set: None
-                            }
-                            | Change::Data {
-                                value: None,
-                                writable: None | Some(false),
-                            }
-                    );
+                    && matches!(update.change, Change::Generic | Change::Writable(false));
                 return (!compatible).then_some(Conflict::Incompatible);
             }
-            Some(Current::Descriptor(desc)) => Some(desc),
-            None => None,
+            Self::Present(Current::Descriptor(desc)) => desc,
+            Self::Missing => {
+                return (update.configurable == Some(false)).then_some(Conflict::Missing);
+            }
+            Self::NonExtensible => return Some(Conflict::NonExtensible),
         };
         let Ok(applied) =
-            update.apply::<Infallible>(current, self.extensible, |a, b| Ok(a.same_value(b)));
+            update.apply::<Infallible>(Some(current), false, |a, b| Ok(a.same_value(b)));
         if applied.is_none() {
-            return Some(if self.current.is_none() {
-                Conflict::NonExtensible
-            } else {
-                Conflict::Incompatible
-            });
+            return Some(Conflict::Incompatible);
         }
-        let Some(current) = current else {
-            return (update.configurable == Some(false)).then_some(Conflict::Missing);
-        };
         if current.configurable {
             return (update.configurable == Some(false)).then_some(Conflict::Configurable);
         }
@@ -292,10 +327,11 @@ impl Check {
             (current.kind, update.change),
             (
                 Kind::Data { writable: true, .. },
-                Change::Data {
-                    writable: Some(false),
-                    ..
-                }
+                Change::Writable(false)
+                    | Change::Data {
+                        writable: Some(false),
+                        ..
+                    }
             )
         )
         .then_some(Conflict::Writable)
@@ -307,7 +343,7 @@ impl Check {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         read: Read,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -315,7 +351,7 @@ impl Check {
             Read::Invalid => Ok(TYPE_ERROR),
             Read::Intercept(next) => {
                 let step = pin!(next.intercept(host, budget, heap)).await?;
-                Ok(step.map_resume(|next| Resume(Phase::Attributes(self, next))))
+                Ok(step.map_resume(|next| Phase::Attributes(self, next)))
             }
             Read::Getter {
                 callee,
@@ -325,7 +361,7 @@ impl Check {
                 callee,
                 receiver: Value::Object(receiver),
                 args: Arguments::None,
-                resume: Resume(Phase::Attributes(self, resume)),
+                resume: Phase::Attributes(self, resume),
             }),
             Read::Complete(update) => {
                 let full = update.complete().into();
@@ -333,11 +369,7 @@ impl Check {
                     return pin!(Violation::Report(reason).reject(host, budget, heap)).await;
                 }
                 let id = pin!(jillclimb_descriptor_value::publish(
-                    host,
-                    budget,
-                    heap,
-                    full,
-                    Exposure::Guest
+                    host, budget, heap, full
                 ))
                 .await?;
                 Ok(Complete(Return(Value::Object(id))))
@@ -370,7 +402,7 @@ impl Violation {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Phase>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -433,6 +465,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
         return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
@@ -445,11 +478,12 @@ where
         action.method()
     ))
     .await?;
-    if let Complete(Return(value)) = step {
-        pin!(action.invoke(host, budget, heap, slots, key, value)).await
+    let step = if let Complete(Return(value)) = step {
+        pin!(action.invoke(host, budget, heap, slots, key, value)).await?
     } else {
-        Ok(step.map_resume(|()| Resume(Phase::Lookup(slots, key, action))))
-    }
+        step.map_resume(|()| Phase::Trap(Trap::Lookup(slots, key, action)))
+    };
+    Resume::suspend(heap, step)
 }
 
 pub async fn resume<H>(
@@ -462,42 +496,36 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    let phase = next.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
         return Ok(Complete(Throw(value)));
     }
-    match next.0 {
-        Phase::Lookup(slots, key, action) => {
+    let step = match phase {
+        Phase::Trap(Trap::Lookup(slots, key, action)) => {
             pin!(action.invoke(host, budget, heap, slots, key, value)).await
         }
-        Phase::Forward => Ok(Complete(Return(value))),
-        Phase::Result(target, key, action) => {
+        Phase::Trap(Trap::Forward) => Ok(Complete(Return(value))),
+        Phase::Trap(Trap::Result(target, key, action)) => {
             pin!(action.result(host, budget, heap, target, key, value)).await
         }
-        Phase::Own(target, answer) => {
+        Phase::Trap(Trap::Own(target, answer)) => {
             let current = jillclimb_proxy_trap::current(host, budget, heap, value)?;
             pin!(answer.inspect(host, budget, heap, target, current)).await
         }
-        Phase::Extensible(current, answer) => {
+        Phase::Trap(Trap::Extensible(current, answer)) => {
             let Value::Boolean(extensible) = value else {
                 return Err(Fault::InvalidState);
             };
-            pin!(answer.finish(
-                host,
-                budget,
-                heap,
-                Check {
-                    current,
-                    extensible
-                }
-            ))
-            .await
+            pin!(answer.finish(host, budget, heap, current, extensible)).await
         }
         Phase::Attributes(check, next) => {
             let read = next.read(host, budget, heap, value)?;
             pin!(check.attributes(host, budget, heap, read)).await
         }
-    }
+    }?;
+    Resume::suspend(heap, step)
 }

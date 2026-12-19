@@ -1,0 +1,5 @@
+var W = WebAssembly, mod = new W.Module(new Uint8Array({module:?}));
+function table() {{ return new W.Table({{element: "anyfunc", initial: 1}}); }}
+var first = table(), second = table();
+function make(table, f) {{ new W.Instance(mod, {{js: {{table, f}}}}); }}
+var w = {{read() {{ return first.get(0)(); }} }};

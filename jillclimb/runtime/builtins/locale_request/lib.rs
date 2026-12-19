@@ -7,8 +7,8 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_object_receiver::Receiver;
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
+use jillclimb_object_receiver::{Presence, Receiver};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{StringId, Value};
@@ -119,7 +119,7 @@ pub enum ListStep {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Cursor(Entries);
+pub struct Cursor(PendingGetter<Entries>);
 
 #[derive(Clone, Copy, Debug)]
 enum Entries {
@@ -133,14 +133,31 @@ enum Entries {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ListResume(After);
+pub struct ListResume(PendingGetter<After>);
+
+impl ListResume {
+    /// Save the entire phase so a matching slot on a peer heap cannot
+    /// substitute its receiver or previously selected spelling.
+    fn invoke<H, R>(
+        heap: &mut Heap<H>,
+        call: CallStep<R>,
+        next: impl FnOnce(R) -> After,
+    ) -> Result<ListStep, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        call.try_map_resume(|pending| heap.suspend_getter(next(pending)).map(Self))
+            .map(ListStep::Invoke)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum After {
     Length(Receiver, jillclimb_array_length::Resume),
-    Has(Cursor),
-    Get(Cursor),
-    Convert(Cursor, jillclimb_primitive::Resume),
+    Has(Entries),
+    Get(Entries),
+    Convert(Entries, jillclimb_primitive::Resume),
 }
 
 pub async fn begin<H>(
@@ -186,46 +203,50 @@ pub async fn list<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     heap.check_value(locales)?;
     if matches!(locales, Value::Undefined) {
         return Ok(ListStep::Length {
             length: 0,
-            cursor: Cursor(Entries::Empty),
+            cursor: Cursor(heap.suspend_getter(Entries::Empty)?),
         });
     }
     if let Some(tag) = jillclimb_locale_list::locale(heap, locales)? {
         return Ok(ListStep::Length {
             length: 1,
-            cursor: Cursor(Entries::Single(tag)),
+            cursor: Cursor(heap.suspend_getter(Entries::Single(tag))?),
         });
     }
     let Some(mut object) = Receiver::new(locales) else {
         return Ok(TYPE);
     };
     let got = pin!(jillclimb_array_length::of(host, budget, heap, &mut object)).await;
-    length(object, got)
+    length(heap, object, got)
 }
 
-fn length<E>(
+fn length<H>(
+    heap: &mut Heap<H>,
     object: Receiver,
-    step: Result<jillclimb_array_length::Step, Fault<E>>,
-) -> Result<ListStep, Fault<E>> {
+    step: Result<jillclimb_array_length::Step, Fault<H::Error>>,
+) -> Result<ListStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     match step {
         Err(fault) => Err(fault),
         Ok(jillclimb_array_length::Step::Length(count)) => {
             let length = count.get();
-            let cursor = Cursor(Entries::Indexed {
+            let entries = Entries::Indexed {
                 object,
                 index: 0,
                 length,
-            });
+            };
+            let cursor = Cursor(heap.suspend_getter(entries)?);
             Ok(ListStep::Length { length, cursor })
         }
         Ok(jillclimb_array_length::Step::Invoke(call)) => {
-            Ok(ListStep::Invoke(call.map_resume(|pending| {
-                ListResume(After::Length(object, pending))
-            })))
+            ListResume::invoke(heap, call, |pending| After::Length(object, pending))
         }
     }
 }
@@ -248,26 +269,21 @@ async fn scan<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    mut cursor: Cursor,
+    cursor: Cursor,
     mut checked: Option<bool>,
 ) -> Result<ListStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let mut cursor = cursor.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     // Both traps retain this receiver. Has resumes at the current
     // index, while Get and conversion resume at the following index.
-    let (object, index, length) = match &mut cursor.0 {
+    let (object, index, length) = match &mut cursor {
         Entries::Empty => return Ok(ListStep::End),
         Entries::Single(id) => {
-            return pin!(item(
-                host,
-                budget,
-                heap,
-                Cursor(Entries::Empty),
-                Value::String(*id),
-            ))
-            .await;
+            return pin!(item(host, budget, heap, Entries::Empty, Value::String(*id))).await;
         }
         Entries::Indexed {
             object,
@@ -287,9 +303,7 @@ where
                 Err(fault) => return Err(fault),
                 Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(present)))) => present,
                 Ok(call) => {
-                    return Ok(ListStep::Invoke(
-                        call.map_resume(|()| ListResume(After::Has(cursor))),
-                    ));
+                    return ListResume::invoke(heap, call, |Presence| After::Has(cursor));
                 }
             }
         };
@@ -304,9 +318,7 @@ where
             Ok(CallStep::Complete(BuiltinStep::Return(value))) => {
                 pin!(entry(host, budget, heap, cursor, value)).await
             }
-            Ok(call) => Ok(ListStep::Invoke(
-                call.map_resume(|()| ListResume(After::Get(cursor))),
-            )),
+            Ok(call) => ListResume::invoke(heap, call, |()| After::Get(cursor)),
         };
     }
     Ok(ListStep::End)
@@ -323,6 +335,8 @@ pub async fn reply<H>(
 where
     H: HeapHost,
 {
+    let next = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
@@ -331,18 +345,19 @@ where
             thrown,
         ))));
     }
-    match resume.0 {
+    match next {
         After::Length(object, pending) => {
             let step = pin!(jillclimb_array_length::resume(
                 host, budget, heap, pending, result
             ))
             .await;
-            length(object, step)
+            length(heap, object, step)
         }
         After::Has(cursor) => {
             let Value::Boolean(present) = value else {
                 return Err(Fault::InvalidState);
             };
+            let cursor = Cursor(heap.suspend_getter(cursor)?);
             pin!(scan(host, budget, heap, cursor, Some(present))).await
         }
         After::Get(cursor) => pin!(entry(host, budget, heap, cursor, value)).await,
@@ -360,7 +375,7 @@ async fn entry<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    cursor: Cursor,
+    cursor: Entries,
     value: Value,
 ) -> Result<ListStep, Fault<H::Error>>
 where
@@ -386,8 +401,8 @@ where
 async fn converted<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
-    cursor: Cursor,
+    heap: &mut Heap<H>,
+    cursor: Entries,
     step: Result<CallStep<jillclimb_primitive::Resume>, Fault<H::Error>>,
 ) -> Result<ListStep, Fault<H::Error>>
 where
@@ -398,19 +413,15 @@ where
         Ok(CallStep::Complete(BuiltinStep::Return(tag))) => {
             pin!(item(host, budget, heap, cursor, tag)).await
         }
-        Ok(call) => {
-            Ok(ListStep::Invoke(call.map_resume(|pending| {
-                ListResume(After::Convert(cursor, pending))
-            })))
-        }
+        Ok(call) => ListResume::invoke(heap, call, |pending| After::Convert(cursor, pending)),
     }
 }
 
 async fn item<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
-    cursor: Cursor,
+    heap: &mut Heap<H>,
+    cursor: Entries,
     tag: Value,
 ) -> Result<ListStep, Fault<H::Error>>
 where
@@ -436,6 +447,6 @@ where
     Ok(ListStep::Item {
         tag,
         language,
-        cursor,
+        cursor: Cursor(heap.suspend_getter(cursor)?),
     })
 }

@@ -26,13 +26,13 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Prototype {
-        target: ObjectId,
+        lookup: jillclimb_constructor_prototype::Lookup,
         locales: Value,
         options: Value,
     },
     Locales(ObjectId, Value, jillclimb_locale_request::Resume),
     Option(Request, jillclimb_intl_option::Resume),
-    Code(Settings, jillclimb_intl_option::Resume),
+    Code(Settings, jillclimb_intl_option::Conversion),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,14 +252,10 @@ impl<H: HeapHost> Context<'_, H> {
     async fn of(
         &mut self,
         settings: Settings,
-        step: Step,
+        step: CallStep<jillclimb_intl_option::Conversion>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let value = match step {
-            Step::Ready(Some(value)) => value,
-            Step::Ready(None) => return Err(Fault::InvalidState),
-            Step::Invoke(call) => {
-                return Ok(call.map_resume(|inner| Resume(Phase::Code(settings, inner))));
-            }
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(step.map_resume(|inner| Resume(Phase::Code(settings, inner))));
         };
         let host = self.host;
         let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
@@ -368,13 +364,15 @@ where
                 jillclimb_constructor_prototype::Step::Ready(id) => {
                     pin!(context.locales(id, options, locales, None)).await
                 }
-                jillclimb_constructor_prototype::Step::Invoke(call) => Ok(call.map_resume(|()| {
-                    Resume(Phase::Prototype {
-                        target,
-                        locales,
-                        options,
-                    })
-                })),
+                jillclimb_constructor_prototype::Step::Invoke(call) => {
+                    Ok(call.map_resume(|lookup| {
+                        Resume(Phase::Prototype {
+                            lookup,
+                            locales,
+                            options,
+                        })
+                    }))
+                }
             }
         }
         // The shared Intl list operation supplies the workspace for this method.
@@ -425,19 +423,11 @@ where
     let mut context = Context { host, budget, heap };
     match next.0 {
         Phase::Prototype {
-            target,
+            lookup,
             locales,
             options,
         } => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host,
-                context.budget,
-                context.heap,
-                target,
-                value,
-                PROTOTYPE,
-            )?
-            else {
+            let Some(id) = lookup.finish(host, context.budget, context.heap, value)? else {
                 return Ok(TYPE);
             };
             pin!(context.locales(id, options, locales, None)).await
@@ -447,7 +437,7 @@ where
         }
         Phase::Option(request, next) => pin!(context.configure(request, Some((next, value)))).await,
         Phase::Code(settings, next) => {
-            let step = pin!(jillclimb_intl_option::resume(
+            let step = pin!(jillclimb_intl_option::resume_conversion(
                 host,
                 context.budget,
                 context.heap,

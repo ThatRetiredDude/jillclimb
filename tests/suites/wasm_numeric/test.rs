@@ -7,7 +7,6 @@ use willclimb_opcode::{self as op, Opcode};
 use willclimb_value::{Reference, Trap, Value};
 
 const VECTOR_BYTES: usize = size_of::<u128>();
-const NO_SHUFFLE: [u8; VECTOR_BYTES] = [0; VECTOR_BYTES];
 
 fn unary(op: Opcode, x: Value) -> Value {
     try_unary(op, x).unwrap()
@@ -15,9 +14,7 @@ fn unary(op: Opcode, x: Value) -> Value {
 
 fn try_unary(op: Opcode, x: Value) -> Result<Value, Trap> {
     let mut arg = Some(x);
-    numeric(op, 0.into(), NO_SHUFFLE, || {
-        arg.take().ok_or(Trap::InvalidState)
-    })
+    numeric(op, || arg.take().ok_or(Trap::InvalidState))
 }
 
 /// Converting a signed or unsigned integer near a binary32 midpoint must
@@ -171,28 +168,96 @@ fn invalid_instructions() {
     let vector = Value::V128([0; VECTOR_BYTES]);
     let pop = || Ok(vector);
     for op in [op::UNREACHABLE, op::V128_LOAD8_LANE, op::I32_ATOMIC_LOAD] {
-        assert_eq!(
-            numeric(op, 0.into(), NO_SHUFFLE, pop),
-            Err(Trap::InvalidState),
-            "{op:?}"
-        );
+        assert_eq!(numeric(op, pop), Err(Trap::InvalidState), "{op:?}");
     }
     assert_eq!(
-        numeric(op::I8X16_SHUFFLE, 0.into(), BAD_SHUFFLE, pop),
+        willclimb_numeric::shuffle(BAD_SHUFFLE, pop),
         Err(Trap::InvalidState)
     );
-    for lane in [VECTOR_BYTES as u32, u32::MAX] {
-        let lane = lane.into();
+    for opcode in [
+        op::I8X16_EXTRACT_LANE_S,
+        op::I8X16_REPLACE_LANE,
+        op::I8X16_SHUFFLE,
+    ] {
         assert_eq!(
-            numeric(op::I8X16_EXTRACT_LANE_S, lane, NO_SHUFFLE, pop),
+            numeric(opcode, || panic!("unexpected operand pop")),
             Err(Trap::InvalidState)
         );
-        let mut stack = [Value::I32(0), vector].into_iter();
-        let pop = || stack.next().ok_or(Trap::InvalidState);
-        assert_eq!(
-            numeric(op::I8X16_REPLACE_LANE, lane, NO_SHUFFLE, pop),
-            Err(Trap::InvalidState)
-        );
+    }
+}
+
+/// Each lane is bounded by its own width, even when it would fit a narrower
+/// vector shape. Replacement must touch exactly the selected bytes.
+#[test]
+fn simd_lane_bounds() {
+    let cases = [
+        (
+            op::I8X16_REPLACE_LANE,
+            op::I8X16_EXTRACT_LANE_S,
+            Value::I32(-1),
+            size_of::<i8>(),
+        ),
+        (
+            op::I16X8_REPLACE_LANE,
+            op::I16X8_EXTRACT_LANE_S,
+            Value::I32(-1),
+            size_of::<i16>(),
+        ),
+        (
+            op::I32X4_REPLACE_LANE,
+            op::I32X4_EXTRACT_LANE,
+            Value::I32(-1),
+            size_of::<i32>(),
+        ),
+        (
+            op::I64X2_REPLACE_LANE,
+            op::I64X2_EXTRACT_LANE,
+            Value::I64(-1),
+            size_of::<i64>(),
+        ),
+        (
+            op::F32X4_REPLACE_LANE,
+            op::F32X4_EXTRACT_LANE,
+            Value::F32(u32::MAX),
+            size_of::<f32>(),
+        ),
+        (
+            op::F64X2_REPLACE_LANE,
+            op::F64X2_EXTRACT_LANE,
+            Value::F64(u64::MAX),
+            size_of::<f64>(),
+        ),
+    ];
+    let zero = Value::V128([0; VECTOR_BYTES]);
+    for (replace, extract, value, size) in cases {
+        let (op::Operand::Lane(replace), op::Operand::Lane(extract)) =
+            (replace.operand(), extract.operand())
+        else {
+            panic!("missing lane metadata");
+        };
+        for index in (0..=VECTOR_BYTES as u32).chain([u32::MAX]) {
+            let lane = index.into();
+            let mut args = [value, zero].into_iter();
+            let written =
+                willclimb_numeric::lane(replace, lane, || args.next().ok_or(Trap::InvalidState));
+            if index >= (VECTOR_BYTES / size) as u32 {
+                assert_eq!(written, Err(Trap::InvalidState));
+                assert_eq!(args.len(), 2);
+                assert_eq!(
+                    willclimb_numeric::lane(extract, lane, || Ok(zero)),
+                    Err(Trap::InvalidState)
+                );
+            } else {
+                let start = index as usize * size;
+                let mut expected = [0; VECTOR_BYTES];
+                expected[start..start + size].fill(u8::MAX);
+                assert_eq!(written, Ok(Value::V128(expected)));
+                assert_eq!(
+                    willclimb_numeric::lane(extract, lane, || Ok(Value::V128(expected))),
+                    Ok(value)
+                );
+            }
+        }
     }
 }
 

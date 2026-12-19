@@ -1,0 +1,2 @@
+detach(b);
+b.detached;

@@ -1,0 +1,5 @@
+(module
+            (type $leaf (struct))
+            (type $pair (struct (field {fields})))
+            (global $r (ref $pair) {body} struct.new $pair)
+            (func (export "read") (result i32) global.get $r struct.get_u $pair {index}))

@@ -213,8 +213,7 @@ impl Holes {
             ) {
                 return Ok(range);
             }
-            let keys = heap.own_keys(host, budget, object)?;
-            if let Some(index) = keys.stored_index(host, budget, heap, bound)? {
+            if let Some(index) = heap.stored_index(host, budget, object, bound)? {
                 edge = if reverse {
                     edge.max(index.checked_add(1).ok_or(Fault::Overflow)?)
                 } else {

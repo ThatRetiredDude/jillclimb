@@ -10,7 +10,7 @@ use jillclimb_buffers::BufferHost;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, Source};
-use jillclimb_heap::{HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, Role};
 use jillclimb_length::Length;
 use jillclimb_policy::{Fault, Resource};
@@ -29,7 +29,7 @@ pub enum Request {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(PendingGetter<Phase>);
 
 impl Resume {
     pub async fn resume<H>(
@@ -40,7 +40,11 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        match self.0 {
+        // The selecting plan and its caller can both retain heap-local IDs
+        // through construction, even when the destination is just a length.
+        let phase = self.0.enter(views.heap)?;
+        views.heap.check_payer(views.budget)?;
+        match phase {
             Phase::Selecting(plan, next) => {
                 let step = pin!(next.resume(views.host, views.budget, views.heap, result)).await?;
                 pin!(plan.selected(views, step)).await
@@ -121,8 +125,13 @@ impl Plan {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let Complete(Return(Value::Object(callee))) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Selecting(self, next))));
+        let callee = match step {
+            Complete(Return(Value::Object(callee))) => callee,
+            Complete(done) => return Ok(Complete(done)),
+            CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => {
+                let next = views.heap.suspend_getter(Phase::Selecting(self, resume))?;
+                return Ok(step.map_resume(|_| Resume(next)));
+            }
         };
         let (args, destination) = match self.request {
             Request::Length(length) => (
@@ -162,7 +171,7 @@ impl Plan {
                 Err(error) => error.completion().map(Complete),
             };
         }
-        Ok(forward(callee, args, destination))
+        forward(views.heap, callee, args, destination)
     }
 }
 
@@ -176,6 +185,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    views.heap.check_payer(views.budget)?;
     let ObjectKind::TypedArray { buffer, view } = views.heap.kind(source)? else {
         return Ok(TYPE_ERROR);
     };
@@ -213,6 +223,7 @@ pub fn construct<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    views.heap.check_payer(views.budget)?;
     views.budget.charge(views.host, Resource::Fuel, 1)?;
     views.heap.check_value(Value::Object(callee))?;
     let args = Arguments::One(Value::Number(length.number()));
@@ -220,15 +231,23 @@ where
         minimum: length,
         exemplar: None,
     };
-    Ok(forward(callee, args, destination))
+    forward(views.heap, callee, args, destination)
 }
 
-const fn forward(callee: ObjectId, args: Arguments, destination: Destination) -> CallStep<Resume> {
-    CallStep::Forward {
+fn forward<H>(
+    heap: &mut Heap<H>,
+    callee: ObjectId,
+    args: Arguments,
+    destination: Destination,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(CallStep::Forward {
         callee,
         receiver: Value::Undefined,
         new_target: Some(callee),
         args: Source::Values(args),
-        resume: Resume(Phase::Created(destination)),
-    }
+        resume: Resume(heap.suspend_getter(Phase::Created(destination))?),
+    })
 }

@@ -16,6 +16,8 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resume {
     Complete,
@@ -40,7 +42,7 @@ fn bind(realm: &Realm<'_, Probe<'_>>, name: &str, key: u64) {
     let Some(id) = run(realm.execute_object(&declaration)).unwrap() else {
         panic!("expected shared buffer")
     };
-    jillclimb_host::run(realm.bind_shared(&id, SharedId::new(key))).unwrap();
+    jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
 }
 
 fn check(realm: &Realm<'_, Probe<'_>>, source: &str) {
@@ -52,8 +54,8 @@ fn blocks(test: impl Fn(&SharedMemory<'_>, &SharedMemory<'_>, &Policy)) {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut a = [const { AtomicU64::new(0) }; 8];
         let mut b = [const { AtomicU64::new(0) }; 8];
-        let first = SharedMemory::new(&mut a, 32, Some(64)).unwrap();
-        let second = SharedMemory::new(&mut b, 32, Some(64)).unwrap();
+        let first = SharedMemory::new(&BLOCKS, &mut a, 32, Some(64)).unwrap();
+        let second = SharedMemory::new(&BLOCKS, &mut b, 32, Some(64)).unwrap();
         test(&first, &second, &policy);
     }
 }

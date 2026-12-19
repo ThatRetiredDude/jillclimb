@@ -9,7 +9,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_boolean};
 use jillclimb_collator_style::{CaseFirst, Collation, Locale, Options, Order, Sensitivity, Usage};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intl_option::Kind;
 use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_intrinsic::{Builtin, CollatorMethod, Intrinsic, StringMethod};
@@ -36,16 +36,29 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype(ObjectId),
-    Strings(Comparison, Option<Value>, jillclimb_intl_option::Resume),
-    Locales(Target, jillclimb_locale_request::Resume),
+    Prototype(jillclimb_constructor_prototype::Lookup, [Value; 2]),
+    Strings(Comparison, Operand, jillclimb_intl_option::Conversion),
+    Locales(PendingGetter<(Target, Value, jillclimb_locale_request::Resume)>),
     Options(Request, jillclimb_intl_option::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Comparison {
-    Method,
+    Method([Value; 2]),
     Bound(Options),
+}
+
+// A callback can run during either conversion. Keep the untouched right
+// argument until we have the converted left operand, then keep only that.
+#[derive(Clone, Copy, Debug)]
+enum Operand {
+    Left { right: Value },
+    Right { left: Value },
+}
+
+enum Input<R> {
+    Start(Value),
+    Reply(R, Value),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,56 +90,54 @@ struct Context<'a, H: HeapHost> {
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
-    call: Call<'a>,
 }
 
 impl<H: HeapHost> Context<'_, H> {
     async fn strings(
         &mut self,
         mode: Comparison,
-        mut first: Option<Value>,
-        mut pending: Option<(jillclimb_intl_option::Resume, Value)>,
+        mut operand: Operand,
+        mut input: Input<jillclimb_intl_option::Conversion>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
         loop {
-            let step = if let Some((next, value)) = pending.take() {
-                pin!(jillclimb_intl_option::resume(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    next,
-                    Ok(value)
-                ))
-                .await?
-            } else {
-                let input = match (mode, first) {
-                    (Comparison::Method, None) => self.call.receiver,
-                    (Comparison::Method, Some(_)) | (Comparison::Bound(_), None) => {
-                        self.call.arg(0)
-                    }
-                    (Comparison::Bound(_), Some(_)) => self.call.arg(1),
-                };
-                pin!(jillclimb_intl_option::convert(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    input,
-                    Kind::String
-                ))
-                .await?
-            };
-            let operand = match step {
-                jillclimb_intl_option::Step::Ready(input) => input.ok_or(Fault::InvalidState)?,
-                jillclimb_intl_option::Step::Invoke(call) => {
-                    return Ok(call.map_resume(|next| Resume(Phase::Strings(mode, first, next))));
+            let step = match input {
+                Input::Reply(next, value) => {
+                    pin!(jillclimb_intl_option::resume_conversion(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        next,
+                        Ok(value)
+                    ))
+                    .await?
+                }
+                Input::Start(input) => {
+                    pin!(jillclimb_intl_option::convert(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        input,
+                        Kind::String
+                    ))
+                    .await?
                 }
             };
-            let Some(left) = first else {
-                first = Some(operand);
-                continue;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|next| Resume(Phase::Strings(mode, operand, next))));
             };
-            let pair = [left, operand];
+            let left = match operand {
+                Operand::Left { right } => {
+                    operand = Operand::Right { left: value };
+                    input = Input::Start(right);
+                    continue;
+                }
+                Operand::Right { left } => left,
+            };
+            let pair = [left, value];
             return match mode {
-                Comparison::Method => pin!(self.select(Target::Compare(pair), None)).await,
+                Comparison::Method([locales, options]) => {
+                    pin!(self.select(Target::Compare(pair), Input::Start(locales), options)).await
+                }
                 Comparison::Bound(options) => {
                     let result = pin!(self.compare(options, pair)).await?;
                     Ok(CallStep::Complete(BuiltinStep::Return(result)))
@@ -138,37 +149,41 @@ impl<H: HeapHost> Context<'_, H> {
     async fn select(
         &mut self,
         target: Target,
-        pending: Option<(jillclimb_locale_request::Resume, Value)>,
+        locales: Input<jillclimb_locale_request::Resume>,
+        options: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let (locales, options) = match target {
-            Target::Construct(_) => (self.call.arg(0), self.call.arg(1)),
-            Target::Compare(_) => (self.call.arg(1), self.call.arg(2)),
-        };
-        let step = if let Some((next, value)) = pending {
-            pin!(jillclimb_locale_request::resume(
-                self.host,
-                self.budget,
-                self.heap,
-                next,
-                Ok(value)
-            ))
-            .await?
-        } else {
-            pin!(jillclimb_locale_request::begin(
-                self.host,
-                self.budget,
-                self.heap,
-                locales,
-                jillclimb_locale_request::Goal::Available(
-                    jillclimb_locale_list::Available::Collator
-                )
-            ))
-            .await?
+        let step = match locales {
+            Input::Reply(next, value) => {
+                pin!(jillclimb_locale_request::resume(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?
+            }
+            Input::Start(locales) => {
+                pin!(jillclimb_locale_request::begin(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    locales,
+                    jillclimb_locale_request::Goal::Available(
+                        jillclimb_locale_list::Available::Collator
+                    )
+                ))
+                .await?
+            }
         };
         let selected = match step {
             jillclimb_locale_request::Step::Ready(id) => id,
             jillclimb_locale_request::Step::Invoke(call) => {
-                return Ok(call.map_resume(|next| Resume(Phase::Locales(target, next))));
+                return call.try_map_resume(|next| {
+                    self.heap
+                        .suspend_getter((target, options, next))
+                        .map(|pending| Resume(Phase::Locales(pending)))
+                });
             }
         };
         let Some(source) = jillclimb_intl_option::Options::coerce(options) else {
@@ -373,13 +388,17 @@ impl<H: HeapHost> Context<'_, H> {
     ) -> Result<Value, Fault<H::Error>> {
         let left = Text::new(left)?.ok_or(Fault::InvalidState)?;
         let right = Text::new(right)?.ok_or(Fault::InvalidState)?;
+        // Requesting scratch can change later host views of the heap.
+        let strings = self.heap.strings()?;
+        self.budget.check(self.host)?;
+        let left = left.units(strings)?;
+        let right = right.units(strings)?;
         let size = pin!(jillclimb_collation::capacity_with(
-            left.units(self.heap.strings()?)?,
-            right.units(self.heap.strings()?)?,
+            left,
+            right,
             &mut jillclimb_locale_list::Fuel::new(self.host, self.budget),
         ))
         .await?;
-
         if size == 0 {
             return Ok(Value::Number(0.0));
         }
@@ -395,13 +414,12 @@ impl<H: HeapHost> Context<'_, H> {
         }
         let order = pin!(jillclimb_collation::compare_with(
             options.settings,
-            left.units(self.heap.strings()?)?,
-            right.units(self.heap.strings()?)?,
+            left,
+            right,
             output,
             &mut jillclimb_locale_list::Fuel::new(self.host, &mut guard),
         ))
         .await?;
-
         drop(scratch);
         guard.check(self.host)?;
         Ok(Value::Number(match order {
@@ -452,18 +470,19 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
-    let mut context = Context {
-        host,
-        budget,
-        heap,
-        call,
-    };
+    let mut context = Context { host, budget, heap };
     if builtin == Builtin::String(StringMethod::LocaleCompare) {
         if matches!(call.receiver, Value::Undefined | Value::Null) {
             return Ok(TYPE);
         }
-        return pin!(context.strings(Comparison::Method, None, None)).await;
+        return pin!(context.strings(
+            Comparison::Method([call.arg(1), call.arg(2)]),
+            Operand::Left { right: call.arg(0) },
+            Input::Start(call.receiver)
+        ))
+        .await;
     }
     let Builtin::Collator(method) = builtin else {
         return Err(Fault::InvalidState);
@@ -485,10 +504,17 @@ where
             .await?;
             match step {
                 jillclimb_constructor_prototype::Step::Ready(proto) => {
-                    pin!(context.select(Target::Construct(proto), None)).await
+                    pin!(context.select(
+                        Target::Construct(proto),
+                        Input::Start(call.arg(0)),
+                        call.arg(1)
+                    ))
+                    .await
                 }
                 jillclimb_constructor_prototype::Step::Invoke(step) => {
-                    Ok(step.map_resume(|()| Resume(Phase::Prototype(target))))
+                    Ok(step.map_resume(|lookup| {
+                        Resume(Phase::Prototype(lookup, [call.arg(0), call.arg(1)]))
+                    }))
                 }
             }
         }
@@ -530,6 +556,7 @@ pub async fn invoke<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     let ObjectKind::Collator { options, .. } = heap.kind(formatter)? else {
         return Err(Fault::InvalidState);
@@ -537,13 +564,13 @@ where
     if call.new_target.is_some() {
         return Ok(TYPE);
     }
-    let mut context = Context {
-        host,
-        budget,
-        heap,
-        call,
-    };
-    pin!(context.strings(Comparison::Bound(options), None, None)).await
+    let mut context = Context { host, budget, heap };
+    pin!(context.strings(
+        Comparison::Bound(options),
+        Operand::Left { right: call.arg(1) },
+        Input::Start(call.arg(0))
+    ))
+    .await
 }
 
 pub async fn resume<H>(
@@ -551,13 +578,21 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     next: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
+    match next.0 {
+        Phase::Prototype(lookup, _) => lookup.check_heap(heap)?,
+        Phase::Strings(_, _, next) => next.check_heap(heap)?,
+        Phase::Locales(read) => {
+            read.enter(heap)?;
+        }
+        Phase::Options(_, next) => next.check_heap(heap)?,
+    }
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {
@@ -565,31 +600,21 @@ where
             return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
         }
     };
-    let mut context = Context {
-        host,
-        budget,
-        heap,
-        call,
-    };
+    let mut context = Context { host, budget, heap };
     match next.0 {
-        Phase::Prototype(target) => {
-            let Some(proto) = jillclimb_constructor_prototype::finish(
-                host,
-                context.budget,
-                context.heap,
-                target,
-                value,
-                PROTOTYPE,
-            )?
-            else {
+        Phase::Prototype(lookup, [locales, options]) => {
+            let Some(proto) = lookup.finish(host, context.budget, context.heap, value)? else {
                 return Ok(TYPE);
             };
-            pin!(context.select(Target::Construct(proto), None)).await
+            pin!(context.select(Target::Construct(proto), Input::Start(locales), options)).await
         }
-        Phase::Strings(mode, first, next) => {
-            pin!(context.strings(mode, first, Some((next, value)))).await
+        Phase::Strings(mode, operand, next) => {
+            pin!(context.strings(mode, operand, Input::Reply(next, value))).await
         }
-        Phase::Locales(target, next) => pin!(context.select(target, Some((next, value)))).await,
+        Phase::Locales(read) => {
+            let (target, options, next) = read.enter(context.heap)?;
+            pin!(context.select(target, Input::Reply(next, value), options)).await
+        }
         Phase::Options(request, next) => {
             pin!(context.configure(request, Some((next, value)))).await
         }

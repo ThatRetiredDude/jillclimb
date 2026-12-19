@@ -45,7 +45,8 @@ sources() {
 }
 sources '*.bazel' '*.bzl' '*.star' ':(glob)**/BUILD' ':(glob)**/WORKSPACE' |
     xargs -0 -r buildifier -mode=fix
-sources '*.rs' |
+# Column-sensitive compiler pairs must keep matching source outside the edit.
+sources '*.rs' ':(exclude,glob)tests/suites/**/*_cases/*.pass.rs' ':(exclude,glob)tests/suites/**/*_cases/*.fail.rs' |
     xargs -0 -r bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --config-path rustfmt.toml --config skip_children=true
 sources '*.md' '*.js' '*.wat' |
     xargs -0 -r dprint fmt --allow-no-files

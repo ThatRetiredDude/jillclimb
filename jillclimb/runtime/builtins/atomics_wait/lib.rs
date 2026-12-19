@@ -3,20 +3,22 @@
 
 use core::convert::Infallible;
 use core::future::poll_fn;
-use core::num::NonZeroU32;
 use core::pin::pin;
 use core::task::Poll;
 
 use jillclimb_atomics::Address;
-use jillclimb_buffers::{BufferHost, BufferId, Buffers};
+use jillclimb_buffers::{BufferHost, BufferId, Buffers, WaitService};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_clock::ClockHost;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_jobs::{Deadline, Function, Promise, Waiter};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
+use jillclimb_jobs::{Deadline, Waiter};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Resource, live};
 use jillclimb_property::Descriptor;
-use jillclimb_shared_wait::{Admission, Agent, Delivery, Place, Reason, Sleep, WaitSignal};
+use jillclimb_realm_lease::Changes;
+use jillclimb_shared_wait::{
+    Admission, Agent, Delivery, LocalBatch, Participant, Place, Reason, Sleep, WaitSignal,
+};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const NOT_EQUAL: &str = "not-equal";
@@ -31,30 +33,33 @@ pub struct Context<'a, H: HeapHost + BufferHost> {
 }
 
 impl<'a, H: HeapHost + BufferHost> Context<'a, H> {
-    fn service(&self, address: Address) -> Result<Service<'a>, Fault<H::Error>> {
-        let ObjectKind::ArrayBuffer(id) = self.heap.kind(address.buffer)? else {
+    fn service(&self, buffer: ObjectId, offset: usize) -> Result<Service<'a>, Fault<H::Error>> {
+        let ObjectKind::ArrayBuffer(id) = self.heap.kind(buffer)? else {
             return Err(Fault::InvalidState);
         };
-        let block = match self.buffers.shared::<Infallible>(self.host, id) {
-            Ok(Some(block)) => block,
-            Ok(None) => return Ok(Service::Isolated),
+        let queue = match self.buffers.wait_service(self.host, id) {
+            Ok(WaitService::Isolated) => return Ok(Service::Isolated),
+            Ok(WaitService::Disabled) => return Ok(Service::Disabled),
+            Ok(WaitService::Shared(queue)) => queue,
             Err(fault) => return Err(fault.widen()),
-        };
-        let Some(queue) = block.memory().waiters() else {
-            return Ok(Service::Disabled);
         };
         let Some(agent) = self.agent.filter(|agent| agent.belongs_to(queue)) else {
             return Err(Fault::MissingCapability(Capability::AtomicWait));
         };
+        let participant = self.heap.wait_participant(self.budget, agent)?;
         Ok(Service::Shared(Target {
-            agent,
+            participant,
             id,
-            offset: address.byte_offset,
+            offset,
         }))
     }
 
-    fn wait_target(&self, address: Address) -> Result<Option<Target<'a>>, Fault<H::Error>> {
-        match self.service(address)? {
+    fn wait_target(
+        &self,
+        buffer: ObjectId,
+        offset: usize,
+    ) -> Result<Option<Target<'a>>, Fault<H::Error>> {
+        match self.service(buffer, offset)? {
             Service::Disabled => Err(Fault::MissingCapability(Capability::AtomicWait)),
             Service::Isolated => Ok(None),
             Service::Shared(target) => Ok(Some(target)),
@@ -63,7 +68,7 @@ impl<'a, H: HeapHost + BufferHost> Context<'a, H> {
 
     /// Consume a notification or attempt a timeout. A timeout that
     /// loses must leave resolution to the receiving agent's queued job.
-    pub async fn wake(
+    async fn wake(
         &mut self,
         id: ObjectId,
         reason: Reason,
@@ -74,35 +79,10 @@ impl<'a, H: HeapHost + BufferHost> Context<'a, H> {
         let Some(waiter) = promise.waiter() else {
             return Err(Fault::InvalidState);
         };
-        let address = Address {
-            buffer: waiter.buffer,
-            byte_offset: waiter.byte_offset,
-        };
-        if let Some(target) = self.wait_target(address)? {
-            let fresh = || target.place(self.host, self.buffers, 4);
-            let Some(token) = NonZeroU32::new(id.index()) else {
-                return Err(Fault::InvalidState);
-            };
-            match pin!(
-                target
-                    .agent
-                    .remove(self.host, self.budget, fresh, token, reason)
-            )
-            .await
-            {
-                Ok(false) => return Ok(None),
-                Err(fault) => return Err(fault.widen()),
-                Ok(true) => {}
-            }
-            // Timed promises also cover remote delivery with their
-            // single job reservation. Promise::wake releases it.
-            if waiter.deadline.is_none()
-                && let Err(fault) = self.budget.release::<Infallible>(Resource::Jobs, 1)
-            {
-                return Err(fault.widen());
-            }
-        }
-        wake(self.host, self.budget, self.heap, id).map(Some)
+        let wake = self
+            .heap
+            .prepare_wake(self.host, self.budget, self.buffers, id, waiter)?;
+        pin!(wake.consume(self.agent, reason)).await
     }
 }
 
@@ -113,7 +93,7 @@ enum Service<'a> {
 }
 
 struct Target<'a> {
-    agent: &'a Agent<'a>,
+    participant: Participant<'a>,
     id: BufferId,
     offset: usize,
 }
@@ -129,10 +109,7 @@ impl Target<'_> {
         H: BufferHost,
     {
         let end = self.offset.checked_add(width).ok_or(Fault::Overflow)?;
-        buffers
-            .shared(host, self.id)?
-            .ok_or(Fault::MissingCapability(Capability::SharedMemory))?
-            .waitable(self.offset..end)
+        buffers.wait_place(host, self.id, self.offset..end)
     }
 }
 
@@ -142,10 +119,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub const fn equal(address: Address, width: usize, expected: u64, delay: f64) -> Self {
+    pub const fn equal(address: Address, expected: u64, delay: f64) -> Self {
         Self::Equal(Comparison {
             address,
-            width,
             expected,
             delay,
         })
@@ -157,6 +133,7 @@ impl Outcome {
     where
         H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
+        cx.heap.check_payer(cx.budget)?;
         let message = match self {
             Self::NotEqual => NOT_EQUAL,
             Self::Equal(comparison) if comparison.delay <= 0.0 => message(Reason::Timeout),
@@ -190,7 +167,6 @@ impl Outcome {
 /// Its initial result is valid only for immediately completed waits.
 pub struct Comparison {
     address: Address,
-    width: usize,
     expected: u64,
     delay: f64,
 }
@@ -202,48 +178,45 @@ impl Comparison {
     {
         let Self {
             address,
-            width,
             expected,
             delay,
         } = self;
-        let target = cx.wait_target(address)?;
+        let buffer = address.buffer(cx.host, cx.heap, cx.buffers)?;
+        let target = cx.wait_target(buffer, address.byte_offset())?;
         let host = cx.host;
         let jobs = usize::from(delay.is_finite() || target.is_some());
-        let mut scheduled = cx.budget.reserve(host, Resource::Jobs, jobs)?;
+        let mut scheduled = cx.budget.reserve(host, live::Jobs, jobs)?;
         // One result, two names, two properties and a promise capability.
         pin!(cx.heap.reserve(host, &mut scheduled, 15, 20)).await?;
         let deadline = pin!(deadline(host, &mut scheduled, delay)).await?;
         let mut batch = cx.heap.batch();
-        let pending = Pending::prepare(host, &mut scheduled, &mut batch, address, deadline)?;
-        if let Err(stop) = scheduled.poll(host) {
-            return Err(stop.fault());
+        let cap = jillclimb_promise_objects::new_capability(host, &mut scheduled, &mut batch)?;
+        let waiter = Waiter {
+            buffer,
+            byte_offset: address.byte_offset(),
+            resolve: cap.callbacks.resolve,
+            deadline,
+        };
+        let result = result_object(
+            host,
+            &mut scheduled,
+            &mut batch,
+            true,
+            Value::Object(cap.promise),
+        )?;
+        let shared = target.map(|target| jillclimb_heap::SharedWait {
+            agent: target.participant.agent(),
+            width: address.width(),
+            expected,
+        });
+        let registered =
+            pin!(batch.publish_waiter(host, scheduled, cx.buffers, waiter, cap.promise, shared))
+                .await?;
+        match registered {
+            Admission::Granted(()) => Ok(BuiltinStep::Return(result)),
+            Admission::NotEqual => immediate(cx, NOT_EQUAL).map(BuiltinStep::Return),
+            Admission::Full => Ok(BuiltinStep::Error(ErrorKind::Range)),
         }
-        if let Some(target) = target {
-            let fresh = || target.place(host, cx.buffers, width);
-            let Some(token) = NonZeroU32::new(pending.promise.index()) else {
-                return Err(Fault::InvalidState);
-            };
-            let registered =
-                pin!(
-                    target
-                        .agent
-                        .register(host, &mut scheduled, fresh, expected, token)
-                )
-                .await;
-            match registered {
-                Ok(Admission::Granted(())) => {}
-                Ok(Admission::Full) => return Ok(BuiltinStep::Error(ErrorKind::Range)),
-                Ok(Admission::NotEqual) => {
-                    drop(batch);
-                    drop(scheduled);
-                    return immediate(cx, NOT_EQUAL).map(BuiltinStep::Return);
-                }
-                Err(fault) => return Err(fault.widen()),
-            }
-        }
-        batch.commit();
-        scheduled.keep();
-        Ok(BuiltinStep::Return(pending.result))
     }
 
     async fn park<H>(self, cx: &mut Context<'_, H>) -> Result<Admission<Reason>, Fault<H::Error>>
@@ -252,12 +225,12 @@ impl Comparison {
     {
         let Self {
             address,
-            width,
             expected,
             delay,
         } = self;
         let host = cx.host;
-        let target = cx.wait_target(address)?;
+        let buffer = address.buffer(cx.host, cx.heap, cx.buffers)?;
+        let target = cx.wait_target(buffer, address.byte_offset())?;
         let immediate = delay <= 0.0;
         let at = if immediate {
             None
@@ -276,9 +249,16 @@ impl Comparison {
         let sleep = if let Some(target) = &target {
             let fresh = || {
                 permit()?;
-                target.place(host, cx.buffers, width)
+                target.place(host, cx.buffers, address.width())
             };
-            match pin!(target.agent.sleep(host, cx.budget, fresh, expected)).await {
+            match pin!(
+                target
+                    .participant
+                    .agent()
+                    .sleep(host, cx.budget, fresh, expected)
+            )
+            .await
+            {
                 Ok(Admission::Granted(sleep)) => Some(sleep),
                 Ok(Admission::NotEqual) => return Ok(Admission::NotEqual),
                 Ok(Admission::Full) => return Ok(Admission::Full),
@@ -290,7 +270,7 @@ impl Comparison {
         let recheck = || {
             permit()?;
             if let Some(target) = &target {
-                target.place(host, cx.buffers, width)?;
+                target.place(host, cx.buffers, address.width())?;
             }
             Ok(())
         };
@@ -313,42 +293,6 @@ impl Comparison {
     }
 }
 
-/// A pending Promise and its guest result, still local to a heap batch.
-struct Pending {
-    promise: ObjectId,
-    result: Value,
-}
-
-impl Pending {
-    fn prepare<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        address: Address,
-        deadline: Option<Deadline>,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let cap = jillclimb_promise_objects::new_capability(host, budget, heap)?;
-        let waiter = Waiter {
-            buffer: address.buffer,
-            byte_offset: address.byte_offset,
-            resolve: cap.callbacks.resolve,
-            deadline,
-        };
-        let Some(promise) = Promise::waiting(cap.promise, waiter) else {
-            return Err(Fault::InvalidState);
-        };
-        heap.set_kind(cap.promise, ObjectKind::Promise(promise))?;
-        let result = result_object(host, budget, heap, true, Value::Object(cap.promise))?;
-        Ok(Self {
-            promise: cap.promise,
-            result,
-        })
-    }
-}
-
 /// Resolve same-agent waiters immediately in registration order.
 /// Primitive resolution never calls guest code between selections.
 #[derive(Clone, Copy, Debug)]
@@ -360,15 +304,17 @@ pub struct Notify {
 
 #[derive(Clone, Copy, Debug)]
 enum Source {
-    Isolated {
-        address: Address,
-        next: u32,
-        end: u32,
-        limit: u32,
-    },
+    Isolated(Isolated),
     Shared {
-        remaining: u32,
+        remaining: PendingGetter<Option<LocalDelivery>>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalDelivery {
+    buffer: ObjectId,
+    offset: usize,
+    batch: LocalBatch,
 }
 
 impl Notify {
@@ -380,53 +326,63 @@ impl Notify {
     where
         H: HeapHost + BufferHost,
     {
-        let (source, count) = match cx.service(address)? {
-            Service::Disabled => (Source::Shared { remaining: 0 }, 0),
+        cx.heap.check_payer(cx.budget)?;
+        let buffer = address.buffer(cx.host, cx.heap, cx.buffers)?;
+        let (source, count) = match cx.service(buffer, address.byte_offset())? {
+            Service::Disabled => (
+                Source::Shared {
+                    remaining: cx.heap.suspend_getter(None)?,
+                },
+                0,
+            ),
             Service::Shared(target) => {
                 let fresh = || target.place(cx.host, cx.buffers, 4);
-                let batch = match pin!(target.agent.notify(cx.host, cx.budget, fresh, limit)).await
-                {
-                    Ok(batch) => batch,
-                    Err(fault) => return Err(fault.widen()),
-                };
-                if batch.count > batch.local {
+                let batch =
+                    match pin!(target.participant.notify(cx.host, cx.budget, fresh, limit)).await {
+                        Ok(batch) => batch,
+                        Err(fault) => return Err(fault.widen()),
+                    };
+                if batch.count > batch.local() {
                     cx.host.wake_waiters();
                 }
                 (
                     Source::Shared {
-                        remaining: batch.local,
+                        remaining: cx.heap.suspend_getter(batch.deliveries().map(|batch| {
+                            LocalDelivery {
+                                buffer,
+                                offset: address.byte_offset(),
+                                batch,
+                            }
+                        }))?,
                     },
                     batch.count,
                 )
             }
             Service::Isolated => {
                 let end = cx.heap.slot_count()?;
-                let ObjectKind::ArrayBuffer(id) = cx.heap.kind(address.buffer)? else {
+                let ObjectKind::ArrayBuffer(id) = cx.heap.kind(buffer)? else {
                     return Err(Fault::InvalidState);
                 };
                 // Growth can publish a new alias after the original buffer
                 // has already registered waiters.
                 let next = if cx.buffers.owner(id)? == id {
-                    address
-                        .buffer
-                        .index()
-                        .checked_add(1)
-                        .ok_or(Fault::Overflow)?
+                    buffer.index().checked_add(1).ok_or(Fault::Overflow)?
                 } else {
                     0
                 };
                 if next > end {
                     return Err(Fault::InvalidState);
                 }
-                (
-                    Source::Isolated {
-                        address,
-                        next,
-                        end,
-                        limit,
-                    },
-                    0,
-                )
+                let mut selected = Isolated {
+                    address,
+                    next: None,
+                    end,
+                    limit,
+                };
+                if limit != 0 {
+                    pin!(selected.find(cx, buffer, next)).await?;
+                }
+                (Source::Isolated(selected), 0)
             }
         };
         Ok(Self {
@@ -443,6 +399,7 @@ impl Notify {
     where
         H: HeapHost + BufferHost,
     {
+        cx.heap.check_payer(cx.budget)?;
         if let Err(stop) = cx.budget.poll(cx.host) {
             return Err(stop.fault());
         }
@@ -480,81 +437,224 @@ impl Notify {
     {
         match &mut self.source {
             Source::Shared { remaining } => {
-                let Some(left) = remaining.checked_sub(1) else {
+                // The shared count grants delivery from this heap's own
+                // queue. Wake checks the agent and backing before removal.
+                let Some(local) = remaining.enter(cx.heap)? else {
                     return Ok(None);
                 };
-                let Some(agent) = cx.agent else {
+                // Batch numbers are unique only inside the selecting queue.
+                let Some(target) = cx.wait_target(local.buffer, local.offset)? else {
                     return Err(Fault::InvalidState);
                 };
-                let token = match pin!(agent.next(cx.host, cx.budget, Delivery::Local)).await {
-                    Ok(Some(token)) => token,
-                    Ok(None) => return Err(Fault::InvalidState),
-                    Err(fault) => return Err(fault.widen()),
-                };
-                *remaining = left;
-                Ok(Some(ObjectId::new(token.get())))
+                let agent = target.participant.agent();
+                let batch = local.batch;
+                let token =
+                    match pin!(agent.next(cx.host, cx.budget, Delivery::Selected(batch))).await {
+                        Ok(Some(token)) => token,
+                        Ok(None) => return Err(Fault::InvalidState),
+                        Err(fault) => return Err(fault.widen()),
+                    };
+                *remaining = cx.heap.suspend_getter(
+                    batch
+                        .after_one()
+                        .map(|batch| LocalDelivery { batch, ..local }),
+                )?;
+                Ok(Some(cx.heap.wait_promise(cx.budget, agent, token)?))
             }
-            Source::Isolated {
-                address,
-                next,
-                end,
-                limit,
-            } => {
-                while self.count < *limit && *next < *end {
-                    if let Err(stop) = cx.budget.fuel(cx.host, 1).await {
-                        return Err(stop.fault());
-                    }
-                    let slot = *next;
-                    *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                    let Some(ObjectKind::Promise(promise)) = cx.heap.object_at(slot)? else {
-                        continue;
-                    };
-                    let Some(waiter) = promise.waiter() else {
-                        continue;
-                    };
-                    if waiter.byte_offset != address.byte_offset {
-                        continue;
-                    }
-                    // Two fixed SharedArrayBuffer objects may cover the
-                    // same local word after WebAssembly memory grows.
-                    if waiter.buffer != address.buffer {
-                        let ObjectKind::ArrayBuffer(left) = cx.heap.kind(waiter.buffer)? else {
-                            return Err(Fault::InvalidState);
-                        };
-                        let ObjectKind::ArrayBuffer(right) = cx.heap.kind(address.buffer)? else {
-                            return Err(Fault::InvalidState);
-                        };
-                        if cx.buffers.owner(left)? != cx.buffers.owner(right)? {
-                            continue;
-                        }
-                    }
-                    self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                    return Ok(Some(ObjectId::new(slot)));
+            Source::Isolated(selected) => {
+                let buffer = selected.address.buffer(cx.host, cx.heap, cx.buffers)?;
+                let Some(id) = selected.next.take() else {
+                    return Ok(None);
+                };
+                if !selected.matches(cx, buffer, id.index())? {
+                    return Err(Fault::InvalidState);
                 }
-                Ok(None)
+                self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+                if self.count < selected.limit {
+                    let after = id.index().checked_add(1).ok_or(Fault::Overflow)?;
+                    pin!(selected.find(cx, buffer, after)).await?;
+                }
+                Ok(Some(id))
             }
         }
     }
 }
 
+/// Primitive resolution cannot reenter guest code. Find the next live
+/// Promise before publishing the current wake, so a copied cursor must
+/// still encounter that exact waiter. Each slot is metered once.
+#[derive(Clone, Copy, Debug)]
+struct Isolated {
+    address: Address,
+    next: Option<ObjectId>,
+    end: u32,
+    limit: u32,
+}
+
+impl Isolated {
+    async fn find<H>(
+        &mut self,
+        cx: &mut Context<'_, H>,
+        buffer: ObjectId,
+        start: u32,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
+        for slot in start..self.end {
+            if let Err(stop) = cx.budget.fuel(cx.host, 1).await {
+                return Err(stop.fault());
+            }
+            if self.matches(cx, buffer, slot)? {
+                self.next = Some(ObjectId::new(slot));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn matches<H>(
+        &self,
+        cx: &Context<'_, H>,
+        buffer: ObjectId,
+        slot: u32,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
+        let Some(ObjectKind::Promise(promise)) = cx.heap.object_at(slot)? else {
+            return Ok(false);
+        };
+        let Some(waiter) = promise.waiter() else {
+            return Ok(false);
+        };
+        if waiter.byte_offset != self.address.byte_offset() {
+            return Ok(false);
+        }
+        if waiter.buffer == buffer {
+            return Ok(true);
+        }
+        // Two fixed aliases can cover one local word after Wasm growth.
+        let ObjectKind::ArrayBuffer(left) = cx.heap.kind(waiter.buffer)? else {
+            return Err(Fault::InvalidState);
+        };
+        let ObjectKind::ArrayBuffer(right) = cx.heap.kind(buffer)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(cx.buffers.owner(left)? == cx.buffers.owner(right)?)
+    }
+}
+
 /// The next atomic timeout, without changing a guest object.
-pub enum NextTimeout {
+pub enum NextTimeout<'a, H: HeapHost + BufferHost> {
     Idle,
     PendingAt(i64),
-    Due(ObjectId),
+    Due(Ready<'a, H>),
+}
+
+/// One observed notification or due timeout. Keep the original heap and
+/// agent until consumption. A timeout can still lose under the monitor.
+pub struct Ready<'a, H: HeapHost + BufferHost> {
+    cx: Context<'a, H>,
+    promise: ObjectId,
+    reason: Reason,
+}
+
+impl<'a, H: HeapHost + BufferHost> Ready<'a, H> {
+    async fn prepare(
+        cx: Context<'a, H>,
+        promise: ObjectId,
+        reason: Reason,
+    ) -> Result<Self, Fault<H::Error>> {
+        pin!(
+            cx.heap
+                .reserve(cx.host, cx.budget, 1, message(reason).len())
+        )
+        .await?;
+        Ok(Self {
+            cx,
+            promise,
+            reason,
+        })
+    }
+
+    /// An enrolled realm can poll before creating any guest objects.
+    /// Charge the monitor attempt even when its heap is still absent.
+    pub async fn remote(
+        host: &'a H,
+        budget: &'a mut Budget,
+        heap: Option<&'a mut Heap<H>>,
+        buffers: &'a Buffers<H>,
+        agent: &'a Agent<'a>,
+    ) -> Result<Option<Self>, Fault<H::Error>> {
+        if let Some(heap) = heap.as_ref() {
+            heap.wait_participant(budget, agent)?;
+        } else {
+            agent.payer().check(budget)?;
+        }
+        let token = match pin!(agent.next(host, budget, Delivery::Remote)).await {
+            Ok(Some(token)) => token,
+            Ok(None) => return Ok(None),
+            Err(fault) => return Err(fault.widen()),
+        };
+        let cx = Context {
+            host,
+            budget,
+            heap: heap.ok_or(Fault::InvalidState)?,
+            buffers,
+            agent: Some(agent),
+        };
+        // An unenrolled heap can pass the first check before another
+        // heap registers. A selected token proves the agent now has an
+        // owner. Check again before interpreting it as a Promise slot.
+        let promise = cx.heap.wait_promise(cx.budget, agent, token)?;
+        pin!(Self::prepare(cx, promise, Reason::Notify))
+            .await
+            .map(Some)
+    }
+
+    /// Consume in the selected realm after arming interruption cleanup.
+    pub async fn consume(self, changes: &Changes) -> Result<Option<Resolution>, Fault<H::Error>> {
+        let Self {
+            mut cx,
+            promise,
+            reason,
+        } = self;
+        changes.mark();
+        let Some(callee) = pin!(cx.wake(promise, reason)).await? else {
+            return Ok(None);
+        };
+        let message = cx.heap.intern_str(cx.host, cx.budget, message(reason))?;
+        Ok(Some(Resolution { callee, message }))
+    }
+}
+
+/// The intrinsic resolver and primitive selected for the same waiter.
+pub struct Resolution {
+    callee: ObjectId,
+    message: StringId,
+}
+
+impl Resolution {
+    pub const fn into_call(self) -> (ObjectId, StringId) {
+        (self.callee, self.message)
+    }
 }
 
 /// The oldest registration wins ties across the whole realm. Clock
 /// queries occur only on the embedder's explicit poll of a live timer.
-pub async fn poll<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    agent: Option<&Agent<'_>>,
-) -> Result<NextTimeout, Fault<H::Error>>
+pub async fn poll<H>(cx: Context<'_, H>) -> Result<NextTimeout<'_, H>, Fault<H::Error>>
 where
-    H: HeapHost + ClockHost<<H as Host>::Error>,
+    H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
 {
+    cx.heap.check_payer(cx.budget)?;
+    let host = cx.host;
+    let budget = &mut *cx.budget;
+    let heap = &*cx.heap;
+    let agent = cx.agent;
+    if let Some(agent) = agent {
+        heap.wait_participant(budget, agent)?;
+    }
     if let Err(stop) = budget.poll(host) {
         return Err(stop.fault());
     }
@@ -573,9 +673,7 @@ where
             continue;
         };
         if let Some(agent) = agent {
-            let Some(token) = NonZeroU32::new(slot) else {
-                return Err(Fault::InvalidState);
-            };
+            let token = heap.wait_token(promise.id())?;
             match agent.selected(host, budget, token).await {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -596,39 +694,10 @@ where
     if now.as_millis() < at.as_millis() {
         Ok(NextTimeout::PendingAt(at.as_millis()))
     } else {
-        Ok(NextTimeout::Due(ObjectId::new(slot)))
+        Ok(NextTimeout::Due(
+            pin!(Ready::prepare(cx, ObjectId::new(slot), Reason::Timeout)).await?,
+        ))
     }
-}
-
-/// Release a single pending registration. The caller holds the realm
-/// lease and invokes this intrinsic resolver with a primitive immediately.
-/// The resolver cannot call guest code or assimilate a thenable.
-fn wake<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    id: ObjectId,
-) -> Result<ObjectId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let ObjectKind::Promise(mut promise) = heap.kind(id)? else {
-        return Err(Fault::InvalidState);
-    };
-    let Some(waiter) = promise.waiter() else {
-        return Err(Fault::InvalidState);
-    };
-    let ObjectKind::PromiseFunction(Function::Resolve(pair)) = heap.kind(waiter.resolve)? else {
-        return Err(Fault::InvalidState);
-    };
-    if pair != Promise::new(id).1 {
-        return Err(Fault::InvalidState);
-    }
-    heap.transition(host, budget, id, |budget| {
-        promise.wake(budget, pair)?;
-        Ok(ObjectKind::Promise(promise))
-    })?;
-    Ok(waiter.resolve)
 }
 
 async fn deadline<H, E>(
@@ -657,7 +726,7 @@ where
 }
 
 /// The guest primitive used for both synchronous and asynchronous completion.
-pub const fn message(reason: Reason) -> &'static str {
+const fn message(reason: Reason) -> &'static str {
     match reason {
         Reason::Notify => "ok",
         Reason::Timeout => "timed-out",

@@ -11,7 +11,7 @@ use std::thread;
 
 use jillclimb_wasm_host::{Local, run, wat};
 use willclimb::{
-    Error, Extern, HostError, Limit, Limits, Policy, Reference, Resource, Store, Trap, Value, parse,
+    EqRef, Error, HostError, Limit, Limits, Policy, Reference, Resource, Store, Trap, Value, parse,
 };
 
 const ADD: &str = include_str!("example_cases/add.wat");
@@ -35,7 +35,7 @@ where
             Poll::Ready(value) => return value,
             Poll::Pending => {
                 let ticket = host.pump.request().unwrap();
-                ticket.grant(ticket.request().minimum).unwrap();
+                ticket.grant_minimum().unwrap();
             }
         }
     }
@@ -61,7 +61,10 @@ fn parse_borrowed_parts() {
     let copy = fund(&host, store.parse_parts(&parts, &mut split))
         .unwrap()
         .unwrap();
-    assert_eq!(copy.view().bytes, original.view().bytes);
+    assert_eq!(
+        copy.checked_image(&host).unwrap().view().bytes,
+        original.checked_image(&host).unwrap().view().bytes,
+    );
     assert_eq!(split.bytes, plain.bytes);
     assert_eq!(plain.work - split.work, parts.len());
 
@@ -69,8 +72,23 @@ fn parse_borrowed_parts() {
         work: 1,
         ..Limits::default()
     };
-    let rejected = fund(&host, store.parse_parts(&[&[], &[]], &mut tiny)).unwrap();
-    assert_eq!(rejected.err(), Some(willclimb::ParseError::Limit));
+    // Empty pieces cost verification work even when storage is unlimited.
+    let rejected = fund(&host, store.parse_parts(&[&[], &[]], &mut tiny));
+    assert_eq!(rejected.err(), Some(Error::Limit(Resource::VerifyWork)));
+    assert_eq!(tiny.work, 0);
+
+    // Reading the source length leaves no work either, but storage fails first.
+    let mut no_storage = Limits {
+        work: bytes.len(),
+        bytes: 0,
+    };
+    let rejected = fund(&host, store.parse(&bytes, &mut no_storage));
+    assert_eq!(rejected.err(), Some(Error::Limit(Resource::MemoryBytes)));
+    assert_eq!(no_storage.work, 0);
+    let retry = fund(&host, store.parse_parts(&parts, &mut split))
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.checked_image(&host).unwrap().view().bytes, bytes);
 }
 
 /// The source can go away. Two stores borrow one immutable module and keep
@@ -86,31 +104,31 @@ fn compile_once_run_twice() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut second = Store::new(&second_host, policy);
     let b = fund(&second_host, second.instantiate(&module, |_, _, _| None)).unwrap();
-    let add = second.export(b, "add").unwrap();
+    let add = second.entry(b, "add").unwrap();
     let args = [Value::I32(20), Value::I32(22)];
     {
         let mut task = pin!(second.invoke(add, &args));
         assert!(poll(task.as_mut()).is_pending());
         let ticket = second_host.pump.request().unwrap();
-        assert_eq!(ticket.request().resource, Resource::Fuel);
-        let f = first.export(a, "add").unwrap();
-        assert_eq!(run(first.invoke(f, &args)).unwrap(), [Value::I32(42)]);
-        assert_eq!(run(first.invoke(f, &args)).unwrap(), [Value::I32(42)]);
-        ticket.grant(ticket.request().maximum).unwrap();
+        assert_eq!(ticket.request().resource(), Resource::Fuel);
+        let f = first.entry(a, "add").unwrap();
+        assert_eq!(run(first.invoke(f, &args)).unwrap().raw(), [Value::I32(42)]);
+        assert_eq!(run(first.invoke(f, &args)).unwrap().raw(), [Value::I32(42)]);
+        ticket.grant_maximum().unwrap();
         thread::scope(|s| {
             s.spawn(move || {
-                assert_eq!(run(task).unwrap(), [Value::I32(42)]);
+                assert_eq!(run(task).unwrap().raw(), [Value::I32(42)]);
             })
             .join()
             .unwrap()
         });
     }
     assert_eq!(
-        first.global(first.export(a, "count").unwrap()),
+        first.global(first.global_entry(a, "count").unwrap()),
         Ok(Value::I32(2))
     );
     assert_eq!(
-        second.global(second.export(b, "count").unwrap()),
+        second.global(second.global_entry(b, "count").unwrap()),
         Ok(Value::I32(1))
     );
     assert!(first.spent() > second.spent());
@@ -132,35 +150,39 @@ fn fund_every_transition() {
     let mut store = Store::new(&host, policy);
     let instance = fund(
         &host,
-        store.instantiate(&module, |_, ns, name| {
-            (ns == "app" && name == "echo").then_some(Extern::Host(1))
+        store.instantiate(&module, |s, ns, name| {
+            s.grant_host((ns == "app" && name == "echo").then_some(1)?)
         }),
     )
     .unwrap();
-    let entry = store.export(instance, "run").unwrap();
+    let entry = store.entry(instance, "run").unwrap();
     let before = store.live();
     let mut paused_after_call = false;
     {
         let mut task = pin!(store.invoke(entry, &[]));
         loop {
             if let Poll::Ready(out) = poll(task.as_mut()) {
-                assert_eq!(out.unwrap(), [Value::I32(42)]);
+                assert_eq!(out.unwrap().raw(), [Value::I32(42)]);
                 break;
             }
             let ticket = host.pump.request().unwrap();
             let request = ticket.request();
-            if request.resource == Resource::MemoryBytes
+            if request.resource() == Resource::MemoryBytes
                 && host.calls.load(SeqCst) == 1
-                && request.minimum.get() > 1
+                && request.minimum().get() > 1
             {
                 paused_after_call = true;
-                ticket.grant(NonZeroUsize::MIN).unwrap();
+                host.pump
+                    .request()
+                    .unwrap()
+                    .grant(NonZeroUsize::MIN)
+                    .unwrap();
                 assert!(ticket.grant(NonZeroUsize::MIN).is_err());
                 assert!(poll(task.as_mut()).is_pending());
                 let ticket = host.pump.request().unwrap();
-                ticket.grant(ticket.request().minimum).unwrap();
+                ticket.grant_minimum().unwrap();
             } else {
-                ticket.grant(request.minimum).unwrap();
+                ticket.grant(request.minimum()).unwrap();
             }
         }
     }
@@ -193,7 +215,7 @@ fn interrupt() {
             ticket
         };
         assert!(host.pump.request().is_none());
-        assert!(ticket.grant(ticket.request().minimum).is_err());
+        assert!(ticket.grant_minimum().is_err());
         assert_eq!(
             run(store.instantiate(&module, |_, _, _| None)),
             Err(Error::InvalidState)
@@ -212,19 +234,24 @@ fn trap_and_call_again() {
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
-    let write = store.export(instance, "write").unwrap();
-    let read = store.export(instance, "read").unwrap();
+    let write = store.entry(instance, "write").unwrap();
+    let read = store.entry(instance, "read").unwrap();
+    // Neither arity nor type rejection is a new entry. Only an accepted
+    // invocation may replace the host's result view.
+    assert_eq!(run(store.invoke(read, &[])).unwrap().raw(), [Value::I32(0)]);
     assert_eq!(run(store.invoke(write, &[])), Err(Error::Argument));
+    assert_eq!(store.value(0), Ok(Value::I32(0)));
     assert_eq!(
         run(store.invoke(write, &[Value::F32(0)])),
         Err(Error::Argument)
     );
-    assert_eq!(run(store.invoke(read, &[])).unwrap(), [Value::I32(0)]);
+    assert_eq!(store.value(0), Ok(Value::I32(0)));
+    assert_eq!(run(store.invoke(read, &[])).unwrap().raw(), [Value::I32(0)]);
     assert_eq!(
         run(store.invoke(write, &[Value::I32(9)])),
         Err(Error::Trap(Trap::Unreachable))
     );
-    assert_eq!(run(store.invoke(read, &[])).unwrap(), [Value::I32(9)]);
+    assert_eq!(run(store.invoke(read, &[])).unwrap().raw(), [Value::I32(9)]);
 }
 
 /// An absent service prevents linking, and binding to a denied service
@@ -238,8 +265,8 @@ fn denied_import() {
         run(store.instantiate(&module, |_, _, _| None)),
         Err(Error::Unlinkable)
     );
-    let instance = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(0)))).unwrap();
-    let entry = store.export(instance, "run").unwrap();
+    let instance = run(store.instantiate(&module, |s, _, _| s.grant_host(0))).unwrap();
+    let entry = store.entry(instance, "run").unwrap();
     assert_eq!(
         run(store.invoke(entry, &[])),
         Err(Error::Host(HostError::Denied))
@@ -255,8 +282,8 @@ fn host_suspension() {
     let module = parse(&host, &wat(CALL), Limits::default()).unwrap();
     for cancel in [false, true] {
         let mut store = Store::new(&host, Policy::default());
-        let instance = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(2)))).unwrap();
-        let entry = store.export(instance, "run").unwrap();
+        let instance = run(store.instantiate(&module, |s, _, _| s.grant_host(2))).unwrap();
+        let entry = store.entry(instance, "run").unwrap();
         let before = host.calls.load(SeqCst);
         let mut task = pin!(store.invoke(entry, &[]));
         assert!(poll(task.as_mut()).is_pending());
@@ -269,7 +296,7 @@ fn host_suspension() {
                 if cancel {
                     assert_eq!(result, Err(Error::Cancelled))
                 } else {
-                    assert_eq!(result.unwrap(), [Value::I32(42)])
+                    assert_eq!(result.unwrap().raw(), [Value::I32(42)])
                 }
             })
             .join()
@@ -290,8 +317,8 @@ fn overlapping_memory_copy() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut store = Store::new(&host, policy);
     let instance = fund(&host, store.instantiate(&module, |_, _, _| None)).unwrap();
-    let memory = store.export(instance, "mem").unwrap();
-    let entry = store.export(instance, "copy").unwrap();
+    let memory = store.memory_entry(instance, "mem").unwrap();
+    let entry = store.entry(instance, "copy").unwrap();
     let copy = |store: &mut Store<'_, Local>, args: [i64; 3]| {
         let before = store.spent();
         let args = args.map(Value::I64);
@@ -331,29 +358,29 @@ fn failed_growth() {
     let module = parse(&host, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
-    let grow = store.export(instance, "grow").unwrap();
-    let memory = store.export(instance, "mem").unwrap();
+    let grow = store.entry(instance, "grow").unwrap();
+    let memory = store.memory_entry(instance, "mem").unwrap();
     assert_eq!(
-        run(store.invoke(grow, &[Value::I64(0)])).unwrap(),
+        run(store.invoke(grow, &[Value::I64(0)])).unwrap().raw(),
         [Value::I64(0)]
     );
     let live = store.live();
     for n in [2, i64::MAX, -1, 1_i64 << 47] {
         assert_eq!(
-            run(store.invoke(grow, &[Value::I64(n)])).unwrap(),
+            run(store.invoke(grow, &[Value::I64(n)])).unwrap().raw(),
             [Value::I64(-1)]
         );
         assert_eq!(store.live(), live);
         assert!(store.memory(memory).unwrap().is_empty());
     }
     assert_eq!(
-        run(store.invoke(grow, &[Value::I64(1)])).unwrap(),
+        run(store.invoke(grow, &[Value::I64(1)])).unwrap().raw(),
         [Value::I64(0)]
     );
     assert_eq!(store.live(), live + 65_536);
     assert_eq!(store.memory(memory).unwrap().len(), 65_536);
     assert_eq!(
-        run(store.invoke(grow, &[Value::I64(-1)])).unwrap(),
+        run(store.invoke(grow, &[Value::I64(-1)])).unwrap().raw(),
         [Value::I64(-1)]
     );
 }
@@ -371,10 +398,10 @@ fn hard_limits() {
             policy.set(resource, Limit::Finite(bound));
             let before = host.calls.load(SeqCst);
             let mut store = Store::new(&host, policy);
-            let result = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(1))));
+            let result = run(store.instantiate(&module, |s, _, _| s.grant_host(1)));
             let result = result.and_then(|instance| {
-                let entry = store.export(instance, "run").unwrap();
-                run(store.invoke(entry, &[])).map(<[Value]>::to_vec)
+                let entry = store.entry(instance, "run").unwrap();
+                run(store.invoke(entry, &[])).map(|v| v.iter().collect::<Vec<_>>())
             });
             if bound == 0 {
                 let error = if resource == Resource::Frames {
@@ -404,14 +431,15 @@ fn host_type_checks() {
     )
     .unwrap();
     let mut store = Store::new(&host, Policy::default());
-    let instance = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(1)))).unwrap();
+    let instance = run(store.instantiate(&module, |s, _, _| s.grant_host(1))).unwrap();
     let function = store.export(instance, "echo").unwrap();
     let global = store.export(instance, "g").unwrap();
-    assert_eq!(run(store.invoke(global, &[])), Err(Error::Argument));
-    assert_eq!(store.memory(global), Err(Error::Argument));
-    assert_eq!(store.global(function), Err(Error::Argument));
+    assert_eq!(global.func(), None);
+    assert_eq!(global.memory(), None);
+    assert_eq!(function.global(), None);
+    let function = store.entry(instance, "echo").unwrap();
     assert_eq!(
-        run(store.invoke(function, &[Value::Ref(Reference::Null)])),
+        run(store.invoke(function, &[Value::Ref(willclimb::HostRef::NULL)])),
         Err(Error::Argument)
     );
     assert_eq!(
@@ -419,30 +447,27 @@ fn host_type_checks() {
         Err(Error::Argument)
     );
     assert_eq!(host.calls.load(SeqCst), 1);
-    let make = store.export(instance, "struct").unwrap();
-    let [Value::Ref(Reference::Struct(id))] = run(store.invoke(make, &[])).unwrap() else {
-        panic!("unexpected result")
-    };
-    let id = *id;
-    let accept = store.export(instance, "accept").unwrap();
+    let make = store.entry(instance, "struct").unwrap();
+    let object = run(store.invoke(make, &[])).unwrap().get(0).unwrap();
+    assert!(matches!(
+        object.reference().unwrap().raw(),
+        Reference::Eq(EqRef::Struct(_))
+    ));
+    let accept = store.entry(instance, "accept").unwrap();
     for invalid in [
-        Reference::Array(id),
-        Reference::I31(u32::MAX),
-        Reference::Func(usize::MAX),
-        Reference::InternalExtern(usize::MAX),
-        Reference::Struct(usize::MAX),
-        Reference::Exn(usize::MAX),
+        function.value(),
+        Value::Ref(willclimb::HostRef::external(0)),
     ] {
-        assert_eq!(
-            run(store.invoke(accept, &[Value::Ref(invalid)])),
-            Err(Error::Argument)
-        );
+        assert_eq!(run(store.invoke(accept, &[invalid])), Err(Error::Argument));
+        assert_eq!(store.value(0), Ok(object));
     }
-    assert_eq!(
-        run(store.invoke(accept, &[Value::Ref(Reference::Struct(id))])),
-        Ok([].as_slice())
+    assert!(
+        run(store.invoke(accept, &[object]))
+            .unwrap()
+            .raw()
+            .is_empty()
     );
-    let null = store.export(instance, "null").unwrap();
+    let null = store.entry(instance, "null").unwrap();
     assert_eq!(run(store.invoke(null, &[])), Err(Error::Trap(Trap::Null)));
 }
 
@@ -461,11 +486,11 @@ fn cancel_during_growth() {
     policy.set(Resource::MemoryBytes, Limit::Finite(8192));
     let mut store = Store::new(&host, policy);
     let id = run(store.instantiate(&module, |_, _, _| None)).unwrap();
-    let grow = store.export(id, "grow").unwrap();
+    let grow = store.entry(id, "grow").unwrap();
     let mut task = pin!(store.invoke(grow, &[]));
     assert!(poll(task.as_mut()).is_pending());
     assert_eq!(
-        host.pump.request().unwrap().request().resource,
+        host.pump.request().unwrap().request().resource(),
         Resource::MemoryBytes
     );
     host.cancelled.store(true, SeqCst);
@@ -485,22 +510,24 @@ fn stepped_credit() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
     let mut store = Store::new(&host, policy);
-    let i = fund(
-        &host,
-        store.instantiate(&module, |_, _, _| Some(Extern::Host(1))),
-    )
-    .unwrap();
-    let f = store.export(i, "run").unwrap();
-    assert!(matches!(
-        fund(&host, store.begin_invoke(f, &[])),
-        Ok(Step::Call { key: 1, .. })
-    ));
-    assert_eq!(store.values().unwrap(), [Value::I32(41)]);
+    let i = fund(&host, store.instantiate(&module, |s, _, _| s.grant_host(1))).unwrap();
+    let f = store.entry(i, "run").unwrap();
+    let Step::Call(call) = fund(&host, store.begin_invoke(f, &[])).unwrap() else {
+        panic!("expected host call")
+    };
+    assert_eq!(call.key(), 1);
+    assert_eq!(store.arguments(&call).unwrap().raw(), [Value::I32(41)]);
     assert_eq!(
-        fund(&host, store.resume(Ok(&[Value::I32(41)]))),
+        fund(
+            &host,
+            store
+                .reply_to(call.suspension())
+                .unwrap()
+                .resume(Ok(&[Value::I32(41)]))
+        ),
         Ok(Step::Return)
     );
-    assert_eq!(store.values().unwrap(), [Value::I32(42)]);
+    assert_eq!(store.values().unwrap().raw(), [Value::I32(42)]);
     assert_eq!(host.calls.load(SeqCst), 0);
 }
 
@@ -517,19 +544,19 @@ fn consecutive_blocks() {
         policy.set(Resource::MemoryBytes, Limit::Finite(0));
         let mut store = Store::new(&host, policy);
         let instance = fund(&host, store.instantiate(&module, |_, _, _| None)).unwrap();
-        let f = store.export(instance, "dispatch").unwrap();
+        let f = store.entry(instance, "dispatch").unwrap();
         let mut grants = Vec::new();
         for (selector, result) in [(0, 20), (1, 21), (2, 22), (-1, 22)] {
             let args = [Value::I32(selector)];
             let mut task = pin!(store.invoke(f, &args));
             loop {
                 if let Poll::Ready(values) = poll(task.as_mut()) {
-                    assert_eq!(values.unwrap(), [Value::I32(result)]);
+                    assert_eq!(values.unwrap().raw(), [Value::I32(result)]);
                     break;
                 }
                 let ticket = host.pump.request().unwrap();
                 grants.push(ticket.request());
-                ticket.grant(ticket.request().minimum).unwrap();
+                ticket.grant_minimum().unwrap();
             }
         }
         let spent = store.spent();
@@ -539,8 +566,8 @@ fn consecutive_blocks() {
         for _ in 0..8 {
             assert!(poll(task.as_mut()).is_pending());
             let ticket = host.pump.request().unwrap();
-            assert_eq!(ticket.request().resource, Resource::Fuel);
-            ticket.grant(ticket.request().minimum).unwrap();
+            assert_eq!(ticket.request().resource(), Resource::Fuel);
+            ticket.grant_minimum().unwrap();
         }
         assert!(poll(task.as_mut()).is_pending());
         host.cancelled.store(true, SeqCst);
@@ -552,4 +579,52 @@ fn consecutive_blocks() {
         dispatch(include_str!("example_cases/empty_block.wat")),
         dispatch(include_str!("example_cases/typed_block.wat"))
     );
+}
+
+/// Each variable-length target vector costs one fuel per entry regardless of selection.
+#[test]
+fn metered_vectors() {
+    for branches in [true, false] {
+        let mut baseline = None;
+        for count in [0, 1, 2, 127, 128, 255, 1024, 16384] {
+            let program = if branches {
+                format!(
+                    include_str!("example_cases/metered_branches.wat.in"),
+                    labels = "0 ".repeat(count)
+                )
+            } else {
+                format!(
+                    include_str!("example_cases/metered_handlers.wat.in"),
+                    handlers = include_str!("example_cases/catch_all.raw.wat").repeat(count)
+                )
+            };
+            let bytes = wat(&program);
+            let host = Local::default();
+            let module = parse(&host, &bytes, Limits::default()).unwrap();
+            let mut policy = Policy::default();
+            policy.set(Resource::Fuel, Limit::Finite(0));
+            let mut store = Store::new(&host, policy);
+            let instance = fund(&host, store.instantiate(&module, |_, _, _| None)).unwrap();
+            let f = store.entry(instance, "run").unwrap();
+            let before = store.spent();
+            let mut requests = Vec::new();
+            {
+                let mut invocation = pin!(store.invoke(f, &[]));
+                loop {
+                    if let Poll::Ready(result) = poll(invocation.as_mut()) {
+                        assert!(result.unwrap().raw().is_empty());
+                        break;
+                    }
+                    let ticket = host.pump.request().unwrap();
+                    requests.push(ticket.request().minimum());
+                    ticket.grant_minimum().unwrap();
+                }
+            }
+            let spent = store.spent() - before;
+            if count > 2 {
+                assert_eq!(requests.iter().filter(|n| n.get() == count).count(), 1);
+            }
+            assert_eq!(spent, *baseline.get_or_insert(spent) + count);
+        }
+    }
 }

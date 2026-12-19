@@ -15,6 +15,7 @@ use jillclimb_value::{BigIntId, PropertyKey, Value};
 #[derive(Clone, Copy)]
 enum Change {
     Replace(u16),
+    Redirect(u16),
     Cancel,
 }
 
@@ -45,6 +46,7 @@ impl<'a> HeapHost for &'a ChangingHost {
             host: self,
             original: Local.string_units(count).await?,
             alternate: Local.string_units(count).await?,
+            saved: None,
         })
     }
 }
@@ -53,22 +55,33 @@ struct Units<'a> {
     host: &'a ChangingHost,
     original: Vec<u16>,
     alternate: Vec<u16>,
+    saved: Option<u16>,
 }
 
 impl AsRef<[u16]> for Units<'_> {
     fn as_ref(&self) -> &[u16] {
+        if self.saved.is_some() && self.host.armed.load(Relaxed) {
+            return &self.alternate;
+        }
         &self.original
     }
 }
 
 impl AsMut<[u16]> for Units<'_> {
     fn as_mut(&mut self) -> &mut [u16] {
+        if let Some(unit) = self.saved.take() {
+            self.original[1] = unit;
+        }
         if self.host.armed.swap(false, Relaxed) {
+            assert_eq!(&self.original[..2], &b"A?".map(u16::from));
             match self.host.change {
                 Change::Replace(unit) => {
-                    // Violate the stable-view contract without changing capacity.
+                    // Encoding must recheck size even at the admitted address.
                     self.alternate.copy_from_slice(&self.original);
-                    assert_eq!(&self.alternate[..2], &b"A?".map(u16::from));
+                    self.saved = Some(std::mem::replace(&mut self.original[1], unit));
+                }
+                Change::Redirect(unit) => {
+                    self.alternate.copy_from_slice(&self.original);
                     self.alternate[1] = unit;
                     return &mut self.alternate;
                 }
@@ -163,8 +176,8 @@ fn guest_conversion() {
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
     ready(heap.reserve(&Local, &mut budget, roots + 8, 64)).unwrap();
     heap.initialize_roots(&Local, &mut budget).unwrap();
-    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-    heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+    let symbol = heap
+        .create_well_known(&Local, &mut budget, WellKnownSymbol::ToPrimitive)
         .unwrap();
     let object = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -325,6 +338,9 @@ fn recheck_output_after_view_changes() {
     let encoded = b"A%3F".map(u16::from);
     for policy in [Policy::default(), Policy::permissive()] {
         for (change, expected) in [
+            // Reject a different backing even if the encoded length fits.
+            (Change::Redirect(u16::from(b'#')), Fault::InvalidState),
+            (Change::Redirect(0xf1), Fault::InvalidState),
             (Change::Replace(u16::from(b'B')), Fault::InvalidState),
             (Change::Replace(0xf1), Fault::Capacity),
             (Change::Replace(0xd800), Fault::InvalidState),
@@ -349,18 +365,39 @@ fn recheck_output_after_view_changes() {
                 ready(call(&host, &mut budget, &mut heap, method, frame(&args))).unwrap_err();
             assert_eq!(error, expected);
             assert!(!host.armed.load(Relaxed));
+            assert!(budget.used(Resource::Fuel) > fuel);
+            if let Change::Replace(unit) = change {
+                // The old spelling from a different address cannot repair the view.
+                host.armed.store(true, Relaxed);
+                assert!(matches!(heap.string(text), Err(Fault::InvalidState)));
+                host.armed.store(false, Relaxed);
+                assert_eq!(heap.string(text).unwrap()[1], unit);
+                // Another writable loan restores the host edit without publishing text.
+                assert!(matches!(
+                    heap.write_string(&host, &mut budget, None, 0, |_, _, _| Err(
+                        Fault::Unsupported
+                    )),
+                    Err(Fault::Unsupported)
+                ));
+            }
             assert_eq!(heap.string(text).unwrap(), initial);
             assert_eq!(heap.slot_count().unwrap(), before);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert!(budget.used(Resource::Fuel) > fuel);
             if matches!(change, Change::Cancel) {
                 host.cancelled.store(false, Relaxed);
                 assert_eq!(budget.check(&host), Err(Fault::Cancelled));
                 let mut retry = Budget::new(&policy);
+                // Copies have their own live storage charge. Matching the
+                // cancelled meter's totals alone cannot transfer ownership.
+                heap = ready(heap.duplicate(&host, retry.host_setup().budget())).unwrap();
+                assert_eq!(retry.used(Resource::MemoryBytes), memory);
                 for &resource in Resource::ALL {
-                    retry
-                        .charge(&host, resource, budget.used(resource))
-                        .unwrap();
+                    if resource != Resource::MemoryBytes {
+                        retry
+                            .charge(&host, resource, budget.used(resource))
+                            .unwrap();
+                    }
+                    assert_eq!(retry.used(resource), budget.used(resource));
                 }
                 budget = retry;
             }

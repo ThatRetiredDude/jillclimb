@@ -1,7 +1,7 @@
 if (W.Module.imports(mod)[0].name !== "effect") throw 7;
 if (W.Module.exports(mod)[0].name !== "mem") throw 8;
 if (glob.value !== obj || calls !== 1) throw 1;
-new W.Instance(unused);
+if (!(new constructUnused() instanceof W.Instance)) throw 9;
 if (inst.exports.mem.buffer !== array.buffer) throw 2;
 if (!wait.async || before[1] !== 42 || Atomics.notify(after, 0) !== 1) throw 3;
 before[2] = 41;

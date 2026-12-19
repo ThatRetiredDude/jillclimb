@@ -67,7 +67,7 @@ impl<I: Iterator<Item = char>> Iterator for Units<'_, I> {
 /// or string literal. Each pass takes work linear in the original byte length.
 pub fn units(raw: &str) -> Result<impl Iterator<Item = u16> + Clone, Error> {
     if raw.starts_with(['\'', '"']) {
-        let token = jillclimb_literal::scan(raw).map_err(|_| Error::InvalidState)?;
+        let token = jillclimb_literal::scan(raw.into()).map_err(|_| Error::InvalidState)?;
         let cooked = token.cooked().ok_or(Error::InvalidState)?;
         return Ok(Units::String(cooked));
     }

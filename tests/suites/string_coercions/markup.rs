@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{CompileOptions, Policy, Realm, ValueHandle, compile};
 use jillclimb_host::{Local, run};
 
 const METHODS: [(&str, &str, &str); 13] = [
@@ -30,7 +30,7 @@ fn check(source: &str, expected: &[u16]) {
         };
         let program = run(compile(&Local, source, options, &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
-        let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!("missing primitive string");
         };
         realm

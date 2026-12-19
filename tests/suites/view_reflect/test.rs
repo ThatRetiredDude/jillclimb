@@ -232,6 +232,13 @@ fn descriptor_trap_resizes_target() {
     cases(&[include_str!("cases/descriptor_trap_resizes_target.js")]);
 }
 
+/// Ordinary and indexed fallbacks retain the original descriptor after
+/// key coercion. Only omitted receivers default to the target.
+#[test]
+fn original_operands() {
+    cases(&[include_str!("cases/original_operands.js")]);
+}
+
 /// Even a flags-only query observes descriptor conversion once per key.
 /// A transparent outer proxy cannot bypass the inner handler.
 #[test]

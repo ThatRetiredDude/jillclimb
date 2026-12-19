@@ -4,16 +4,16 @@
 use std::collections::TryReserveError;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{DateTimeFormatMethod, Intrinsic};
-use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -507,4 +507,126 @@ fn repeated_hour() {
             assert_eq!(js.string(backwards), "01:30 GMT-05:00");
         }
     }
+}
+
+/// A substituted payer cannot authorize a formatter's implicit clock request.
+#[test]
+fn clock_payer() {
+    let mut js = Realm::new();
+    let fmt = js.build(Value::Undefined, Value::Undefined);
+    let mut other = Budget::new(&Policy::permissive());
+    let call = Call {
+        receiver: fmt,
+        new_target: None,
+        args: &[],
+    };
+    let result = ready(jillclimb_date_format_call::invoke(
+        &Local,
+        &mut other,
+        &mut js.heap,
+        id(fmt),
+        call,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+    let result = ready(jillclimb_date_format_call::begin(
+        &Local,
+        &mut other,
+        &mut js.heap,
+        DateTimeFormatMethod::FormatToParts,
+        call,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    let result = ready(jillclimb_date_format_call::locale(
+        &Local,
+        &mut other,
+        &mut js.heap,
+        jillclimb_date_format_call::TemporalClass::PlainDate,
+        call,
+    ));
+    assert!(matches!(result, Err(Fault::InvalidState)));
+    assert_eq!(other.used(Resource::Fuel), 0);
+}
+
+/// Only the issuing heap may accept a coercion result or its abrupt completion.
+#[test]
+fn conversion_owner() {
+    let mut js = Realm::new();
+    let mut other = Realm::new();
+    let fmt = js.build(Value::Undefined, Value::Undefined);
+    assert_eq!(fmt, other.build(Value::Undefined, Value::Undefined));
+    let call = Call {
+        receiver: fmt,
+        new_target: None,
+        args: &[fmt],
+    };
+    let CallStep::Call { resume, .. } = ready(jillclimb_date_format_call::invoke(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        id(fmt),
+        call,
+    ))
+    .unwrap() else {
+        panic!("expected conversion")
+    };
+    let before = other.budget.used(Resource::Fuel);
+    let step = ready(jillclimb_date_format_call::resume(
+        &Local,
+        &mut other.budget,
+        &mut js.heap,
+        resume,
+        Ok(Value::Null),
+    ));
+    assert!(matches!(step, Err(Fault::InvalidState)));
+    for result in [Ok(Value::Null), Err(fmt)] {
+        let step = ready(jillclimb_date_format_call::resume(
+            &Local,
+            &mut other.budget,
+            &mut other.heap,
+            resume,
+            result,
+        ));
+        assert!(matches!(step, Err(Fault::InvalidState)), "{step:?}");
+    }
+    assert_eq!(other.budget.used(Resource::Fuel), before);
+    let step = ready(jillclimb_date_format_call::resume(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        resume,
+        Ok(Value::Null),
+    ))
+    .unwrap();
+    assert_eq!(complete(step), BuiltinStep::Return(js.text("1/1/1970")));
+}
+
+/// The end value must survive a guest call during conversion of the start.
+#[test]
+fn range_end() {
+    let mut js = Realm::new();
+    let fmt = js.build(Value::Undefined, Value::Undefined);
+    let call = Call {
+        receiver: fmt,
+        new_target: None,
+        args: &[fmt, Value::Null],
+    };
+    let CallStep::Call { resume, .. } = ready(jillclimb_date_format_call::begin(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        DateTimeFormatMethod::FormatRange,
+        call,
+    ))
+    .unwrap() else {
+        panic!("expected conversion")
+    };
+    let step = ready(jillclimb_date_format_call::resume(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        resume,
+        Ok(Value::Null),
+    ))
+    .unwrap();
+    assert_eq!(complete(step), BuiltinStep::Return(js.text("1/1/1970")));
 }

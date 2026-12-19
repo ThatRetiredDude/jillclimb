@@ -1,0 +1,13 @@
+(module
+  (func
+    block
+      block (result i64)
+        i64.const 1
+      end
+      drop
+      block (result i32)
+        block end
+        @ty@.const 2
+      end
+      drop
+    end))

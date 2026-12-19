@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "number_round_test",
@@ -7,5 +8,13 @@ host_test(
         "//jillclimb/runtime/builtins/number_round",
         "//jillclimb/runtime/builtins/number_style",
         "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
+    name = "rounding_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/number_round",
     ],
 )

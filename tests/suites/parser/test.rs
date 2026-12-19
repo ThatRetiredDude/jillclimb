@@ -18,7 +18,9 @@ use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
 #[derive(Default)]
 struct Storage {
     requests: AtomicUsize,
+    clear_strict: bool,
     fail_at: usize,
+    alternate: Option<(Vec<Node>, Arc<AtomicBool>)>,
     mode: Mode,
     cancelled: AtomicBool,
     resize: Option<(usize, Arc<AtomicIsize>)>,
@@ -38,11 +40,19 @@ impl Storage {
             data.push(T::default());
             delta = Some(Arc::clone(change));
         }
+        let inline = if count == 1 && delta.is_none() {
+            data.pop()
+        } else {
+            None
+        };
         Ok(Views {
             data,
+            inline,
             count,
             delta,
             checked: false,
+            rewrite: None,
+            alternate: None,
         })
     }
 
@@ -80,7 +90,20 @@ impl NodeHost for Storage {
     type Error = io::Error;
     type ParseNodes = Views<Node>;
     async fn parse_nodes(&self, slots: usize) -> io::Result<Self::ParseNodes> {
-        self.syntax(slots).await
+        let mut nodes = self.syntax(slots).await?;
+        if let Some((alternate, switch)) = &self.alternate {
+            let mut other = alternate.clone();
+            other.resize(slots, Node::default());
+            nodes.alternate = Some((other, Arc::clone(switch)));
+        }
+        if self.clear_strict {
+            nodes.rewrite = Some(|nodes| {
+                for node in nodes {
+                    node.strict = false;
+                }
+            });
+        }
+        Ok(nodes)
     }
 }
 
@@ -93,10 +116,13 @@ impl ParseFrameHost for Storage {
 }
 
 struct Views<T> {
+    inline: Option<T>,
     data: Vec<T>,
     count: usize,
     delta: Option<Arc<AtomicIsize>>,
     checked: bool,
+    rewrite: Option<fn(&mut [T])>,
+    alternate: Option<(Vec<T>, Arc<AtomicBool>)>,
 }
 
 impl<T> Views<T> {
@@ -112,6 +138,14 @@ impl<T> Views<T> {
 
 impl<T> AsRef<[T]> for Views<T> {
     fn as_ref(&self) -> &[T] {
+        if let Some((other, switch)) = &self.alternate
+            && switch.load(Relaxed)
+        {
+            return other;
+        }
+        if let Some(item) = &self.inline {
+            return std::slice::from_ref(item);
+        }
         &self.data[..self.length()]
     }
 }
@@ -119,7 +153,15 @@ impl<T> AsRef<[T]> for Views<T> {
 impl<T> AsMut<[T]> for Views<T> {
     fn as_mut(&mut self) -> &mut [T] {
         let length = self.length();
+        if self.checked
+            && let Some(rewrite) = self.rewrite
+        {
+            rewrite(&mut self.data);
+        }
         self.checked = true;
+        if let Some(item) = &mut self.inline {
+            return std::slice::from_mut(item);
+        }
         &mut self.data[..length]
     }
 }
@@ -973,6 +1015,73 @@ fn changed_nodes_during_private_resolution() {
             assert_eq!(budget.used(Resource::ParseWork), 2 * spent);
             assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
             assert!(tree.nodes().unwrap().len() < tree.storage_bytes() / size_of::<Node>());
+        }
+    }
+}
+
+/// Moving a tree with inline nodes preserves the view and its charge.
+#[test]
+fn move_inline_tree() {
+    let mut budget = Budget::new(&Policy::permissive());
+    let tree = run(parse(
+        &Storage::default(),
+        &mut budget,
+        include_str!("cases/move_inline_tree.js"),
+        false,
+        false,
+    ))
+    .unwrap();
+    let moved = Box::new(tree);
+    assert_eq!(moved.nodes().unwrap()[0].kind, Kind::Script);
+    assert_eq!(budget.used(Resource::MemoryBytes), size_of::<Node>());
+}
+
+/// A resolver must not publish another equally long script in place of
+/// the nodes on which private-name and scope checks actually ran.
+#[test]
+fn substituted_nodes_during_private_resolution() {
+    let policy = Policy::permissive();
+    let other = run(parse(
+        &Storage::default(),
+        &mut Budget::new(&policy),
+        include_str!("cases/substituted_nodes_during_private_resolution.raw.js"),
+        false,
+        true,
+    ))
+    .unwrap();
+    let switch = Arc::new(AtomicBool::new(false));
+    let host = Storage {
+        alternate: Some((other.nodes().unwrap().to_vec(), Arc::clone(&switch))),
+        ..Storage::default()
+    };
+    let mut budget = Budget::new(&policy);
+    for swap in [true, false] {
+        switch.store(false, Relaxed);
+        let result = run(parse_eval(
+            &host,
+            &mut budget,
+            include_str!("cases/changed_nodes_during_private_resolution.raw.js"),
+            true,
+            EvalScope::Method,
+            |_, name| {
+                assert_eq!(name, "#p");
+                switch.store(swap, Relaxed);
+                Ok(true)
+            },
+        ));
+        if swap {
+            assert!(matches!(result, Err(ParseError::Fault(Fault::Capacity))));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        } else {
+            let tree = result.unwrap();
+            assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
+            assert_eq!(tree.nodes().unwrap().len(), other.nodes().unwrap().len());
+            // A later switch before lowering must also fail without losing
+            // the charge or preventing a retry on the original storage.
+            switch.store(true, Relaxed);
+            assert!(tree.nodes().is_none());
+            switch.store(false, Relaxed);
+            assert_ne!(tree.nodes().unwrap(), other.nodes().unwrap());
         }
     }
 }
@@ -2406,4 +2515,36 @@ fn parameter_directives() {
             (false, include_str!("cases/parameter_directives_18.raw.js")),
         ],
     );
+}
+
+/// Reopening a writable host view can erase directive strictness in place.
+#[test]
+fn preserve_strictness() {
+    let host = Storage {
+        clear_strict: true,
+        ..Storage::default()
+    };
+    let mut budget = Budget::new(&Policy::default());
+    for source in [
+        include_str!("cases/preserve_strictness.raw.js"),
+        include_str!("cases/preserve_strictness_2.raw.js"),
+    ] {
+        let result = run(parse(&host, &mut budget, source, false, false));
+        assert!(
+            matches!(result, Err(ParseError::Syntax(_))),
+            "{source}: {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    let tree = run(parse(
+        &host,
+        &mut budget,
+        include_str!("cases/preserve_strictness_3.js"),
+        false,
+        false,
+    ))
+    .unwrap();
+    assert!(tree.nodes().unwrap().last().unwrap().strict);
+    assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
 }

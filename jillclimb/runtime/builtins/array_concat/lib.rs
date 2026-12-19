@@ -15,10 +15,10 @@ use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
 
-type Step = CallStep<Resume>;
+type Step = CallStep<Phase>;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(jillclimb_array_like::Arguments, Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -62,7 +62,7 @@ impl Target {
                 Item::Check(Value::Object(source)) => {
                     let step = flag(host, budget, heap, source)?;
                     let CallStep::Complete(BuiltinStep::Return(flag)) = step else {
-                        return Ok(step.map_resume(|()| Resume(Phase::Spread(self, source))));
+                        return Ok(step.map_resume(|()| Phase::Spread(self, source)));
                     };
                     Item::Spread(source, flag)
                 }
@@ -94,7 +94,7 @@ impl Target {
                     let count = match length {
                         jillclimb_array_length::Step::Length(length) => length.get(),
                         jillclimb_array_length::Step::Invoke(step) => {
-                            return Ok(step.map_resume(|r| Resume(Phase::Length(self, source, r))));
+                            return Ok(step.map_resume(|r| Phase::Length(self, source, r)));
                         }
                     };
                     let to = self.index;
@@ -111,7 +111,7 @@ impl Target {
                         mode: Mode::Sparse,
                     };
                     if let Some(step) = pin!(range.begin(host, budget, heap)).await? {
-                        return Ok(step.map_resume(|r| Resume(Phase::Copy(self, r))));
+                        return Ok(step.map_resume(|r| Phase::Copy(self, r)));
                     }
                     Item::Next
                 }
@@ -130,7 +130,7 @@ impl Target {
                     .await?;
                     self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
                     if let Some(step) = write {
-                        return Ok(step.map_resume(|r| Resume(Phase::Append(self, r))));
+                        return Ok(step.map_resume(|r| Phase::Append(self, r)));
                     }
                     Item::Next
                 }
@@ -146,7 +146,7 @@ impl Target {
         ))
         .await?;
         if let Some(step) = write {
-            return Ok(step.map_resume(|r| Resume(Phase::Setter(self.object, r))));
+            return Ok(step.map_resume(|r| Phase::Setter(self.object, r)));
         }
         Ok(Step::Complete(BuiltinStep::Return(Value::Object(
             self.object,
@@ -167,6 +167,23 @@ pub async fn begin<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_payer(budget)?;
+    let step = pin!(start(host, budget, heap, call)).await?;
+    step.try_map_resume(|next| {
+        let frame = jillclimb_array_like::Arguments::capture(heap, call.args)?;
+        Ok(Resume(frame, next))
+    })
+}
+
+async fn start<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
@@ -178,7 +195,7 @@ where
         return pin!(primitive(host, budget, heap, call)).await;
     };
     let step = pin!(jillclimb_array_species::begin(host, budget, heap, first, 0)).await?;
-    pin!(constructed(host, budget, heap, first, call, step)).await
+    pin!(constructed(host, budget, heap, first, call.args, step)).await
 }
 
 fn flag<H>(
@@ -222,7 +239,7 @@ where
             budget.check(host)?;
             batch.commit();
         }
-        return Ok(step.map_resume(|()| Resume(Phase::Spread(target, source))));
+        return Ok(step.map_resume(|()| Phase::Spread(target, source)));
     };
     let item = if jillclimb_coerce::to_boolean(&batch, value)? {
         Item::Spread(source, value)
@@ -232,7 +249,7 @@ where
             budget,
             &mut batch,
             object,
-            0,
+            jillclimb_array_like::ArrayIndex::ZERO,
             Value::Object(source),
         )?;
         target.index = 1;
@@ -251,13 +268,33 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
+    args: &[Value],
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Resume(frame, phase) = resume;
+    let (items, value) = match frame.reply(host, budget, heap, args, result).await? {
+        Ok(reply) => reply,
+        Err(reason) => return Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
+    };
+    let step = pin!(advance(host, budget, heap, phase, items, value)).await?;
+    Ok(step.map_resume(|next| Resume(frame, next)))
+}
+
+async fn advance<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    phase: Phase,
+    args: &[Value],
     value: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let (target, item) = match resume.0 {
+    let (target, item) = match phase {
         Phase::Species(first, next) => {
             let step = pin!(jillclimb_array_species::resume(
                 host,
@@ -267,7 +304,7 @@ where
                 Ok(value)
             ))
             .await?;
-            return pin!(constructed(host, budget, heap, first, call, step)).await;
+            return pin!(constructed(host, budget, heap, first, args, step)).await;
         }
         Phase::Spread(target, source) => (target, Item::Spread(source, value)),
         Phase::Length(target, source, next) => {
@@ -283,7 +320,7 @@ where
         }
         Phase::Copy(target, next) => {
             if let Some(step) = pin!(next.resume(host, budget, heap, value)).await? {
-                return Ok(step.map_resume(|r| Resume(Phase::Copy(target, r))));
+                return Ok(step.map_resume(|r| Phase::Copy(target, r)));
             }
             (target, Item::Next)
         }
@@ -300,7 +337,7 @@ where
             return Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))));
         }
     };
-    pin!(target.run(host, budget, heap, call.args, item)).await
+    pin!(target.run(host, budget, heap, args, item)).await
 }
 
 async fn constructed<H>(
@@ -308,14 +345,14 @@ async fn constructed<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     first: ObjectId,
-    call: Call<'_>,
+    args: &[Value],
     step: CallStep<jillclimb_array_species::Resume>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let CallStep::Complete(BuiltinStep::Return(result)) = step else {
-        return Ok(step.map_resume(|r| Resume(Phase::Species(first, r))));
+        return Ok(step.map_resume(|r| Phase::Species(first, r)));
     };
     let Value::Object(object) = result else {
         return Err(Fault::InvalidState);
@@ -325,12 +362,5 @@ where
         index: 0,
         argument: 0,
     };
-    pin!(target.run(
-        host,
-        budget,
-        heap,
-        call.args,
-        Item::Check(Value::Object(first))
-    ))
-    .await
+    pin!(target.run(host, budget, heap, args, Item::Check(Value::Object(first)))).await
 }

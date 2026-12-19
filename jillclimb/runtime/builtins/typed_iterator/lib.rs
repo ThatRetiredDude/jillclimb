@@ -10,8 +10,7 @@ use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, TypedArrayMethod};
-use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -21,8 +20,6 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 struct Cursor {
     iterator: ObjectId,
     source: ObjectId,
-    index: usize,
-    kind: ObjectKind,
 }
 
 impl Cursor {
@@ -36,17 +33,11 @@ impl Cursor {
         let kind = heap.kind(iterator)?;
         if let ObjectKind::ArrayIterator {
             array: Some(source),
-            index,
             ..
         } = kind
             && matches!(heap.kind(source)?, ObjectKind::TypedArray { .. })
         {
-            return Ok(Some(Self {
-                iterator,
-                source,
-                index,
-                kind,
-            }));
+            return Ok(Some(Self { iterator, source }));
         }
         Ok(None)
     }
@@ -112,13 +103,7 @@ where
 {
     let host = views.host;
     views.budget.check(host)?;
-    let Some(Cursor {
-        iterator,
-        source,
-        index,
-        kind: mut advanced,
-    }) = Cursor::get(views.heap, call.receiver)?
-    else {
+    let Some(Cursor { iterator, source }) = Cursor::get(views.heap, call.receiver)? else {
         return Ok(None);
     };
     views.budget.charge_fuel(host, 1).await?;
@@ -128,8 +113,12 @@ where
     let Some(length) = views.length(source)? else {
         return Ok(Some(TYPE_ERROR));
     };
-    let position = Length::new(index).ok_or(Fault::InvalidState)?;
-    let item = Item::advance(&mut advanced, position, length)?;
+    let cursor = views.heap.array_cursor(iterator)?;
+    if cursor.source() != source {
+        return Err(Fault::InvalidState);
+    }
+    let advanced = cursor.advance(views.heap, length)?;
+    let item = Item::for_step(&advanced);
     let value = if let Some(index) = item.element() {
         views.budget.charge_fuel(host, 1).await?;
         let raw = views
@@ -153,27 +142,15 @@ where
     // No guest calls occur between the current buffer witness and the
     // read. Storage requests can now suspend without exposing any change.
     pin!(item.reserve(host, views.budget, views.heap)).await?;
-    let mut batch = views.heap.batch();
-    let dest = &mut batch;
-    let stage = move |budget: &mut Budget, value| {
-        let batch = dest;
-        let result = item.create(host, budget, batch, value)?;
-        let publish = batch.prepare_kind(host, budget, iterator, advanced)?;
-        Ok((result, publish))
-    };
-    let (result, publish) = match value {
-        Element::Immediate(value) => stage(views.budget, value)?,
+    let staged = match value {
+        Element::Immediate(value) => {
+            jillclimb_bigint_result::Element::Immediate(host, views.budget, value)
+        }
         Element::Integer { bits, signed } => {
-            pin!(views.integers.intern64_with(
-                host,
-                views.budget,
-                bits,
-                signed,
-                |budget, id| stage(budget, Value::BigInt(id)),
-            ))
-            .await?
+            let prepared = pin!(views.integers.prepare64(host, views.budget, bits, signed)).await?;
+            jillclimb_bigint_result::Element::Integer(prepared)
         }
     };
-    publish();
+    let result = staged.item(views.heap, advanced)?;
     Ok(Some(BuiltinStep::Return(Value::Object(result))))
 }

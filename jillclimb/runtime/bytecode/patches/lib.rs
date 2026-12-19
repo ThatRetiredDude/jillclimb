@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 use core::num::NonZeroU32;
 
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{
     Condition, Constant, ConstantId, Function, FunctionId, Instruction, Limbs, ModuleEntry,
     ModuleEntryId, Register, Target,
@@ -21,7 +21,7 @@ pub trait RecordWrites {
         host: &Self::Host,
         budget: &mut Budget,
         capacity: u32,
-        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<E>>,
+        write: impl FnOnce(&mut [u8], LiteralWork<'_, Self::Host>) -> Result<usize, Fault<E>>,
     ) -> Result<Limbs, Fault<E>>;
     fn write_constant(&mut self, value: Constant) -> Result<ConstantId, Fault<Infallible>>;
     fn write_module_entry(
@@ -39,6 +39,23 @@ pub trait PendingWrites {
 
     fn reserve(&mut self, forward: Forward) -> Result<NonZeroU32, Self::Error>;
     fn resolve(&mut self, site: Site, forward: Forward, to: Target) -> Result<(), Self::Error>;
+}
+
+/// Literal encoding can spend compile work but cannot release the
+/// backing of a previously published program paid by the same budget.
+pub struct LiteralWork<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H: Cancellation> LiteralWork<'a, H> {
+    pub const fn new(host: &'a H, budget: &'a mut Budget) -> Self {
+        Self { host, budget }
+    }
+
+    pub fn step(&mut self) -> Result<(), Stop> {
+        self.budget.spend(self.host, Resource::CompileWork, 1)
+    }
 }
 
 /// An instruction whose control-flow destination has yet to be supplied.

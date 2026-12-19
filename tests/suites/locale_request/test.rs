@@ -2,19 +2,19 @@
 #![cfg(test)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
 use jillclimb_locale_list::Available;
 use jillclimb_locale_request::{Goal, ListResume, ListStep, Step};
 use jillclimb_numbering_system::System;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Partial};
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     hook: ObjectId,
 }
 
@@ -25,8 +25,7 @@ impl Realm {
         let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 64;
         ready(heap.reserve(&Local, &mut budget, slots, 256)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
-        let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+        heap.create_well_known(&Local, &mut budget, WellKnownSymbol::ToPrimitive)
             .unwrap();
         let hook = heap
             .create_object(
@@ -55,10 +54,7 @@ impl Realm {
             Descriptor::data(value).into()
         } else {
             Partial {
-                change: Change::Accessor {
-                    get: Some(Some(self.hook)),
-                    set: None,
-                },
+                change: Change::Getter(Some(self.hook)),
                 ..Partial::default()
             }
         };
@@ -170,7 +166,11 @@ fn abrupt(step: Step) -> BuiltinStep {
 fn selection_and_validation() {
     let mut r = Realm::new(&Policy::default());
     let private = r.text("qaa");
-    let locale = r.object(ObjectKind::Locale(private));
+    let locale = r
+        .heap
+        .batch()
+        .commit_locale(&Local, &mut r.budget, private, None)
+        .unwrap();
     r.property(locale, "toString", None);
     assert_eq!(
         selected(r.begin(Value::Object(locale), Goal::First)),
@@ -214,7 +214,7 @@ fn intercepted_presence() {
             .unwrap();
     }
     let proxy = r.object(ObjectKind::Proxy {
-        kind: ProxyKind::Object,
+        kind: ProxyKind::Constructor,
         slots: Some(ProxySlots {
             target: r.hook,
             handler: r.hook,
@@ -506,17 +506,24 @@ fn selected_lease() {
             let mut limits = policy.clone();
             limits.set(Resource::Fuel, Limit::Finite(limit));
             let mut budget = Budget::new(&limits);
+            let mut heap = ready(r.heap.duplicate(&Local, budget.host_setup().budget())).unwrap();
+
             let result = ready(jillclimb_locale_list::with_selected(
                 &Local,
                 &mut budget,
-                &mut r.heap,
+                &mut heap,
                 Some(id),
                 |budget, tag| {
                     assert_eq!(tag, expected);
                     jillclimb_locale_list::system_keyword(&Local, budget, tag)
                 },
             ));
-            assert_eq!(r.heap.slot_count().unwrap(), slots);
+            assert_eq!(heap.slot_count().unwrap(), slots);
+            assert!(
+                heap.find(&Local, &mut r.budget, &expected)
+                    .unwrap()
+                    .is_none()
+            );
             match result {
                 Err(Fault::Exhausted(Resource::Fuel)) => checks += 1,
                 Ok(Some(Some(System::Arab))) => break,
@@ -540,4 +547,72 @@ fn selected_lease() {
                 .is_none()
         );
     }
+}
+
+/// Equal string slots in separate heaps cannot redirect a locale selection.
+#[test]
+fn retained_selection() {
+    let mut a = Realm::new(&Policy::default());
+    let mut b = Realm::new(&Policy::default());
+    let en = a.text("en");
+    let fr = b.text("fr");
+    assert_eq!(en, fr);
+    let list = a.object(ObjectKind::Ordinary);
+    a.property(list, "length", Some(Value::Number(2.0)));
+    a.property(list, "0", Some(Value::String(en)));
+    a.property(list, "1", None);
+    let step = a.begin(Value::Object(list), Goal::First);
+    let Step::Invoke(CallStep::Call { resume, .. }) = step else {
+        panic!("{step:?}")
+    };
+    let fuel = b.budget.used(Resource::Fuel);
+    for result in [Ok(Value::String(fr)), Err(Value::Null)] {
+        let wrong = ready(jillclimb_locale_request::resume(
+            &Local,
+            &mut b.budget,
+            &mut b.heap,
+            resume,
+            result,
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    }
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    assert!(matches!(a.resume(step, Ok(Value::String(en))), Step::Ready(Some(id)) if id == en));
+}
+
+/// A raw cursor also needs its original heap and payer before scanning.
+#[test]
+fn retained_cursor() {
+    let mut a = Realm::new(&Policy::default());
+    let mut b = Realm::new(&Policy::default());
+    let tag = a.text("en");
+    assert_eq!(tag, b.text("fr"));
+    let ListStep::Length { cursor, .. } = ready(jillclimb_locale_request::list(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        Value::String(tag),
+    ))
+    .unwrap() else {
+        panic!("expected a locale cursor")
+    };
+    let fuel = b.budget.used(Resource::Fuel);
+    for heap in [&mut b.heap, &mut a.heap] {
+        let wrong = ready(jillclimb_locale_request::next(
+            &Local,
+            &mut b.budget,
+            heap,
+            cursor,
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)));
+    }
+    assert_eq!(b.budget.used(Resource::Fuel), fuel);
+    let valid = ready(jillclimb_locale_request::next(
+        &Local,
+        &mut a.budget,
+        &mut a.heap,
+        cursor,
+    ))
+    .unwrap();
+    assert!(matches!(valid, ListStep::Item {language, ..} if &language[..2] == b"en"));
 }

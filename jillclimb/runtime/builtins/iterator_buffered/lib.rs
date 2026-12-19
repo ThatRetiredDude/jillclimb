@@ -7,12 +7,12 @@ use core::pin::pin;
 use jillclimb_array_like::{array_from_list, list_capacity};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
+use jillclimb_heap::{BufferedMode, Heap, HeapHost, ObjectKind, PendingGetter};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterator_argument::Width;
-use jillclimb_iterator_record::{Progress, Record};
+use jillclimb_iterator_record::{Acquisition, Progress, Record};
 use jillclimb_iterator_result::Resumption;
-use jillclimb_iterator_state::{BufferKind, Buffered, State};
+use jillclimb_iterator_state::{BufferKind, Buffered, Command, State};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -20,49 +20,103 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const DONE: BuiltinStep = BuiltinStep::Return(Value::Undefined);
 
 #[derive(Clone, Copy, Debug)]
+pub enum Method {
+    Chunks,
+    Windows,
+    Helper(Command),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Resume {
     pending: Pending,
+    origin: PendingGetter<()>,
     realms: Resumption,
 }
 
 impl Resume {
-    pub async fn resume<H>(
+    pub fn resume<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         registers: &mut [Value],
         result: Result<Value, Value>,
-    ) -> Result<WorkStep<Self>, Fault<H::Error>>
+    ) -> impl Future<Output = Result<WorkStep<Self>, Fault<H::Error>>>
     where
         H: HeapHost,
     {
+        Dispatch::Resume(self).run(host, budget, heap, registers, result)
+    }
+}
+
+enum Dispatch<'a> {
+    Begin(Method, Call<'a>),
+    Resume(Resume),
+}
+
+impl Dispatch<'_> {
+    async fn run<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_payer(budget)?;
+        // Identify the dispatch before putting a helper into its reading
+        // state. A later reply may only spend credit or finish that helper
+        // on the heap where the guest released its borrow.
+        let (realms, origin) = match self {
+            Self::Begin(..) => (Resumption::new(heap.realm()), heap.suspend_getter(())?),
+            Self::Resume(reply) => {
+                reply.origin.enter(heap)?;
+                (reply.realms, reply.origin)
+            }
+        };
         budget.charge_fuel(host, 1).await?;
-        self.realms.activate(heap)?;
+        realms.activate(heap)?;
         let mut cx = Context {
             host,
             budget,
             heap,
-            realms: self.realms,
+            realms,
         };
-        let work = match self.pending {
-            Pending::Begin(method) => pin!(cx.begin(call, method)).await,
-            Pending::Record(phase, pending) => {
-                let item = pending.resume(host, cx.budget, cx.heap, result)?;
-                cx.accept(phase, item, registers.len())
-            }
-            Pending::Store(visit, len, value) => cx.store(visit, len, value, registers, result),
+        let work = match self {
+            Self::Begin(method, call) => pin!(cx.begin(call, method)).await,
+            Self::Resume(reply) => match reply.pending {
+                Pending::Close(helper, next) => {
+                    let step = next.resume(host, cx.budget, cx.heap, result)?;
+                    cx.closing(helper, step)
+                }
+                Pending::Open(iterator, mode, pending) => {
+                    let first = pending.resume(host, cx.budget, cx.heap, result)?;
+                    Ok(acquire(iterator, mode, first))
+                }
+                Pending::Next(visit, pending) => {
+                    let item = pending.resume(host, cx.budget, cx.heap, result)?;
+                    cx.accept(visit, item, registers.len())
+                }
+                Pending::Store(visit, len, value) => cx.store(visit, len, value, registers, result),
+            },
         }?;
         let realms = cx.realms;
         let (helper, output) = match work {
-            Work::Step(step) => return Ok(step.map_resume(|pending| Self { pending, realms })),
-            Work::Create(buffer) => {
+            Work::Step(step) => {
+                return Ok(step.map_resume(|pending| Resume {
+                    pending,
+                    origin,
+                    realms,
+                }));
+            }
+            Work::Create(iterator, next, mode) => {
                 let prototype = heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let kind = ObjectKind::IteratorHelper(State::Buffered(buffer));
                 return heap
-                    .create_object(host, budget, kind, Some(prototype))
+                    .create_buffered_helper(host, budget, iterator, next, mode, Some(prototype))
                     .map(return_object);
             }
             Work::Report(helper, output) => (helper, output),
@@ -79,16 +133,10 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Begin(IteratorMethod),
-    Record(Phase, jillclimb_iterator_record::Resume),
+    Close(Option<ObjectId>, jillclimb_iterator_record::Closing),
+    Open(ObjectId, BufferedMode, jillclimb_iterator_record::Opening),
+    Next(Visit, jillclimb_iterator_record::Resume),
     Store(Visit, usize, Value),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Open(Buffered),
-    Next(Visit),
-    Close(Option<ObjectId>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +185,7 @@ impl Visit {
 
 enum Work {
     Step(WorkStep<Pending>),
-    Create(Buffered),
+    Create(ObjectId, Option<ObjectId>, BufferedMode),
     Report(ObjectId, Output),
 }
 
@@ -196,13 +244,8 @@ impl Output {
         let result = realms.create(host, budget, &mut batch, value, done)?;
         // A final partial row exhausts its source. Neither next nor
         // return may step or close that source again.
-        let state = if let Self::Full(mut buffer) = self {
-            buffer.kind = retain(host, budget, &mut batch, buffer.kind, registers)?;
-            State::Buffered(buffer)
-        } else {
-            State::Completed
-        };
-        batch.commit_kind(host, budget, helper, ObjectKind::IteratorHelper(state))?;
+        let row = matches!(self, Self::Full(_)).then_some(registers);
+        batch.commit_buffered_step(host, budget, helper, row)?;
         Ok(result)
     }
 }
@@ -238,44 +281,26 @@ impl<H: HeapHost> Context<'_, H> {
         }
     }
 
-    async fn begin(
-        &mut self,
-        call: Call<'_>,
-        method: IteratorMethod,
-    ) -> Result<Work, Fault<H::Error>> {
+    async fn begin(&mut self, call: Call<'_>, method: Method) -> Result<Work, Fault<H::Error>> {
         let Value::Object(iterator) = call.receiver else {
             return Ok(Work::Step(WorkStep::Run(CallStep::Complete(TYPE_ERROR))));
         };
-        if matches!(
-            method,
-            IteratorMethod::HelperNext | IteratorMethod::HelperReturn
-        ) {
-            return self.helper(iterator, method == IteratorMethod::HelperReturn);
-        }
-        let role = if method == IteratorMethod::Chunks {
-            Width::Chunk
-        } else if method == IteratorMethod::Windows {
-            Width::Window
-        } else {
-            return Err(Fault::InvalidState);
+        let role = match method {
+            Method::Helper(command) => return self.helper(iterator, command == Command::Return),
+            Method::Chunks => Width::Chunk,
+            Method::Windows => Width::Window,
         };
         let issue = match role.read(call.arg(0)) {
             Ok(width) => {
-                let kind = match role {
-                    Width::Chunk => Some(BufferKind::Chunks { yielded: false }),
+                let mode = match role {
+                    Width::Chunk => Some(BufferedMode::Chunks(width)),
                     Width::Window => self
                         .partial(call.arg(1))?
-                        .map(|partial| BufferKind::Windows { partial }),
+                        .map(|partial| BufferedMode::Windows { width, partial }),
                 };
-                if let Some(kind) = kind {
-                    let buffer = Buffered {
-                        iterator,
-                        next: None,
-                        width,
-                        kind,
-                    };
+                if let Some(mode) = mode {
                     let opened = Record::direct(self.host, self.budget, self.heap, iterator)?;
-                    return self.accept(Phase::Open(buffer), opened, 0);
+                    return Ok(acquire(iterator, mode, opened));
                 }
                 Diagnostic::Type("undersized must be 'only-full', 'allow-partial' or undefined")
             }
@@ -305,13 +330,11 @@ impl<H: HeapHost> Context<'_, H> {
         let ObjectKind::IteratorHelper(State::Buffered(buffer)) = self.heap.kind(helper)? else {
             return Err(Fault::InvalidState);
         };
-        let state = if returning && !buffer.yielded() {
-            State::Completed
-        } else {
+        if !returning || buffer.yielded() {
             self.realms.enter(self.heap, helper)?;
-            State::Executing
-        };
-        self.set(helper, state)?;
+        }
+        self.heap
+            .begin_buffered_step(self.host, self.budget, helper, buffer, returning)?;
         if returning {
             self.close(buffer.iterator, Some(helper), DONE)
         } else {
@@ -319,16 +342,10 @@ impl<H: HeapHost> Context<'_, H> {
         }
     }
 
-    fn set(&mut self, helper: ObjectId, state: State) -> Result<(), Fault<H::Error>> {
-        self.heap.transition(self.host, self.budget, helper, |_| {
-            Ok(ObjectKind::IteratorHelper(state))
-        })
-    }
-
     fn read(&mut self, visit: Visit, len: usize) -> Result<Work, Fault<H::Error>> {
         let record = Record::captured(visit.buffer.iterator, visit.buffer.next);
         let item = record.step(self.host, self.budget, self.heap)?;
-        self.accept(Phase::Next(visit), item, len)
+        self.accept(visit, Progress::Step(item), len)
     }
 
     fn close(
@@ -337,44 +354,55 @@ impl<H: HeapHost> Context<'_, H> {
         helper: Option<ObjectId>,
         outcome: BuiltinStep,
     ) -> Result<Work, Fault<H::Error>> {
-        let item =
-            jillclimb_iterator_record::close(self.host, self.budget, self.heap, iterator, outcome)?;
-        self.accept(Phase::Close(helper), item, 0)
+        let step = jillclimb_iterator_record::Closing::begin(
+            self.host,
+            self.budget,
+            self.heap,
+            iterator,
+            outcome,
+        )?;
+        self.closing(helper, step)
+    }
+
+    fn closing(
+        &mut self,
+        helper: Option<ObjectId>,
+        step: CallStep<jillclimb_iterator_record::Closing>,
+    ) -> Result<Work, Fault<H::Error>> {
+        if let Some(helper) = helper
+            && let CallStep::Complete(outcome) = step
+        {
+            if matches!(outcome, BuiltinStep::Return(_)) {
+                return Ok(Work::Report(helper, Output::Done));
+            }
+            self.heap
+                .finish_buffered_step(self.host, self.budget, helper)?;
+        }
+        Ok(Work::Step(WorkStep::Run(
+            step.map_resume(|r| Pending::Close(helper, r)),
+        )))
     }
 
     fn accept(
         &mut self,
-        phase: Phase,
+        visit: Visit,
         item: Progress,
         len: usize,
     ) -> Result<Work, Fault<H::Error>> {
-        match (phase, item) {
-            (_, Progress::Step(step)) => {
-                if let CallStep::Complete(outcome) = step {
-                    match phase {
-                        Phase::Close(Some(helper)) if matches!(outcome, BuiltinStep::Return(_)) => {
-                            return Ok(Work::Report(helper, Output::Done));
-                        }
-                        Phase::Close(Some(helper)) | Phase::Next(Visit { helper, .. }) => {
-                            self.set(helper, State::Completed)?;
-                        }
-                        Phase::Close(None) | Phase::Open(_) => (),
-                    }
+        match item {
+            Progress::Step(step) => {
+                if let CallStep::Complete(_) = step {
+                    self.heap
+                        .finish_buffered_step(self.host, self.budget, visit.helper)?;
                 }
                 Ok(Work::Step(WorkStep::Run(
-                    step.map_resume(|pending| Pending::Record(phase, pending)),
+                    step.map_resume(|pending| Pending::Next(visit, pending)),
                 )))
             }
-            (Phase::Open(mut buffer), Progress::Opened(record)) => {
-                buffer.next = record.next_method();
-                Ok(Work::Create(buffer))
-            }
-            (Phase::Next(visit), Progress::Value(value)) => visit.prepare(len, value),
-            (Phase::Next(visit), Progress::Done) => Ok(visit.finish(len)),
-            _ => Err(Fault::InvalidState),
+            Progress::Value(value) => visit.prepare(len, value),
+            Progress::Done => Ok(visit.finish(len)),
         }
     }
-
     fn load_history(
         &mut self,
         full: u32,
@@ -414,63 +442,24 @@ pub fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: IteratorMethod,
+    method: Method,
     call: Call<'_>,
 ) -> impl Future<Output = Result<WorkStep<Resume>, Fault<H::Error>>>
 where
     H: HeapHost,
 {
-    Resume {
-        pending: Pending::Begin(method),
-        realms: Resumption::new(heap.realm()),
-    }
-    .resume(host, budget, heap, call, &mut [], Ok(Value::Undefined))
-}
-
-fn retain<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    kind: BufferKind,
-    items: &[Value],
-) -> Result<BufferKind, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    // Width-one windows never need history and produce the same rows as chunks.
-    if items.len() == 1 || matches!(kind, BufferKind::Chunks { .. }) {
-        return Ok(BufferKind::Chunks { yielded: true });
-    }
-    let rest = items.get(1..).ok_or(Fault::InvalidState)?;
-    if let BufferKind::Sliding { full, tail } = kind {
-        let list = if let Some(tail) = tail {
-            heap.argument_list_at(tail)?
-        } else {
-            heap.extend_list(host, budget, None)?
-        };
-        let last = *rest.last().ok_or(Fault::InvalidState)?;
-        let list = heap.extend_list(host, budget, Some((list, last)))?;
-        if heap.argument_count(list)? == rest.len() {
-            return Ok(BufferKind::Sliding {
-                full: list.index(),
-                tail: None,
-            });
-        }
-        return Ok(BufferKind::Sliding {
-            full,
-            tail: Some(list.index()),
-        });
-    }
-    let mut list = heap.extend_list(host, budget, None)?;
-    for &value in rest {
-        list = heap.extend_list(host, budget, Some((list, value)))?;
-    }
-    Ok(BufferKind::Sliding {
-        full: list.index(),
-        tail: None,
-    })
+    Dispatch::Begin(method, call).run(host, budget, heap, &mut [], Ok(Value::Undefined))
 }
 
 const fn return_object(id: ObjectId) -> WorkStep<Resume> {
     WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::Object(id))))
+}
+
+fn acquire(iterator: ObjectId, mode: BufferedMode, first: Acquisition) -> Work {
+    match first {
+        Acquisition::Opened(record) => Work::Create(iterator, record.next_method(), mode),
+        Acquisition::Step(step) => Work::Step(WorkStep::Run(
+            step.map_resume(|r| Pending::Open(iterator, mode, r)),
+        )),
+    }
 }

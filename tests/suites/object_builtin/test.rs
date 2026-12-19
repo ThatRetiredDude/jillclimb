@@ -2,20 +2,20 @@
 #![cfg(test)]
 
 use jillclimb_call::BuiltinStep::Return;
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, OwnQuery, Source};
+use jillclimb_heap::{ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_own_properties::{Properties, own_properties};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -78,6 +78,33 @@ impl Realm {
             jillclimb_array_like::array_from_list(&Local, &mut self.budget, &mut self.heap, values)
                 .unwrap(),
         )
+    }
+
+    fn attributes(
+        &self,
+        step: CallStep<jillclimb_object_builtin::Resume>,
+        target: Value,
+        name: Value,
+    ) -> jillclimb_object_builtin::Resume {
+        let CallStep::Forward {
+            callee,
+            receiver: Value::Undefined,
+            new_target: None,
+            args: Source::Own(OwnQuery::Attributes, object, key),
+            resume,
+        } = step
+        else {
+            panic!("expected own attributes, got {step:?}")
+        };
+        assert_eq!(
+            callee,
+            self.heap
+                .intrinsic(Intrinsic::ReflectGetOwnPropertyDescriptor)
+                .unwrap()
+        );
+        assert_eq!(Value::Object(object), target);
+        assert_eq!(key.value(), name);
+        resume
     }
 
     fn request(
@@ -271,7 +298,7 @@ impl Realm {
             &mut self.budget,
             &mut self.heap,
             state,
-            call,
+            call.args,
             result,
         ))
         .unwrap()
@@ -289,7 +316,7 @@ impl Realm {
             &mut self.budget,
             &mut self.heap,
             state,
-            call,
+            call.args,
             Ok(value),
         ));
         assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
@@ -432,16 +459,16 @@ fn tags() {
         realm.heap.string(tag).unwrap(),
         "[object Number]".encode_utf16().collect::<Vec<_>>()
     );
-    for mapped in [true, false] {
-        let args = realm
+    let target = realm.heap.intrinsic(Intrinsic::ArrayValues).unwrap();
+    for callee in [Some(target), None] {
+        ready(realm.heap.reserve(&Local, &mut realm.budget, 6, 12)).unwrap();
+        let (batch, args) = realm
             .heap
-            .create_object(
-                &Local,
-                &mut realm.budget,
-                ObjectKind::Arguments { mapped },
-                None,
-            )
+            .arguments(&Local, &mut realm.budget)
+            .unwrap()
+            .finish(callee)
             .unwrap();
+        batch.commit();
         let Return(Value::String(tag)) =
             realm.call(ObjectMethod::ToString, Value::Object(args), &[])
         else {
@@ -972,6 +999,67 @@ fn enumerable_getters() {
     assert!(!realm.heap.has_work());
 }
 
+/// A getter cannot redirect the last source, truncate a longer list, or
+/// add new work. A rejected reply must relinquish only its own key list.
+#[test]
+fn assign_keeps_later_sources() {
+    let mut realm = Realm::new();
+    let first = realm.object(Value::Null);
+    let last = realm.object(Value::Null);
+    let other = realm.object(Value::Null);
+    realm.put(last, "expected", Value::Boolean(true));
+    realm.put(other, "unexpected", Value::Boolean(true));
+    let getter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+    let name = realm.text("first");
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            Value::Object(first),
+            &[name, getter]
+        ),
+        Return(Value::Undefined)
+    );
+    for (length, reply_len) in [(3, 3), (2, 3), (4, 3), (4, 5)] {
+        let target = realm.object(Value::Null);
+        let target_value = Value::Object(target);
+        let original = [
+            target_value,
+            Value::Object(first),
+            Value::Object(last),
+            Value::Null,
+        ];
+        let replacement = [
+            target_value,
+            Value::Object(first),
+            Value::Object(other),
+            Value::Null,
+            Value::Null,
+        ];
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &original[..length],
+        };
+        let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::Assign, call) else {
+            panic!()
+        };
+        let reply = Call {
+            args: &replacement[..reply_len],
+            ..call
+        };
+        if length == 4 {
+            realm.reject_reply(resume, reply, Value::Boolean(true));
+            assert!(realm.descriptor(target, "first").is_none());
+        } else {
+            let step = realm.resume(resume, reply, Ok(Value::Boolean(true)));
+            assert!(matches!(step, CallStep::Complete(Return(value)) if value == target_value));
+            assert_eq!(realm.descriptor(target, "expected").is_some(), length == 3);
+        }
+        assert!(realm.descriptor(target, "unexpected").is_none());
+        assert!(!realm.heap.has_work());
+    }
+}
+
 /// Assign collects later keys only after previous getters have finished.
 /// A getter throw stops the remaining copies without undoing earlier writes.
 #[test]
@@ -1380,6 +1468,7 @@ fn staged_getters() {
             .delete(&Local, &mut realm.budget, list, key)
             .unwrap()
     );
+    let delivered = resume;
     let CallStep::Call {
         receiver: Value::Object(id),
         resume,
@@ -1390,6 +1479,20 @@ fn staged_getters() {
     };
     assert_eq!(id, later);
     assert!(realm.descriptor(target, "first").is_none());
+    // The property and its value getter have the same key. A stale
+    // property reply must not commit a substitute descriptor.
+    let fuel = realm.budget.used(Resource::Fuel);
+    let stale = ready(jillclimb_object_builtin::resume(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        delivered,
+        call.args,
+        Ok(Value::Object(attrs)),
+    ));
+    assert!(matches!(stale, Err(Fault::InvalidState)));
+    assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    assert!(realm.descriptor(target, "second").is_none());
     let CallStep::Complete(step) = realm.resume(resume, call, Ok(Value::Number(2.0))) else {
         panic!()
     };
@@ -1638,11 +1741,7 @@ fn proxy_enumeration() {
     let next = r.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
     let mut step = r.resume(next, call, Ok(list));
     for (key, desc) in [(a, hidden), (b, Value::Undefined), (c, visible)] {
-        let next = r.request(
-            step,
-            Intrinsic::ReflectGetOwnPropertyDescriptor,
-            &[proxy, key],
-        );
+        let next = r.attributes(step, proxy, key);
         step = r.resume(next, call, Ok(desc));
     }
     let next = r.request(step, Intrinsic::ReflectGet, &[proxy, c]);
@@ -1759,11 +1858,7 @@ fn prototype_reply_shapes() {
             for reply in [Value::Undefined, Value::Null] {
                 let mut step = r.begin(method, call);
                 if method == ObjectMethod::LookupGetter {
-                    let next = r.request(
-                        step,
-                        Intrinsic::ReflectGetOwnPropertyDescriptor,
-                        &[proxy, key],
-                    );
+                    let next = r.attributes(step, proxy, key);
                     step = r.resume(next, call, Ok(Value::Undefined));
                 }
                 let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
@@ -1912,6 +2007,9 @@ fn nested_namespace_definitions() {
 fn proxy_prototype_setters() {
     let mut r = Realm::new();
     let proxy = r.proxy();
+    // A successful setter must not return a nonexistent slot in a peer.
+    let mut peer = Realm::new();
+    assert!(peer.heap.check_value(proxy).is_err());
     let args = [proxy, Value::Null];
     for (method, arguments, success) in [
         (ObjectMethod::SetPrototypeOf, &args[..], proxy),
@@ -1925,6 +2023,9 @@ fn proxy_prototype_setters() {
         for applied in [true, false] {
             let step = r.begin(method, call);
             let next = r.request(step, Intrinsic::ReflectSetPrototypeOf, &args);
+            let fuel = peer.budget.used(Resource::Fuel);
+            peer.reject_reply(next, call, Value::Boolean(applied));
+            assert_eq!(peer.budget.used(Resource::Fuel), fuel);
             let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(applied)))
             else {
                 panic!()
@@ -1944,6 +2045,7 @@ fn proxy_prototype_setters() {
 fn primitive_prototype_queries() {
     let mut r = Realm::new();
     let proxy = r.proxy();
+    let setup_fuel = r.budget.used(Resource::Fuel);
     let receiver = Value::Number(5.0);
     let number = Value::Object(r.heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
     let slots = r.heap.slot_count().unwrap();
@@ -1961,29 +2063,25 @@ fn primitive_prototype_queries() {
         r.resume(next, call, Ok(number)),
         CallStep::Complete(Return(Value::Boolean(false)))
     ));
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    let result = ready(jillclimb_object_builtin::begin(
-        &Local,
-        &mut Budget::new(&policy),
-        &mut r.heap,
-        ObjectMethod::IsPrototypeOf,
-        call,
-    ));
-    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-    policy.set(Resource::Fuel, Limit::Finite(1));
-    let result = ready(jillclimb_object_builtin::begin(
-        &Local,
-        &mut Budget::new(&policy),
-        &mut r.heap,
-        ObjectMethod::IsPrototypeOf,
-        Call {
-            args: &[number],
-            ..call
-        },
-    ));
-    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
     assert_eq!(r.heap.slot_count().unwrap(), slots);
+    for (fuel, argument) in [(0, proxy), (1, number)] {
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, Limit::Finite(setup_fuel + fuel));
+        let mut bounded = Realm::with_policy(&policy);
+        assert_eq!(bounded.proxy(), proxy);
+        let result = ready(jillclimb_object_builtin::begin(
+            &Local,
+            &mut bounded.budget,
+            &mut bounded.heap,
+            ObjectMethod::IsPrototypeOf,
+            Call {
+                args: &[argument],
+                ..call
+            },
+        ));
+        assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        assert_eq!(bounded.heap.slot_count().unwrap(), slots);
+    }
 }
 
 /// Seal defines every key without a descriptor read. Freeze skips a
@@ -2019,11 +2117,7 @@ fn proxy_integrity_changes() {
             (sym, Value::Object(accessor)),
         ] {
             if method == ObjectMethod::Freeze {
-                let next = r.request(
-                    step,
-                    Intrinsic::ReflectGetOwnPropertyDescriptor,
-                    &[target, key],
-                );
+                let next = r.attributes(step, target, key);
                 step = r.resume(next, call, Ok(attrs));
                 if key == gone {
                     continue;
@@ -2095,11 +2189,7 @@ fn proxy_integrity_short_circuits() {
         let step = r.resume(next, call, Ok(Value::Boolean(false)));
         let next = r.request(step, Intrinsic::ReflectOwnKeys, &[target]);
         let step = r.resume(next, call, Ok(keys));
-        let next = r.request(
-            step,
-            Intrinsic::ReflectGetOwnPropertyDescriptor,
-            &[target, sym],
-        );
+        let next = r.attributes(step, target, sym);
         let step = r.resume(next, call, Ok(desc));
         if method == ObjectMethod::IsFrozen {
             assert!(matches!(
@@ -2107,11 +2197,7 @@ fn proxy_integrity_short_circuits() {
                 CallStep::Complete(Return(Value::Boolean(false)))
             ));
         } else {
-            let next = r.request(
-                step,
-                Intrinsic::ReflectGetOwnPropertyDescriptor,
-                &[target, tail],
-            );
+            let next = r.attributes(step, target, tail);
             assert!(matches!(
                 r.resume(next, call, Ok(Value::Undefined)),
                 CallStep::Complete(Return(Value::Boolean(true)))
@@ -2142,11 +2228,7 @@ fn proxy_accessor_lookup() {
     let data = r.attrs(true);
     for desc in [Value::Undefined, data] {
         let step = r.begin(ObjectMethod::LookupGetter, call);
-        let next = r.request(
-            step,
-            Intrinsic::ReflectGetOwnPropertyDescriptor,
-            &[proxy, key],
-        );
+        let next = r.attributes(step, proxy, key);
         let mut step = r.resume(next, call, Ok(desc));
         let expected = if matches!(desc, Value::Undefined) {
             let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
@@ -2195,7 +2277,11 @@ fn proxy_single_property() {
             ..call
         };
         let step = r.begin(method, call);
-        let next = r.request(step, Intrinsic::ReflectGetOwnPropertyDescriptor, &args[..2]);
+        let next = if method == ObjectMethod::GetOwnPropertyDescriptor {
+            r.request(step, Intrinsic::ReflectGetOwnPropertyDescriptor, &args[..2])
+        } else {
+            r.attributes(step, proxy, key)
+        };
         let CallStep::Complete(outcome) = r.resume(next, call, Ok(desc)) else {
             panic!()
         };
@@ -2343,49 +2429,61 @@ fn virtual_numeric_names() {
 #[test]
 fn accessor_publication() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let setup = || {
-            let mut r = Realm::with_policy(&policy);
+        let setup = |policy: &Policy| {
+            let mut r = Realm::with_policy(policy);
             let target = Value::Object(r.object(Value::Null));
             let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
             ready(r.heap.reserve(&Local, &mut r.budget, 2, 6)).unwrap();
             (r, target, getter)
         };
         let arg = Value::Number(984_307.0);
-        let (mut sample, target, getter) = setup();
+        let (mut sample, target, getter) = setup(&policy);
         let start = sample.budget.used(Resource::Fuel);
         assert_eq!(
             sample.call(ObjectMethod::DefineGetter, target, &[arg, getter]),
             Return(Value::Undefined)
         );
         let cost = sample.budget.used(Resource::Fuel) - start;
-        let (mut r, target, getter) = setup();
-        let args = [arg, getter];
-        let before = r.heap.slot_count().unwrap();
-        let call = Call {
-            receiver: target,
-            new_target: None,
-            args: &args,
-        };
         for limit in 0..=cost {
             let mut bounded = policy.clone();
-            bounded.set(Resource::Fuel, Limit::Finite(limit));
-            let mut budget = Budget::new(&bounded);
+            bounded.set(Resource::Fuel, Limit::Finite(start + limit));
+            let (mut r, target, getter) = setup(&bounded);
+            assert_eq!(r.budget.used(Resource::Fuel), start);
+            let args = [arg, getter];
+            let before = r.heap.slot_count().unwrap();
+            let call = Call {
+                receiver: target,
+                new_target: None,
+                args: &args,
+            };
             match ready(jillclimb_object_builtin::call(
                 &Local,
-                &mut budget,
+                &mut r.budget,
                 &mut r.heap,
                 ObjectMethod::DefineGetter,
                 call,
             )) {
                 Ok(Return(Value::Undefined)) => {
                     assert_eq!(limit, cost);
-                    break;
+                    let result = ready(jillclimb_object_builtin::call(
+                        &Local,
+                        r.budget.host_setup().budget(),
+                        &mut r.heap,
+                        ObjectMethod::LookupGetter,
+                        Call {
+                            args: &[arg],
+                            ..call
+                        },
+                    ))
+                    .unwrap();
+                    assert_eq!(result, Return(getter));
                 }
                 Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert!(limit < cost);
                     assert_eq!(r.heap.slot_count().unwrap(), before);
                     assert!(
                         r.heap
-                            .find_index(&Local, &mut r.budget, 984_307)
+                            .find_index(&Local, &mut Budget::new(&policy), 984_307)
                             .unwrap()
                             .is_none()
                     );
@@ -2393,10 +2491,6 @@ fn accessor_publication() {
                 other => panic!("unexpected publication {other:?}"),
             }
         }
-        assert_eq!(
-            r.call(ObjectMethod::LookupGetter, target, &[arg]),
-            Return(getter)
-        );
     }
 }
 
@@ -2463,17 +2557,28 @@ fn intercepted_locale_string() {
     let step = r.begin(ObjectMethod::ToLocaleString, call);
     let next = r.request(step, Intrinsic::ReflectGet, &[proxy, name, call.receiver]);
     assert_eq!(slots, r.heap.slot_count().unwrap());
+    // The getter already observed 7. A replacement invocation cannot
+    // supply a different receiver to the method it returned.
+    let replaced = Call {
+        receiver: Value::Number(8.0),
+        ..call
+    };
     let CallStep::Call {
         callee,
         receiver,
         resume,
         args: Arguments::None,
-    } = r.resume(next, call, Ok(Value::Object(target)))
+    } = r.resume(next, replaced, Ok(Value::Object(target)))
     else {
         panic!()
     };
     assert_eq!(callee, target);
     assert_eq!(receiver, call.receiver);
+    let mut peer = Realm::new();
+    let fuel = peer.budget.used(Resource::Fuel);
+    peer.reject_reply(next, call, Value::Object(target));
+    peer.reject_reply(resume, call, Value::Null);
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
     assert!(matches!(
         r.resume(resume, call, Err(Value::Null)),
         CallStep::Complete(BuiltinStep::Throw(Value::Null))
@@ -2513,12 +2618,25 @@ fn intercepted_bulk_definition() {
         let step = r.begin(ObjectMethod::DefineProperties, call);
         let next = r.request(step, Intrinsic::ReflectOwnKeys, &[source]);
         let mut step = r.resume(next, call, Ok(list));
+        // The initial proxy reply cannot introduce more definitions while
+        // the original list is checking its first property's descriptor.
+        let extra = r.text("extra");
+        let injected = r.array(&[extra]);
+        let fuel = r.budget.used(Resource::Fuel);
+        let memory = r.budget.used(Resource::MemoryBytes);
+        let stale = ready(jillclimb_object_builtin::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            next,
+            call.args,
+            Ok(injected),
+        ));
+        assert!(matches!(stale, Err(Fault::InvalidState)));
+        assert_eq!(r.budget.used(Resource::Fuel), fuel);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
         for key in [a, gone, b] {
-            let next = r.request(
-                step,
-                Intrinsic::ReflectGetOwnPropertyDescriptor,
-                &[source, key],
-            );
+            let next = r.attributes(step, source, key);
             if key == gone {
                 step = r.resume(next, call, Ok(Value::Undefined));
                 continue;
@@ -2618,7 +2736,7 @@ fn unpolled_nested_resumes() {
                 &mut r.budget,
                 &mut r.heap,
                 resume,
-                call,
+                call.args,
                 Ok(Value::Null),
             ));
             assert!(r.heap.has_work());
@@ -2629,4 +2747,277 @@ fn unpolled_nested_resumes() {
         assert_eq!(r.items(array), [name]);
         assert!(!r.heap.has_work());
     }
+}
+
+// A key hook cannot redirect a pending definition onto the same numbered
+// target in another heap or consume the peer's fuel.
+#[test]
+fn property_key_cannot_redirect_a_definition() {
+    let setup = || {
+        let mut realm = Realm::new();
+        let target = realm.object(Value::Null);
+        let attributes = realm.object(Value::Null);
+        realm.put(attributes, "value", Value::Boolean(true));
+        let key = realm.object(Value::Null);
+        let f = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+        realm.put(key, "toString", Value::Object(f));
+        let name = realm.text("property");
+        (
+            realm,
+            target,
+            [target, key, attributes].map(Value::Object),
+            name,
+        )
+    };
+    let (mut first, id, args, name) = setup();
+    let (mut peer, target, other, key) = setup();
+    assert_eq!((id, args, name), (target, other, key));
+    let call = Call {
+        receiver: Value::Null,
+        args: &args,
+        new_target: None,
+    };
+    let CallStep::Call { resume, .. } = first.begin(ObjectMethod::DefineProperty, call) else {
+        panic!()
+    };
+    let CallStep::Call { resume: second, .. } = peer.begin(ObjectMethod::DefineProperty, call)
+    else {
+        panic!()
+    };
+    let fuel = peer.budget.used(Resource::Fuel);
+    peer.reject_reply(resume, call, key);
+    assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+    assert!(peer.descriptor(target, "property").is_none());
+    for (r, next) in [(&mut first, resume), (&mut peer, second)] {
+        let CallStep::Complete(result) = r.resume(next, call, Ok(name)) else {
+            panic!()
+        };
+        assert_eq!(result, Return(Value::Object(id)));
+        assert!(r.descriptor(id, "property").is_some());
+    }
+}
+
+/// A proxy's initial ownKeys request reserves only its reply identity.
+/// Equal slot numbers cannot transfer its target or selection to a peer.
+#[test]
+fn proxy_list_reply_keeps_its_source_heap() {
+    for method in [
+        ObjectMethod::DefineProperties,
+        ObjectMethod::GetOwnPropertyDescriptors,
+    ] {
+        let fixture = || {
+            let mut r = Realm::new();
+            let source = r.proxy();
+            let target = Value::Object(r.object(Value::Null));
+            let list = r.array(&[]);
+            (r, source, target, list)
+        };
+        let (mut r, source, target, list) = fixture();
+        let (mut peer, other, other_target, other_list) = fixture();
+        assert!(source.same_value(other) && target.same_value(other_target));
+        let args = [target, source];
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: if method == ObjectMethod::DefineProperties {
+                &args
+            } else {
+                &args[1..]
+            },
+        };
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+        let before = peer.budget.used(Resource::MemoryBytes);
+        let step = peer.begin(method, call);
+        assert!(peer.heap.has_work());
+        assert_eq!(peer.budget.used(Resource::MemoryBytes), before);
+        let local = peer.request(step, Intrinsic::ReflectOwnKeys, &[other]);
+        let name = peer.text("x");
+        let foreign_reply = peer.array(&[name]);
+        let fuel = peer.budget.used(Resource::Fuel);
+        let held = peer.budget.used(Resource::MemoryBytes);
+        peer.reject_reply(next, call, foreign_reply);
+        let thrown = ready(jillclimb_object_builtin::resume(
+            &Local,
+            &mut peer.budget,
+            &mut peer.heap,
+            next,
+            call.args,
+            Err(Value::Null),
+        ));
+        assert!(matches!(thrown, Err(Fault::InvalidState)));
+        assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+        assert!(peer.heap.has_work());
+        assert_eq!(peer.budget.used(Resource::MemoryBytes), held);
+        assert!(matches!(
+            r.resume(next, call, Ok(list)),
+            CallStep::Complete(Return(Value::Object(_)))
+        ));
+        assert!(matches!(
+            peer.resume(local, call, Ok(other_list)),
+            CallStep::Complete(Return(Value::Object(_)))
+        ));
+        assert!(!r.heap.has_work());
+        assert!(!peer.heap.has_work());
+    }
+}
+
+/// Intercepted integrity changes must never dispatch another write on a
+/// peer's identically numbered object, even after reading its descriptors.
+#[test]
+fn proxy_integrity_replies_keep_the_original_target() {
+    let setup = || {
+        let mut r = Realm::new();
+        let target = r.proxy();
+        let key = r.text("data");
+        let list = r.array(&[key]);
+        let descriptor = r.attrs(false);
+        (r, target, list, descriptor, key)
+    };
+    let (mut r, target, list, desc, key) = setup();
+    let (mut peer, other, keys, attrs, other_key) = setup();
+    assert_eq!((target, list, desc), (other, keys, attrs));
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target],
+    };
+    let mut step = r.begin(ObjectMethod::Freeze, call);
+    let mut local = peer.begin(ObjectMethod::Freeze, call);
+    let yes = Value::Boolean(true);
+    for value in [yes, list, desc, yes] {
+        let (resume, own) = if value == desc {
+            (
+                r.attributes(step, target, key),
+                peer.attributes(local, other, other_key),
+            )
+        } else {
+            let CallStep::Call { resume, .. } = step else {
+                panic!("expected an integrity trap, got {step:?}")
+            };
+            let CallStep::Call { resume: own, .. } = local else {
+                panic!("expected an integrity trap, got {local:?}")
+            };
+            (resume, own)
+        };
+        let fuel = peer.budget.used(Resource::Fuel);
+        peer.reject_reply(resume, call, value);
+        assert_eq!(peer.budget.used(Resource::Fuel), fuel);
+        step = r.resume(resume, call, Ok(value));
+        local = peer.resume(own, call, Ok(value));
+    }
+    for result in [step, local] {
+        let CallStep::Complete(outcome) = result else {
+            panic!()
+        };
+        assert_eq!(outcome, Return(target));
+    }
+}
+
+/// A delivered value cannot retire the getter waiting for the next key.
+#[test]
+fn delivered_values_cannot_release_the_next_getter() {
+    let mut realm = Realm::new();
+    let source = Value::Object(realm.object(Value::Null));
+    let getter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+    for name in ["one", "two"] {
+        let key = realm.text(name);
+        assert_eq!(
+            realm.call(ObjectMethod::DefineGetter, source, &[key, getter]),
+            Return(Value::Undefined)
+        );
+    }
+    let CallStep::Call { resume: first, .. } = ready(jillclimb_own_properties::begin(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        source,
+        Properties::Values,
+    ))
+    .unwrap() else {
+        panic!("missing first getter")
+    };
+    let CallStep::Call { resume: second, .. } = ready(jillclimb_own_properties::resume(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        first,
+        Ok(source),
+    ))
+    .unwrap() else {
+        panic!("missing second getter")
+    };
+    let fuel = realm.budget.used(Resource::Fuel);
+    let held = realm.budget.used(Resource::MemoryBytes);
+    assert_eq!(
+        first.abandon(&mut realm.budget, &mut realm.heap),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(
+        ready(jillclimb_own_properties::resume(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            first,
+            Err(getter)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(realm.budget.used(Resource::Fuel), fuel);
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), held);
+    let CallStep::Complete(Return(result)) = ready(jillclimb_own_properties::resume(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        second,
+        Ok(getter),
+    ))
+    .unwrap() else {
+        panic!("missing result")
+    };
+    assert_eq!(realm.items(result), [source, getter]);
+    assert!(!realm.heap.has_work());
+}
+
+/// A shorter replay must not turn an unfinished integrity check into "frozen".
+#[test]
+fn integrity_answers_apply_to_one_question() {
+    let mut r = Realm::new();
+    let target = r.proxy();
+    let key = r.text("data");
+    let list = r.array(&[key]);
+    let empty = r.array(&[]);
+    let desc = r.attrs(false);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target],
+    };
+    let step = r.begin(ObjectMethod::IsFrozen, call);
+    let status = r.request(step, Intrinsic::ReflectIsExtensible, &[target]);
+    let step = r.resume(status, call, Ok(Value::Boolean(false)));
+    let keys = r.request(step, Intrinsic::ReflectOwnKeys, &[target]);
+    let step = r.resume(keys, call, Ok(list));
+    let attrs = r.attributes(step, target, key);
+    let fuel = r.budget.used(Resource::Fuel);
+    r.reject_reply(keys, call, empty);
+    assert_eq!(r.budget.used(Resource::Fuel), fuel);
+    // A nested question can be canceled without consuming the outer answer.
+    let step = r.begin(ObjectMethod::IsExtensible, call);
+    let nested = r.request(step, Intrinsic::ReflectIsExtensible, &[target]);
+    r.reject_reply(attrs, call, desc);
+    drop(jillclimb_object_builtin::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        nested,
+        call.args,
+        Ok(Value::Boolean(false)),
+    ));
+    assert!(matches!(
+        r.resume(attrs, call, Ok(desc)),
+        CallStep::Complete(Return(Value::Boolean(false)))
+    ));
+    r.reject_reply(attrs, call, Value::Undefined);
+    assert!(!r.heap.has_work());
 }

@@ -109,7 +109,7 @@ fn numeric(token: &str) -> Option<f64> {
 fn name(digest: &mut DefaultHasher, token: &str) -> Option<()> {
     match token.as_bytes().first()? {
         b'\'' | b'"' => {
-            let string = jillclimb_literal::scan(token).ok()?;
+            let string = jillclimb_literal::scan(token.into()).ok()?;
             for unit in string.cooked()? {
                 digest.write_u32(u32::from(unit));
             }

@@ -54,9 +54,9 @@ fn additional_realm() {
     let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
     let (slots, units) = additional_capacity().unwrap();
     ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
-    let mut batch = heap.batch();
-    let realm = populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
-    assert_eq!(batch.realm(), realm);
+    let batch = populate(&Local, &mut budget, heap.batch(), NonZeroU32::MIN).unwrap();
+    let realm = batch.realm();
+    assert_ne!(realm, RealmId::PRIMARY);
     batch.commit();
     assert_eq!(heap.global_scope(realm).unwrap(), 1);
     for &name in Intrinsic::ALL {
@@ -100,27 +100,31 @@ fn additional_realm() {
 /// identities and restores the caller's table.
 #[test]
 fn interrupted_realm_installation() {
-    let mut budget = Budget::new(&Policy::default());
-    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
-    let (slots, units) = additional_capacity().unwrap();
-    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
-    let before = heap.slot_count().unwrap();
-    let global = heap.intrinsic(Intrinsic::Global).unwrap();
-    let mut policy = Policy::default();
-    policy.set(Resource::Fuel, Limit::Finite(2000));
-    let mut tight = Budget::new(&policy);
-    let mut batch = heap.batch();
-    assert!(matches!(
-        populate(&Local, &mut tight, &mut batch, NonZeroU32::MIN),
-        Err(Fault::Exhausted(Resource::Fuel))
-    ));
-    let staged = batch.realm();
-    assert_ne!(staged, RealmId::PRIMARY);
-    drop(batch);
-    assert_eq!(heap.slot_count().unwrap(), before);
-    assert!(matches!(heap.enter_realm(staged), Err(Fault::InvalidState)));
-    assert_eq!(heap.realm(), RealmId::PRIMARY);
-    assert_eq!(heap.intrinsic(Intrinsic::Global).unwrap(), global);
+    // Refuse before allocation, after admitting the table, and during setup.
+    for fuel in [0, Intrinsic::ALL.len() + 1, 2000] {
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut tight = Budget::new(&policy);
+        let mut heap = ready(initialize(&Local, tight.host_setup().budget())).unwrap();
+        let (slots, units) = additional_capacity().unwrap();
+        ready(heap.reserve(&Local, tight.host_setup().budget(), slots, units)).unwrap();
+        let before = heap.slot_count().unwrap();
+        let global = heap.intrinsic(Intrinsic::Global).unwrap();
+        // Learn the next realm identity without publishing it.
+        let staged = heap
+            .batch()
+            .append_roots(&Local, tight.host_setup().budget(), NonZeroU32::MIN)
+            .unwrap();
+        assert_ne!(staged, RealmId::PRIMARY);
+        assert!(matches!(
+            populate(&Local, &mut tight, heap.batch(), NonZeroU32::MIN),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert_eq!(heap.slot_count().unwrap(), before);
+        assert!(matches!(heap.enter_realm(staged), Err(Fault::InvalidState)));
+        assert_eq!(heap.realm(), RealmId::PRIMARY);
+        assert_eq!(heap.intrinsic(Intrinsic::Global).unwrap(), global);
+    }
 }
 
 /// Built-in aliases preserve identity. Constructors and accessors keep their required attributes.
@@ -348,14 +352,14 @@ fn isolated_copies() {
     let _normal = ready(initialize(&Local, fresh.host_setup().budget())).unwrap();
     let mut a = Budget::new(&policy);
     let mut b = Budget::new(&policy);
-    let mut one = ready(pristine.instantiate(&Local, &mut a)).unwrap();
+    let mut one = ready(pristine.instantiate(&Local, a.host_setup())).unwrap();
     for &resource in Resource::ALL {
         assert_eq!(a.used(resource), fresh.used(resource));
     }
     let global = one.intrinsic(Intrinsic::Global).unwrap();
     let property = key(&one, &mut a, Key::String("JSON"));
     assert!(one.delete(&Local, &mut a, global, property).unwrap());
-    let two = ready(pristine.instantiate(&Local, &mut b)).unwrap();
+    let two = ready(pristine.instantiate(&Local, b.host_setup())).unwrap();
     assert!(one.own(&Local, &mut a, global, property).unwrap().is_none());
     assert_eq!(
         object(own(&two, &mut b, Intrinsic::Global, Key::String("JSON"))),
@@ -368,7 +372,7 @@ fn isolated_copies() {
 fn template_quotas() {
     let pristine = ready(Pristine::new(&Local, &Policy::permissive())).unwrap();
     let mut reference = Budget::new(&Policy::default());
-    let _heap = ready(pristine.instantiate(&Local, &mut reference)).unwrap();
+    let _heap = ready(pristine.instantiate(&Local, reference.host_setup())).unwrap();
     let bytes = Resource::MemoryBytes;
     let cost = reference.used(bytes);
     let mut policy = Policy::permissive();
@@ -376,12 +380,12 @@ fn template_quotas() {
     policy.set(Resource::Fuel, Limit::Finite(1));
     let mut exact = Budget::new(&policy);
     exact.charge(&Local, Resource::Fuel, 1).unwrap();
-    let _exact_heap = ready(pristine.instantiate(&Local, &mut exact)).unwrap();
+    let _exact_heap = ready(pristine.instantiate(&Local, exact.host_setup())).unwrap();
     assert_eq!(exact.used(Resource::Fuel), 1);
     let mut short = Budget::new(&policy);
     short.charge(&Local, bytes, 1).unwrap();
     assert!(matches!(
-        ready(pristine.instantiate(&Local, &mut short)),
+        ready(pristine.instantiate(&Local, short.host_setup())),
         Err(Fault::Exhausted(Resource::MemoryBytes))
     ));
     assert_eq!(short.used(bytes), 1);

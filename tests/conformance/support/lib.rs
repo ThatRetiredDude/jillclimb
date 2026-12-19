@@ -7,7 +7,7 @@ use std::io::Write;
 
 use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Kind, Node, Policy, Realm, Value,
-    compile, parse,
+    ValueHandle, compile, parse,
 };
 use jillclimb_host::{Deadline, conformance_policy, run};
 
@@ -808,8 +808,8 @@ fn language_probe(
         CompileOptions::default(),
         &policy,
     ))?;
-    match run(realm.execute(&code)) {
-        Ok(Value::String(id)) => {
+    match run(realm.execute_value(&code)) {
+        Ok(ValueHandle::String(id)) => {
             let text = realm.with_string(id, String::from_utf16)??;
             if !text
                 .bytes()
@@ -819,7 +819,7 @@ fn language_probe(
             }
             Ok(text)
         }
-        Ok(Value::Undefined) => Ok("<undefined>".to_owned()),
+        Ok(ValueHandle::Undefined) => Ok("<undefined>".to_owned()),
         Ok(_) => Err("missing locale probe result".into()),
         Err(ExecutionError::Fault(Fault::Unsupported)) => Ok("<unsupported>".to_owned()),
         Err(error) => Err(error.into()),

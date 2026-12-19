@@ -4,24 +4,48 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_intrinsic::MathMethod;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
-/// A pending numeric conversion and the preceding arguments' results.
-/// The invoking frame retains its argument list across guest callbacks.
+/// Only a variadic conversion borrows the invoking frame again.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    args: Inputs,
-    conversion: jillclimb_primitive::Resume,
+pub enum Resume {
+    Fixed(Fixed),
+    Many(Many),
+}
+
+impl Resume {
+    pub const fn owner(&self) -> PendingGetter<()> {
+        match self {
+            Self::Fixed(next) => next.0.owner(),
+            Self::Many(next) => next.0.owner(),
+        }
+    }
+}
+
+pub enum Reply<'a> {
+    Fixed(Fixed),
+    Many(Many, &'a [Value]),
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Inputs {
-    First(MathMethod),
-    Second(MathMethod, f64),
-    Many(usize, Aggregate),
+pub struct Fixed(PendingGetter<(Operand, jillclimb_primitive::Resume)>);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Many(PendingGetter<(usize, Aggregate, usize, jillclimb_primitive::Resume)>);
+
+#[derive(Clone, Copy, Debug)]
+enum Operand {
+    First(fn(f64, f64) -> f64, Value),
+    Second(fn(f64, f64) -> f64, f64),
+    Unary(fn(f64) -> f64),
+}
+
+enum Inputs<'a> {
+    Fixed(Operand),
+    Many(usize, Aggregate, &'a [Value]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,55 +99,103 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    if matches!(method, MathMethod::Random | MathMethod::SumPrecise) {
-        // Native dispatch selects the entropy provider for random and
-        // reserves metered registers for the exact sum in sumPrecise.
-        return Err(Fault::Unsupported);
-    }
-    let args = if method == MathMethod::Max {
-        Inputs::Many(0, Aggregate::Maximum(f64::NEG_INFINITY))
-    } else if method == MathMethod::Min {
-        Inputs::Many(0, Aggregate::Minimum(f64::INFINITY))
-    } else if method == MathMethod::Hypot {
-        Inputs::Many(0, Aggregate::Norm(jillclimb_math::Hypot::default()))
-    } else {
-        Inputs::First(method)
+    let unary = |op| Inputs::Fixed(Operand::Unary(op));
+    let pair = |op| Inputs::Fixed(Operand::First(op, call.arg(1)));
+    let many = |aggregate| Inputs::Many(0, aggregate, call.args);
+    let args = match method {
+        MathMethod::Abs => unary(f64::abs),
+        MathMethod::Acos => unary(jillclimb_math::acos),
+        MathMethod::Acosh => unary(jillclimb_math::acosh),
+        MathMethod::Asin => unary(jillclimb_math::asin),
+        MathMethod::Asinh => unary(jillclimb_math::asinh),
+        MathMethod::Atan => unary(jillclimb_math::atan),
+        MathMethod::Atanh => unary(jillclimb_math::atanh),
+        MathMethod::Cbrt => unary(jillclimb_math::cbrt),
+        MathMethod::Ceil => unary(jillclimb_math::ceil),
+        MathMethod::Clz32 => unary(|x| f64::from(jillclimb_binary::to_uint32(x).leading_zeros())),
+        MathMethod::Cos => unary(jillclimb_math::cos),
+        MathMethod::Cosh => unary(jillclimb_math::cosh),
+        MathMethod::Exp => unary(jillclimb_math::exp),
+        MathMethod::Expm1 => unary(jillclimb_math::expm1),
+        MathMethod::F16round => unary(jillclimb_binary::f16round),
+        MathMethod::Floor => unary(jillclimb_math::floor),
+        MathMethod::Fround => unary(jillclimb_binary::fround),
+        MathMethod::Log => unary(jillclimb_math::log),
+        MathMethod::Log10 => unary(jillclimb_math::log10),
+        MathMethod::Log1p => unary(jillclimb_math::log1p),
+        MathMethod::Log2 => unary(jillclimb_math::log2),
+        MathMethod::Round => unary(jillclimb_math::round),
+        MathMethod::Sign => unary(jillclimb_math::sign),
+        MathMethod::Sin => unary(jillclimb_math::sin),
+        MathMethod::Sinh => unary(jillclimb_math::sinh),
+        MathMethod::Sqrt => unary(jillclimb_math::sqrt),
+        MathMethod::Tan => unary(jillclimb_math::tan),
+        MathMethod::Tanh => unary(jillclimb_math::tanh),
+        MathMethod::Trunc => unary(jillclimb_math::trunc),
+        MathMethod::Atan2 => pair(jillclimb_math::atan2),
+        MathMethod::Imul => pair(|x, y| {
+            f64::from(jillclimb_binary::to_int32(x).wrapping_mul(jillclimb_binary::to_int32(y)))
+        }),
+        MathMethod::Pow => pair(jillclimb_math::pow),
+        MathMethod::Max => many(Aggregate::Maximum(f64::NEG_INFINITY)),
+        MathMethod::Min => many(Aggregate::Minimum(f64::INFINITY)),
+        MathMethod::Hypot => many(Aggregate::Norm(jillclimb_math::Hypot::default())),
+        // Native dispatch selects the entropy provider or exact sum registers.
+        MathMethod::Random | MathMethod::SumPrecise => return Err(Fault::Unsupported),
     };
-    pin!(advance(host, budget, heap, args, call, None)).await
+    pin!(advance(host, budget, heap, args, call.arg(0), None)).await
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    resume: Resume,
-    call: Call<'_>,
+    reply: Reply<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
+    let (args, conversion) = match reply {
+        Reply::Fixed(next) => {
+            let (operand, conversion) = next.0.enter(heap)?;
+            (Inputs::Fixed(operand), conversion)
+        }
+        Reply::Many(next, frame) => {
+            let (index, aggregate, count, conversion) = next.0.enter(heap)?;
+            if frame.len() != count {
+                return Err(Fault::InvalidState);
+            }
+            (Inputs::Many(index, aggregate, frame), conversion)
+        }
+    };
     let step = pin!(jillclimb_primitive::resume(
+        host, budget, heap, conversion, result
+    ))
+    .await?;
+    pin!(advance(
         host,
         budget,
         heap,
-        resume.conversion,
-        result
+        args,
+        Value::Undefined,
+        Some(step)
     ))
-    .await?;
-    pin!(advance(host, budget, heap, resume.args, call, Some(step))).await
+    .await
 }
 
 async fn advance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    mut args: Inputs,
-    call: Call<'_>,
+    mut args: Inputs<'_>,
+    mut current: Value,
     mut step: Option<CallStep<jillclimb_primitive::Resume>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -134,10 +206,9 @@ where
             step
         } else {
             let value = match args {
-                Inputs::First(_) => call.arg(0),
-                Inputs::Second(..) => call.arg(1),
-                Inputs::Many(index, aggregate) => {
-                    let Some(&arg) = call.args.get(index) else {
+                Inputs::Fixed(_) => current,
+                Inputs::Many(index, aggregate, frame) => {
+                    let Some(&arg) = frame.get(index) else {
                         return Ok(number(aggregate.result()));
                     };
                     // Convert even after NaN or infinity fixes the result.
@@ -155,67 +226,39 @@ where
             .await?
         };
         let CallStep::Complete(BuiltinStep::Return(value)) = conversion else {
-            return Ok(conversion.map_resume(|conversion| Resume { args, conversion }));
+            return conversion.try_map_resume(|state| {
+                Ok(match args {
+                    Inputs::Fixed(operand) => {
+                        Resume::Fixed(Fixed(heap.suspend_getter((operand, state))?))
+                    }
+                    Inputs::Many(index, aggregate, frame) => Resume::Many(Many(
+                        heap.suspend_getter((index, aggregate, frame.len(), state))?,
+                    )),
+                })
+            });
         };
         let Some(x) = jillclimb_coerce::to_number(host, budget, heap, value)? else {
             return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
         };
         match args {
-            Inputs::First(method @ (MathMethod::Atan2 | MathMethod::Imul | MathMethod::Pow)) => {
-                args = Inputs::Second(method, x);
+            Inputs::Fixed(Operand::First(method, right)) => {
+                current = right;
+                args = Inputs::Fixed(Operand::Second(method, x));
             }
-            Inputs::First(method) => return Ok(number(scalar(method, x, 0.0)?)),
-            Inputs::Second(method, left) => return Ok(number(scalar(method, left, x)?)),
-            Inputs::Many(index, mut aggregate) => {
+            Inputs::Fixed(Operand::Unary(method)) => return Ok(number(method(x))),
+            Inputs::Fixed(Operand::Second(method, left)) => {
+                return Ok(number(method(left, x)));
+            }
+            Inputs::Many(index, mut aggregate, frame) => {
                 aggregate.add(x);
-                args = Inputs::Many(index.checked_add(1).ok_or(Fault::InvalidState)?, aggregate);
+                args = Inputs::Many(
+                    index.checked_add(1).ok_or(Fault::InvalidState)?,
+                    aggregate,
+                    frame,
+                );
             }
         }
     }
-}
-
-fn scalar<E>(method: MathMethod, x: f64, y: f64) -> Result<f64, Fault<E>> {
-    Ok(match method {
-        MathMethod::Abs => f64::abs(x),
-        MathMethod::Acos => jillclimb_math::acos(x),
-        MathMethod::Acosh => jillclimb_math::acosh(x),
-        MathMethod::Asin => jillclimb_math::asin(x),
-        MathMethod::Asinh => jillclimb_math::asinh(x),
-        MathMethod::Atan => jillclimb_math::atan(x),
-        MathMethod::Atanh => jillclimb_math::atanh(x),
-        MathMethod::Cbrt => jillclimb_math::cbrt(x),
-        MathMethod::Ceil => jillclimb_math::ceil(x),
-        MathMethod::Clz32 => f64::from(jillclimb_binary::to_uint32(x).leading_zeros()),
-        MathMethod::Cos => jillclimb_math::cos(x),
-        MathMethod::Cosh => jillclimb_math::cosh(x),
-        MathMethod::Exp => jillclimb_math::exp(x),
-        MathMethod::Expm1 => jillclimb_math::expm1(x),
-        MathMethod::F16round => jillclimb_binary::f16round(x),
-        MathMethod::Floor => jillclimb_math::floor(x),
-        MathMethod::Fround => jillclimb_binary::fround(x),
-        MathMethod::Log => jillclimb_math::log(x),
-        MathMethod::Log10 => jillclimb_math::log10(x),
-        MathMethod::Log1p => jillclimb_math::log1p(x),
-        MathMethod::Log2 => jillclimb_math::log2(x),
-        MathMethod::Round => jillclimb_math::round(x),
-        MathMethod::Sign => jillclimb_math::sign(x),
-        MathMethod::Sin => jillclimb_math::sin(x),
-        MathMethod::Sinh => jillclimb_math::sinh(x),
-        MathMethod::Sqrt => jillclimb_math::sqrt(x),
-        MathMethod::Tan => jillclimb_math::tan(x),
-        MathMethod::Tanh => jillclimb_math::tanh(x),
-        MathMethod::Trunc => jillclimb_math::trunc(x),
-        MathMethod::Atan2 => jillclimb_math::atan2(x, y),
-        MathMethod::Imul => {
-            f64::from(jillclimb_binary::to_int32(x).wrapping_mul(jillclimb_binary::to_int32(y)))
-        }
-        MathMethod::Pow => jillclimb_math::pow(x, y),
-        MathMethod::Max
-        | MathMethod::Min
-        | MathMethod::Hypot
-        | MathMethod::Random
-        | MathMethod::SumPrecise => return Err(Fault::InvalidState),
-    })
 }
 
 const fn maximum(left: f64, right: f64) -> f64 {

@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{Heap, Integrity, ObjectKind, PrivateElement, PrivateSet};
+use jillclimb_heap::{
+    FunctionHome, Heap, Integrity, ObjectKind, PrivateDeclaration, PrivateElement,
+    PrivateFunctions, PrivateSet,
+};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
-use jillclimb_property::Partial;
+use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
 /// Instance brands are neither inherited nor enumerable. Ordinary integrity
@@ -39,18 +42,12 @@ fn identity_and_integrity() {
         let slot = heap.slot_count().unwrap();
         let first = PrivateElement::Field(Value::Boolean(true));
         assert!(
-            heap.add_private(&host, &mut budget, base, name, first)
+            heap.add_private_field(&host, &mut budget, base, name, Value::Boolean(true))
                 .unwrap()
         );
         assert!(
             !heap
-                .add_private(
-                    &host,
-                    &mut budget,
-                    base,
-                    name,
-                    PrivateElement::Field(Value::Undefined)
-                )
+                .add_private_field(&host, &mut budget, base, name, Value::Undefined)
                 .unwrap()
         );
         assert_eq!(
@@ -64,7 +61,7 @@ fn identity_and_integrity() {
             PrivateSet::Reject
         );
         assert!(
-            heap.add_private(&host, &mut budget, child, name, first)
+            heap.add_private_field(&host, &mut budget, child, name, Value::Boolean(true))
                 .unwrap()
         );
         assert_eq!(
@@ -99,69 +96,67 @@ fn methods_and_accessors() {
     let host = Local;
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
-    ready(heap.reserve(&host, &mut budget, 7, 0)).unwrap();
-    let id = heap
-        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
-        .unwrap();
-    let kind = ObjectKind::Function {
-        program: 1,
-        function: 2,
-        environment: 3,
-        home: None,
-    };
-    let get = heap.create_object(&host, &mut budget, kind, None).unwrap();
-    let set = heap.create_object(&host, &mut budget, kind, None).unwrap();
+    ready(heap.reserve(&host, &mut budget, 13, 9)).unwrap();
+    let (id, _) = class(&mut heap, &mut budget);
     let name = PrivateId::new(1).unwrap();
-    for element in [
-        PrivateElement::Method(id),
-        PrivateElement::Accessor {
-            get: None,
-            set: None,
-        },
-        PrivateElement::Accessor {
-            get: Some(get),
-            set: Some(id),
-        },
-        PrivateElement::Field(Value::Object(ObjectId::new(3))),
-    ] {
-        assert!(matches!(
-            heap.add_private(&host, &mut budget, id, name, element),
-            Err(Fault::InvalidState)
-        ));
-        assert_eq!(heap.slot_count().unwrap(), 3);
-    }
-    for (key, element, result) in [
-        (1, PrivateElement::Method(get), PrivateSet::Reject),
+    assert_eq!(PrivateFunctions::accessors(None, None), None);
+    assert_eq!(PrivateFunctions::accessors(Some(id), Some(id)), None);
+    assert!(matches!(
+        heap.add_private_field(
+            &host,
+            &mut budget,
+            id,
+            name,
+            Value::Object(ObjectId::new(3))
+        ),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), 4);
+    let mut install = |n, declaration: fn(ObjectId) -> PrivateDeclaration| {
+        let mut batch = heap.batch();
+        let method = batch
+            .create_object(&host, &mut budget, guest(n), None)
+            .unwrap();
+        batch.set_home(method, FunctionHome::Method(id)).unwrap();
+        assert!(
+            batch
+                .define_private_method(
+                    &host,
+                    &mut budget,
+                    id,
+                    PrivateId::new(n).unwrap(),
+                    declaration(method),
+                    true
+                )
+                .unwrap()
+        );
+        method
+    };
+    let method = install(1, PrivateDeclaration::Method);
+    let get = install(2, PrivateDeclaration::Get);
+    let set = install(3, PrivateDeclaration::Set);
+    let pair_get = install(4, PrivateDeclaration::Get);
+    let pair_set = install(4, PrivateDeclaration::Set);
+    let method = PrivateFunctions::Single(PrivateDeclaration::Method(method));
+    for (key, functions, result) in [
+        (1, method, PrivateSet::Reject),
         (
             2,
-            PrivateElement::Accessor {
-                get: Some(get),
-                set: None,
-            },
+            PrivateFunctions::accessors(Some(get), None).unwrap(),
             PrivateSet::Reject,
         ),
         (
             3,
-            PrivateElement::Accessor {
-                get: None,
-                set: Some(set),
-            },
+            PrivateFunctions::accessors(None, Some(set)).unwrap(),
             PrivateSet::Setter(set),
         ),
         (
             4,
-            PrivateElement::Accessor {
-                get: Some(get),
-                set: Some(set),
-            },
-            PrivateSet::Setter(set),
+            PrivateFunctions::accessors(Some(pair_get), Some(pair_set)).unwrap(),
+            PrivateSet::Setter(pair_set),
         ),
     ] {
         let key = PrivateId::new(key).unwrap();
-        assert!(
-            heap.add_private(&host, &mut budget, id, key, element)
-                .unwrap()
-        );
         assert_eq!(
             heap.set_private(&host, &mut budget, id, key, Value::Number(1.0))
                 .unwrap(),
@@ -169,7 +164,7 @@ fn methods_and_accessors() {
         );
         assert_eq!(
             heap.private(&host, &mut budget, id, key).unwrap(),
-            Some(element)
+            Some(PrivateElement::Functions(functions))
         );
     }
     let mut policy = Policy::permissive();
@@ -182,7 +177,7 @@ fn methods_and_accessors() {
     assert_eq!(
         heap.private(&host, &mut Budget::new(&policy), id, name)
             .unwrap(),
-        Some(PrivateElement::Method(get))
+        Some(PrivateElement::Functions(method))
     );
 }
 
@@ -201,7 +196,27 @@ fn class(heap: &mut Heap<Local>, budget: &mut Budget) -> (ObjectId, ObjectId) {
     let prototype = batch
         .create_object(&Local, budget, ObjectKind::Ordinary, None)
         .unwrap();
-    batch.set_home(class, prototype).unwrap();
+    let key = batch.intern_str(&Local, budget, "prototype").unwrap();
+    let descriptor = Descriptor {
+        configurable: false,
+        enumerable: false,
+        kind: Kind::Data {
+            value: Value::Object(prototype),
+            writable: false,
+        },
+    };
+    assert!(
+        batch
+            .define(
+                &Local,
+                budget,
+                class,
+                PropertyKey::String(key),
+                descriptor.into()
+            )
+            .unwrap()
+    );
+    batch.set_home(class, FunctionHome::Class).unwrap();
     batch.commit();
     (class, prototype)
 }
@@ -213,7 +228,7 @@ fn method_registration() {
     let host = Local;
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
-    ready(heap.reserve(&host, &mut budget, 12, 0)).unwrap();
+    ready(heap.reserve(&host, &mut budget, 14, 9)).unwrap();
     let (class, prototype) = class(&mut heap, &mut budget);
     let name = PrivateId::new(1).unwrap();
     let mut get = None;
@@ -230,11 +245,15 @@ fn method_registration() {
             .create_object(&host, &mut budget, guest(function), None)
             .unwrap();
         batch
-            .set_home(id, if is_static { class } else { prototype })
+            .set_home(
+                id,
+                FunctionHome::Method(if is_static { class } else { prototype }),
+            )
             .unwrap();
-        let element = PrivateElement::Accessor {
-            get: getter.then_some(id),
-            set: (!getter).then_some(id),
+        let element = if getter {
+            PrivateDeclaration::Get(id)
+        } else {
+            PrivateDeclaration::Set(id)
         };
         assert_eq!(
             batch
@@ -253,15 +272,15 @@ fn method_registration() {
         }
         assert_eq!(
             heap.private(&host, &mut budget, class, name).unwrap(),
-            Some(PrivateElement::Accessor { get, set })
+            Some(PrivateElement::Functions(
+                PrivateFunctions::accessors(get, set).unwrap()
+            ))
         );
     }
     let method = get.unwrap();
     let untouched = PrivateId::new(2).unwrap();
-    for invalid in [
-        PrivateElement::Field(Value::Null),
-        PrivateElement::Method(method),
-    ] {
+    {
+        let invalid = PrivateDeclaration::Method(method);
         assert!(matches!(
             heap.batch()
                 .define_private_method(&host, &mut budget, class, untouched, invalid, true),
@@ -292,14 +311,23 @@ fn method_registration() {
         },
     ] {
         let mut batch = heap.batch();
+        let mut kind = kind;
+        let target = if let ObjectKind::Function { home, .. } = &mut kind {
+            home.take()
+        } else {
+            None
+        };
         let id = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        if let Some(target) = target {
+            batch.set_home(id, FunctionHome::Method(target)).unwrap();
+        }
         assert!(matches!(
             batch.define_private_method(
                 &host,
                 &mut budget,
                 class,
                 untouched,
-                PrivateElement::Method(id),
+                PrivateDeclaration::Method(id),
                 false
             ),
             Err(Fault::InvalidState)
@@ -320,7 +348,7 @@ fn instance_methods() {
         let host = Local;
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        ready(heap.reserve(&host, &mut budget, 12, 0)).unwrap();
+        ready(heap.reserve(&host, &mut budget, 14, 9)).unwrap();
         let (class, prototype) = class(&mut heap, &mut budget);
         let receiver = heap
             .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
@@ -335,27 +363,16 @@ fn instance_methods() {
                 .create_object(&host, &mut budget, guest(function), None)
                 .unwrap();
             let (key, element, is_static) = match function {
-                1 => (
-                    name(1),
-                    PrivateElement::Accessor {
-                        get: Some(id),
-                        set: None,
-                    },
-                    false,
-                ),
-                2 => (name(2), PrivateElement::Method(id), false),
-                3 => (name(3), PrivateElement::Method(id), true),
-                _ => (
-                    name(1),
-                    PrivateElement::Accessor {
-                        get: None,
-                        set: Some(id),
-                    },
-                    false,
-                ),
+                1 => (name(1), PrivateDeclaration::Get(id), false),
+                2 => (name(2), PrivateDeclaration::Method(id), false),
+                3 => (name(3), PrivateDeclaration::Method(id), true),
+                _ => (name(1), PrivateDeclaration::Set(id), false),
             };
             batch
-                .set_home(id, if is_static { class } else { prototype })
+                .set_home(
+                    id,
+                    FunctionHome::Method(if is_static { class } else { prototype }),
+                )
                 .unwrap();
             assert!(
                 batch
@@ -374,24 +391,30 @@ fn instance_methods() {
         );
         assert_eq!(
             heap.private(&host, &mut budget, class, name(3)).unwrap(),
-            Some(PrivateElement::Method(handles[2]))
+            Some(PrivateElement::Functions(PrivateFunctions::Single(
+                PrivateDeclaration::Method(handles[2])
+            )))
         );
-        for object in [class, receiver] {
+        for (object, public_keys) in [(class, 1), (receiver, 0)] {
             assert!(ready(heap.add_instance_methods(&host, &mut budget, class, object)).unwrap());
             let count = heap.slot_count().unwrap();
             assert!(!ready(heap.add_instance_methods(&host, &mut budget, class, object)).unwrap());
             assert_eq!(heap.slot_count().unwrap(), count);
-            assert_eq!(heap.own_key_count(&host, &mut budget, object).unwrap(), 0);
+            assert_eq!(
+                heap.own_key_count(&host, &mut budget, object).unwrap(),
+                public_keys
+            );
             assert_eq!(
                 heap.private(&host, &mut budget, object, name(1)).unwrap(),
-                Some(PrivateElement::Accessor {
-                    get: Some(handles[0]),
-                    set: Some(handles[3])
-                })
+                Some(PrivateElement::Functions(
+                    PrivateFunctions::accessors(Some(handles[0]), Some(handles[3])).unwrap()
+                ))
             );
             assert_eq!(
                 heap.private(&host, &mut budget, object, name(2)).unwrap(),
-                Some(PrivateElement::Method(handles[1]))
+                Some(PrivateElement::Functions(PrivateFunctions::Single(
+                    PrivateDeclaration::Method(handles[1])
+                )))
             );
             assert_eq!(
                 heap.set_private(&host, &mut budget, object, name(1), Value::Null)

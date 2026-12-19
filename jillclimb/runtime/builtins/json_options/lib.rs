@@ -1,22 +1,21 @@
 //! Observe the replacer list and indentation before serializing any value.
 #![no_std]
 
-use core::num::NonZeroUsize;
 use core::pin::pin;
 
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Request};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, ObjectKind};
-use jillclimb_json_output::{Gap, Key, ListedName, Member, Options};
-use jillclimb_json_work::{Context, Entry, JsonHost, Work};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_heap::ObjectKind;
+use jillclimb_json_output::{Gap, Member, Options, Replacer};
+use jillclimb_json_work::{Context, Guard, JsonHost};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
 pub enum Step {
-    Ready(Options),
+    Ready(Options, Value),
     Invoke(CallStep<Resume>),
 }
 
@@ -28,15 +27,9 @@ pub struct Resume {
 
 #[derive(Clone, Copy, Debug)]
 struct State {
-    base: usize,
-    replacer: Replacer,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Replacer {
-    Absent,
-    Function(ObjectId),
-    Keys(ObjectId),
+    replacer: Replacer<ObjectId>,
+    root: Value,
+    space: Value,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,57 +70,60 @@ enum Action {
     Converted(Target),
 }
 
-/// The captured array length and index survive every getter and conversion.
-/// A suspended conversion uses the original arguments from the VM frame.
+/// Replacer getters can run before the serializer reads its root or
+/// indentation. Both still come from the original call.
 pub async fn prepare<H>(
     context: &Context<'_, H>,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    work: &mut Work<H>,
-    call: Call<'_>,
-    pending: Option<(Resume, Result<Value, Value>)>,
+    guard: &mut Guard<'_, H>,
+    request: Request<'_, Resume>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: JsonHost,
 {
     let host = context.host();
-    let (state, next, value) = if let Some((resume, result)) = pending {
-        let value = match result {
-            Ok(v) => v,
-            Err(thrown) => {
-                heap.check_value(thrown)?;
-                return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Throw(thrown))));
-            }
-        };
-        heap.check_value(value)?;
-        (resume.state, Some(resume.next), value)
-    } else {
-        // IsArray can throw after revocation. Classify the replacer once,
-        // before any length, index or indentation conversion.
-        let replacer = if let Value::Object(id) = call.arg(1) {
-            if heap.kind(id)?.is_callable() {
-                if !work.callbacks() {
-                    return Err(Fault::Unsupported);
+    guard.check_context(context)?;
+    let (budget, heap, work) = guard.split();
+    let (state, next, value) = match request {
+        Request::Resume(resume, result) => {
+            let value = match result {
+                Ok(v) => v,
+                Err(thrown) => {
+                    heap.check_value(thrown)?;
+                    return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Throw(thrown))));
                 }
-                Replacer::Function(id)
+            };
+            heap.check_value(value)?;
+            (resume.state, Some(resume.next), value)
+        }
+        Request::Begin(call) => {
+            // IsArray can throw after revocation. Classify the replacer once,
+            // before any length, index or indentation conversion.
+            let replacer = if let Value::Object(id) = call.arg(1) {
+                if heap.kind(id)?.is_callable() {
+                    if !work.callbacks() {
+                        return Err(Fault::Unsupported);
+                    }
+                    Replacer::Function(id)
+                } else {
+                    match jillclimb_array_like::is_array(host, budget, heap, Value::Object(id))? {
+                        Some(true) => Replacer::Keys(id),
+                        Some(false) => Replacer::Absent,
+                        None => return Ok(TYPE_ERROR),
+                    }
+                }
             } else {
-                match jillclimb_array_like::is_array(host, budget, heap, Value::Object(id))? {
-                    Some(true) => Replacer::Keys(id),
-                    Some(false) => Replacer::Absent,
-                    None => return Ok(TYPE_ERROR),
-                }
-            }
-        } else {
-            Replacer::Absent
-        };
-        (
-            State {
-                base: work.end(),
-                replacer,
-            },
-            None,
-            Value::Undefined,
-        )
+                Replacer::Absent
+            };
+            (
+                State {
+                    root: call.arg(0),
+                    space: call.arg(2),
+                    replacer,
+                },
+                None,
+                Value::Undefined,
+            )
+        }
     };
     let action = match next {
         Some(Next::Element(list)) => Action::Element(list),
@@ -164,24 +160,12 @@ where
             }
         }
     };
-    pin!(advance(
-        context,
-        budget,
-        heap,
-        work,
-        call.arg(2),
-        state,
-        (action, value)
-    ))
-    .await
+    pin!(advance(context, guard, state, (action, value))).await
 }
 
 async fn advance<H>(
     context: &Context<'_, H>,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    work: &mut Work<H>,
-    space: Value,
+    guard: &mut Guard<'_, H>,
     state: State,
     input: (Action, Value),
 ) -> Result<Step, Fault<H::Error>>
@@ -191,6 +175,7 @@ where
     let host = context.host();
     let (mut action, mut value) = input;
     let gap = loop {
+        let (budget, heap, work) = guard.split();
         budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Read(mut list) => {
@@ -229,7 +214,7 @@ where
                 | Value::BigInt(_) => Action::Read(list),
             },
             Action::Space => {
-                value = space;
+                value = state.space;
                 match value {
                     Value::Number(n) => break Gap::number(n)?,
                     Value::String(id) => break Gap::text(heap.string(id)?),
@@ -284,10 +269,9 @@ where
                 Action::Converted(target)
             }
             Action::Converted(Target::Item(list)) => {
-                let Some(item) = ListedName::new(host, budget, heap, value)? else {
+                if !pin!(guard.list(host, value)).await? {
                     return Ok(TYPE_ERROR);
-                };
-                pin!(append(host, budget, work, state.base, item)).await?;
+                }
                 Action::Read(list)
             }
             Action::Converted(Target::Spaces) => {
@@ -304,52 +288,11 @@ where
             }
         };
     };
-    let (list, replacer) = match state.replacer {
-        Replacer::Absent => (None, None),
-        Replacer::Function(id) => (None, Some(id)),
-        Replacer::Keys(_) => (Some(work.end()), None),
+    let replacer = match state.replacer {
+        Replacer::Absent => Replacer::Absent,
+        Replacer::Function(id) => Replacer::Function(id),
+        Replacer::Keys(_) => Replacer::Keys(guard.split().2.end()),
     };
-    Ok(Step::Ready(Options {
-        base: state.base,
-        list,
-        replacer,
-        gap,
-    }))
-}
-
-/// Keep first-occurrence order in scratch. Links index the same records
-/// across growth, suspension and nested calls without retaining heap names.
-async fn append<H>(
-    host: &H,
-    budget: &mut Budget,
-    work: &mut Work<H>,
-    base: usize,
-    (key, name): (Key, ListedName),
-) -> Result<(), Fault<H::Error>>
-where
-    H: JsonHost,
-{
-    let end = work.end();
-    let mut index = base;
-    let mut depth = 0;
-    while index < end {
-        budget.charge_fuel(host, 1).await?;
-        let Entry::Listed(old, existing, mut children) = work.read(index)? else {
-            return Err(Fault::InvalidState);
-        };
-        if existing == name {
-            return Ok(());
-        }
-        let edge = name.edge(depth).ok_or(Fault::InvalidState)?;
-        let child = children.get_mut(edge).ok_or(Fault::InvalidState)?;
-        let Some(next) = *child else {
-            *child = NonZeroUsize::new(end);
-            work.set(host, budget, index, Entry::Listed(old, existing, children))?;
-            break;
-        };
-        depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
-        index = next.get();
-    }
-    pin!(work.push(host, budget, Entry::Listed(key, name, [None; 2]))).await?;
-    Ok(())
+    let options = Options::new(guard.base(), replacer, gap).ok_or(Fault::InvalidState)?;
+    Ok(Step::Ready(options, state.root))
 }

@@ -142,3 +142,47 @@ fn inline_values() {
         assert!(matches!(step, Complete(Return(v)) if v.same_value(value)));
     }
 }
+
+/// Formatting may return or throw a heap index. Neither a sibling on
+/// the same payer nor another payer on the issuing heap may deliver it.
+#[test]
+fn retained_formatter_rejoins_heap_and_payer() {
+    use jillclimb_policy::Resource;
+    use jillclimb_text_primitive::{begin, resume};
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let mut sibling = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let integer = Value::BigInt(BigIntId::new(1));
+    let Call {
+        resume: pending, ..
+    } = ready(begin(&Local, &mut budget, &mut heap, integer)).unwrap()
+    else {
+        panic!("missing formatting request");
+    };
+    ready(heap.reserve(&Local, &mut budget, 1, 5)).unwrap();
+    ready(sibling.reserve(&Local, &mut budget, 1, 5)).unwrap();
+    let key = heap.intern_str(&Local, &mut budget, "73841").unwrap();
+    assert_eq!(
+        sibling.intern_str(&Local, &mut budget, "98236").unwrap(),
+        key
+    );
+    let value = Value::String(key);
+    let spent = budget.used(Resource::Fuel);
+    let live = budget.used(Resource::MemoryBytes);
+    let mut other = Budget::new(&Policy::default());
+    for result in [Ok(value), Err(value)] {
+        let wrong = ready(resume(&Local, &mut budget, &mut sibling, pending, result));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        assert!(matches!(
+            ready(resume(&Local, &mut other, &mut heap, pending, result)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::Fuel), spent);
+    assert_eq!(other.used(Resource::Fuel), 0);
+    let recovered = ready(resume(&Local, &mut budget, &mut heap, pending, Ok(value))).unwrap();
+    assert!(matches!(recovered, Complete(Return(text)) if text == value));
+    assert_eq!(budget.used(Resource::Fuel), spent + 1);
+    assert_eq!(budget.used(Resource::MemoryBytes), live);
+}

@@ -5,7 +5,8 @@
 use std::thread;
 
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, ValueHandle,
+    compile,
 };
 use jillclimb_host::{Local, run};
 
@@ -19,7 +20,7 @@ fn text_across_realms() {
     drop(source);
     for policy in [policy, Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let Value::String(id) = run(realm.execute(&program)).unwrap() else {
+        let ValueHandle::String(id) = run(realm.execute_value(&program)).unwrap() else {
             panic!()
         };
         realm

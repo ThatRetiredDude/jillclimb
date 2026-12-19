@@ -1,0 +1,5 @@
+(module
+        (import "" "offset" (global i32))
+        (table 1 funcref)
+        (elem (offset global.get 0 {adds}) func 0)
+        (func (export "retire") elem.drop 0))

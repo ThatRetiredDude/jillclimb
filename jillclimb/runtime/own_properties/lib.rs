@@ -7,13 +7,15 @@ use jillclimb_array_like::{array_from_list, list_capacity};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_descriptor_value::from_descriptor;
-use jillclimb_heap::{Batch, Heap, HeapHost, Keys, ObjectKind, PropertyRead, snapshot_keys};
-use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
+use jillclimb_heap::{
+    Batch, Heap, HeapHost, KeyInquiry, KeyReply, Keys, ObjectKind, PropertyRead, snapshot_keys,
+};
+use jillclimb_intrinsic::Intrinsic;
 use jillclimb_key_list::Array;
-use jillclimb_key_scope::KeyScope;
+use jillclimb_key_scope::{KeyOwner, KeyScope, Retained};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_proxy_trap::reflect;
+use jillclimb_proxy_trap::{Reflect, reflect};
 use jillclimb_to_object::to_object_in;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -115,96 +117,107 @@ impl Properties {
 /// Own keys are captured once. Descriptors and values are observed in
 /// order and can change during any earlier trap or getter.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
+pub struct Resume(Phase<KeyReply>);
 
 impl Resume {
-    const fn keys(self) -> Option<Keys> {
-        match self.0 {
-            Phase::List(..) => None,
-            Phase::Descriptor(scan) | Phase::Attributes(scan, _) | Phase::Value(scan) => {
-                Some(scan.keys)
-            }
-        }
-    }
-
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if let Some(keys) = self.keys() {
-            keys.release(budget, heap)?;
+        self.retained().abandon(budget, heap)
+    }
+}
+
+impl KeyOwner for Resume {
+    fn retained(&self) -> Retained {
+        match self.0 {
+            Phase::List((inquiry, ..)) => Retained::inquiry(inquiry),
+            Phase::Scan(scan) => Retained::reply(scan.keys),
         }
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Phase {
-    List(ObjectId, Properties),
-    Descriptor(Scan),
-    Attributes(Scan, PropertyKey),
-    Value(Scan),
+enum Phase<K, L = (KeyInquiry, ObjectId, Properties)> {
+    List(L),
+    Scan(Scan<K, Query>),
 }
 
-impl Phase {
+#[derive(Clone, Copy, Debug)]
+enum Query {
+    Descriptor,
+    Attributes,
+    Value,
+}
+
+impl Query {
     async fn advance<H>(
         self,
+        scan: &mut Scan,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         value: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let scan = match self {
-            Self::List(source, selection) => {
-                let list = Array::new(heap, value)?;
-                let keys = pin!(list.capture(host, budget, heap, &[])).await?;
-                return pin!(Scan::begin(
-                    host, budget, heap, source, keys, selection, true
-                ))
-                .await;
-            }
-            Self::Value(mut scan) => {
+        match self {
+            Self::Value => {
                 scan.stage(host, budget, heap, Descriptor::data(value))?;
-                scan
             }
-            Self::Descriptor(mut scan) => {
+            Self::Descriptor => {
                 if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)? {
                     scan.stage(host, budget, heap, desc)?;
                 }
-                scan
             }
-            Self::Attributes(mut scan, key) => {
+            Self::Attributes => {
                 if let Some(own) = jillclimb_proxy_trap::attributes(host, budget, heap, value)?
                     && own.enumerable
                 {
                     if matches!(scan.selection, Properties::Entries | Properties::Values) {
                         // A proxy's [[Get]] is independent of its own descriptor.
+                        let key = scan.keys.current_key(heap)?;
+                        budget.check(host)?;
                         return reflect(
                             heap,
-                            ReflectMethod::Get,
-                            Arguments::Two([Value::Object(scan.source), key.value()]),
-                            Resume(Self::Value(scan)),
+                            scan.source,
+                            Reflect::Get {
+                                key: key.into(),
+                                receiver: None,
+                            },
+                            Self::Value,
                         );
                     }
                     scan.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
                 }
-                scan
             }
-        };
+        }
         pin!(scan.collect(host, budget, heap)).await
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Scan {
+struct Scan<K = Keys, Q = ()> {
+    query: Q,
     source: ObjectId,
-    keys: Keys,
+    keys: K,
     selection: Properties,
     count: usize,
     intercept: bool,
+}
+
+impl<K, Q> Scan<K, Q> {
+    fn with<L, R>(self, keys: L, query: R) -> Scan<L, R> {
+        Scan {
+            query,
+            source: self.source,
+            keys,
+            selection: self.selection,
+            count: self.count,
+            intercept: self.intercept,
+        }
+    }
 }
 
 impl Scan {
@@ -220,17 +233,36 @@ impl Scan {
     where
         H: HeapHost,
     {
-        let scan = Self {
+        let mut scan = Self {
+            query: (),
             source,
             keys,
             selection,
             count: 0,
             intercept,
         };
-        let mut scope = KeyScope::new(keys, budget, heap)?;
+        let mut scope = KeyScope::start(keys, budget, heap)?;
         let (budget, heap) = scope.parts();
         let step = pin!(scan.collect(host, budget, heap)).await;
-        scope.finish(step)
+        scan.finish(scope, step)
+    }
+
+    fn finish<H>(
+        self,
+        scope: KeyScope<'_, H, Resume>,
+        step: Result<CallStep<Query>, Fault<H::Error>>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match step {
+            Ok(Complete(done)) => scope.finish(Ok(Complete(done))),
+            Ok(step) => {
+                let keys = scope.suspend(self.keys)?;
+                Ok(step.map_resume(|query| Resume(Phase::Scan(self.with(keys, query)))))
+            }
+            Err(e) => scope.finish(Err(e)),
+        }
     }
 
     fn stage<H>(
@@ -249,11 +281,11 @@ impl Scan {
     }
 
     async fn collect<H>(
-        mut self,
+        &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Query>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -270,16 +302,16 @@ impl Scan {
                 if self.selection == Properties::Descriptors {
                     return reflect(
                         heap,
-                        ReflectMethod::GetOwnPropertyDescriptor,
-                        Arguments::Two([Value::Object(self.source), key.value()]),
-                        Resume(Phase::Descriptor(self)),
+                        self.source,
+                        Reflect::GetOwnPropertyDescriptor(key),
+                        Query::Descriptor,
                     );
                 }
                 return jillclimb_proxy_trap::own_attributes(
                     heap,
                     self.source,
                     key,
-                    Resume(Phase::Attributes(self, key)),
+                    Query::Attributes,
                 );
             }
             let Some(descriptor) = heap.own(host, budget, self.source, key)? else {
@@ -297,7 +329,7 @@ impl Scan {
                     callee,
                     receiver: Value::Object(self.source),
                     args: Arguments::None,
-                    resume: Resume(Phase::Value(self)),
+                    resume: Query::Value,
                 });
             }
             self.stage(host, budget, heap, descriptor)?;
@@ -436,12 +468,12 @@ where
     budget.check(host)?;
     if let Value::Object(source) = target {
         if jillclimb_descriptor_value::requires_dispatch(heap.kind(source)?) {
-            return reflect(
-                heap,
-                ReflectMethod::OwnKeys,
-                Arguments::One(target),
-                Resume(Phase::List(source, selection)),
-            );
+            let step = reflect(heap, source, Reflect::OwnKeys, ())?;
+            if let Complete(done) = step {
+                return Ok(Complete(done));
+            }
+            let inquiry = KeyInquiry::begin(host, budget, heap)?;
+            return Ok(step.map_resume(|()| Resume(Phase::List((inquiry, source, selection)))));
         }
         if matches!(selection, Properties::Entries | Properties::Values) {
             let keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
@@ -465,9 +497,17 @@ pub fn resume<'a, H>(
 where
     H: HeapHost,
 {
-    let scope = KeyScope::optional(state.keys(), budget, heap);
+    let joined = match state.0 {
+        Phase::List((_, source, selection)) => KeyScope::new(state, budget, heap)
+            .map(|scope| (scope, Phase::List((source, selection)))),
+        Phase::Scan(scan) => match scan.keys.resume(budget, heap) {
+            Ok(keys) => KeyScope::start(keys, budget, heap)
+                .map(|scope| (scope, Phase::Scan(scan.with(keys, scan.query)))),
+            Err(error) => Err(error),
+        },
+    };
     async move {
-        let mut scope = scope?;
+        let (mut scope, phase) = joined?;
         let (budget, heap) = scope.parts();
         budget.charge_fuel(host, 1).await?;
         let value = match result {
@@ -478,8 +518,22 @@ where
             }
         };
         heap.check_value(value)?;
-        let step = pin!(state.0.advance(host, budget, heap, value)).await;
-        scope.finish(step)
+        match phase {
+            Phase::List((source, selection)) => {
+                let list = Array::new(heap, value)?;
+                let keys = pin!(list.capture(host, budget, heap, &[])).await?;
+                pin!(Scan::begin(
+                    host, budget, heap, source, keys, selection, true
+                ))
+                .await
+            }
+            Phase::Scan(scan) => {
+                let query = scan.query;
+                let mut scan = scan.with(scan.keys, ());
+                let step = pin!(query.advance(&mut scan, host, budget, heap, value)).await;
+                scan.finish(scope, step)
+            }
+        }
     }
 }
 

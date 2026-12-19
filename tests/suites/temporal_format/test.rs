@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_temporal::{Calendar, Date, DateTime, Instant, NS_PER_DAY, Slots, Time, Zone};
+use jillclimb_temporal::{
+    Calendar, Date, DateTime, FractionDigits, Instant, MinuteOffset, NS_PER_DAY, Slots, Temporal,
+    Time, UtcOffset, Zone,
+};
 use jillclimb_temporal_format::{
     Display, Fraction, MAX_UNITS, Offset, Options, Precision, ZoneId, format,
 };
 
 fn text(slots: Slots, options: Options) -> String {
     let mut scratch = [0xffff; MAX_UNITS];
-    let units = format(slots, options, &mut scratch).unwrap();
+    let units = format(Temporal::new(slots).unwrap(), options, &mut scratch).unwrap();
     let value = String::from_utf16(units).unwrap();
     assert!(scratch[value.len()..].iter().all(|&u| u == 0xffff));
     value
@@ -35,7 +38,7 @@ fn automatic_fraction() {
 /// Fixed precision truncates without rounding and preserves zero digits.
 #[test]
 fn fixed_fraction() {
-    for precision in 0..=9 {
+    for precision in 0..=9_u8 {
         for nanos in [0, 1, 12_345_600, 999_999_999] {
             let mut expected = format!(".{nanos:09}");
             if precision == 0 {
@@ -43,7 +46,11 @@ fn fixed_fraction() {
             } else {
                 expected.truncate(usize::from(precision) + 1);
             }
-            let fraction = Fraction::new(nanos, Some(precision)).unwrap();
+            let fraction = Fraction::new(
+                nanos,
+                Some(FractionDigits::from_number(f64::from(precision)).unwrap()),
+            )
+            .unwrap();
             assert_eq!(fraction.to_string(), expected);
         }
     }
@@ -52,10 +59,10 @@ fn fixed_fraction() {
 /// A malformed fraction never reaches a formatter.
 #[test]
 fn invalid_fraction() {
-    assert!(Fraction::new(1_000_000_000, Some(0)).is_none());
+    assert!(Fraction::new(1_000_000_000, Some(FractionDigits::SECOND)).is_none());
     assert!(Fraction::new(u32::MAX, None).is_none());
-    assert!(Fraction::new(0, Some(10)).is_none());
-    assert!(Fraction::new(1, Some(u8::MAX)).is_none());
+    assert!(FractionDigits::from_number(10.0).is_none());
+    assert!(FractionDigits::from_number(f64::from(u8::MAX)).is_none());
 }
 
 /// ISO years outside the four-digit interval take a sign and six digits.
@@ -115,9 +122,15 @@ fn wall_time() {
     };
     for (precision, expected) in [
         (Precision::Minute, "03:04"),
-        (Precision::Digits(0), "03:04:05"),
-        (Precision::Digits(3), "03:04:05.006"),
-        (Precision::Digits(9), "03:04:05.006070000"),
+        (Precision::Digits(FractionDigits::SECOND), "03:04:05"),
+        (
+            Precision::Digits(FractionDigits::MILLISECOND),
+            "03:04:05.006",
+        ),
+        (
+            Precision::Digits(FractionDigits::NANOSECOND),
+            "03:04:05.006070000",
+        ),
         (Precision::Auto, "03:04:05.00607"),
     ] {
         let options = Options {
@@ -226,14 +239,20 @@ fn exact_offsets() {
         (-2_670_000_000_000, "-00:44:30"),
         (NS_PER_DAY - 1, "+23:59:59.999999999"),
     ] {
-        assert_eq!(Offset::new(ns).unwrap().to_string(), expected);
+        assert_eq!(
+            Offset::new(UtcOffset::from_nanoseconds(ns).unwrap())
+                .unwrap()
+                .to_string(),
+            expected
+        );
     }
     for ns in [i64::MIN, -NS_PER_DAY, NS_PER_DAY, i64::MAX] {
-        assert!(Offset::new(ns).is_none());
+        assert!(UtcOffset::from_nanoseconds(ns).is_none());
     }
     for minutes in -1439..=1439 {
         let zone = Zone::offset(minutes).unwrap();
-        let offset = Offset::new(i64::from(minutes) * 60_000_000_000).unwrap();
+        let offset =
+            Offset::new(UtcOffset::from_minutes(MinuteOffset::new(minutes).unwrap())).unwrap();
         assert_eq!(ZoneId(zone).to_string(), offset.to_string());
     }
 }
@@ -243,7 +262,7 @@ fn exact_offsets() {
 #[test]
 fn scratch_capacity() {
     let options = Options {
-        precision: Precision::Digits(9),
+        precision: Precision::Digits(FractionDigits::NANOSECOND),
         time_zone: Display::Critical,
         calendar: Display::Critical,
         ..Options::default()
@@ -265,19 +284,9 @@ fn scratch_capacity() {
     );
 }
 
-/// Invalid slot bounds and precision fail without altering the scratch area.
+/// A date outside the class range cannot reach the formatter.
 #[test]
-fn invalid_options_and_dates() {
-    let mut scratch = [0xffff; MAX_UNITS];
+fn invalid_date() {
     let bad = Slots::PlainDate(Date::from_epoch_days(i32::MAX), Calendar::Iso);
-    assert_eq!(format(bad, Options::default(), &mut scratch), None);
-    let options = Options {
-        precision: Precision::Digits(10),
-        ..Options::default()
-    };
-    assert_eq!(
-        format(Slots::PlainTime(Time::MIDNIGHT), options, &mut scratch),
-        None
-    );
-    assert_eq!(scratch, [0xffff; MAX_UNITS]);
+    assert_eq!(Temporal::new(bad), None);
 }

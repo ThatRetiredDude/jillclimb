@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_constructor_prototype::{Step, begin, finish};
+use jillclimb_constructor_prototype::{Step, begin};
 use jillclimb_heap::{ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
@@ -65,7 +65,7 @@ fn ordinary() {
         callee,
         args,
         receiver,
-        ..
+        resume,
     }) = ready(begin(&Local, &mut budget, &mut heap, bound, DEFAULT)).unwrap()
     else {
         panic!("expected constructor getter");
@@ -73,8 +73,28 @@ fn ordinary() {
     assert_eq!(callee, function);
     assert_eq!(receiver, Value::Object(bound));
     assert!(args.as_ref().is_empty());
+    let mut other = Budget::new(&Policy::default());
+    let peer = ready(jillclimb_bootstrap::initialize(&Local, &mut other)).unwrap();
+    let before = other.used(Resource::Fuel);
+    assert!(matches!(
+        resume.finish(&Local, &mut other, &heap, Value::Object(prototype)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), before);
+    assert!(matches!(
+        ready(begin(&Local, &mut other, &mut heap, bound, DEFAULT)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), before);
+    assert!(matches!(
+        resume.finish(&Local, &mut other, &peer, Value::Object(prototype)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(other.used(Resource::Fuel), before);
     assert_eq!(
-        finish(&Local, &mut budget, &heap, bound, Value::Null, DEFAULT).unwrap(),
+        resume
+            .finish(&Local, &mut budget, &heap, Value::Null)
+            .unwrap(),
         Some(heap.intrinsic(DEFAULT).unwrap())
     );
 }
@@ -90,8 +110,8 @@ fn foreign_target() {
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     let (slots, units) = jillclimb_bootstrap::additional_capacity().unwrap();
     ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
-    let mut batch = heap.batch();
-    jillclimb_bootstrap::populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
+    let mut batch =
+        jillclimb_bootstrap::populate(&Local, &mut budget, heap.batch(), NonZeroU32::MIN).unwrap();
     let target = batch.intrinsic(Intrinsic::Object).unwrap();
     let expected = batch.intrinsic(DEFAULT).unwrap();
     batch.enter_realm(RealmId::PRIMARY).unwrap();
@@ -110,24 +130,35 @@ fn foreign_target() {
         )
         .unwrap();
     let bound = heap
-        .create_bound_function(&Local, &mut budget, proxy, None, Value::Null, &[])
+        .create_bound_function(&Local, &mut budget, proxy, Some(proxy), Value::Null, &[])
         .unwrap();
     assert_ne!(expected, heap.intrinsic(DEFAULT).unwrap());
-    for new_target in [target, proxy, bound] {
+    let realm = jillclimb_constructor_prototype::function_realm(
+        &Local,
+        &mut budget,
+        &heap,
+        target,
+        jillclimb_constructor_prototype::RealmCheck::Always,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(heap.intrinsic_in(realm, DEFAULT).unwrap(), expected);
+    for new_target in [proxy, bound] {
+        let Step::Invoke(CallStep::Call { resume, .. }) =
+            ready(begin(&Local, &mut budget, &mut heap, new_target, DEFAULT)).unwrap()
+        else {
+            panic!("expected internal Get");
+        };
         assert_eq!(
-            finish(&Local, &mut budget, &heap, new_target, Value::Null, DEFAULT).unwrap(),
+            resume
+                .finish(&Local, &mut budget, &heap, Value::Null)
+                .unwrap(),
             Some(expected)
         );
         assert_eq!(
-            finish(
-                &Local,
-                &mut budget,
-                &heap,
-                new_target,
-                Value::Object(handler),
-                DEFAULT
-            )
-            .unwrap(),
+            resume
+                .finish(&Local, &mut budget, &heap, Value::Object(handler))
+                .unwrap(),
             Some(handler)
         );
     }
@@ -142,22 +173,12 @@ fn revocation() {
     ready(heap.reserve(&Local, &mut budget, 6, 0)).unwrap();
     let target = heap.intrinsic(Intrinsic::Object).unwrap();
     let handler = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
-    let proxy = heap
-        .create_object(
+    let (proxy, revoke) = heap
+        .create_revocable_proxy(
             &Local,
             &mut budget,
-            ObjectKind::Proxy {
-                kind: ProxyKind::Constructor,
-                slots: Some(ProxySlots { target, handler }),
-            },
-            None,
-        )
-        .unwrap();
-    let revoke = heap
-        .create_object(
-            &Local,
-            &mut budget,
-            ObjectKind::ProxyRevoker(Some(proxy)),
+            ProxyKind::Constructor,
+            ProxySlots { target, handler },
             None,
         )
         .unwrap();
@@ -172,8 +193,12 @@ fn revocation() {
         .find(&Local, &mut budget, &b"prototype".map(u16::from))
         .unwrap()
         .unwrap();
-    let Step::Invoke(CallStep::Call { callee, args, .. }) =
-        ready(begin(&Local, &mut budget, &mut heap, bound, DEFAULT)).unwrap()
+    let Step::Invoke(CallStep::Call {
+        callee,
+        args,
+        resume: from_bound,
+        ..
+    }) = ready(begin(&Local, &mut budget, &mut heap, bound, DEFAULT)).unwrap()
     else {
         panic!("expected internal Get");
     };
@@ -186,30 +211,24 @@ fn revocation() {
             Value::Object(bound)
         ]
     );
+    let Step::Invoke(CallStep::Call {
+        resume: from_proxy, ..
+    }) = ready(begin(&Local, &mut budget, &mut heap, proxy, DEFAULT)).unwrap()
+    else {
+        panic!("expected proxy read");
+    };
     heap.revoke_proxy(&Local, &mut budget, revoke).unwrap();
-    for constructor in [proxy, bound] {
+    for resume in [from_proxy, from_bound] {
         assert_eq!(
-            finish(
-                &Local,
-                &mut budget,
-                &heap,
-                constructor,
-                Value::Object(handler),
-                DEFAULT
-            )
-            .unwrap(),
+            resume
+                .finish(&Local, &mut budget, &heap, Value::Object(handler))
+                .unwrap(),
             Some(handler)
         );
         assert_eq!(
-            finish(
-                &Local,
-                &mut budget,
-                &heap,
-                constructor,
-                Value::Undefined,
-                DEFAULT
-            )
-            .unwrap(),
+            resume
+                .finish(&Local, &mut budget, &heap, Value::Undefined)
+                .unwrap(),
             None
         );
     }
@@ -219,11 +238,21 @@ fn revocation() {
     ));
 }
 
-/// Each hop consumes fuel, including when a malformed chain refers
-/// back to itself. Unlimited fuel cannot bypass the ordering check.
+/// Each hop consumes fuel. A failed attempt to introduce a cycle
+/// preserves the whole chain even with unlimited fuel.
 #[test]
 fn target_chain() {
+    for fuel in [Some(0), Some(2049), Some(2050), None] {
+        target_chain_with(fuel);
+    }
+}
+
+fn target_chain_with(fuel: Option<usize>) {
     let mut policy = Policy::permissive();
+    let cap = usize::MAX / 2;
+    if fuel.is_some() {
+        policy.set(Resource::Fuel, Limit::Finite(cap));
+    }
     let mut budget = Budget::new(&policy);
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     let mut target = heap.intrinsic(Intrinsic::Object).unwrap();
@@ -243,30 +272,38 @@ fn target_chain() {
             )
             .unwrap();
         target = heap
-            .create_bound_function(&Local, &mut budget, proxy, None, Value::Null, &[])
+            .create_bound_function(&Local, &mut budget, proxy, Some(proxy), Value::Null, &[])
             .unwrap();
     }
-    for fuel in [0, 2049, 2050] {
-        policy.set(Resource::Fuel, Limit::Finite(fuel));
-        let mut constrained = Budget::new(&policy);
-        let result = finish(
-            &Local,
-            &mut constrained,
-            &heap,
-            target,
-            Value::Null,
-            DEFAULT,
-        );
+    let Step::Invoke(CallStep::Call { resume, .. }) =
+        ready(begin(&Local, &mut budget, &mut heap, target, DEFAULT)).unwrap()
+    else {
+        panic!("expected prototype read");
+    };
+    if let Some(fuel) = fuel {
+        let spend = cap - budget.used(Resource::Fuel) - fuel;
+        budget.charge(&Local, Resource::Fuel, spend).unwrap();
+        let result = resume.finish(&Local, &mut budget, &heap, Value::Null);
         if fuel == 2050 {
             assert_eq!(result.unwrap(), Some(expected));
         } else {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
         }
+        return;
     }
-    heap.set_kind(target, ObjectKind::BoundFunction { target, count: 0 })
-        .unwrap();
     assert!(matches!(
-        finish(&Local, &mut budget, &heap, target, Value::Null, DEFAULT),
+        heap.replace_kind(
+            &Local,
+            &mut budget,
+            target,
+            ObjectKind::BoundFunction { target, count: 0 }
+        ),
         Err(Fault::InvalidState)
     ));
+    assert_eq!(
+        resume
+            .finish(&Local, &mut budget, &heap, Value::Null)
+            .unwrap(),
+        Some(expected)
+    );
 }

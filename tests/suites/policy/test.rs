@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_clock::{Clock, NoClock};
 use jillclimb_entropy::{Entropy, NoEntropy};
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop, live};
 
 struct Signal(AtomicBool);
 
@@ -171,24 +171,20 @@ fn all_boundaries() {
 /// Cancellation still latches with all quotas removed. Only live gauges can be refunded.
 #[test]
 fn cancellation_and_cleanup() {
-    let active = TestHost(false);
-    for &resource in Resource::ALL {
+    fn cancel(active: &TestHost, unit: impl live::Unit) {
+        let resource = unit.resource();
         let mut budget = Budget::new(&Policy::permissive());
-        budget.charge(&active, resource, 1).unwrap();
-        if resource.is_live() {
-            assert_eq!(budget.check(&TestHost(true)), Err(Fault::Cancelled));
-            budget.release::<Infallible>(resource, 1).unwrap();
-            assert_eq!(budget.used(resource), 0);
-            assert_eq!(budget.check(&active), Err(Fault::Cancelled));
-        } else {
-            assert_eq!(
-                budget.release::<Infallible>(resource, 1),
-                Err(Fault::InvalidState)
-            );
-            assert_eq!(budget.used(resource), 1);
-            assert_eq!(budget.check(&active), Err(Fault::InvalidState));
-        }
+        budget.charge(active, resource, 1).unwrap();
+        assert_eq!(budget.check(&TestHost(true)), Err(Fault::Cancelled));
+        budget.release::<Infallible>(unit, 1).unwrap();
+        assert_eq!(budget.used(resource), 0);
+        assert_eq!(budget.check(active), Err(Fault::Cancelled));
     }
+    let active = TestHost(false);
+    cancel(&active, live::MemoryBytes);
+    cancel(&active, live::Jobs);
+    cancel(&active, live::Modules);
+    cancel(&active, live::Frames);
 }
 
 /// Overflow and invalid releases never wrap counters, even without optional limits.
@@ -204,7 +200,7 @@ fn representation_bounds() {
     assert_eq!(budget.used(Resource::Fuel), usize::MAX);
     let mut budget = Budget::new(&Policy::permissive());
     assert_eq!(
-        budget.release::<Infallible>(Resource::Frames, 1),
+        budget.release::<Infallible>(live::Frames, 1),
         Err(Fault::InvalidState)
     );
     assert_eq!(budget.used(Resource::Frames), 0);
@@ -217,19 +213,19 @@ fn nested_reservations() {
     let bytes = Resource::MemoryBytes;
     let mut budget = Budget::new(&Policy::default());
     {
-        let mut outer = budget.reserve(&host, bytes, 2).unwrap();
-        outer.reserve(&host, bytes, 5).unwrap().keep();
-        let mut inner = outer.reserve(&host, bytes, 3).unwrap();
+        let mut outer = budget.reserve(&host, live::MemoryBytes, 2).unwrap();
+        outer.reserve(&host, live::MemoryBytes, 5).unwrap().keep();
+        let mut inner = outer.reserve(&host, live::MemoryBytes, 3).unwrap();
         assert_eq!(inner.used(bytes), 10);
         inner.charge(&host, Resource::Fuel, 12).unwrap();
         assert_eq!(
-            inner.release::<Infallible>(bytes, 6),
+            inner.release::<Infallible>(live::MemoryBytes, 6),
             Err(Fault::InvalidState)
         );
     }
     assert_eq!(budget.used(bytes), 5);
     assert_eq!(budget.used(Resource::Fuel), 12);
-    budget.release::<Infallible>(bytes, 5).unwrap();
+    budget.release::<Infallible>(live::MemoryBytes, 5).unwrap();
     assert_eq!(budget.used(bytes), 0);
     assert_eq!(budget.check(&host), Err(Fault::InvalidState));
 }
@@ -362,9 +358,9 @@ fn resize_reservations() {
     policy.set(bytes, Limit::Finite(12));
     let mut budget = Budget::new(&policy);
     {
-        let mut parent = budget.reserve(&host, bytes, 3).unwrap();
+        let mut parent = budget.reserve(&host, live::MemoryBytes, 3).unwrap();
         {
-            let mut child = parent.reserve(&host, bytes, 3).unwrap();
+            let mut child = parent.reserve(&host, live::MemoryBytes, 3).unwrap();
             child.grow(&host, 6).unwrap();
             assert_eq!(child.used(bytes), 12);
             child.shrink::<Infallible>(3).unwrap();
@@ -380,8 +376,8 @@ fn resize_reservations() {
 
     let mut budget = Budget::new(&policy);
     {
-        let mut parent = budget.reserve(&host, bytes, 3).unwrap();
-        let mut child = parent.reserve(&host, bytes, 1).unwrap();
+        let mut parent = budget.reserve(&host, live::MemoryBytes, 3).unwrap();
+        let mut child = parent.reserve(&host, live::MemoryBytes, 1).unwrap();
         assert_eq!(child.shrink::<Infallible>(2), Err(Fault::InvalidState));
         assert_eq!(child.used(bytes), 4);
     }
@@ -398,7 +394,7 @@ fn staged_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         {
-            let mut parent = budget.reserve(&host, bytes, 1).unwrap();
+            let mut parent = budget.reserve(&host, live::MemoryBytes, 1).unwrap();
             let (first, mut stage) =
                 finish(parent.storage(&host, 1, || ready(Ok::<_, Infallible>([3_u32])))).unwrap();
             assert_eq!(stage.used(bytes), 5);
@@ -427,7 +423,7 @@ fn staged_storage() {
             assert_eq!(parent.used(bytes), 11);
         }
         assert_eq!(budget.used(bytes), 10);
-        budget.release::<Infallible>(bytes, 10).unwrap();
+        budget.release::<Infallible>(live::MemoryBytes, 10).unwrap();
         budget.status::<Infallible>().unwrap();
         assert_eq!(budget.used(bytes), 0);
     }
@@ -445,14 +441,14 @@ fn reclaim_nested_storage() {
         let mut budget = Budget::new(&policy);
         budget.charge(&host, bytes, 1).unwrap();
         {
-            let mut parent = budget.reserve(&host, bytes, 2).unwrap();
+            let mut parent = budget.reserve(&host, live::MemoryBytes, 2).unwrap();
             {
-                let mut outer = parent.reserve(&host, bytes, 3).unwrap();
+                let mut outer = parent.reserve(&host, live::MemoryBytes, 3).unwrap();
                 outer.charge(&host, Resource::ParseWork, 7).unwrap();
-                outer.reserve(&host, bytes, 4).unwrap().keep();
+                outer.reserve(&host, live::MemoryBytes, 4).unwrap().keep();
                 outer.reclaim_storage::<Infallible>(4).unwrap();
                 assert_eq!(outer.used(bytes), 10);
-                assert_eq!(outer.storage_bytes(), Some(7));
+                assert_eq!(outer.storage_bytes(), 7);
             }
             assert_eq!(parent.used(bytes), 3);
         }
@@ -463,19 +459,15 @@ fn reclaim_nested_storage() {
 }
 
 /// Reclaiming an already guarded or absent charge is terminal and atomic.
-/// A work counter or a frame guard cannot be converted to a storage guard.
 #[test]
 fn reject_invalid_reclaims() {
     let host = TestHost(false);
     let bytes = Resource::MemoryBytes;
-    for resource in [bytes, Resource::Frames] {
+    {
         let mut budget = Budget::new(&Policy::permissive());
         {
-            let mut parent = budget.reserve(&host, bytes, 2).unwrap();
-            let mut outer = parent.reserve(&host, resource, 1).unwrap();
-            if resource == Resource::Frames {
-                assert_eq!(outer.storage_bytes(), None);
-            }
+            let mut parent = budget.reserve(&host, live::MemoryBytes, 2).unwrap();
+            let mut outer = parent.reserve(&host, live::MemoryBytes, 1).unwrap();
             assert_eq!(
                 outer.reclaim_storage::<Infallible>(1),
                 Err(Fault::InvalidState)
@@ -486,7 +478,7 @@ fn reject_invalid_reclaims() {
         assert_eq!(budget.check(&host), Err(Fault::InvalidState));
     }
     let mut budget = Budget::new(&Policy::permissive());
-    let mut outer = budget.reserve(&host, bytes, 1).unwrap();
+    let mut outer = budget.reserve(&host, live::MemoryBytes, 1).unwrap();
     assert_eq!(
         outer.reclaim_storage::<Infallible>(usize::MAX),
         Err(Fault::Overflow)
@@ -623,6 +615,51 @@ fn cancellation_on_completion() {
     assert_eq!(result, Err(Fault::Cancelled));
 }
 
+/// An unwind during the final cancellation check drops the admitted
+/// provider result and leaves the budget available for retry.
+#[test]
+fn interrupted_request_cleanup() {
+    #[derive(Default)]
+    struct Interrupted {
+        armed: AtomicBool,
+        reentered: AtomicBool,
+    }
+
+    impl Cancellation for Interrupted {
+        fn is_cancelled(&self) -> bool {
+            if std::thread::panicking() {
+                self.reentered.store(true, Relaxed);
+                return false;
+            }
+            assert!(!self.armed.swap(false, Relaxed), "interrupted poll");
+            false
+        }
+    }
+
+    // An interrupted post-poll check must not call the signal again
+    // during cleanup. A second panic there would abort the process.
+    for post_poll in [false, true] {
+        let host = Interrupted::default();
+        let mut budget = Budget::new(&Policy::permissive());
+        let dropped = &AtomicBool::new(false);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _result = finish(budget.host_call(&host, || {
+                let marker = CancelOnDrop(&host.armed);
+                poll_fn(move |_| {
+                    assert!(!marker.cancelled());
+                    marker.0.store(post_poll, Relaxed);
+                    Poll::Ready(Ok::<_, Infallible>(CancelOnDrop(dropped)))
+                })
+            }));
+        }))
+        .unwrap_err();
+        assert!(dropped.load(Relaxed));
+        assert!(!host.reentered.load(Relaxed));
+        host.armed.store(false, Relaxed);
+        finish(budget.host_call(&host, || ready(Ok::<_, Infallible>(())))).unwrap();
+    }
+}
+
 /// Cancellation inside a provider poll outranks its result. Cancellation
 /// during later cleanup must latch without hiding an admitted refusal.
 #[test]
@@ -681,14 +718,14 @@ fn bounded_staging_future() {
     let host = TestHost(false);
     let mut budget = Budget::new(&Policy::default());
     {
-        let mut guard = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
+        let mut guard = budget.reserve(&host, live::MemoryBytes, 0).unwrap();
         {
             let mut request = pin!(guard.extend_storage(&host, 1, staged_page));
             let mut context = Context::from_waker(Waker::noop());
             assert!(request.as_mut().poll(&mut context).is_pending());
             assert_eq!(request.as_mut().poll(&mut context), Poll::Ready(Ok([19])));
         }
-        assert_eq!(guard.storage_bytes(), Some(1));
+        assert_eq!(guard.storage_bytes(), 1);
     }
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
@@ -706,7 +743,7 @@ fn synchronous_work_uses_the_same_meter() {
             policy.set(work, Limit::Finite(limit));
             let mut budget = Budget::new(&policy);
             {
-                let mut guard = budget.reserve(&host, scratch, 5).unwrap();
+                let mut guard = budget.reserve(&host, live::MemoryBytes, 5).unwrap();
                 assert_eq!(guard.check_charge(&host, work, limit), Ok(limit));
                 assert_eq!(guard.used(work), 0);
                 assert_eq!(guard.spend(&host, work, limit), Ok(()));
@@ -760,7 +797,7 @@ fn independent_request_errors() {
         let mut budget = Budget::new(&policy);
         budget.spend(&signal, Resource::Fuel, 3).unwrap();
         {
-            let mut frame = budget.reserve_live(&signal, Resource::Frames, 1).unwrap();
+            let mut frame = budget.reserve_live(&signal, live::Frames, 1).unwrap();
             let (_, mut memory) =
                 finish(frame.storage(&signal, 1, || ready(Ok::<_, Infallible>([41_u16])))).unwrap();
             let refusal = "".parse::<bool>().unwrap_err();
@@ -785,5 +822,279 @@ fn independent_request_errors() {
         }
         signal.0.store(false, Relaxed);
         assert_eq!(budget.poll(&signal), Err(Stop::Cancelled));
+    }
+}
+
+/// Leaving setup normally preserves the original fuel allowance and live
+/// charges. Forgetting its guard must retire the account without uncapping it.
+#[test]
+fn host_setup_cannot_abandon_unlimited_fuel() {
+    let host = Signal(AtomicBool::new(false));
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(3));
+    let mut budget = Budget::new(&policy);
+    budget.spend(&host, Resource::Fuel, 1).unwrap();
+    let mut setup = budget.host_setup();
+    setup.budget().spend(&host, Resource::Fuel, 5).unwrap();
+    setup
+        .budget()
+        .reserve_live(&host, live::Frames, 2)
+        .unwrap()
+        .keep();
+    drop(setup);
+    assert_eq!(budget.used(Resource::Fuel), 1);
+    assert_eq!(budget.used(Resource::Frames), 2);
+    budget.poll(&host).unwrap();
+    core::mem::forget(budget.host_setup());
+    assert_eq!(budget.policy().limit(Resource::Fuel), Limit::Finite(3));
+    assert_eq!(
+        budget.spend(&host, Resource::Fuel, 4),
+        Err(Stop::InvalidState)
+    );
+    assert_eq!(budget.used(Resource::Frames), 2);
+}
+
+/// Two equal policies cannot exchange setup authority, even under reservations.
+#[test]
+fn lazy_setup_needs_the_same_borrowed_account() {
+    let host = TestHost(false);
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(1));
+    let mut original = Budget::new(&policy);
+    let mut other = Budget::new(&policy);
+    original.spend(&host, Resource::Fuel, 1).unwrap();
+    other.spend(&host, Resource::Fuel, 1).unwrap();
+
+    let (budget, authority) = original.authorize_setup();
+    assert!(matches!(
+        authority.begin::<Infallible>(&mut other),
+        Err(Fault::InvalidState)
+    ));
+    other.check(&host).unwrap();
+    assert_eq!(other.policy().limit(Resource::Fuel), Limit::Finite(1));
+    assert_eq!(other.used(Resource::Fuel), 1);
+
+    let mut frame = budget.reserve(&host, live::Frames, 1).unwrap();
+    {
+        let mut setup = authority.begin::<Infallible>(&mut frame).unwrap();
+        setup
+            .budget()
+            .spend(&host, Resource::Fuel, usize::MAX)
+            .unwrap();
+    }
+    assert_eq!(frame.policy().limit(Resource::Fuel), Limit::Finite(1));
+    assert_eq!(frame.used(Resource::Fuel), 1);
+    drop(frame);
+    assert_eq!(budget.used(Resource::Frames), 0);
+}
+
+/// Rust permits forgetting a child. Its live bytes were never transferred
+/// to the parent, even when the parent started with an empty reservation.
+#[test]
+fn forgotten_storage_cannot_be_reclaimed() {
+    let host = TestHost(false);
+    for (bytes, expected) in [
+        (0, Ok(())),
+        (1, Err(Stop::InvalidState)),
+        (2, Err(Stop::InvalidState)),
+        (usize::MAX, Err(Stop::Overflow)),
+    ] {
+        let expected = expected.map_err(Stop::fault::<Infallible>);
+        let mut policy = Policy::permissive();
+        policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+        let mut budget = Budget::new(&policy);
+        {
+            let mut parent = budget.reserve(&host, live::MemoryBytes, 0).unwrap();
+            let child = parent.reserve(&host, live::MemoryBytes, bytes).unwrap();
+            core::mem::forget(child);
+            assert_eq!(parent.reclaim_storage::<Infallible>(bytes), expected);
+            assert_eq!(parent.storage_bytes(), 0);
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.check(&host), expected);
+    }
+}
+
+/// Resizing, transferring or dropping a parent must not lift protection
+/// from leaked reservations of the same unit. Kept charges still release.
+#[test]
+fn forgotten_live_units_stay_protected() {
+    fn check(unit: impl live::Unit) {
+        let host = TestHost(false);
+        let mut policy = Policy::permissive();
+        policy.set(unit.resource(), Limit::Finite(5));
+        for keep in [false, true] {
+            let mut budget = Budget::new(&policy);
+            {
+                let mut parent = budget.reserve(&host, unit, 2).unwrap();
+                core::mem::forget(parent.reserve(&host, unit, 2).unwrap());
+                parent.grow(&host, 1).unwrap();
+                parent.shrink::<Infallible>(2).unwrap();
+                if keep {
+                    parent.keep();
+                }
+            }
+            if keep {
+                budget.release::<Infallible>(unit, 1).unwrap();
+            }
+            assert_eq!(budget.check(&host), Ok(()));
+            assert_eq!(
+                budget.release::<Infallible>(unit, 1),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(budget.used(unit.resource()), 2);
+        }
+    }
+    check(live::MemoryBytes);
+    check(live::Frames);
+    check(live::Modules);
+    check(live::Jobs);
+}
+
+/// Abandoning a parked allocation releases its bytes but must not let a
+/// fresh cancellation provider run a task stopped by request teardown.
+#[test]
+fn cancellation_on_abandoned_allocation() {
+    let host = Signal(AtomicBool::new(false));
+    let mut budget = Budget::new(&Policy::permissive());
+    budget.spend(&host, Resource::Fuel, 7).unwrap();
+    {
+        let mut request = pin!(budget.storage(&host, 2, || async {
+            let _marker = CancelOnDrop(&host.0);
+            pending::<Result<[u32; 2], Infallible>>().await
+        }));
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert!(host.is_cancelled());
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(
+        budget.spend(&TestHost(false), Resource::Fuel, 1),
+        Err(Stop::Cancelled)
+    );
+    assert_eq!(budget.used(Resource::Fuel), 7);
+}
+
+/// Rejecting malformed storage preserves the capacity error and latches
+/// any cancellation the rejected buffer publishes when freed.
+#[test]
+fn cancellation_on_rejected_storage() {
+    struct Bad<'a> {
+        _marker: CancelOnDrop<'a>,
+        read: [u8; 1],
+    }
+
+    impl AsRef<[u8]> for Bad<'_> {
+        fn as_ref(&self) -> &[u8] {
+            &self.read
+        }
+    }
+
+    impl AsMut<[u8]> for Bad<'_> {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut []
+        }
+    }
+
+    for slots in [1, 2] {
+        let host = Signal(AtomicBool::new(false));
+        let mut budget = Budget::new(&Policy::permissive());
+        let err = finish(budget.storage(&host, slots, || {
+            ready(Ok::<_, Infallible>(Bad {
+                _marker: CancelOnDrop(&host.0),
+                read: [0],
+            }))
+        }))
+        .err();
+        assert_eq!(err, Some(Fault::Capacity));
+        assert!(host.is_cancelled());
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(
+            budget.spend(&TestHost(false), Resource::Fuel, 1),
+            Err(Stop::Cancelled)
+        );
+    }
+}
+
+/// Abandoning a grant leaves the original limit and all spent work intact.
+#[test]
+fn cancellation_on_abandoned_grant() {
+    struct Lender(AtomicBool);
+
+    impl Cancellation for Lender {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Relaxed)
+        }
+
+        async fn credit(
+            &self,
+            _: jillclimb_policy::Request,
+        ) -> Result<std::num::NonZeroUsize, jillclimb_policy::PumpError> {
+            let _marker = CancelOnDrop(&self.0);
+            pending().await
+        }
+    }
+    let host = Lender(AtomicBool::new(false));
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(1));
+    let mut budget = Budget::new(&policy);
+    budget.start_execution();
+    {
+        let mut grant = pin!(budget.fuel(&host, 2));
+        assert!(
+            grant
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert!(host.is_cancelled());
+    assert_eq!(budget.policy(), &policy);
+    assert_eq!(
+        budget.spend(&TestHost(false), Resource::Fuel, 1),
+        Err(Stop::Cancelled)
+    );
+    assert_eq!(budget.used(Resource::Fuel), 0);
+}
+
+/// Native methods may borrow the meter inside the request. A destructor
+/// can cancel after the last poll, including on abandonment.
+#[test]
+fn metered_request_cancellation() {
+    for abandoned in [false, true] {
+        let host = Signal(AtomicBool::new(false));
+        let mut budget = Budget::new(&Policy::permissive());
+        {
+            let mut guard = jillclimb_policy::RequestScope::new(&mut budget, &host);
+            let (meter, signal) = guard.split();
+            let request = signal.poll_request(|| async {
+                let _marker = CancelOnDrop(&host.0);
+                meter.spend(&host, Resource::Fuel, 7).unwrap();
+                if abandoned {
+                    pending::<()>().await;
+                }
+                Ok::<_, Infallible>(())
+            });
+            if abandoned {
+                assert!(
+                    pin!(request)
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            } else {
+                let response = finish(request);
+                assert_eq!(guard.finish(response), Err(Fault::Cancelled));
+            }
+        }
+        assert!(host.is_cancelled());
+        assert_eq!(
+            budget.check(&TestHost(false)),
+            Err::<(), Fault<Infallible>>(Fault::Cancelled)
+        );
+        assert_eq!(budget.used(Resource::Fuel), 7);
     }
 }

@@ -182,7 +182,7 @@ where
     };
     let capacity = len.checked_add("Symbol()".len()).ok_or(Fault::Overflow)?;
     pin!(heap.reserve(host, budget, 1, capacity)).await?;
-    heap.create_string(host, budget, capacity, |strings, output, budget| {
+    heap.create_exact_string(host, budget, capacity, |strings, output, budget| {
         let text = match description {
             Some(id) => strings.get(id).ok_or(Fault::InvalidState)?,
             None => &[],
@@ -194,11 +194,10 @@ where
             .encode_utf16()
             .chain(text.iter().copied())
             .chain([u16::from(b')')]);
-        let mut output = output.iter_mut();
         for unit in units {
             budget.charge(host, Resource::Fuel, 1)?;
-            *output.next().ok_or(Fault::Capacity)? = unit;
+            output.push(unit).map_err(Fault::widen)?;
         }
-        Ok(capacity)
+        Ok(())
     })
 }

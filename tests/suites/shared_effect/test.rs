@@ -13,9 +13,9 @@ use std::thread;
 
 use jillclimb::{
     BindingError, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost,
-    ExtensionId, Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, Policy, Program,
+    ExtensionId, Fault, Goal, Host, HostBinding, HostDispatch, HostResult, Limit, Policy, Program,
     Realm, Resource, SharedArgument, SharedError, SharedId, SharedMemory, SnapshotError, Value,
-    compile, export_cache, import_cache,
+    ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -36,12 +36,13 @@ macro_rules! storage {
     };
 }
 
+static BLOCKS: jillclimb::SharedBlocks = jillclimb::SharedBlocks::new();
+
 const KEY: SharedId = SharedId::new(27);
 const OFFER: ExtensionId = ExtensionId::new(1);
 const JOIN: ExtensionId = ExtensionId::new(2);
 const INSPECT: ExtensionId = ExtensionId::new(3);
-const SAVE: ExtensionId = ExtensionId::new(4);
-const REPLAY: ExtensionId = ExtensionId::new(5);
+const DECLINE: ExtensionId = ExtensionId::new(4);
 
 const LOCAL: &str = include_str!("cases/local.js");
 const EXPORTED: &str = include_str!("cases/exported.raw.js");
@@ -50,7 +51,6 @@ const UNCHANGED: &str = include_str!("cases/unchanged.js");
 struct Services<'a> {
     unused: Mutex<Option<&'a mut [AtomicU64]>>,
     shared: OnceLock<SharedMemory<'a>>,
-    saved: Mutex<Option<HostResult>>,
     pause: AtomicBool,
     revoked: AtomicBool,
     cancelled: AtomicBool,
@@ -61,7 +61,6 @@ impl<'a> Services<'a> {
         Self {
             unused: Mutex::new(Some(words)),
             shared: OnceLock::new(),
-            saved: Mutex::new(None),
             pause: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -74,8 +73,7 @@ impl<'a> Services<'a> {
             ("offer", OFFER),
             ("joinBlock", JOIN),
             ("inspect", INSPECT),
-            ("save", SAVE),
-            ("replay", REPLAY),
+            ("decline", DECLINE),
         ] {
             run(realm.install(None, name, HostBinding::Function { arity: 2, service })).unwrap();
         }
@@ -93,34 +91,33 @@ impl Host for Services<'_> {
 
 impl ExtensionHost for Services<'_> {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        mut call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
-        if service == REPLAY {
-            return Ok(*self.saved.lock().unwrap());
-        }
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         let Some(argument) = call.shared_buffer(1).unwrap() else {
             return Ok(Some(HostResult::Error(ErrorKind::Type)));
         };
         if service == INSPECT {
             let granted = matches!(argument, SharedArgument::Bound(key) if key == KEY);
-            return Ok(Some(HostResult::Return(Value::Boolean(granted))));
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Boolean(
+                granted,
+            ))));
         }
         let SharedArgument::Isolated(buffer) = argument else {
             return Ok(Some(HostResult::Error(ErrorKind::Type)));
         };
         if service == OFFER {
-            let words = self.unused.lock().unwrap().take().unwrap();
-            let fresh = SharedMemory::from_bytes(words, buffer.bytes(), buffer.maximum()).unwrap();
-            assert!(self.shared.set(fresh).is_ok());
+            let words = host.unused.lock().unwrap().take().unwrap();
+            let fresh =
+                SharedMemory::from_bytes(&BLOCKS, words, buffer.bytes().unwrap(), buffer.maximum())
+                    .unwrap();
+            assert!(host.shared.set(fresh).is_ok());
         }
         let result = HostResult::BindShared(buffer.bind(KEY));
-        if service == SAVE {
-            *self.saved.lock().unwrap() = Some(result);
-            return Ok(Some(HostResult::Return(Value::Undefined)));
+        if service == DECLINE {
+            return Ok(Some(HostResult::Return(jillclimb::Immediate::Undefined)));
         }
-        if self.pause.swap(false, SeqCst) {
+        if host.pause.swap(false, SeqCst) {
             let mut first = true;
             poll_fn(|cx| {
                 if first {
@@ -170,7 +167,14 @@ fn immediate(
     realm: &Realm<'_, Services<'_>>,
     program: &Program<Vec<u8>>,
 ) -> Result<Value, ExecutionError<TryReserveError>> {
-    run(pin!(realm.execute(program)))
+    immediate_value(realm, program).map(ValueHandle::raw)
+}
+
+fn immediate_value(
+    realm: &Realm<'_, Services<'_>>,
+    program: &Program<Vec<u8>>,
+) -> Result<ValueHandle, ExecutionError<TryReserveError>> {
+    run(pin!(realm.execute_value(program)))
 }
 
 /// Reuse one frame for each ready job. Pinning at every call site reserves
@@ -243,7 +247,27 @@ fn argument_is_a_direct_shared_object() {
     });
 }
 
-/// Non-current responses, pending local waits and shape mismatches
+/// Dropping a selected grant leaves the source isolated and the external
+/// bytes unchanged. A later service must issue its own request.
+#[test]
+fn dropped_shared_request() {
+    scenarios(|host, policy| {
+        let sender = host.realm(policy);
+        check(&sender, &format!("{LOCAL} {EXPORTED}"));
+        let realm = host.realm(policy);
+        check(
+            &realm,
+            &format!(
+                include_str!("cases/dropped_shared_request.js.in"),
+                LOCAL = LOCAL
+            ),
+        );
+        check(&sender, UNCHANGED);
+        check(&realm, include_str!("cases/dropped_shared_request.js"));
+    });
+}
+
+/// Pending local waits and shape mismatches
 /// report precise terminal faults without altering any external bytes.
 #[test]
 fn rejected_grants_are_uncatchable() {
@@ -251,10 +275,6 @@ fn rejected_grants_are_uncatchable() {
         let sender = host.realm(policy);
         check(&sender, &format!("{LOCAL} {EXPORTED}"));
         for (source, reason) in [
-            (
-                include_str!("cases/rejected_grants_are_uncatchable.js"),
-                BindingError::WrongArgument,
-            ),
             (
                 include_str!("cases/rejected_grants_are_uncatchable_2.js"),
                 BindingError::Incompatible,
@@ -372,7 +392,7 @@ fn reject_invalid_initial_storage() {
         (2, Some(1), SharedError::InvalidLength),
     ] {
         assert!(
-            matches!(SharedMemory::from_bytes(&mut words, &data[..n], maximum), Err(e) if e==reason)
+            matches!(SharedMemory::from_bytes(&BLOCKS, &mut words, &data[..n], maximum), Err(e) if e==reason)
         );
         assert_eq!(words[0].load(SeqCst), 73);
     }
@@ -417,11 +437,12 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                     check(&service.realm(&policy), &offer);
                 }
                 let original = sender.realm(&policy);
-                let Value::Object(callback) = immediate(&original, &setup).unwrap() else {
+                let ValueHandle::Object(callback) = immediate_value(&original, &setup).unwrap()
+                else {
                     panic!("expected a callable")
                 };
-                let callback = original.retain(Value::Object(callback)).unwrap();
                 let mut image = Output::new(encoding);
+                let callback = original.retain_object(callback).unwrap();
                 let checkpoint = original.snapshot(&mut image).unwrap();
                 let restore = || {
                     run(Realm::restore(
@@ -441,9 +462,14 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 ));
 
                 let restored = restore();
-                let restored_callback = restored.trusted_restored_object(callback.id()).unwrap();
+                let restored_callback = restored
+                    .restored_object(checkpoint.object(callback.key()).unwrap())
+                    .unwrap();
                 restored
-                    .bind_function(&restored_callback, Some(JOIN))
+                    .bind_function(
+                        restored.object_handle(&restored_callback).unwrap(),
+                        Some(JOIN),
+                    )
                     .unwrap();
                 check(&restored, include_str!("cases/restored_grants_5.js"));
                 let pair = {
@@ -530,7 +556,7 @@ fn resumed_module_checks_shared_grant() {
                     LOCAL = LOCAL
                 ),
             );
-            let Value::Object(promise) = immediate(&receiver, &code).unwrap() else {
+            let ValueHandle::Object(promise) = immediate_value(&receiver, &code).unwrap() else {
                 panic!("expected a module evaluation promise")
             };
             assert_eq!(receiver.promise_result(promise).unwrap(), None);
@@ -566,7 +592,7 @@ fn resumed_module_checks_shared_grant() {
                 assert!(next_job(&receiver).unwrap());
                 assert_eq!(
                     receiver.promise_result(promise).unwrap(),
-                    Some(Value::Undefined)
+                    Some(ValueHandle::Undefined)
                 );
                 assert!(!next_job(&receiver).unwrap());
                 check(
@@ -600,7 +626,7 @@ fn cancel_between_module_jobs() {
                     LOCAL = LOCAL
                 ),
             );
-            let Value::Object(root) = immediate(&worker, &code).unwrap() else {
+            let ValueHandle::Object(root) = immediate_value(&worker, &code).unwrap() else {
                 panic!("expected a module evaluation promise");
             };
             if commit {
@@ -644,7 +670,7 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             let peer = host.realm(policy);
             check(&peer, &format!("{LOCAL} {EXPORTED}"));
             let original = host.realm(policy);
-            let Value::Object(callback) = immediate(
+            let ValueHandle::Object(callback) = immediate_value(
                 &original,
                 &script(&format!(
                     include_str!(
@@ -656,12 +682,12 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             .unwrap() else {
                 panic!("expected the installed callback")
             };
-            let callback = original.retain(Value::Object(callback)).unwrap();
-            let Value::Object(root) = immediate(&original, &code).unwrap() else {
+            let callback = original.retain_object(callback).unwrap();
+            let ValueHandle::Object(root) = immediate_value(&original, &code).unwrap() else {
                 panic!("expected a pending module")
             };
-            let promise = original.retain(Value::Object(root)).unwrap();
             let mut image = Output::new(encoding);
+            let root = original.retain_object(root).unwrap();
             let saved = original.snapshot(&mut image).unwrap();
             let restore = |limit: &Policy| {
                 run(pin!(Realm::restore(
@@ -686,28 +712,39 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             let fuel = saved.budget().used(Resource::Fuel);
             limit.set(Resource::Fuel, Limit::Finite(fuel));
             let limited = restore(&limit);
-            let limited_callback = limited.trusted_restored_object(callback.id()).unwrap();
+            let limited_callback = limited
+                .restored_object(saved.object(callback.key()).unwrap())
+                .unwrap();
             limited
-                .bind_function(&limited_callback, Some(JOIN))
+                .bind_function(
+                    limited.object_handle(&limited_callback).unwrap(),
+                    Some(JOIN),
+                )
                 .unwrap();
             assert!(limited.has_ready_job().unwrap());
             assert!(jillclimb_host::poll(pin!(limited.run_next_job())).is_pending());
             check(&peer, UNCHANGED);
 
             let granted = restore(policy);
-            let granted_callback = granted.trusted_restored_object(callback.id()).unwrap();
-            granted
-                .bind_function(&granted_callback, Some(JOIN))
+            let granted_callback = granted
+                .restored_object(saved.object(callback.key()).unwrap())
                 .unwrap();
-            let resumed = granted.claim(promise.id()).unwrap();
-            for (worker, promise) in [(&original, &promise), (&granted, &resumed)] {
-                let result = || {
-                    let Value::Object(id) = promise.get().unwrap() else {
-                        panic!("expected a module promise")
-                    };
-                    worker.promise_result(id).unwrap()
-                };
-                assert_eq!(result(), None);
+            granted
+                .bind_function(
+                    granted.object_handle(&granted_callback).unwrap(),
+                    Some(JOIN),
+                )
+                .unwrap();
+            let resumed = granted
+                .restored_object(saved.object(root.key()).unwrap())
+                .unwrap();
+            for (worker, root) in [(&original, &root), (&granted, &resumed)] {
+                assert_eq!(
+                    worker
+                        .promise_result(worker.object_handle(root).unwrap())
+                        .unwrap(),
+                    None
+                );
                 assert!(worker.has_ready_job().unwrap());
                 thread::scope(|s| {
                     s.spawn(|| {
@@ -728,7 +765,12 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
                 );
                 assert!(next_job(worker).unwrap());
                 assert!(!worker.has_ready_job().unwrap());
-                assert_eq!(result(), Some(Value::Undefined));
+                assert_eq!(
+                    worker
+                        .promise_result(worker.object_handle(root).unwrap())
+                        .unwrap(),
+                    Some(ValueHandle::Undefined)
+                );
                 // Missing escrow is final even when the caller is willing to wait.
                 assert!(matches!(
                     run(worker.wait_snapshot(&mut Output::new(encoding))),

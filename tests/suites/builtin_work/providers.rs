@@ -11,14 +11,14 @@ use std::task::{Poll, Waker};
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, BufferSlot, Buffers};
-use jillclimb_builtin_work::{Context, Method, begin, resolve_for, resume};
+use jillclimb_builtin_work::{Context, Reply, Step as WorkStep, begin, resolve_for, resume};
 use jillclimb_bytecode::{
     ImageHost, PatternAccess, PatternHost, PatternSlot, VerificationHost, VerificationSlot,
 };
-use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
+use jillclimb_call::{BuiltinStep, Call, CallStep};
 use jillclimb_constructors::{Constructors, is_constructor_with};
 use jillclimb_heap::{HeapHost, HeapSlot, ObjectKind};
-use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
+use jillclimb_intrinsic::{Builtin, Intrinsic, IteratorMethod, RegExpMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Policy, Resource};
 use jillclimb_programs::{ProgramHost, ProgramSlot, Programs};
 use jillclimb_property::{Descriptor, Kind};
@@ -226,18 +226,9 @@ fn resume_match_without_unrelated_services() {
     let method = resolve_for(Builtin::RegExp(RegExpMethod::Match), &heap, call.receiver)
         .unwrap()
         .unwrap();
-    assert!(
-        stores
-            .borrow()
-            .is_constructor(&mut budget, &heap, convert)
-            .unwrap()
-    );
-    assert!(
-        !stores
-            .borrow()
-            .is_constructor(&mut budget, &heap, regex)
-            .unwrap()
-    );
+    let constructors = Constructors::new(&stores.host, &stores.programs);
+    assert!(constructors.check()(&mut budget, &heap, convert).unwrap());
+    assert!(!constructors.check()(&mut budget, &heap, regex).unwrap());
 
     for deny in [true, false] {
         stores.host.matcher.denied = deny;
@@ -257,14 +248,25 @@ fn resume_match_without_unrelated_services() {
         };
         assert_eq!(heap.string(hint).unwrap(), b"string".map(u16::from));
         let live = budget.used(Resource::MemoryBytes);
+        // A callback cannot add scratch slots to the frame that issued it.
+        let mut extra = [Value::Null];
+        assert!(matches!(
+            ready(resume(
+                stores.borrow(),
+                &mut budget,
+                &mut heap,
+                &mut extra,
+                Reply::Guest(next, Ok(Value::String(hint))),
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(extra, [Value::Null]);
         let outcome = ready(resume(
             stores.borrow(),
             &mut budget,
             &mut heap,
-            call,
             &mut [],
-            next,
-            Ok(Value::String(hint)),
+            Reply::Guest(next, Ok(Value::String(hint))),
         ));
 
         if deny {
@@ -299,37 +301,16 @@ fn resume_match_without_unrelated_services() {
     }
 }
 
-/// A method owned by the ordinary dispatcher cannot be run on a frame
-/// with a scratch window, even when a caller constructs it directly.
+/// Compile belongs to ordinary dispatch. Match requires a work frame.
 #[test]
 fn ordinary_method_rejected() {
-    let mut stores = Stores::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut heap = ready(jillclimb_bootstrap::initialize(&stores.host, &mut budget)).unwrap();
-    let regex = heap.intrinsic(Intrinsic::RegExpPrototype).unwrap();
-    let call = Call {
-        receiver: Value::Object(regex),
-        new_target: None,
-        args: &[],
-    };
-    let method = RegExpMethod::Compile;
-    assert!(
-        resolve_for(Builtin::RegExp(method), &heap, call.receiver)
-            .unwrap()
-            .is_none()
-    );
-    let live = budget.used(Resource::MemoryBytes);
-    assert!(matches!(
-        ready(begin(
-            stores.borrow(),
-            &mut budget,
-            &mut heap,
-            Method::RegExp(method),
-            call
-        )),
-        Err(Fault::InvalidState)
-    ));
-    assert_eq!(budget.used(Resource::MemoryBytes), live);
+    let heap = ready(jillclimb_bootstrap::initialize(&Objects, &mut budget)).unwrap();
+    let receiver = Value::Object(heap.intrinsic(Intrinsic::RegExpPrototype).unwrap());
+    for (method, expected) in [(RegExpMethod::Compile, false), (RegExpMethod::Match, true)] {
+        let selected = resolve_for(Builtin::RegExp(method), &heap, receiver).unwrap();
+        assert_eq!(selected.is_some(), expected);
+    }
 }
 
 /// The object and code providers have independent types and errors.
@@ -350,21 +331,36 @@ fn constructor_checks_use_independent_providers() {
         let live = budget.used(Resource::MemoryBytes);
         let fuel = budget.used(Resource::Fuel);
 
+        // A bound constructor cannot spend another task's last unit.
+        let mut policy = settings.clone();
+        policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(1));
+        let mut foreign = Budget::new(&policy);
+        let result = check(&mut foreign, &heap, id);
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(foreign.used(Resource::Fuel), 0);
+        foreign.check(&Objects).unwrap();
+
         let original = heap.kind(id).unwrap();
         let ObjectKind::BoundFunction { count, .. } = original else {
             panic!("expected a bound target")
         };
-        heap.set_kind(id, ObjectKind::BoundFunction { target: id, count })
-            .unwrap();
+        assert!(matches!(
+            heap.replace_kind(
+                &Objects,
+                &mut budget,
+                id,
+                ObjectKind::BoundFunction { target: id, count }
+            ),
+            Err(Fault::InvalidState)
+        ));
         let declined = is_constructor_with(&heap, &programs, id, || Err(Fault::Cancelled));
         assert!(matches!(declined, Err(Fault::Cancelled)));
         assert!(matches!(
-            check(&mut budget, &heap, id),
+            check(&mut budget, &heap, ObjectId::new(id.index() + 1)),
             Err(Fault::InvalidState)
         ));
         assert_eq!(budget.used(Resource::Fuel), fuel + 1);
 
-        heap.set_kind(id, original).unwrap();
         assert!(check(&mut budget, &heap, id).unwrap());
         assert_eq!(budget.used(Resource::Fuel), fuel + 3);
         let cancel = CancelSecond(AtomicBool::new(false));
@@ -378,7 +374,7 @@ fn constructor_checks_use_independent_providers() {
 }
 
 /// Absent object and code records must fail a constructor check.
-/// Changing a target back to its original kind permits a fresh lookup.
+/// A failed attempt to replace a constructor leaves it usable.
 #[test]
 fn constructor_checks_require_live_records() {
     let programs = Programs::<Services>::new();
@@ -386,28 +382,167 @@ fn constructor_checks_require_live_records() {
     let check = view.check();
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Objects, &mut budget)).unwrap();
-    let id = heap.intrinsic(Intrinsic::Object).unwrap();
-    let kind = heap.kind(id).unwrap();
+    let object = heap.intrinsic(Intrinsic::Object).unwrap();
+    let kind = heap.kind(object).unwrap();
+    ready(heap.reserve(&Objects, &mut budget, 1, 0)).unwrap();
+    let guest = ObjectKind::Function {
+        program: 0,
+        function: 0,
+        environment: 0,
+        home: None,
+    };
+    let id = heap
+        .create_object(&Objects, &mut budget, guest, None)
+        .unwrap();
     let fuel = budget.used(Resource::Fuel);
     assert!(matches!(
         check(&mut budget, &heap, ObjectId::new(u32::MAX)),
         Err(Fault::InvalidState)
     ));
-    heap.set_kind(
-        id,
-        ObjectKind::Function {
-            program: 0,
-            function: 0,
-            environment: 0,
-            home: None,
-        },
-    )
-    .unwrap();
     assert!(matches!(
         check(&mut budget, &heap, id),
         Err(Fault::InvalidState)
     ));
-    heap.set_kind(id, kind).unwrap();
-    assert!(check(&mut budget, &heap, id).unwrap());
+    assert!(matches!(
+        heap.replace_kind(&Objects, &mut budget, id, kind),
+        Err(Fault::InvalidState)
+    ));
+    assert!(check(&mut budget, &heap, object).unwrap());
     assert_eq!(budget.used(Resource::Fuel), fuel + 3);
+}
+
+/// The native frame can retry a refused scratch request at the exact extent.
+#[test]
+fn preparation_needs_the_requested_slots() {
+    let mut stores = Stores::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&stores.host, &mut budget)).unwrap();
+    ready(heap.reserve(&stores.host, &mut budget, 8, 32)).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Object(
+            heap.intrinsic(Intrinsic::ArrayPrototype).unwrap(),
+        )],
+    };
+    let method = resolve_for(
+        Builtin::Iterator(IteratorMethod::Concat),
+        &heap,
+        call.receiver,
+    )
+    .unwrap()
+    .unwrap();
+    let WorkStep::Prepare(request) =
+        ready(begin(stores.borrow(), &mut budget, &mut heap, method, call)).unwrap()
+    else {
+        panic!("missing scratch request")
+    };
+    let slots = request.slots();
+    assert!(slots > 0);
+    let fuel = budget.used(Resource::Fuel);
+    for count in [0, slots - 1, slots + 1] {
+        let mut wrong = vec![Value::Null; count];
+        assert!(matches!(
+            ready(resume(
+                stores.borrow(),
+                &mut budget,
+                &mut heap,
+                &mut wrong,
+                Reply::Prepared(request),
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(wrong, vec![Value::Null; count]);
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+    }
+    let mut registers = vec![Value::Undefined; slots];
+    assert!(matches!(
+        ready(resume(
+            stores.borrow(),
+            &mut budget,
+            &mut heap,
+            &mut registers,
+            Reply::Prepared(request),
+        )),
+        Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
+            Value::Object(_)
+        ))))
+    ));
+}
+
+/// A second call of equal arity cannot change the text after scratch allocation.
+#[test]
+fn string_preparation_retains_arguments() {
+    use jillclimb_frames::{Arguments, Stack};
+    use jillclimb_intrinsic::StringMethod;
+    use jillclimb_limited_host::Limited;
+
+    let mut stores = Stores::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&stores.host, &mut budget)).unwrap();
+    ready(heap.reserve(&stores.host, &mut budget, 8, 32)).unwrap();
+    let object = Value::Object(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap());
+    let first = [object, Value::Number(97.0), Value::Number(116.0)];
+    let second = [object, Value::Number(97.0), Value::Number(114.0)];
+    let method = resolve_for(
+        Builtin::String(StringMethod::FromCharCode),
+        &heap,
+        Value::Undefined,
+    )
+    .unwrap()
+    .unwrap();
+    let mut stack = Stack::<Limited, ()>::new(&mut budget);
+    ready(stack.push(&Limited, (), 0, Arguments::Values(&first))).unwrap();
+    let view = stack.top().unwrap();
+    let mut start = |args| {
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args,
+        };
+        let WorkStep::Prepare(request) =
+            ready(begin(stores.borrow(), view.budget, &mut heap, method, call)).unwrap()
+        else {
+            panic!("expected string storage");
+        };
+        request
+    };
+    let request = start(view.arguments.values());
+    let other = start(&second);
+    assert_eq!(request.slots(), other.slots());
+    assert!(other.park(view.arguments).is_none());
+    let slots = request.slots();
+    let request = Reply::Prepared(request.park(view.arguments).unwrap());
+    ready(stack.prepare(&Limited, slots)).unwrap();
+    let view = stack.top().unwrap();
+    let step = ready(resume(
+        stores.borrow(),
+        view.budget,
+        &mut heap,
+        view.registers,
+        request.in_frame(view.arguments).unwrap(),
+    ))
+    .unwrap();
+    let WorkStep::Run(CallStep::Call { resume: next, .. }) = step else {
+        panic!("expected numeric conversion, got {step:?}");
+    };
+    let reply = Reply::Guest(next.park(view.arguments).unwrap(), Ok(Value::Number(99.0)));
+    ready(stack.push(&Limited, (), slots, Arguments::Values(&second))).unwrap();
+    let nested = stack.top().unwrap();
+    assert!(request.in_frame(nested.arguments).is_none());
+    assert!(reply.in_frame(nested.arguments).is_none());
+    stack.pop().unwrap();
+    let view = stack.top().unwrap();
+    let step = ready(resume(
+        stores.borrow(),
+        view.budget,
+        &mut heap,
+        view.registers,
+        reply.in_frame(view.arguments).unwrap(),
+    ))
+    .unwrap();
+    let WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::String(id)))) = step else {
+        panic!("expected a string, got {step:?}");
+    };
+    assert_eq!(heap.string(id).unwrap(), b"cat".map(u16::from));
 }

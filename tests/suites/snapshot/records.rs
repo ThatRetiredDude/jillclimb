@@ -110,7 +110,7 @@ impl<const N: usize> std::error::Error for Diagnostic<N> {}
 
 struct Image<'a> {
     kind: Kind,
-    checkpoint: Checkpoint,
+    checkpoint: jillclimb_snapshot::StoredCheckpoint,
     encoded: Output,
     encoding: Encoding,
     fields: &'a [Atom],

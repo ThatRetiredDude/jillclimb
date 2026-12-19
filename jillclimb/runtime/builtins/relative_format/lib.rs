@@ -14,6 +14,8 @@ use jillclimb_number_style::{
 use jillclimb_policy::Fault;
 use jillclimb_relative_style::{Locale, Numeric, Options, Style};
 
+pub use jillclimb_number_localize::Finite;
+
 const UNITS: &[Unit] = include!("patterns.in");
 
 /// No guest data is borrowed. The two output passes visit the same fields.
@@ -21,26 +23,23 @@ pub struct Relative<'a>(Body<'a>);
 
 impl<'a> Relative<'a> {
     pub fn new<E>(
-        value: f64,
+        value: Finite,
         unit: &Unit,
         options: Options,
         output: &'a mut [u8; WIDTH],
         charge: impl FnOnce(usize) -> Result<(), Fault<E>>,
     ) -> Result<Self, Fault<E>> {
-        if !value.is_finite() {
-            return Err(Fault::InvalidState);
-        }
         let fields = unit.fields(options.locale, options.style);
         // Auto matches exact keys before rounding. Both zeros stringify to "0".
         if options.numeric == Numeric::Auto {
             for &(key, literal) in fields.names {
-                if value.partial_cmp(&f64::from(key)) == Some(Ordering::Equal) {
+                if value.value().partial_cmp(&f64::from(key)) == Some(Ordering::Equal) {
                     return Ok(Self(Body::Literal(literal)));
                 }
             }
         }
         // Tense carries the sign, including the sign of negative zero.
-        let forms = if value.is_sign_negative() {
+        let forms = if value.value().is_sign_negative() {
             &fields.past
         } else {
             &fields.future

@@ -1,0 +1,4 @@
+//@ check-pass
+use jillclimb_temporal_parse::Parsed;
+use jillclimb_civil_time::Time;
+pub fn set(record: &mut Parsed<'_>) { record.time = Some(Time::MIDNIGHT); }

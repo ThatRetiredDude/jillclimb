@@ -2,7 +2,7 @@
 #![no_std]
 
 use jillclimb_bytecode::{Goal, Instruction, Register, Target};
-use jillclimb_cursor::Cursor;
+use jillclimb_cursor::{Cursor, FrameReturn};
 use jillclimb_heap::{GeneratorState, Heap, HeapHost, ObjectKind};
 use jillclimb_policy::Fault;
 use jillclimb_programs::{ProgramHost, Programs};
@@ -12,8 +12,12 @@ pub enum Site {
     Start {
         asynchronous: bool,
     },
+    AsyncYield {
+        dst: Register,
+        src: Register,
+        returned: Target,
+    },
     Yield {
-        asynchronous: bool,
         dst: Register,
         src: YieldSource,
         returned: Target,
@@ -34,12 +38,7 @@ impl Site {
         } = self
         {
             Some((dst, None))
-        } else if let Self::Yield {
-            asynchronous: true,
-            dst,
-            returned,
-            ..
-        } = self
+        } else if let Self::AsyncYield { dst, returned, .. } = self
             && returning
         {
             Some((dst, Some(returned)))
@@ -50,24 +49,43 @@ impl Site {
 
     /// Resolve a synchronous continuation only at the instruction matching
     /// the owner's suspended state. Restore and live resumption use this rule.
-    pub const fn sync_resume(self, state: GeneratorState) -> Option<SyncResume> {
+    pub const fn sync_resume(self, state: SuspendedAt) -> Option<SyncResume> {
         match (self, state) {
             (
                 Self::Start {
                     asynchronous: false,
                 },
-                GeneratorState::SuspendedStart,
+                SuspendedAt::Start,
             ) => Some(SyncResume::Start),
-            (
-                Self::Yield {
-                    asynchronous: false,
-                    dst,
-                    returned,
-                    ..
-                },
-                GeneratorState::SuspendedYield,
-            ) => Some(SyncResume::Yield { dst, returned }),
+            (Self::Yield { dst, returned, .. }, SuspendedAt::Yield) => {
+                Some(SyncResume::Yield { dst, returned })
+            }
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuspendedAt {
+    Start,
+    Yield,
+}
+
+/// `GeneratorValidate` rejects a running receiver. Only a suspended
+/// receiver has an instruction to resume or a parked frame to discard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncReceiver {
+    Completed,
+    Suspended(SuspendedAt),
+}
+
+impl SyncReceiver {
+    pub const fn from_state(state: GeneratorState) -> Option<Self> {
+        match state {
+            GeneratorState::SuspendedStart => Some(Self::Suspended(SuspendedAt::Start)),
+            GeneratorState::SuspendedYield => Some(Self::Suspended(SuspendedAt::Yield)),
+            GeneratorState::Completed => Some(Self::Completed),
+            GeneratorState::Executing => None,
         }
     }
 }
@@ -98,7 +116,10 @@ where
     let code = cursor.code.ok_or(Fault::InvalidState)?;
     let table = programs.borrowed(code)?;
     let bounds = table.bounds(cursor.function).ok_or(Fault::InvalidState)?;
-    if cursor.construct.is_some() || cursor.pc.0 < bounds.start.0 || cursor.pc.0 >= bounds.end.0 {
+    if matches!(cursor.returns, FrameReturn::Construct(..))
+        || cursor.pc.0 < bounds.start.0
+        || cursor.pc.0 >= bounds.end.0
+    {
         return Err(Fault::InvalidState);
     }
     let (window, asynchronous, generator) = match (cursor.function, cursor.callee) {
@@ -121,8 +142,7 @@ where
         }
         (None, None)
             if table.options().goal == Goal::Module
-                && cursor.generator.is_none()
-                && cursor.async_body.is_some()
+                && matches!(cursor.returns, FrameReturn::Async(_))
                 && cursor.variable_scope == cursor.base =>
         {
             (table.layout().registers, true, false)
@@ -145,6 +165,9 @@ where
         return Ok(Site::Start { asynchronous });
     }
     let (dst, src, returned) = if let Instruction::Yield { dst, src, returned } = instruction {
+        if asynchronous {
+            return Ok(Site::AsyncYield { dst, src, returned });
+        }
         (dst, YieldSource::Value(src), returned)
     } else if let Instruction::YieldResult { dst, src, returned } = instruction
         && !asynchronous
@@ -153,10 +176,5 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    Ok(Site::Yield {
-        asynchronous,
-        dst,
-        src,
-        returned,
-    })
+    Ok(Site::Yield { dst, src, returned })
 }

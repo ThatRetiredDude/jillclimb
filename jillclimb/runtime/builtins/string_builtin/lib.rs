@@ -9,7 +9,7 @@ use core::pin::pin;
 use jillclimb_binary::{to_integer_saturating, to_uint16};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text as Spelling, to_number, to_number_in};
-use jillclimb_heap::{Generate, Heap, HeapHost, ObjectKind, Strings, UnitWriter};
+use jillclimb_heap::{Generate, Heap, HeapHost, ObjectKind, StringStep, Strings, UnitWriter};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::{Length, array_length};
 use jillclimb_number_parse::StringNumber;
@@ -176,42 +176,26 @@ impl<H: HeapHost> Context<'_, H> {
         Ok(Action::Return(Value::String(id)))
     }
 
-    fn next(&self, receiver: Value) -> Result<Action, Fault<H::Error>> {
+    fn next(&mut self, receiver: Value) -> Result<Action, Fault<H::Error>> {
         let Value::Object(iterator) = receiver else {
             return Ok(TYPE);
         };
-        let ObjectKind::StringIterator { string, index } = self.heap.kind(iterator)? else {
+        let Some(step) = self.heap.string_step(iterator)? else {
             return Ok(TYPE);
         };
-        let text = self.heap.string(string)?;
-        if index > text.len()
-            || (index > 0
-                && CodePoint::at(text, index.saturating_sub(1)).is_some_and(|c| c.width() == 2))
-        {
-            return Err(Fault::InvalidState);
-        }
-        let point = CodePoint::at(text, index);
-        let index = index
-            .checked_add(point.map_or(0, CodePoint::width))
-            .ok_or(Fault::Overflow)?;
-        Ok(Action::Build(Product::Next {
-            iterator,
-            string,
-            index,
-            point,
-        }))
+        Ok(Action::Build(Product::Next(step)))
     }
 
     async fn codes(&mut self, args: &[Value], codes: Codes) -> Result<Action, Fault<H::Error>> {
-        let mut numbers = CodeNumbers::new(self.heap.strings()?);
+        let mut numbers = CodeNumbers::new(self.host, self.budget, self.heap)?;
         let mut length = 0_usize;
         for &arg in args {
-            self.budget.charge_fuel(self.host, 1).await?;
+            numbers.visit().await?;
             // Both passes below must be free of observable conversions.
             if matches!(arg, Value::Object(_)) {
                 return Err(Fault::Unsupported);
             }
-            let Some(number) = pin!(numbers.convert(self.host, self.budget, arg)).await? else {
+            let Some(number) = pin!(numbers.convert(arg)).await? else {
                 return Ok(TYPE);
             };
             let Some(point) = codes.point(number) else {
@@ -556,35 +540,31 @@ impl<H: HeapHost> Context<'_, H> {
                 let prototype = self.heap.intrinsic(Intrinsic::StringIteratorPrototype)?;
                 let mut batch = self.heap.batch();
                 let string = text.intern(self.host, self.budget, &mut batch)?;
-                let object = batch.create_object(
+                let object = batch.create_string_iterator(
                     self.host,
                     self.budget,
-                    ObjectKind::StringIterator { string, index: 0 },
+                    string,
                     Some(prototype),
                 )?;
                 self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Value::Object(object))
             }
-            Product::Next {
-                iterator,
-                string,
-                index,
-                point,
-            } => jillclimb_iterator_result::advance(
-                self.host,
-                self.budget,
-                self.heap,
-                iterator,
-                ObjectKind::StringIterator { string, index },
-                point,
-                |host, budget, heap, point| {
+            Product::Next(step) => {
+                let mut batch = self.heap.batch();
+                let mut context = jillclimb_iterator_result::Resumption::new(batch.realm());
+                let (value, done) = if let Some(point) = step.point() {
+                    context.enter(&mut batch, step.iterator())?;
                     let mut pair = [0; 2];
-                    heap.intern(host, budget, point.encode(&mut pair))
-                        .map(Value::String)
-                },
-            )
-            .map(Value::Object),
+                    let id = batch.intern(self.host, self.budget, point.encode(&mut pair))?;
+                    (Value::String(id), false)
+                } else {
+                    (Value::Undefined, true)
+                };
+                let result = context.create(self.host, self.budget, &mut batch, value, done)?;
+                batch.commit_string_step(self.host, self.budget, step)?;
+                Ok(Value::Object(result))
+            }
         }
     }
 }
@@ -637,12 +617,7 @@ enum Product {
     Slice(Spelling, Range<usize>),
     Spelling(Spelling),
     Iterator(Spelling),
-    Next {
-        iterator: ObjectId,
-        string: StringId,
-        index: usize,
-        point: Option<CodePoint>,
-    },
+    Next(StringStep),
 }
 
 impl Product {
@@ -652,16 +627,16 @@ impl Product {
             Self::Slice(..) => (1, 0),
             Self::Spelling(text) => text.inline().map_or((0, 0), |units| (1, units.len())),
             Self::Iterator(text) => text.inline().map_or((1, 0), |units| (2, units.len())),
-            Self::Next { point: None, .. } => (
-                jillclimb_iterator_result::SLOTS,
-                jillclimb_iterator_result::UNITS,
-            ),
-            Self::Next {
-                point: Some(point), ..
-            } => (
-                jillclimb_iterator_result::SLOTS.saturating_add(1),
-                jillclimb_iterator_result::UNITS.saturating_add(point.width()),
-            ),
+            Self::Next(step) => match step.point() {
+                None => (
+                    jillclimb_iterator_result::SLOTS,
+                    jillclimb_iterator_result::UNITS,
+                ),
+                Some(point) => (
+                    jillclimb_iterator_result::SLOTS.saturating_add(1),
+                    jillclimb_iterator_result::UNITS.saturating_add(point.width()),
+                ),
+            },
         }
     }
 }
@@ -700,20 +675,52 @@ impl Codes {
 
 /// The last immutable string conversion within one operand pass. Guest
 /// coercions still run separately and each argument pays for its own visit.
-pub struct CodeNumbers<'a> {
+pub struct CodeNumbers<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    cache: NumberCache<'a>,
+}
+
+impl<'a, H: HeapHost> CodeNumbers<'a, H> {
+    pub fn new(
+        host: &'a H,
+        budget: &'a mut Budget,
+        heap: &'a Heap<H>,
+    ) -> Result<Self, Fault<H::Error>> {
+        heap.check_payer(budget)?;
+        Ok(Self {
+            host,
+            budget,
+            cache: NumberCache::new(heap.strings()?),
+        })
+    }
+
+    pub async fn visit(&mut self) -> Result<(), Fault<H::Error>> {
+        self.budget.charge_fuel(self.host, 1).await?;
+        Ok(())
+    }
+
+    pub async fn convert(&mut self, arg: Value) -> Result<Option<f64>, Fault<H::Error>> {
+        self.budget.check(self.host)?;
+        pin!(self.cache.convert(self.host, self.budget, arg)).await
+    }
+}
+
+/// The emission pass already borrows its payer and source together.
+struct NumberCache<'a> {
     strings: Strings<'a>,
     previous: Option<(StringId, f64)>,
 }
 
-impl<'a> CodeNumbers<'a> {
-    pub const fn new(strings: Strings<'a>) -> Self {
+impl<'a> NumberCache<'a> {
+    const fn new(strings: Strings<'a>) -> Self {
         Self {
             strings,
             previous: None,
         }
     }
 
-    pub async fn convert<H>(
+    async fn convert<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -868,7 +875,7 @@ impl<H: Host> Writer<'_, '_, H> {
         codes: Codes,
         args: &[Value],
     ) -> Result<(), Fault<H::Error>> {
-        let mut numbers = CodeNumbers::new(strings);
+        let mut numbers = NumberCache::new(strings);
         let mut pair = [0; 2];
         for &arg in args {
             let Some(value) = pin!(numbers.convert(self.host, self.budget, arg)).await? else {
@@ -1006,7 +1013,7 @@ where
         // string_arguments owns the reads, guest calls and register window.
         return Err(Fault::InvalidState);
     }
-    if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
+    if let Some(method) = jillclimb_string_replace::Method::select(method) {
         return pin!(jillclimb_string_replace::call(
             host, budget, heap, method, call
         ))

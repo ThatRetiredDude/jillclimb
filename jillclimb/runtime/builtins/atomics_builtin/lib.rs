@@ -3,25 +3,25 @@
 
 use core::pin::pin;
 
-use jillclimb_atomics::{Access, Address, Array, Mode, Modify};
+use jillclimb_atomics::{Access, Address, Array, Modify, NotifyArray, Read, Wait, Write};
 use jillclimb_atomics_wait::{Context, Notify, Outcome};
 use jillclimb_bigint_store::BigIntHost;
-use jillclimb_buffer_builtin::Failure;
+use jillclimb_buffer_builtin::{Failure, suspend};
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_clock::ClockHost;
-use jillclimb_heap::HeapHost;
+use jillclimb_heap::{HeapHost, PendingGetter};
 use jillclimb_intrinsic::AtomicsMethod as Method;
 use jillclimb_policy::{Fault, Host};
 use jillclimb_primitive::Hint;
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
-use jillclimb_view_access::Views;
+use jillclimb_view_access::{PendingElement, Views};
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(PendingGetter<Next>);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
@@ -34,14 +34,31 @@ enum Next {
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     Size,
-    Index(Method, Array, [Value; 2]),
-    Operand(Method, Access, Value),
+    Load(Array<Read>),
+    Write(Array<Write>, Update, Value),
+    Wait(Array<Wait>, WaitKind, [Value; 2]),
+    Notify(NotifyArray, Value),
+    Operand(Update, Access<Write>),
+    Expected(WaitKind, Access<Wait>, Value),
     Count(Option<Address>),
-    Replacement(Access, u64),
-    Timeout(Access, u64, WaitKind),
+    Replacement(Access<Write>, u64),
+    Timeout(Access<Wait>, u64, WaitKind),
 }
 
 impl Pending {
+    const fn target(&self) -> Option<&PendingElement> {
+        match self {
+            Self::Load(array) => Some(array.target()),
+            Self::Write(array, ..) => Some(array.target()),
+            Self::Wait(array, ..) | Self::Notify(NotifyArray::Shared(array), _) => {
+                Some(array.target())
+            }
+            Self::Operand(_, access) | Self::Replacement(access, _) => Some(access.target()),
+            Self::Expected(_, access, _) | Self::Timeout(access, ..) => Some(access.target()),
+            Self::Size | Self::Notify(NotifyArray::Private(_), _) | Self::Count(_) => None,
+        }
+    }
+
     async fn advance<H>(
         mut self,
         state: &mut Views<'_, H>,
@@ -53,7 +70,11 @@ impl Pending {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|primitive| Resume(Next::Convert(primitive, self))));
+                return suspend(
+                    state.heap,
+                    step.map_resume(|primitive| Next::Convert(primitive, self)),
+                    Resume,
+                );
             };
             let outcome = match self.select(state, value) {
                 Ok(Action::Convert(next, operand)) => {
@@ -68,6 +89,7 @@ impl Pending {
                     .await?;
                     continue;
                 }
+                Ok(Action::Load(access)) => pin!(access.load(state)).await,
                 Ok(Action::Store(access, value)) => pin!(access.store(state, value)).await,
                 Ok(Action::Modify(access, modify)) => pin!(access.modify(state, modify)).await,
                 Ok(Action::Wait(kind, result)) => {
@@ -83,7 +105,7 @@ impl Pending {
                     let mut cx = context(state, agent);
                     let next = pin!(Notify::select(&mut cx, address, count)).await?;
                     let step = pin!(next.advance(&mut cx)).await?;
-                    return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
+                    return suspend(state.heap, step.map_resume(Next::Notify), Resume);
                 }
                 Ok(Action::Return(value)) => Ok(value),
                 Err(error) => Err(error),
@@ -108,29 +130,47 @@ impl Pending {
                     1 | 2 | 4 | 8
                 ))))
             }
-            Self::Index(method, array, [operand, extra]) => {
+            Self::Load(array) => {
+                let index = state.inputs().index(value)?;
+                Ok(Action::Load(
+                    array.at(index).ok_or(Failure::Guest(ErrorKind::Range))?,
+                ))
+            }
+            Self::Write(array, update, operand) => {
                 let index = state.inputs().index(value)?;
                 let access = array.at(index).ok_or(Failure::Guest(ErrorKind::Range))?;
-                if method == Method::Load {
-                    return Ok(Action::Modify(access, Modify::Load));
-                }
-                if method == Method::Notify {
-                    // A non-shared receiver still converts count, but
-                    // neither detachment nor shrinking requires a recheck.
-                    let key = if array.shared() {
-                        Some(access.address(state)?)
-                    } else {
-                        None
-                    };
-                    if matches!(operand, Value::Undefined) {
-                        return Ok(Action::Notify(key, u32::MAX));
-                    }
-                    return Ok(Action::Convert(Self::Count(key), operand));
-                }
+                Ok(Action::Convert(Self::Operand(update, access), operand))
+            }
+            Self::Wait(array, kind, [expected, timeout]) => {
+                let index = state.inputs().index(value)?;
+                let access = array.at(index).ok_or(Failure::Guest(ErrorKind::Range))?;
                 Ok(Action::Convert(
-                    Self::Operand(method, access, extra),
-                    operand,
+                    Self::Expected(kind, access, timeout),
+                    expected,
                 ))
+            }
+            Self::Notify(array, count) => {
+                let index = state.inputs().index(value)?;
+                // A private receiver still converts count, but neither
+                // detachment nor shrinking requires a recheck.
+                let key = match array {
+                    NotifyArray::Shared(array) => Some(
+                        array
+                            .at(index)
+                            .ok_or(Failure::Guest(ErrorKind::Range))?
+                            .address(state)?,
+                    ),
+                    NotifyArray::Private(array) => {
+                        if !array.contains(index) {
+                            return Err(Failure::Guest(ErrorKind::Range));
+                        }
+                        None
+                    }
+                };
+                if matches!(count, Value::Undefined) {
+                    return Ok(Action::Notify(key, u32::MAX));
+                }
+                Ok(Action::Convert(Self::Count(key), count))
             }
             Self::Count(key) => {
                 let count = state.inputs().integer(value)?.max(0);
@@ -140,37 +180,25 @@ impl Pending {
                     u32::try_from(count).unwrap_or(u32::MAX),
                 ))
             }
-            Self::Operand(method, access, extra) => {
-                if method == Method::Store {
-                    return Ok(Action::Store(access, value));
-                }
-                let bits = access.operand(state, value)?;
-                let op = match method {
-                    Method::Add => Modify::Add(bits),
-                    Method::And => Modify::And(bits),
-                    Method::CompareExchange => {
+            Self::Operand(update, access) => {
+                let op = match update {
+                    Update::Store => return Ok(Action::Store(access, value)),
+                    Update::CompareExchange(extra) => {
+                        let bits = access.operand(state, value)?;
                         return Ok(Action::Convert(Self::Replacement(access, bits), extra));
                     }
-                    Method::Exchange => Modify::Exchange(bits),
-                    Method::Or => Modify::Or(bits),
-                    Method::Sub => Modify::Sub(bits),
-                    Method::Xor => Modify::Xor(bits),
-                    Method::Wait | Method::WaitAsync => {
-                        let kind = if method == Method::WaitAsync {
-                            WaitKind::Async
-                        } else {
-                            WaitKind::Sync
-                        };
-                        let pending = Self::Timeout(access, bits, kind);
-                        return Ok(Action::Convert(pending, extra));
-                    }
-                    Method::Pause
-                    | Method::IsLockFree
-                    | Method::Load
-                    | Method::Notify
-                    | Method::Store => return Err(Fault::InvalidState.into()),
+                    Update::Add => Modify::Add(access.operand(state, value)?),
+                    Update::And => Modify::And(access.operand(state, value)?),
+                    Update::Exchange => Modify::Exchange(access.operand(state, value)?),
+                    Update::Or => Modify::Or(access.operand(state, value)?),
+                    Update::Sub => Modify::Sub(access.operand(state, value)?),
+                    Update::Xor => Modify::Xor(access.operand(state, value)?),
                 };
                 Ok(Action::Modify(access, op))
+            }
+            Self::Expected(kind, access, timeout) => {
+                let bits = access.operand(state, value)?;
+                Ok(Action::Convert(Self::Timeout(access, bits, kind), timeout))
             }
             Self::Replacement(access, expected) => {
                 let replacement = access.operand(state, value)?;
@@ -188,6 +216,18 @@ impl Pending {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Update {
+    Store,
+    CompareExchange(Value),
+    Add,
+    And,
+    Exchange,
+    Or,
+    Sub,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum WaitKind {
     Sync,
     Async,
@@ -197,7 +237,7 @@ impl WaitKind {
     fn compare<H>(
         self,
         state: &mut Views<'_, H>,
-        access: Access,
+        access: Access<Wait>,
         expected: u64,
         value: Value,
     ) -> Result<Action, Failure<H::Error>>
@@ -211,7 +251,7 @@ impl WaitKind {
             return Err(Failure::Guest(ErrorKind::Type));
         }
         let outcome = if access.matches(state, expected)? {
-            Outcome::equal(access.address(state)?, access.width(), expected, timeout)
+            Outcome::equal(access.address(state)?, expected, timeout)
         } else {
             Outcome::NotEqual
         };
@@ -221,8 +261,9 @@ impl WaitKind {
 
 enum Action {
     Convert(Pending, Value),
-    Modify(Access, Modify),
-    Store(Access, Value),
+    Load(Access<Read>),
+    Modify(Access<Write>, Modify),
+    Store(Access<Write>, Value),
     Wait(WaitKind, Outcome),
     Notify(Option<Address>, u32),
     Return(Value),
@@ -241,32 +282,46 @@ where
     if call.new_target.is_some() {
         return Ok(TYPE);
     }
-    if method == Method::Pause {
-        core::hint::spin_loop();
-        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
-    }
-    let (pending, value) = if method == Method::IsLockFree {
-        (Pending::Size, call.arg(0))
-    } else {
-        let wait = matches!(method, Method::Wait | Method::WaitAsync);
-        let mode = if wait || method == Method::Notify {
-            Mode::Waitable
-        } else if method == Method::Load {
-            Mode::Read
-        } else {
-            Mode::Write
-        };
-        let array = match Array::validate(state, call.arg(0), mode) {
-            Ok(array) => array,
-            Err(error) => return Ok(CallStep::Complete(error.completion()?)),
-        };
-        if wait && !array.shared() {
-            return Ok(TYPE);
+    let receiver = call.arg(0);
+    let operand = call.arg(2);
+    let mut write =
+        |update| Array::write(state, receiver).map(|array| Pending::Write(array, update, operand));
+    let pending = match method {
+        Method::Pause => {
+            core::hint::spin_loop();
+            return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
         }
-        (
-            Pending::Index(method, array, [call.arg(2), call.arg(3)]),
-            call.arg(1),
-        )
+        Method::IsLockFree => Ok(Pending::Size),
+        Method::Load => Array::read(state, receiver).map(Pending::Load),
+        Method::Notify => {
+            Array::notify(state, receiver).map(|array| Pending::Notify(array, operand))
+        }
+        Method::Wait | Method::WaitAsync => {
+            let kind = if method == Method::Wait {
+                WaitKind::Sync
+            } else {
+                WaitKind::Async
+            };
+            Array::wait(state, receiver)
+                .map(|array| Pending::Wait(array, kind, [operand, call.arg(3)]))
+        }
+        Method::CompareExchange => write(Update::CompareExchange(call.arg(3))),
+        Method::Store => write(Update::Store),
+        Method::Add => write(Update::Add),
+        Method::And => write(Update::And),
+        Method::Exchange => write(Update::Exchange),
+        Method::Or => write(Update::Or),
+        Method::Sub => write(Update::Sub),
+        Method::Xor => write(Update::Xor),
+    };
+    let pending = match pending {
+        Ok(next) => next,
+        Err(error) => return Ok(CallStep::Complete(error.completion()?)),
+    };
+    let value = if matches!(pending, Pending::Size) {
+        receiver
+    } else {
+        call.arg(1)
     };
     let step = pin!(jillclimb_primitive::begin(
         state.host,
@@ -288,7 +343,9 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
-    let (primitive, pending) = match resume.0 {
+    let next = resume.0.enter(state.heap)?;
+    state.heap.check_buffers(state.buffers)?;
+    let (primitive, pending) = match next {
         Next::Convert(primitive, pending) => (primitive, pending),
         Next::Notify(next) => {
             state.budget.charge_fuel(state.host, 1).await?;
@@ -296,9 +353,14 @@ where
                 return Err(Fault::InvalidState);
             }
             let step = pin!(next.advance(&mut context(state, agent))).await?;
-            return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
+            return suspend(state.heap, step.map_resume(Next::Notify), Resume);
         }
     };
+    // Check the saved operand before accepting either a value or an abrupt
+    // completion. Neither reply can identify the table by its local IDs.
+    if let Some(target) = pending.target() {
+        target.enter(state)?;
+    }
     let step = pin!(jillclimb_primitive::resume(
         state.host,
         state.budget,

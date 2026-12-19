@@ -3,5 +3,8 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "regexp_text_test",
     src = "test.rs",
-    deps = ["//jillclimb/runtime/builtins/regexp/regexp_text"],
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_text",
+        "//jillclimb/runtime/utf16",
+    ],
 )

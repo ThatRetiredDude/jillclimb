@@ -7,12 +7,14 @@ use jillclimb_access_vm::Action;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_bytecode::{BytecodeError, ConstantId, Cursor, FunctionId, Goal, Program, Register};
-use jillclimb_call::ErrorKind;
+use jillclimb_call::{CallStep, ErrorKind};
 use jillclimb_environment::{EnvironmentAccess, EnvironmentId, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_lexical::{Bindings, Candidate};
 use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_value::Value;
+use jillclimb_view_reference::Inherited;
 use jillclimb_vm_flow::{Resume, Step, read};
 use jillclimb_vm_name::Operation;
 use jillclimb_vm_private::Private;
@@ -32,9 +34,10 @@ impl Binding<'_> {
         mut bindings: Bindings<'_, H>,
         program: &Program<B>,
         context: &jillclimb_cursor::Cursor,
+        programs: &Programs<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
         B: AsRef<[u8]>,
     {
         let (id, op) = match self {
@@ -42,9 +45,11 @@ impl Binding<'_> {
                 return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
             }
             Self::Private(id, receiver, op) => {
-                return Ok(pin!(op.run(&mut bindings, program, context, id, receiver))
-                    .await?
-                    .into());
+                return Ok(
+                    pin!(op.run(&mut bindings, program, context, id, receiver, programs))
+                        .await?
+                        .into(),
+                );
             }
             Self::Name(id, op) => (id, op),
             Self::StoreScriptFunction(id, value) => {
@@ -270,10 +275,10 @@ impl Super {
             return Err(Fault::InvalidState);
         };
         let (dst, action) = match self {
-            Self::Read(_, dst) => (Some(dst), Action::GetFrom(base)),
+            Self::Read(_, dst) => (Some(dst), Inherited::Get(base)),
             Self::Store(_, value, strict) => (
                 None,
-                Action::SetFrom {
+                Inherited::Set {
                     base,
                     value: read(slots, value)?,
                     strict,
@@ -288,11 +293,8 @@ impl Super {
             integers,
             buffers,
         };
-        let step = pin!(jillclimb_view_reference::begin(
-            &mut views, receiver, key, action
-        ))
-        .await?;
-        Ok(Step::operation(dst, step.map_resume(Resume::Property)))
+        let step = pin!(action.begin(&mut views, receiver, key)).await;
+        property_step(dst, step)
     }
 }
 
@@ -347,9 +349,18 @@ impl Property {
         let step = pin!(jillclimb_view_reference::begin(
             &mut views, receiver, key, action
         ))
-        .await?;
-        Ok(Step::operation(dst, step.map_resume(Resume::Property)))
+        .await;
+        property_step(dst, step)
     }
+}
+
+// Finish property lookup before constructing its VM continuation.
+// The two result types reserve large native temporaries in debug builds.
+fn property_step<E>(
+    dst: Option<Register>,
+    result: Result<CallStep<jillclimb_view_reference::Resume>, Fault<E>>,
+) -> Result<Step, Fault<E>> {
+    Ok(Step::operation(dst, result?.map_resume(Resume::Property)))
 }
 
 /// Class heritage and computed keys can be strict inside a sloppy frame.

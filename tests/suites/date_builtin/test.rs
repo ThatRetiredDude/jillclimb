@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
 
 struct Realm {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
 }
 
 impl Realm {
@@ -205,7 +205,9 @@ fn cancelled_setter() {
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
         ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
-        let kind = ObjectKind::Date(123.0);
+        let kind = ObjectKind::Date(jillclimb_date::DateValue::new(
+            jillclimb_date::Time::from_millis(123),
+        ));
         let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
         host.on_write.store(true, Relaxed);
         assert!(matches!(

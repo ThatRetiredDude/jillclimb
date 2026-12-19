@@ -5,22 +5,22 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
-use jillclimb_value::Value;
+use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 /// Retain the updated options receiver across all subsequent reads.
 /// Absent options act like an empty object with a null prototype.
 #[derive(Clone, Copy, Debug)]
-pub struct Options(Option<Receiver>);
+pub struct Options(Target);
 
 impl Options {
     /// `GetOptionsObject`. An invalid input requires a guest `TypeError`.
     pub const fn strict(value: Value) -> Option<Self> {
         if matches!(value, Value::Undefined | Value::Object(_)) {
-            Some(Self(Receiver::new(value)))
+            Some(Self(Target::Input(value)))
         } else {
             None
         }
@@ -32,7 +32,7 @@ impl Options {
         if matches!(value, Value::Null) {
             None
         } else {
-            Some(Self(Receiver::new(value)))
+            Some(Self(Target::Input(value)))
         }
     }
 
@@ -48,21 +48,55 @@ impl Options {
     where
         H: HeapHost,
     {
-        budget.charge_fuel(host, 1).await?;
-        let Some(target) = &mut self.0 else {
+        heap.check_payer(budget)?;
+        let receiver = match self.0 {
+            Target::Input(value) => value,
+            Target::Retained(id) => match id.enter(heap)? {
+                Reference::Object(id) => Value::Object(id),
+                Reference::String(id) => Value::String(id),
+                Reference::Symbol(id) => Value::Symbol(id),
+                Reference::BigInt(id) => Value::BigInt(id),
+            },
+        };
+        pin!(budget.charge_fuel(host, 1)).await?;
+        let Some(mut target) = Receiver::new(receiver) else {
             return Ok(Step::Ready(None));
         };
         let step = pin!(target.get(host, budget, heap, name)).await?;
+        let reference = match target.value() {
+            Value::Object(id) => Some(Reference::Object(id)),
+            Value::String(id) => Some(Reference::String(id)),
+            Value::Symbol(id) => Some(Reference::Symbol(id)),
+            Value::BigInt(id) => Some(Reference::BigInt(id)),
+            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => None,
+        };
+        if let Some(id) = reference {
+            self.0 = Target::Retained(heap.suspend_getter(id)?);
+        }
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(Step::Invoke(
-                step.map_resume(|()| Resume(Next::Getter(kind))),
-            ));
+            let next = Resume(Next::Getter(heap.suspend_getter(kind)?));
+            return Ok(Step::Invoke(step.map_resume(|()| next)));
         };
         if matches!(value, Value::Undefined) {
             return Ok(Step::Ready(None));
         }
-        pin!(convert(host, budget, heap, value, kind)).await
+        Ok(pin!(convert(host, budget, heap, value, kind)).await?.into())
     }
+}
+
+// Seal heap-relative IDs even before boxing. Each variant retains only its own ID.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Input(Value),
+    Retained(PendingGetter<Reference>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Reference {
+    Object(ObjectId),
+    String(StringId),
+    Symbol(SymbolId),
+    BigInt(BigIntId),
 }
 
 /// Conversion to perform before the caller processes this field.
@@ -85,16 +119,12 @@ pub enum Step {
     Invoke(CallStep<Resume>),
 }
 
-impl Step {
-    fn converted(step: CallStep<Resume>, kind: Kind) -> Self {
+/// Delayed option coercions always supply a value on success.
+impl From<CallStep<Conversion>> for Step {
+    fn from(step: CallStep<Conversion>) -> Self {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Self::Invoke(step);
+            return Self::Invoke(step.map_resume(|next| Resume(Next::Convert(next))));
         };
-        if matches!(value, Value::Symbol(_))
-            || (kind == Kind::Number && matches!(value, Value::BigInt(_)))
-        {
-            return Self::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
-        }
         Self::Ready(Some(value))
     }
 }
@@ -102,9 +132,46 @@ impl Step {
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
 
+impl Resume {
+    /// Admit a reply before the enclosing operation handles a guest throw.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Next::Getter(next) => next.enter(heap).map(|_| ()),
+            Next::Convert(next) => next.check_heap(heap),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Getter(Kind),
+    Getter(PendingGetter<Kind>),
+    Convert(Conversion),
+}
+
+/// A supplied value may suspend while converting, but cannot resume a
+/// property read or yield an absent option.
+/// Checked by `//tests/suites/intl_option:intl_clients`.
+#[derive(Clone, Copy, Debug)]
+pub struct Conversion(Primitive);
+
+impl Conversion {
+    /// Check the saved conversion even when the caller propagates a throw.
+    pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Primitive::String(next) => next.check_heap(heap),
+            Primitive::Number(next) => next.check_heap(heap),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Primitive {
     String(jillclimb_text_primitive::Resume),
     Number(jillclimb_primitive::Resume),
 }
@@ -117,17 +184,18 @@ pub async fn convert<H>(
     heap: &mut Heap<H>,
     value: Value,
     kind: Kind,
-) -> Result<Step, Fault<H::Error>>
+) -> Result<CallStep<Conversion>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    budget.charge_fuel(host, 1).await?;
+    heap.check_payer(budget)?;
+    pin!(budget.charge_fuel(host, 1)).await?;
     heap.check_value(value)?;
     let step = match kind {
-        Kind::Raw => return Ok(Step::Ready(Some(value))),
+        Kind::Raw => return Ok(CallStep::Complete(BuiltinStep::Return(value))),
         Kind::String => pin!(jillclimb_text_primitive::begin(host, budget, heap, value))
             .await?
-            .map_resume(|next| Resume(Next::String(next))),
+            .map_resume(Primitive::String),
         Kind::Number => pin!(jillclimb_primitive::begin(
             host,
             budget,
@@ -136,9 +204,9 @@ where
             Hint::Number
         ))
         .await?
-        .map_resume(|next| Resume(Next::Number(next))),
+        .map_resume(Primitive::Number),
     };
-    Ok(Step::converted(step, kind))
+    Ok(converted(step, kind))
 }
 
 /// Resume a guest getter or conversion. Terminal faults remain outside
@@ -153,6 +221,15 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let kind = match next.0 {
+        Next::Getter(kind) => kind.enter(heap)?,
+        Next::Convert(next) => {
+            return Ok(pin!(resume_conversion(host, budget, heap, next, result))
+                .await?
+                .into());
+        }
+    };
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
@@ -162,14 +239,36 @@ where
         }
     };
     heap.check_value(value)?;
-    match next.0 {
-        Next::Getter(kind) => {
-            if matches!(value, Value::Undefined) {
-                return Ok(Step::Ready(None));
-            }
-            pin!(convert(host, budget, heap, value, kind)).await
+    if matches!(value, Value::Undefined) {
+        return Ok(Step::Ready(None));
+    }
+    Ok(pin!(convert(host, budget, heap, value, kind)).await?.into())
+}
+
+/// Resume conversion of a supplied value, including explicit undefined.
+pub async fn resume_conversion<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    next: Conversion,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Conversion>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    next.check_heap(heap)?;
+    heap.check_payer(budget)?;
+    budget.charge_fuel(host, 1).await?;
+    let value = match result {
+        Ok(value) => value,
+        Err(thrown) => {
+            heap.check_value(thrown)?;
+            return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
         }
-        Next::String(next) => {
+    };
+    heap.check_value(value)?;
+    match next.0 {
+        Primitive::String(next) => {
             let step = pin!(jillclimb_text_primitive::resume(
                 host,
                 budget,
@@ -178,12 +277,9 @@ where
                 Ok(value)
             ))
             .await?;
-            Ok(Step::converted(
-                step.map_resume(|next| Resume(Next::String(next))),
-                Kind::String,
-            ))
+            Ok(converted(step.map_resume(Primitive::String), Kind::String))
         }
-        Next::Number(next) => {
+        Primitive::Number(next) => {
             let step = pin!(jillclimb_primitive::resume(
                 host,
                 budget,
@@ -192,10 +288,17 @@ where
                 Ok(value)
             ))
             .await?;
-            Ok(Step::converted(
-                step.map_resume(|next| Resume(Next::Number(next))),
-                Kind::Number,
-            ))
+            Ok(converted(step.map_resume(Primitive::Number), Kind::Number))
         }
     }
+}
+
+fn converted(step: CallStep<Primitive>, kind: Kind) -> CallStep<Conversion> {
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step
+        && (matches!(value, Value::Symbol(_))
+            || (kind == Kind::Number && matches!(value, Value::BigInt(_))))
+    {
+        return CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+    }
+    step.map_resume(Conversion)
 }

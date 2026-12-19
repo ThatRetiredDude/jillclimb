@@ -14,8 +14,8 @@ use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_items::{Items, Source};
-use jillclimb_typed_write::{Edit, Update};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_typed_write::{Edit, Target, Update};
+use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -57,20 +57,25 @@ impl Method {
         {
             return Ok(TYPE);
         }
-        if views.is_immutable(object)? {
+        let Some((target, _)) = Target::new(views, object)? else {
             return Ok(TYPE);
-        }
+        };
         let (operand, value) = if matches!(self, Self::Set) {
             // On mutable storage offset conversion precedes bounds checks.
-            (Operand::Offset, call.arg(1))
+            (Operand::Offset(call.arg(0)), call.arg(1))
         } else {
             let Some(length) = views.length(object)? else {
                 return Ok(TYPE);
             };
+            let bounds = Bounds {
+                length,
+                start: call.arg(1),
+                end: call.arg(2),
+            };
             let operand = if matches!(self, Self::Fill) {
-                Operand::Value(length)
+                Operand::Value(bounds)
             } else {
-                Operand::Target(length)
+                Operand::Target(bounds)
             };
             (operand, call.arg(0))
         };
@@ -82,7 +87,7 @@ impl Method {
             Hint::Number
         ))
         .await?;
-        pin!(operand.advance(views, call, step)).await
+        pin!(operand.advance(views, target, step)).await
     }
 }
 
@@ -93,14 +98,14 @@ impl Resume {
     pub async fn resume<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         match self.0 {
-            Phase::Operand(operand, next) => {
+            Phase::Operand(target, operand, next) => {
+                target.id(views)?;
                 let step = pin!(jillclimb_primitive::resume(
                     views.host,
                     views.budget,
@@ -109,9 +114,10 @@ impl Resume {
                     result
                 ))
                 .await?;
-                pin!(operand.advance(views, call, step)).await
+                pin!(operand.advance(views, target, step)).await
             }
             Phase::Length(copy, next) => {
+                copy.target.id(views)?;
                 let step = pin!(jillclimb_array_length::resume(
                     views.host,
                     views.budget,
@@ -123,7 +129,7 @@ impl Resume {
                 pin!(copy.length(views, step)).await
             }
             Phase::Items(next) => {
-                let step = pin!(next.resume(views, &[], None, result)).await?;
+                let step = pin!(next.resume(views, &[], result)).await?;
                 Ok(ArrayLike::copied(step))
             }
         }
@@ -132,17 +138,17 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Operand(Operand, jillclimb_primitive::Resume),
+    Operand(Target, Operand, jillclimb_primitive::Resume),
     Length(ArrayLike, jillclimb_array_length::Resume),
     Items(jillclimb_typed_items::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Operand {
-    Offset,
-    Value(Length),
-    Target(Length),
-    Start(Length, Edit),
+    Offset(Value),
+    Value(Bounds),
+    Target(Bounds),
+    Start(Length, Edit, Value),
     End(Length, Edit, usize),
 }
 
@@ -150,7 +156,7 @@ impl Operand {
     async fn advance<H>(
         mut self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
+        target: Target,
         mut step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
@@ -158,9 +164,9 @@ impl Operand {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|next| Resume(Phase::Operand(self, next))));
+                return Ok(step.map_resume(|next| Resume(Phase::Operand(target, self, next))));
             };
-            let outcome = match self.accept(views, call, value) {
+            let outcome = match self.accept(views, target, value) {
                 Ok(Action::Convert(next, value)) => {
                     self = next;
                     step = pin!(jillclimb_primitive::begin(
@@ -196,30 +202,25 @@ impl Operand {
     fn accept<H>(
         self,
         views: &mut Views<'_, H>,
-        call: Call<'_>,
+        target: Target,
         value: Value,
     ) -> Result<Action, Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let Value::Object(target) = call.receiver else {
-            return Err(Fault::InvalidState.into());
-        };
         match self {
-            Self::Offset => {
+            Self::Offset(source) => {
                 let offset = views.inputs().integer(value)?;
                 let offset =
                     usize::try_from(offset).map_err(|_| Failure::Guest(ErrorKind::Range))?;
-                let source = call.arg(0);
                 if let Value::Object(object) = source
                     && matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
                 {
-                    let update =
-                        Update::set(views.indexed(target)?, offset, views.indexed(object)?)?;
+                    let update = Update::Set(target, offset, object);
                     return Ok(Action::Update(update));
                 }
                 let length = views
-                    .length(target)?
+                    .length(target.id(views)?)?
                     .ok_or(Failure::Guest(ErrorKind::Type))?;
                 let source = Receiver::new(source).ok_or(Failure::Guest(ErrorKind::Type))?;
                 Ok(Action::Like(ArrayLike {
@@ -229,24 +230,17 @@ impl Operand {
                     source,
                 }))
             }
-            Self::Value(length) => {
-                let element = views.indexed(target)?.view.element();
+            Self::Value(bounds) => {
+                let element = views.indexed(target.id(views)?)?.view.element();
                 let numeric = views.numeric(element, value)?;
-                Ok(Action::Convert(
-                    Self::Start(length, Edit::Fill(numeric)),
-                    call.arg(1),
-                ))
+                Ok(bounds.start(Edit::Fill(numeric)))
             }
-            Self::Target(length) => {
-                let index = length.clamped_index(views.inputs().integer(value)?);
-                Ok(Action::Convert(
-                    Self::Start(length, Edit::CopyTo(index)),
-                    call.arg(1),
-                ))
+            Self::Target(bounds) => {
+                let index = bounds.length.clamped_index(views.inputs().integer(value)?);
+                Ok(bounds.start(Edit::CopyTo(index)))
             }
-            Self::Start(length, edit) => {
+            Self::Start(length, edit, end) => {
                 let first = length.clamped_index(views.inputs().integer(value)?);
-                let end = call.arg(2);
                 let end = if matches!(end, Value::Undefined) {
                     Value::Number(length.number())
                 } else {
@@ -256,17 +250,25 @@ impl Operand {
             }
             Self::End(length, edit, first) => {
                 let end = length.clamped_index(views.inputs().integer(value)?);
-                let update = Update::edit(
-                    views.indexed(target)?,
-                    call.receiver,
-                    edit,
-                    length,
-                    first,
-                    end,
-                )?;
+                let update = Update::Edit(target, edit, length, first, end);
                 Ok(Action::Update(update))
             }
         }
+    }
+}
+
+/// Pending range arguments use the initial length. Their conversions still
+/// observe effects of all earlier guest calls.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    length: Length,
+    start: Value,
+    end: Value,
+}
+
+impl Bounds {
+    const fn start(self, edit: Edit) -> Action {
+        Action::Convert(Operand::Start(self.length, edit, self.end), self.start)
     }
 }
 
@@ -280,7 +282,7 @@ enum Action {
 /// before the length getter. Individual writes use fresh bounds.
 #[derive(Clone, Copy, Debug)]
 struct ArrayLike {
-    target: ObjectId,
+    target: Target,
     offset: usize,
     length: Length,
     source: Receiver,
@@ -308,7 +310,12 @@ impl ArrayLike {
         {
             return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
         }
-        let items = Items::new(self.target, self.offset, count, Source::Like(self.source));
+        let items = Items::new(
+            self.target.id(views)?,
+            self.offset,
+            count,
+            Source::Like(self.source),
+        );
         Ok(Self::copied(pin!(items.begin(views, &[], None)).await?))
     }
 

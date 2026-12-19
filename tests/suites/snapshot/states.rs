@@ -28,6 +28,23 @@ fn locale_methods_survive_restore() {
     }
 }
 
+/// A collection that removes the last backing must allow a new buffer
+/// at slot zero on both the linked heap and its restored counterpart.
+#[test]
+fn allocate_after_collecting_the_last_buffer() {
+    let policy = Policy::default();
+    let source = include_str!("states_cases/collected_buffer.js");
+    let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let live = Realm::new(&Local, &policy);
+    assert_eq!(run(live.execute(&code)).unwrap(), Value::Boolean(true));
+    let mut image = Output::new(Encoding::Varint);
+    let saved = live.snapshot(&mut image).unwrap();
+    let resumed = run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap();
+    for realm in [&live, &resumed] {
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Aliased buffers, closures, iterators, `RegExp` and Temporal objects retain
 /// their behavior. Continuing from either codec consumes the same resources.
 #[test]

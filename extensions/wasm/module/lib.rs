@@ -4,14 +4,14 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::{
-    ErrorKind, ExtensionHost, HostArguments, HostAttributes, HostCall, HostResult, HostResume,
+    ErrorKind, ExtensionHost, HostArguments, HostAttributes, HostResume, NativeCall, NativeResult,
     ObjectId, OutputError, StringId, Value as Js,
 };
 use jillclimb_extension_metadata::{Reflection, name};
 use jillclimb_extension_operands::{
     MODULE_BRAND, arg, at, brand, field, invoke, number, object, output_fault,
 };
-use willclimb::{Error, Host, Store, module::View};
+use willclimb::{Error, Host, Module, Store};
 
 pub const FIRST: u32 = MODULE;
 pub const LAST: u32 = INSTANCE_EXPORTS;
@@ -27,11 +27,10 @@ const INSTANCE_BRAND: Js = Js::Number(6.0);
 const OPTIONS: u32 = 1;
 const PROTOTYPE: u32 = 2;
 const FAILED: u32 = 4;
-const SLOT: u32 = 5;
 const NAME: u32 = 6;
 
 pub enum Action {
-    Complete(HostResult),
+    Complete(NativeResult),
     Parse(Options, Option<ObjectId>),
     Reflect(usize, Reflection),
 }
@@ -43,7 +42,33 @@ pub struct Options {
     pub namespace: Option<StringId>,
 }
 
-pub async fn install<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<ObjectId, OutputError>
+/// A brand lookup is local. Only the constructor can resume with
+/// options saved across a prototype lookup.
+enum Step {
+    Slot,
+    ConstructorOptions,
+    Parse(Option<ObjectId>),
+    Sections(usize),
+    CompileError,
+}
+
+impl Step {
+    fn resume(method: u32, reply: HostResume) -> Result<Self, OutputError> {
+        match (method, reply.step, reply.state) {
+            (MODULE, OPTIONS, Js::Undefined) => Ok(Self::ConstructorOptions),
+            (VALIDATE, OPTIONS, Js::Undefined) => Ok(Self::Parse(None)),
+            (MODULE, PROTOTYPE, Js::Object(flags)) => Ok(Self::Parse(Some(flags))),
+            (MODULE, FAILED, Js::Undefined) => Ok(Self::CompileError),
+            (SECTIONS, NAME, id) => Ok(Self::Sections(at(&[id], 0).map_err(|_| OutputError)?)),
+            _ => Err(OutputError),
+        }
+    }
+}
+
+pub async fn install<J>(
+    call: &mut NativeCall<'_, J>,
+    ctx: ObjectId,
+) -> Result<ObjectId, OutputError>
 where
     J: ExtensionHost,
 {
@@ -86,16 +111,24 @@ where
     Ok(result)
 }
 
-pub async fn dispatch<J>(call: &mut HostCall<'_, J>) -> Result<Action, OutputError>
+pub async fn dispatch<J>(call: &mut NativeCall<'_, J>) -> Result<Action, OutputError>
 where
     J: ExtensionHost,
 {
     let ctx = call.context().ok_or(OutputError)?;
     let method = call.method_id().ok_or(OutputError)?;
-    let type_error = Action::Complete(HostResult::Error(ErrorKind::Type));
-    let (resume, value) = match call.resumed() {
-        Some((_, Err(reason))) => return Ok(Action::Complete(HostResult::Throw(reason))),
-        Some((resume, Ok(value))) => (resume, value),
+    let type_error = Action::Complete(NativeResult::Error(ErrorKind::Type));
+    let (step, value) = match call.resumed() {
+        Some((resume, result)) => {
+            if method == MODULE && call.new_target().is_none() {
+                return Err(OutputError);
+            }
+            let step = Step::resume(method, resume)?;
+            match result {
+                Ok(value) => (step, value),
+                Err(reason) => return Ok(Action::Complete(NativeResult::Throw(reason))),
+            }
+        }
         None => {
             let input = match method {
                 MODULE | VALIDATE => {
@@ -135,17 +168,12 @@ where
                 IMPORTS | EXPORTS | SECTIONS => arg(call, 0),
                 _ => return Err(OutputError),
             };
-            (
-                HostResume {
-                    step: SLOT,
-                    state: Js::Undefined,
-                },
-                brand(call, ctx, input).await?,
-            )
+            (Step::Slot, brand(call, ctx, input).await?)
         }
     };
-    Ok(match resume.step {
-        OPTIONS if method == MODULE => {
+    Ok(match step {
+        Step::ConstructorOptions => {
+            let flags = object(value)?;
             let ctor = call.own_data(ctx, "Module").await?;
             let target = call.new_target().ok_or(OutputError)?;
             Action::Complete(
@@ -155,22 +183,23 @@ where
                     "prototype",
                     HostArguments::Three([Js::Object(target), ctor, MODULE_BRAND]),
                     PROTOTYPE,
-                    value,
+                    Js::Object(flags),
                 )
                 .await?,
             )
         }
-        OPTIONS | PROTOTYPE => {
-            let (flags, receiver) = if resume.step == PROTOTYPE {
-                (
-                    object(resume.state)?,
-                    Some(call.object(Some(object(value)?)).await?),
-                )
+        Step::Parse(flags) => {
+            let (flags, receiver) = if let Some(flags) = flags {
+                (flags, Some(call.object(Some(object(value)?)).await?))
             } else {
                 (object(value)?, None)
             };
-            let strings = call.own_data(flags, "strings").await? == Js::Boolean(true);
-            let duplicate = call.own_data(flags, "duplicate").await? == Js::Boolean(true);
+            let Js::Boolean(strings) = call.own_data(flags, "strings").await? else {
+                return Err(OutputError);
+            };
+            let Js::Boolean(duplicate) = call.own_data(flags, "duplicate").await? else {
+                return Err(OutputError);
+            };
             let namespace = match call.own_data(flags, "namespace").await? {
                 Js::String(key) => Some(key),
                 Js::Null => None,
@@ -190,8 +219,8 @@ where
                 receiver,
             )
         }
-        FAILED => Action::Complete(HostResult::Throw(value)),
-        SLOT => {
+        Step::CompileError => Action::Complete(NativeResult::Throw(value)),
+        Step::Slot => {
             let Js::Object(slot) = value else {
                 return Ok(type_error);
             };
@@ -200,7 +229,7 @@ where
                 if kind != INSTANCE_BRAND {
                     return Ok(type_error);
                 }
-                return Ok(Action::Complete(HostResult::Return(
+                return Ok(Action::Complete(NativeResult::Return(
                     call.own_data(slot, "exports").await?,
                 )));
             }
@@ -223,7 +252,7 @@ where
                     let input = arg(call, 1);
                     let callee = field(call, ctx, "concat").await?;
                     let receiver = Js::String(call.intern_str("").await?);
-                    Action::Complete(HostResult::Call {
+                    Action::Complete(NativeResult::Call {
                         callee,
                         receiver,
                         new_target: None,
@@ -237,23 +266,19 @@ where
                 _ => return Err(OutputError),
             }
         }
-        NAME => {
+        Step::Sections(module) => {
             let Js::String(key) = value else {
                 return Err(OutputError);
             };
-            Action::Reflect(
-                at(&[resume.state], 0).map_err(|_| OutputError)?,
-                Reflection::CustomSections(key),
-            )
+            Action::Reflect(module, Reflection::CustomSections(key))
         }
-        _ => return Err(OutputError),
     })
 }
 
 pub async fn rejected<J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     builtin: bool,
-) -> Result<HostResult, OutputError>
+) -> Result<NativeResult, OutputError>
 where
     J: ExtensionHost,
 {
@@ -278,17 +303,19 @@ where
 /// WebAssembly JS API compile-time imports take precedence over the host's
 /// import object. Match the same namespace and signatures used at validation.
 pub async fn publish<H, J>(
-    call: &mut HostCall<'_, J>,
+    call: &mut NativeCall<'_, J>,
     store: &mut Store<'_, H>,
-    view: View<'_>,
+    module: &Module<H>,
     options: Options,
     receiver: ObjectId,
-    id: usize,
-) -> Result<HostResult, Error>
+) -> Result<NativeResult, Error>
 where
     H: Host,
     J: ExtensionHost,
 {
+    // The reflected imports and published number must name the same module.
+    let id = module.catalog_id().ok_or(Error::InvalidState)?;
+    let view = *store.metadata(module)?.view();
     let ctx = call.context().ok_or(Error::InvalidState)?;
     let hidden = call.object(None).await.map_err(output_fault)?;
     if options.strings || options.namespace.is_some() {
@@ -335,5 +362,5 @@ where
     call.map_set(slots, Js::Object(receiver), Js::Object(slot))
         .await
         .map_err(output_fault)?;
-    Ok(HostResult::Return(Js::Object(receiver)))
+    Ok(NativeResult::Return(Js::Object(receiver)))
 }

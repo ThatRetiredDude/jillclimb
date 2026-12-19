@@ -1,0 +1,1 @@
+let w = WebAssembly, inc = new w.Instance(new w.Module(new Uint8Array({module:?}))).exports.inc;

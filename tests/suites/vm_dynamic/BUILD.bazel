@@ -7,6 +7,8 @@ host_test(
         "cases/*.js",
         "cases/*.js.in",
     ]),
+    # A cached larger pthread stack would hide overflows on the requested stack.
+    env = {"GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0"},
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

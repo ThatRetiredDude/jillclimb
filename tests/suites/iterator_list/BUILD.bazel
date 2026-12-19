@@ -1,11 +1,11 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "iterator_list_test",
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/builtins/iterator_list",
-        "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
@@ -13,5 +13,17 @@ host_test(
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/iterator_list",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

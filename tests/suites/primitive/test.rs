@@ -2,17 +2,17 @@
 #![cfg(test)]
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_primitive::{Hint, Resume, begin, ordinary, resume};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Fixture {
-    heap: Heap<Local>,
-    budget: Budget,
+    heap: OwnedHeap<Local>,
+    budget: OwnedBudget,
     prototype: ObjectId,
     input: ObjectId,
     first: ObjectId,
@@ -29,8 +29,8 @@ impl Fixture {
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
         ready(heap.reserve(&Local, &mut budget, roots + 16, 64)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
-        let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
-        heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+        let symbol = heap
+            .create_well_known(&Local, &mut budget, WellKnownSymbol::ToPrimitive)
             .unwrap();
         let hook = PropertyKey::Symbol(symbol);
         let value_of =
@@ -112,10 +112,7 @@ impl Fixture {
 
 fn getter(id: ObjectId) -> Partial {
     Partial {
-        change: Change::Accessor {
-            get: Some(Some(id)),
-            set: None,
-        },
+        change: Change::Getter(Some(id)),
         ..Partial::default()
     }
 }
@@ -331,17 +328,58 @@ fn fuel_on_resume() {
     f.define(f.value_of, getter(f.first));
     let step = f.start(Hint::Number);
     let (_, state) = f.called(step, f.first);
-    let mut policy = Policy::permissive();
-    policy.set(Resource::Fuel, Limit::Finite(0));
-    let mut stopped = Budget::new(&policy);
+    let Limit::Finite(limit) = f.budget.policy().limit(Resource::Fuel) else {
+        panic!("expected finite policy")
+    };
+    let remaining = limit - f.budget.used(Resource::Fuel);
+    f.budget.charge(&Local, Resource::Fuel, remaining).unwrap();
     assert!(matches!(
         ready(resume(
             &Local,
-            &mut stopped,
+            &mut f.budget,
             &mut f.heap,
             state,
             Err(Value::Null)
         )),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// Equal receiver and function slots cannot redirect a getter or conversion reply.
+#[test]
+fn conversion_owner() {
+    let mut f = Fixture::new();
+    let mut peer = Fixture::new();
+    assert_eq!(f.input, peer.input);
+    assert_eq!(f.second, peer.second);
+    f.define(f.hook, getter(f.first));
+    peer.define(peer.hook, getter(peer.first));
+    let _ = peer.start(Hint::Default);
+    let step = f.start(Hint::Default);
+    let (_, get) = f.called(step, f.first);
+    let step = f.resume(get, Ok(Value::Object(f.second)));
+    let (_, invoke) = f.called(step, f.second);
+    let before = peer.budget.used(Resource::Fuel);
+    for state in [get, invoke] {
+        for result in [
+            Ok(Value::Object(peer.second)),
+            Err(Value::Object(peer.input)),
+        ] {
+            let other = ready(resume(
+                &Local,
+                &mut peer.budget,
+                &mut peer.heap,
+                state,
+                result,
+            ));
+            assert!(matches!(other, Err(Fault::InvalidState)), "{other:?}");
+            let unpaid = ready(resume(&Local, &mut peer.budget, &mut f.heap, state, result));
+            assert!(matches!(unpaid, Err(Fault::InvalidState)), "{unpaid:?}");
+        }
+    }
+    assert_eq!(peer.budget.used(Resource::Fuel), before);
+    assert_eq!(
+        done(f.resume(invoke, Ok(Value::Null))),
+        BuiltinStep::Return(Value::Null)
+    );
 }

@@ -1,4 +1,15 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "growth",
+    src = "growth.rs",
+    compile_data = glob(["growth_cases/*.wat"]),
+    deps = [
+        "//tests/suites/wasm_host",
+        "//willclimb",
+    ],
+)
 
 host_test(
     name = "wasm_snapshot",
@@ -8,7 +19,39 @@ host_test(
         "cases/*.wat.in",
     ]),
     deps = [
+        "//lib/runtime/buffer_bytes",
         "//tests/suites/wasm_host",
         "//willclimb",
+        "//willclimb/runtime/engine",
+    ],
+)
+
+compile_fail_test(
+    name = "admission_test",
+    src = "admission_test.rs",
+    deps = [
+        "//willclimb",
+        "//willclimb/runtime/engine",
+    ],
+)
+
+host_test(
+    name = "export_test",
+    src = "export.rs",
+    compile_data = glob(["export_cases/*.wat"]),
+    deps = [
+        "//tests/suites/wasm_host",
+        "//willclimb",
+        "//willclimb/runtime/snapshot",
+        "//willclimb/runtime/task",
+    ],
+)
+
+compile_fail_test(
+    name = "export_clients_test",
+    src = "export_clients.rs",
+    deps = [
+        "//willclimb/runtime/snapshot",
+        "//willclimb/runtime/task",
     ],
 )

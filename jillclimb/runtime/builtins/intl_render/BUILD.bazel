@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "intl_render",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/intl_option:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/intl_part",
         "//jillclimb/runtime/builtins/intl_record",

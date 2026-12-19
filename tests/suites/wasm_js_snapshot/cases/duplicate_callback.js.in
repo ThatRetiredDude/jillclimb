@@ -1,0 +1,10 @@
+try {{
+  new WebAssembly.Module(
+    new Uint8Array({bytes:?}),
+    {{ strings: true, namespace: null, builtins: ["js-string", "js-string"] }},
+    () => WebAssembly.Module.prototype,
+  );
+  false;
+}} catch (error) {{
+  error instanceof WebAssembly.CompileError;
+}}

@@ -7,8 +7,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::FunctionId;
-use jillclimb_call::ErrorKind;
-use jillclimb_cursor::{Block, Cursor, Receiver};
+use jillclimb_cursor::{Block, ConstructError, Cursor, FrameReturn, Receiver};
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
 };
@@ -190,7 +189,7 @@ fn derived_returns() {
     let cursor = Cursor {
         base,
         callee: Some(class),
-        construct: Some(Receiver::Derived),
+        returns: FrameReturn::Construct(Receiver::Derived, None),
         ..Cursor::script()
     };
     for bound in [false, true] {
@@ -204,12 +203,12 @@ fn derived_returns() {
         let implicit = if bound {
             Ok(Value::Object(object))
         } else {
-            Err(ErrorKind::Reference)
+            Err(ConstructError::Uninitialized)
         };
         for (value, expected) in [
             (Value::Undefined, implicit),
-            (Value::Null, Err(ErrorKind::Type)),
-            (Value::Number(0.0), Err(ErrorKind::Type)),
+            (Value::Null, Err(ConstructError::Primitive)),
+            (Value::Number(0.0), Err(ConstructError::Primitive)),
             (Value::Object(class), Ok(Value::Object(class))),
         ] {
             assert_eq!(
@@ -282,7 +281,7 @@ fn derived_return_checks_the_retained_activation() {
             variable_scope: base,
             function: Some(FunctionId(0)),
             callee: Some(class),
-            construct: Some(Receiver::Derived),
+            returns: FrameReturn::Construct(Receiver::Derived, None),
             ..Cursor::script()
         }
     };
@@ -303,7 +302,7 @@ fn derived_return_checks_the_retained_activation() {
         Ok(Ok(object))
     );
     let base = Cursor {
-        construct: Some(Receiver::Base(receiver)),
+        returns: FrameReturn::Construct(Receiver::Base(receiver), None),
         ..derived
     };
     assert_eq!(

@@ -1,0 +1,1 @@
+inst.exports.plus();

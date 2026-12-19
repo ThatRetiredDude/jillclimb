@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "stable_sort_test",
@@ -6,6 +7,18 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/sort_window",
+        "//jillclimb/runtime/stable_sort",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "window_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/sort_window",
         "//jillclimb/runtime/stable_sort",
         "//jillclimb/runtime/value",
     ],

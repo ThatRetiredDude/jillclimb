@@ -6,16 +6,16 @@ use core::pin::pin;
 
 use jillclimb_bootstrap::guest_error;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jillclimb_jobs::{
-    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reaction, Reactions,
-    RealmTarget, Resolver, Settlement,
+    Callback, Callbacks, Capture, Dispatch, Function, ImportDelivery, IssueTarget, JobContext,
+    JobHost, Jobs, Promise, PromiseJob, Reaction, Reactions, RealmTarget, Resolver, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_promise_elements::Kind as Collection;
 use jillclimb_promise_objects::{
-    Capability, Functions, attach, capture, job_funded, new_capability, new_promise, with_resolvers,
+    Capability, Functions, attach, job_funded, new_capability, new_promise, with_resolvers,
 };
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -26,12 +26,19 @@ pub type Step = CallStep<Resume>;
 
 /// Only guest completions can be passed to a suspended builtin.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume {
+    owner: PendingGetter<()>,
+    next: Next,
+}
 
 impl Resume {
     /// Await reactions have no user-supplied result capability.
-    pub const fn is_internal_handler(&self) -> bool {
-        matches!(self.0, Next::Handler(None))
+    pub fn is_internal_handler<H>(&self, heap: &Heap<H>) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.owner.enter(heap)?;
+        Ok(matches!(self.next, Next::Handler(None)))
     }
 }
 
@@ -60,7 +67,7 @@ enum Next {
         original: Option<Settlement>,
     },
     Prototype {
-        target: ObjectId,
+        lookup: jillclimb_constructor_prototype::Lookup,
         executor: ObjectId,
     },
     Constructor(Chain),
@@ -156,28 +163,107 @@ impl Create {
             }
         }
     }
+
+    // Finish allocating functions before polling reaction attachment. Only
+    // the selected continuation and the unpublished batch survive that wait.
+    fn initialize<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Batch<'_, H>,
+    ) -> Result<Initialized, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let action = match self {
+            Self::Intrinsic(Purpose::Settle(result, original)) => {
+                let prototype = heap.intrinsic(Intrinsic::PromisePrototype)?;
+                let pair = new_promise(host, budget, heap, prototype)?;
+                return Ok(Initialized::Settle(pair, result, original));
+            }
+            Self::Intrinsic(purpose) => {
+                let cap = new_capability(host, budget, heap)?;
+                return Ok(Initialized::Complete(cap, purpose));
+            }
+            Self::Captured(cap, purpose) => return Ok(Initialized::Complete(cap, purpose)),
+            Self::Finally {
+                source,
+                ctor,
+                callback,
+            } => {
+                let [fulfilled, rejected] =
+                    Functions::new(host, budget, heap)?.finally(ctor, callback)?;
+                Action::then(
+                    Value::Object(source),
+                    Value::Object(fulfilled),
+                    Some(Value::Object(rejected)),
+                )
+            }
+            Self::Thunk { promise, original } => {
+                let thunk = Functions::new(host, budget, heap)?.thunk(original)?;
+                Action::then(Value::Object(promise), Value::Object(thunk), None)
+            }
+            Self::Custom(ctor, purpose) => {
+                let executor = Functions::new(host, budget, heap)?.executor()?;
+                Action::Yield(CallStep::Forward {
+                    callee: ctor,
+                    receiver: Value::Undefined,
+                    new_target: Some(ctor),
+                    args: jillclimb_call::Source::Values(Arguments::One(Value::Object(executor))),
+                    resume: Next::Capability { executor, purpose },
+                })
+            }
+            Self::Construct {
+                prototype,
+                executor,
+            } => {
+                let pair = new_promise(host, budget, heap, prototype)?;
+                let callbacks = Functions::new(host, budget, heap)?.callbacks(pair)?;
+                Action::call(
+                    executor,
+                    Value::Undefined,
+                    arguments(callbacks),
+                    Next::Executor {
+                        pair,
+                        returns: Delivery::Promise(pair.promise(), None),
+                    },
+                )
+            }
+        };
+        Ok(Initialized::Commit(action))
+    }
+}
+
+enum Initialized {
+    Settle(Resolver, Settlement, Option<Settlement>),
+    Complete(Capability, Purpose),
+    Commit(Action),
 }
 
 enum Action {
-    Yield(Step),
+    Yield(CallStep<Next>),
     Get(Value, Key, Next),
+    Prototype {
+        target: ObjectId,
+        executor: ObjectId,
+    },
     Create(Create),
     Iterate(jillclimb_promise_iterate::Task),
-    Element(ObjectId, bool, Value),
+    Element(PendingGetter<ObjectId>, Value),
     Adopt(Resolver, ObjectId, ObjectId, Delivery),
     Settle(Promise, Resolver, Settlement, Delivery),
     Error(Next, ErrorKind),
 }
 
 impl Action {
-    const TYPE_ERROR: Self = Self::Yield(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    const TYPE_ERROR: Self = Self::Yield(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
     const fn returned(value: Value) -> Self {
-        Self::Yield(Step::Complete(BuiltinStep::Return(value)))
+        Self::Yield(CallStep::Complete(BuiltinStep::Return(value)))
     }
 
     const fn thrown(reason: Value) -> Self {
-        Self::Yield(Step::Complete(BuiltinStep::Throw(reason)))
+        Self::Yield(CallStep::Complete(BuiltinStep::Throw(reason)))
     }
 
     const fn then(receiver: Value, first: Value, second: Option<Value>) -> Self {
@@ -193,11 +279,11 @@ impl Action {
     }
 
     const fn call(callee: ObjectId, receiver: Value, args: Arguments, next: Next) -> Self {
-        Self::Yield(Step::Call {
+        Self::Yield(CallStep::Call {
             callee,
             receiver,
             args,
-            resume: Resume(next),
+            resume: next,
         })
     }
 }
@@ -207,10 +293,10 @@ enum Key {
     Then,
     Constructor,
     Species,
-    Prototype,
 }
 
 struct Context<'a, H: HeapHost + JobHost, C> {
+    owner: PendingGetter<()>,
     is_constructor: C,
     host: &'a H,
     budget: &'a mut Budget,
@@ -220,7 +306,7 @@ struct Context<'a, H: HeapHost + JobHost, C> {
 
 impl<H, C> Context<'_, H, C>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
     C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 {
     fn start(&mut self, method: PromiseMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
@@ -231,11 +317,7 @@ where
             let Some(executor) = self.callable(call.arg(0))? else {
                 return Ok(Action::TYPE_ERROR);
             };
-            return Ok(Action::Get(
-                Value::Object(target),
-                Key::Prototype,
-                Next::Prototype { target, executor },
-            ));
+            return Ok(Action::Prototype { target, executor });
         }
         let first = call.arg(0);
         let catch = || Action::then(call.receiver, Value::Undefined, Some(first));
@@ -262,12 +344,12 @@ where
                 let Some(callee) = self.callable(first)? else {
                     return Ok(Action::Error(next, ErrorKind::Type));
                 };
-                Ok(Action::Yield(Step::Forward {
+                Ok(Action::Yield(CallStep::Forward {
                     callee,
                     receiver: Value::Undefined,
                     new_target: None,
                     args: jillclimb_call::Source::Skip(1),
-                    resume: Resume(next),
+                    resume: next,
                 }))
             }
             PromiseMethod::Reject => {
@@ -426,7 +508,6 @@ where
         let name: &[u16] = match key {
             Key::Then => &b"then".map(u16::from),
             Key::Constructor => &b"constructor".map(u16::from),
-            Key::Prototype => &b"prototype".map(u16::from),
             Key::Species => {
                 let Value::Object(id) = receiver else {
                     return Err(Fault::InvalidState);
@@ -462,19 +543,15 @@ where
                 if matches!(next, Next::Then { .. }) {
                     return Ok(Action::Error(next, kind));
                 }
-                Ok(Action::Yield(Step::Complete(BuiltinStep::Error(kind))))
+                Ok(Action::Yield(CallStep::Complete(BuiltinStep::Error(kind))))
             }
             CallStep::Call { .. } | CallStep::Forward { .. } => {
                 // A getter or proxy trap may re-enter either resolver.
                 // Publish the claim before transferring control to the VM.
                 if let Next::Then { pair, .. } = next {
-                    let claimed = self.resolving(pair)?;
-                    self.heap
-                        .transition(self.host, self.budget, pair.promise(), |_| {
-                            Ok(ObjectKind::Promise(claimed))
-                        })?;
+                    self.heap.claim_promise(self.host, self.budget, pair)?;
                 }
-                Ok(Action::Yield(step.map_resume(|()| Resume(next))))
+                Ok(Action::Yield(step.map_resume(|()| next)))
             }
         }
     }
@@ -573,15 +650,8 @@ where
                     Purpose::Settle(Settlement::Fulfilled(Value::Object(promise)), original),
                 )
             }
-            Next::Prototype { target, executor } => {
-                let Some(prototype) = jillclimb_constructor_prototype::finish(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    target,
-                    value,
-                    Intrinsic::PromisePrototype,
-                )?
+            Next::Prototype { lookup, executor } => {
+                let Some(prototype) = lookup.finish(self.host, self.budget, self.heap, value)?
                 else {
                     return Ok(Action::TYPE_ERROR);
                 };
@@ -635,15 +705,41 @@ where
         loop {
             self.budget.charge_fuel(self.host, 1).await?;
             action = match action {
-                Action::Yield(step) => return Ok(step),
+                Action::Yield(step) => {
+                    return Ok(step.map_resume(|next| Resume {
+                        owner: self.owner,
+                        next,
+                    }));
+                }
                 Action::Get(receiver, key, next) => pin!(self.read(receiver, key, next)).await,
-                Action::Element(id, secondary, value) => {
+                Action::Prototype { target, executor } => {
+                    self.budget.check(self.host)?;
+                    match pin!(jillclimb_constructor_prototype::begin(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        target,
+                        Intrinsic::PromisePrototype,
+                    ))
+                    .await?
+                    {
+                        jillclimb_constructor_prototype::Step::Ready(prototype) => {
+                            Ok(Action::Create(Create::Construct {
+                                prototype,
+                                executor,
+                            }))
+                        }
+                        jillclimb_constructor_prototype::Step::Invoke(step) => Ok(Action::Yield(
+                            step.map_resume(|lookup| Next::Prototype { lookup, executor }),
+                        )),
+                    }
+                }
+                Action::Element(callee, value) => {
                     if let Some(delivery) = pin!(jillclimb_promise_aggregate::settle(
                         self.host,
                         self.budget,
                         self.heap,
-                        id,
-                        secondary,
+                        callee,
                         value
                     ))
                     .await?
@@ -666,7 +762,10 @@ where
                         task
                     ))
                     .await?;
-                    return Ok(step.map_resume(|r| Resume(Next::Iterate(r))));
+                    return Ok(step.map_resume(|r| Resume {
+                        owner: self.owner,
+                        next: Next::Iterate(r),
+                    }));
                 }
                 Action::Create(work) => pin!(self.create(work)).await,
                 Action::Settle(promise, pair, result, returns) => {
@@ -685,7 +784,6 @@ where
                 Action::Adopt(pair, target, then, returns) => {
                     self.budget.check_charge(self.host, Resource::Jobs, 1)?;
                     pin!(self.jobs.reserve(self.host, self.budget)).await?;
-                    let mut promise = self.resolving(pair)?;
                     let realm = pin!(job_funded(
                         self.host,
                         self.budget,
@@ -700,18 +798,14 @@ where
                         function: then,
                         realm,
                     };
-                    self.heap
-                        .transition(self.host, self.budget, pair.promise(), |budget| {
-                            self.jobs.adopt(
-                                self.host,
-                                budget,
-                                &mut promise,
-                                pair,
-                                target,
-                                callback,
-                            )?;
-                            Ok(ObjectKind::Promise(promise))
-                        })?;
+                    self.heap.adopt_promise(
+                        self.host,
+                        self.budget,
+                        self.jobs,
+                        pair,
+                        target,
+                        callback,
+                    )?;
                     Ok(returns.finish())
                 }
                 Action::Error(next, kind) => {
@@ -731,16 +825,13 @@ where
             pin!(self.heap.reserve(self.host, self.budget, slots, units)).await?;
         }
         let mut batch = self.heap.batch();
-        let action = match work {
-            Create::Intrinsic(Purpose::Settle(result, original)) => {
-                let prototype = batch.intrinsic(Intrinsic::PromisePrototype)?;
-                let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
+        match work.initialize(self.host, self.budget, &mut batch)? {
+            Initialized::Settle(pair, result, original) => {
                 batch.commit();
-                return self.resolve(pair, result, Delivery::Promise(pair.promise(), original));
+                self.resolve(pair, result, Delivery::Promise(pair.promise(), original))
             }
-            Create::Intrinsic(purpose) => {
-                let cap = new_capability(self.host, self.budget, &mut batch)?;
-                return pin!(Self::complete(
+            Initialized::Complete(cap, purpose) => {
+                pin!(Self::complete(
                     self.host,
                     self.budget,
                     self.jobs,
@@ -748,67 +839,14 @@ where
                     cap,
                     purpose
                 ))
-                .await;
+                .await
             }
-            Create::Captured(cap, purpose) => {
-                return pin!(Self::complete(
-                    self.host,
-                    self.budget,
-                    self.jobs,
-                    batch,
-                    cap,
-                    purpose
-                ))
-                .await;
+            Initialized::Commit(action) => {
+                self.budget.check(self.host)?;
+                batch.commit();
+                Ok(action)
             }
-            Create::Finally {
-                source,
-                ctor,
-                callback,
-            } => {
-                let [fulfilled, rejected] =
-                    Functions::new(self.host, self.budget, &mut batch)?.finally(ctor, callback)?;
-                Action::then(
-                    Value::Object(source),
-                    Value::Object(fulfilled),
-                    Some(Value::Object(rejected)),
-                )
-            }
-            Create::Thunk { promise, original } => {
-                let thunk = Functions::new(self.host, self.budget, &mut batch)?.thunk(original)?;
-                Action::then(Value::Object(promise), Value::Object(thunk), None)
-            }
-            Create::Custom(ctor, purpose) => {
-                let executor = Functions::new(self.host, self.budget, &mut batch)?.executor()?;
-                Action::Yield(Step::Forward {
-                    callee: ctor,
-                    receiver: Value::Undefined,
-                    new_target: Some(ctor),
-                    args: jillclimb_call::Source::Values(Arguments::One(Value::Object(executor))),
-                    resume: Resume(Next::Capability { executor, purpose }),
-                })
-            }
-            Create::Construct {
-                prototype,
-                executor,
-            } => {
-                let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
-                let callbacks =
-                    Functions::new(self.host, self.budget, &mut batch)?.callbacks(pair)?;
-                Action::call(
-                    executor,
-                    Value::Undefined,
-                    arguments(callbacks),
-                    Next::Executor {
-                        pair,
-                        returns: Delivery::Promise(pair.promise(), None),
-                    },
-                )
-            }
-        };
-        self.budget.check(self.host)?;
-        batch.commit();
-        Ok(action)
+        }
     }
 
     /// A native capability and an already captured pair have the same
@@ -860,6 +898,123 @@ where
     }
 }
 
+/// The activation and the callback must use the same ready job, even
+/// when growing the guest stack suspends between selection and dispatch.
+pub struct NextJob<'a, H: JobHost> {
+    queue: &'a mut Jobs<H>,
+    job: PromiseJob,
+}
+
+impl<'a, H> NextJob<'a, H>
+where
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
+{
+    pub fn select(queue: &'a mut Jobs<H>) -> Result<Option<Self>, Fault<H::Error>> {
+        let Some(head) = queue.peek()? else {
+            return Ok(None);
+        };
+        let job = head
+            .into_promise()
+            .map_err(|_| Fault::MissingCapability(jillclimb_policy::Capability::ModuleLoader))?;
+        Ok(Some(Self { queue, job }))
+    }
+
+    pub const fn context(&self) -> JobContext {
+        self.job.context()
+    }
+
+    /// These engine reactions resume existing work without pushing a callee.
+    pub const fn is_continuation(&self) -> bool {
+        matches!(&self.job, PromiseJob::Reaction(job) if matches!(
+            job.reactions, jillclimb_jobs::Reactions::Await { .. } | jillclimb_jobs::Reactions::Dispose(_)
+        ))
+    }
+
+    /// Failed allocation of a resolving pair leaves the original job in the FIFO.
+    pub async fn start(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Step, Fault<H::Error>> {
+        budget.check(host)?;
+        heap.check_jobs(self.queue, budget)?;
+        if self.context().realm != heap.realm() {
+            return Err(Fault::InvalidState);
+        }
+        // Capture the callback owner before a writable dequeue.
+        let owner = heap.suspend_getter(())?;
+        let (callee, receiver, args, next) = match self.job {
+            PromiseJob::Issue(prepared) => {
+                let resolver = prepared.resolver();
+                match prepared.target() {
+                    IssueTarget::Thenable(thenable, then) => {
+                        let ObjectKind::Promise(mut promise) = heap.kind(resolver.promise())?
+                        else {
+                            return Err(Fault::InvalidState);
+                        };
+                        if !promise.start_thenable(resolver) {
+                            return Err(Fault::InvalidState);
+                        }
+                        let pair = pin!(issue(host, budget, heap, self.queue, prepared)).await?;
+                        (
+                            then.function,
+                            Value::Object(thenable),
+                            arguments(pair),
+                            Next::Executor {
+                                pair: resolver,
+                                returns: Delivery::Undefined,
+                            },
+                        )
+                    }
+                    IssueTarget::Import(delivery) => {
+                        let outcome = import_delivery(heap, resolver, delivery)?;
+                        let pair = pin!(issue(host, budget, heap, self.queue, prepared)).await?;
+                        let (callee, arg) = pair.selected(outcome);
+                        (callee, Value::Undefined, Arguments::One(arg), Next::Forward)
+                    }
+                }
+            }
+            PromiseJob::Reaction(job) => {
+                let ObjectKind::Promise(source) = heap.kind(job.promise)? else {
+                    return Err(Fault::InvalidState);
+                };
+                let outcome = source.result().ok_or(Fault::InvalidState)?;
+                let (callee, arg, next) = match job.reactions.selected(outcome) {
+                    Reaction::Handler {
+                        function,
+                        argument,
+                        capability,
+                    } => (function, argument, Next::Handler(capability)),
+                    Reaction::Forward { function, argument } => (function, argument, Next::Forward),
+                    Reaction::Dispose(_) => {
+                        let (result, pair, value) =
+                            heap.dispatch_disposal(host, budget, self.queue, job)?;
+                        pin!(jillclimb_promise_objects::settle(
+                            host, budget, heap, self.queue, result, pair, value
+                        ))
+                        .await?;
+                        // This job finishes before the VM can observe its frame.
+                        // Use the captured source even at a reentrant checkpoint.
+                        if self.queue.needs_source() {
+                            pin!(self.queue.publish(host, budget, job.context.source)).await?;
+                        }
+                        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
+                    }
+                };
+                heap.dispatch_job(host, budget, self.queue, Dispatch::Reaction(job))?;
+                (callee, Value::Undefined, Arguments::One(arg), next)
+            }
+        };
+        Ok(CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume: Resume { owner, next },
+        })
+    }
+}
+
 /// Perform a native Promise method or constructor operation.
 pub async fn call<H>(
     host: &H,
@@ -871,10 +1026,12 @@ pub async fn call<H>(
     is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
+    heap.check_jobs(jobs, budget)?;
     budget.check(host)?;
     let mut context = Context {
+        owner: heap.suspend_getter(())?,
         is_constructor,
         host,
         budget,
@@ -885,24 +1042,31 @@ where
     pin!(context.run(action)).await
 }
 
-/// Invoke an anonymous built-in belonging to a promise or result capability.
+/// Select the published callback on the issuing heap. A copied function
+/// record can name an identical resolving round in an unrelated heap.
 pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     jobs: &mut Jobs<H>,
-    function: Function,
+    callee: PendingGetter<ObjectId>,
     call: Call<'_>,
     is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
+    heap.check_jobs(jobs, budget)?;
+    let id = callee.enter(heap)?;
+    let ObjectKind::PromiseFunction(function) = heap.kind(id)? else {
+        return Err(Fault::InvalidState);
+    };
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
     let mut context = Context {
+        owner: heap.suspend_getter(())?,
         is_constructor,
         host,
         budget,
@@ -935,19 +1099,14 @@ where
                 Next::Finally { ctor, original },
             )
         }
-        Function::Element(e) => Action::Element(e.id(), false, call.arg(0)),
-        Function::RejectElement(id) => Action::Element(id, true, call.arg(0)),
+        Function::Element(_) | Function::RejectElement(_) => Action::Element(callee, call.arg(0)),
         Function::Thunk(Settlement::Fulfilled(value)) => Action::returned(value),
         Function::Thunk(Settlement::Rejected(reason)) => Action::thrown(reason),
         Function::Executor { id, .. } => {
-            if capture(
-                host,
-                context.budget,
-                context.heap,
-                id,
-                call.arg(0),
-                call.arg(1),
-            )? {
+            if context
+                .heap
+                .capture_executor(host, context.budget, id, call.arg(0), call.arg(1))?
+            {
                 Action::returned(Value::Undefined)
             } else {
                 Action::TYPE_ERROR
@@ -968,153 +1127,55 @@ pub async fn resume<H>(
     is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
+    heap.check_jobs(jobs, budget)?;
+    resume.owner.enter(heap)?;
     budget.charge_fuel(host, 1).await?;
     let mut context = Context {
+        owner: resume.owner,
         is_constructor,
         host,
         budget,
         heap,
         jobs,
     };
-    let action = context.advance(resume.0, result)?;
+    let action = context.advance(resume.next, result)?;
     pin!(context.run(action)).await
-}
-
-/// Prepare the next guest call. Loads require an explicitly supplied loader.
-/// Failed allocation of a resolving pair leaves the original job in the FIFO.
-pub async fn next_job<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    jobs: &mut Jobs<H>,
-) -> Result<Option<Step>, Fault<H::Error>>
-where
-    H: HeapHost + JobHost,
-{
-    budget.check(host)?;
-    let Some(queued) = jobs.peek()? else {
-        return Ok(None);
-    };
-    if queued.context.realm != heap.realm() {
-        return Err(Fault::InvalidState);
-    }
-    let action = match queued.job {
-        Job::Thenable {
-            resolver,
-            thenable,
-            then,
-        } => {
-            let ObjectKind::Promise(mut promise) = heap.kind(resolver.promise())? else {
-                return Err(Fault::InvalidState);
-            };
-            if !promise.start_thenable(resolver) {
-                return Err(Fault::InvalidState);
-            }
-            let pair = pin!(issue(host, budget, heap, jobs, resolver, promise)).await?;
-            Action::call(
-                then,
-                Value::Object(thenable),
-                arguments(pair),
-                Next::Executor {
-                    pair: resolver,
-                    returns: Delivery::Undefined,
-                },
-            )
-        }
-        Job::Import(_) => {
-            return Err(Fault::MissingCapability(
-                jillclimb_policy::Capability::ModuleLoader,
-            ));
-        }
-        Job::Imported { .. } | Job::ImportReaction(_) => {
-            let (promise, resolver, outcome) = import_delivery(heap, queued.job)?;
-            let pair = pin!(issue(host, budget, heap, jobs, resolver, promise)).await?;
-            settlement_call(pair, outcome, Next::Forward)
-        }
-        Job::Reaction { promise, reactions } => {
-            let ObjectKind::Promise(source) = heap.kind(promise)? else {
-                return Err(Fault::InvalidState);
-            };
-            let outcome = source.result().ok_or(Fault::InvalidState)?;
-            let (callee, arg, next) = match reactions.selected(outcome) {
-                Reaction::Handler {
-                    function,
-                    argument,
-                    capability,
-                } => (function, argument, Next::Handler(capability)),
-                Reaction::Forward { function, argument } => (function, argument, Next::Forward),
-                Reaction::Dispose(disposal) => {
-                    let ObjectKind::Promise(mut result) = heap.kind(disposal.output())? else {
-                        return Err(Fault::InvalidState);
-                    };
-                    let (pair, value) = disposal
-                        .start(&mut result, &source)
-                        .ok_or(Fault::InvalidState)?;
-                    jobs.pop(host, budget)?;
-                    pin!(jillclimb_promise_objects::settle(
-                        host, budget, heap, jobs, result, pair, value
-                    ))
-                    .await?;
-                    // This job finishes before the VM can observe its
-                    // frame. Never borrow a reentrant checkpoint's source.
-                    if jobs.needs_source() {
-                        pin!(jobs.publish(host, budget, queued.context.source)).await?;
-                    }
-                    return Ok(Some(CallStep::Complete(BuiltinStep::Return(
-                        Value::Undefined,
-                    ))));
-                }
-            };
-            let action = Action::call(callee, Value::Undefined, Arguments::One(arg), next);
-            jobs.pop(host, budget)?;
-            action
-        }
-    };
-    let Action::Yield(step) = action else {
-        return Err(Fault::InvalidState);
-    };
-    Ok(Some(step))
 }
 
 /// Both paths issue the same resolving functions. A successful evaluation
 /// looks up the namespace's live `then` when this job runs.
 fn import_delivery<H>(
     heap: &Heap<H>,
-    job: Job,
-) -> Result<(Promise, Resolver, Settlement), Fault<H::Error>>
+    expected: Resolver,
+    delivery: ImportDelivery,
+) -> Result<Settlement, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let (id, promise, resolver, result) = match job {
-        Job::Imported {
-            promise: id,
-            result,
-        } => {
+    let id = expected.promise();
+    let (resolver, result) = match delivery {
+        ImportDelivery::Loaded(result) => {
             let ObjectKind::Promise(mut promise) = heap.kind(id)? else {
                 return Err(Fault::InvalidState);
             };
             let resolver = promise.start_imported().ok_or(Fault::InvalidState)?;
-            (id, promise, resolver, result)
+            (resolver, result)
         }
-        Job::ImportReaction(reaction) => {
+        ImportDelivery::Reaction(reaction) => {
             let ObjectKind::Promise(mut promise) = heap.kind(reaction.promise)? else {
                 return Err(Fault::InvalidState);
             };
             let ObjectKind::Promise(source) = heap.kind(reaction.evaluation)? else {
                 return Err(Fault::InvalidState);
             };
-            let (resolver, result) = reaction
+            reaction
                 .start(&mut promise, &source)
-                .ok_or(Fault::InvalidState)?;
-            (reaction.promise, promise, resolver, result)
-        }
-        Job::Thenable { .. } | Job::Reaction { .. } | Job::Import(_) => {
-            return Err(Fault::InvalidState);
+                .ok_or(Fault::InvalidState)?
         }
     };
-    if resolver.promise() != id {
+    if resolver != expected {
         return Err(Fault::InvalidState);
     }
     let outcome = match result {
@@ -1129,7 +1190,7 @@ where
             Settlement::Rejected(reason)
         }
     };
-    Ok((promise, resolver, outcome))
+    Ok(outcome)
 }
 
 /// Publish both callbacks and release the resolving pair with the dequeue.
@@ -1139,20 +1200,13 @@ async fn issue<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     jobs: &mut Jobs<H>,
-    resolver: Resolver,
-    promise: Promise,
+    prepared: jillclimb_jobs::Issue,
 ) -> Result<Callbacks, Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
     pin!(heap.reserve(host, budget, 9, 10)).await?;
-    let mut batch = heap.batch();
-    let pair = Functions::new(host, budget, &mut batch)?.callbacks(resolver)?;
-    batch.commit_transition(host, budget, resolver.promise(), |budget| {
-        jobs.pop(host, budget)?.ok_or(Fault::InvalidState)?;
-        Ok(ObjectKind::Promise(promise))
-    })?;
-    Ok(pair)
+    jillclimb_promise_objects::issue_callbacks(host, budget, heap.batch(), jobs, prepared)
 }
 
 const fn forward<E>(

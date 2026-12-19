@@ -9,22 +9,40 @@ use jillclimb_call::{BuiltinStep, CallStep, Source};
 use jillclimb_frames::{Stack, StackHost};
 use jillclimb_function_builtin::BoundCall;
 use jillclimb_functions::Invocation;
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{ArgumentList, Heap, HeapHost, PendingGetter};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
-/// A guest getter or numeric conversion can suspend list collection.
+/// An argument getter must return to the same target and list. Neither
+/// can be supplied again once an observable lookup has run.
 #[derive(Clone, Copy, Debug)]
-pub enum Resume {
-    Length(ObjectId, jillclimb_array_length::Resume),
-    Element(jillclimb_forward::Resume),
-    Forwarded,
+pub struct Resume(Next);
+
+impl Resume {
+    /// A completed argument window has only the guest's result left to pass on.
+    pub fn forwarded<H>(heap: &mut Heap<H>) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Self(Next::Forwarded(heap.suspend_getter(())?)))
+    }
+
+    pub const fn forwards(&self) -> bool {
+        matches!(self.0, Next::Forwarded(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Length(Invocation, ObjectId, jillclimb_array_length::Resume),
+    Element(Invocation, jillclimb_forward::Resume),
+    Forwarded(PendingGetter<()>),
 }
 
 /// Resolve the complete bound target chain into one guest argument window.
 pub async fn bound<H, C>(
     host: &H,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     stack: &mut Stack<'_, H, C>,
     target: Invocation,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -33,26 +51,27 @@ where
     C: Copy,
 {
     let view = stack.top()?;
+    heap.check_payer(view.budget)?;
     let plan = BoundCall::new(
         host,
         view.budget,
         heap,
         target.callee,
         target.new_target,
-        view.arguments.len(),
+        view.arguments.values().len(),
     )?;
-    pin!(stack.prepare(host, plan.count)).await?;
+    pin!(stack.prepare(host, plan.count())).await?;
     let view = stack.top()?;
-    plan.fill(host, view.budget, heap, view.registers, view.arguments)?;
+    plan.fill(view.budget, view.registers, view.arguments.values())?;
     Ok(CallStep::Forward {
-        callee: plan.callee,
-        receiver: plan.receiver,
-        new_target: plan.new_target,
+        callee: plan.callee(),
+        receiver: plan.receiver(),
+        new_target: plan.new_target(),
         args: Source::Registers {
             first: 0,
-            count: plan.count,
+            count: plan.count(),
         },
-        resume: Resume::Forwarded,
+        resume: Resume::forwarded(heap)?,
     })
 }
 
@@ -82,7 +101,6 @@ pub async fn resume<H, C>(
     host: &H,
     heap: &mut Heap<H>,
     stack: &mut Stack<'_, H, C>,
-    target: Invocation,
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -90,8 +108,8 @@ where
     H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
     C: Copy,
 {
-    match resume {
-        Resume::Length(object, next) => {
+    match resume.0 {
+        Next::Length(target, object, next) => {
             let step = pin!(jillclimb_array_length::resume(
                 host,
                 stack.budget(),
@@ -102,7 +120,7 @@ where
             .await?;
             pin!(length(host, heap, stack, target, object, step)).await
         }
-        Resume::Element(next) => {
+        Next::Element(target, next) => {
             let view = stack.top()?;
             let step = pin!(jillclimb_forward::resume(
                 host,
@@ -113,12 +131,22 @@ where
                 result
             ))
             .await?;
-            Ok(collected(target, step, view.registers.len()))
+            collected(heap, target, step, view.registers)
         }
-        Resume::Forwarded => Ok(CallStep::Complete(match result {
-            Ok(value) => BuiltinStep::Return(value),
-            Err(reason) => BuiltinStep::Throw(reason),
-        })),
+        Next::Forwarded(owner) => {
+            owner.enter(heap)?;
+            heap.check_payer(stack.budget())?;
+            Ok(CallStep::Complete(match result {
+                Ok(value) => {
+                    heap.check_value(value)?;
+                    BuiltinStep::Return(value)
+                }
+                Err(reason) => {
+                    heap.check_value(reason)?;
+                    BuiltinStep::Throw(reason)
+                }
+            }))
+        }
     }
 }
 
@@ -135,7 +163,9 @@ where
     C: Copy,
 {
     match step {
-        Step::Invoke(step) => Ok(step.map_resume(|next| Resume::Length(object, next))),
+        Step::Invoke(step) => {
+            Ok(step.map_resume(|next| Resume(Next::Length(target, object, next))))
+        }
         Step::Length(n) => {
             pin!(stack.prepare(host, n.get())).await?;
             let view = stack.top()?;
@@ -147,30 +177,61 @@ where
                 view.registers
             ))
             .await?;
-            Ok(collected(target, step, view.registers.len()))
+            collected(heap, target, step, view.registers)
         }
     }
 }
 
-fn collected(
+/// Only a checked copy into the current frame supplies the forwarded range.
+pub fn list<H, C>(
+    host: &H,
+    heap: &mut Heap<H>,
+    stack: &mut Stack<'_, H, C>,
+    target: Invocation,
+    list: ArgumentList,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
+    C: Copy,
+{
+    let view = stack.top()?;
+    heap.check_payer(view.budget)?;
+    heap.copy_arguments(host, view.budget, list, view.registers)?;
+    staged(heap, target, view.registers)
+}
+
+fn collected<H>(
+    heap: &mut Heap<H>,
     target: Invocation,
     step: CallStep<jillclimb_forward::Resume>,
-    count: usize,
-) -> CallStep<Resume> {
+    registers: &[Value],
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if let CallStep::Complete(BuiltinStep::Return(_)) = step {
-        staged(target, count)
+        staged(heap, target, registers)
     } else {
-        step.map_resume(Resume::Element)
+        Ok(step.map_resume(|next| Resume(Next::Element(target, next))))
     }
 }
 
-/// Forward an argument list staged in the current native frame.
-pub const fn staged(target: Invocation, count: usize) -> CallStep<Resume> {
-    CallStep::Forward {
+fn staged<H>(
+    heap: &mut Heap<H>,
+    target: Invocation,
+    registers: &[Value],
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(CallStep::Forward {
         callee: target.callee,
         receiver: target.receiver,
         new_target: target.new_target,
-        args: Source::Registers { first: 0, count },
-        resume: Resume::Forwarded,
-    }
+        args: Source::Registers {
+            first: 0,
+            count: registers.len(),
+        },
+        resume: Resume::forwarded(heap)?,
+    })
 }

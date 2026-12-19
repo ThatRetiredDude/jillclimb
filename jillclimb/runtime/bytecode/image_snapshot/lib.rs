@@ -4,7 +4,7 @@
 #![no_std]
 
 use jillclimb_errors::BytecodeError;
-use jillclimb_policy::{Budget, Fault, Host, Limit, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Resource};
 use jillclimb_records::{Encoding, FUNCTION_BYTES, Function, INSTRUCTION_BYTES, Instruction};
 use jillclimb_sections::{
     BYTECODE_VERSION, CompileOptions, Goal, Image, Layout, Sections, Upgrade,
@@ -29,8 +29,8 @@ impl Header {
         R: Reader,
     {
         decoder.begin("program")?;
-        let upgrade = Upgrade::from_version(decoder.named_u32("bytecode_version")?)
-            .ok_or(SnapshotError::Version)?;
+        let upgrade =
+            Upgrade::from_version(decoder.bytecode_version()?).ok_or(SnapshotError::Version)?;
         let format = decoder.named_u8("source_format")?;
         let encoding = upgrade
             .source_encoding(format & 0x80 != 0)
@@ -62,10 +62,10 @@ impl Header {
         if !image.valid_for(options.goal) {
             return Err(Fault::Bytecode(BytecodeError::Encoding).into());
         }
-        if work < image.work {
+        if work < image.work() {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
-        decoder.require_remaining(image.bytes)?;
+        decoder.require_remaining(image.bytes())?;
         Ok(Self {
             image,
             options,
@@ -93,11 +93,13 @@ impl Header {
         decoder.end()?;
         decoder.end()?;
         let source = bytes
-            .get(..self.image.source)
+            .get(..self.image.source())
             .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         check_source(host, budget, source)?;
         if self.upgrade.steps() != 0 {
-            let functions = bytes.get(self.image.functions()).ok_or(Fault::Capacity)?;
+            let functions = bytes
+                .get(self.image.functions().ok_or(Fault::Capacity)?)
+                .ok_or(Fault::Capacity)?;
             let (headers, []) = functions.as_chunks::<FUNCTION_BYTES>() else {
                 return Err(Fault::Bytecode(BytecodeError::Encoding).into());
             };
@@ -128,7 +130,7 @@ impl Header {
 
     /// Recompute the exact saved cost without spending the guest's verification
     /// budget. Temporary allocations still count against the live memory limit.
-    pub fn verifier<H>(&self, host: &H, budget: &Budget) -> Result<Budget, Fault<H::Error>>
+    pub fn verifier<H>(&self, host: &H, budget: &Budget) -> Result<OwnedBudget, Fault<H::Error>>
     where
         H: Host,
     {
@@ -143,7 +145,7 @@ impl Header {
         };
         policy.set(Resource::VerifyWork, limit);
         let mut verification = Budget::new(&policy);
-        verification.charge(host, Resource::VerifyWork, self.image.work)?;
+        verification.charge(host, Resource::VerifyWork, self.image.work())?;
         verification.charge(
             host,
             Resource::MemoryBytes,
@@ -180,14 +182,14 @@ where
             },
     )?;
     encoder.named_flag("strict", options.strict)?;
-    encoder.named_size("source_bytes", image.source)?;
-    encoder.named_u32("registers", image.layout.registers)?;
-    encoder.named_u32("constant_count", image.layout.constants)?;
-    encoder.named_u32("instruction_count", image.layout.instructions)?;
-    encoder.named_u32("text_units", image.sections.text_units)?;
-    encoder.named_u32("function_count", image.sections.functions)?;
-    encoder.named_u32("module_entry_count", image.sections.module_entries)?;
-    encoder.named_size("verification_work", image.work)?;
+    encoder.named_size("source_bytes", image.source())?;
+    encoder.named_u32("registers", image.layout().registers)?;
+    encoder.named_u32("constant_count", image.layout().constants)?;
+    encoder.named_u32("instruction_count", image.layout().instructions)?;
+    encoder.named_u32("text_units", image.sections().text_units)?;
+    encoder.named_u32("function_count", image.sections().functions)?;
+    encoder.named_u32("module_entry_count", image.sections().module_entries)?;
+    encoder.named_size("verification_work", image.work())?;
     encoder.begin("payload")?;
     for &byte in bytes {
         encoder.named_u8("byte", byte)?;

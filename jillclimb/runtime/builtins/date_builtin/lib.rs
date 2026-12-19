@@ -13,7 +13,7 @@ use jillclimb_date_string::{Format, FormatError, MAX_UNITS};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::DateMethod;
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_value::Value;
+use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -28,17 +28,22 @@ enum Next {
 }
 
 enum Action {
-    Clock,
+    Clock(ClockUse),
     Done(BuiltinStep),
     Convert(Input),
     Format(Format, Option<Time>),
     Locale(Mode, Time),
 }
 
+enum ClockUse {
+    Now,
+    Construct(ObjectId),
+    Format,
+}
+
 /// Operations which require a `[[DateValue]]` internal slot.
 enum DateOperation {
     Get(fn(Time) -> f64),
-    Set(Setter),
     Format(Format),
     Locale(Mode),
 }
@@ -71,26 +76,35 @@ pub async fn begin<H>(
 where
     H: HeapHost + ClockHost<<H as Host>::Error>,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != DateMethod::Constructor {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
-    let mut action = select(heap, method, call)?;
+    let action = select(heap, method, call)?;
     budget.check(host)?;
-    if matches!(action, Action::Clock) {
-        let time = pin!(jillclimb_clock::now(host, budget)).await?;
-        action = if method == DateMethod::Now {
-            Action::Done(BuiltinStep::Return(Value::Number(time.number())))
-        } else if call.new_target.is_some() {
-            Action::Convert(Input::Create(time))
-        } else {
-            // Date(...) ignores its arguments.
-            Action::Format(Format::Local, Some(time))
-        };
-    }
-    let result = match action {
-        Action::Done(result) => result,
-        Action::Format(format, time) => pin!(render(host, budget, heap, format, time)).await?,
+    let input = match action {
+        Action::Clock(operation) => {
+            let time = pin!(jillclimb_clock::now(host, budget)).await?;
+            match operation {
+                ClockUse::Now => {
+                    return Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(
+                        time.number(),
+                    ))));
+                }
+                ClockUse::Construct(target) => Input::Create(target, time),
+                ClockUse::Format => {
+                    let result =
+                        pin!(render(host, budget, heap, Format::Local, Some(time))).await?;
+                    return Ok(CallStep::Complete(result));
+                }
+            }
+        }
+        Action::Done(result) => return Ok(CallStep::Complete(result)),
+        Action::Format(format, time) => {
+            let result = pin!(render(host, budget, heap, format, time)).await?;
+            return Ok(CallStep::Complete(result));
+        }
         Action::Locale(mode, time) => {
             let step = pin!(jillclimb_date_locale::begin(
                 host,
@@ -103,13 +117,10 @@ where
             .await?;
             return pin!(locale_string(host, budget, heap, time, step)).await;
         }
-        Action::Convert(input) => {
-            let step = pin!(input.begin(host, budget, heap, call)).await?;
-            return Ok(step.map_resume(|next| Resume(Next::Date(next))));
-        }
-        Action::Clock => return Err(Fault::InvalidState),
+        Action::Convert(input) => input,
     };
-    Ok(CallStep::Complete(result))
+    let step = pin!(input.begin(host, budget, heap, call)).await?;
+    Ok(step.map_resume(|next| Resume(Next::Date(next))))
 }
 
 /// Complete a nested invocation from the original Date frame.
@@ -118,7 +129,6 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -127,7 +137,7 @@ where
     match resume.0 {
         Next::Date(next) => {
             let step = pin!(jillclimb_date_call::resume(
-                host, budget, heap, next, call, result
+                host, budget, heap, next, result
             ))
             .await?;
             Ok(step.map_resume(|next| Resume(Next::Date(next))))
@@ -146,12 +156,17 @@ fn select<H>(heap: &Heap<H>, method: DateMethod, call: Call<'_>) -> Result<Actio
 where
     H: HeapHost,
 {
+    let set = |setter| Ok(Action::Convert(Input::Set(setter)));
     let operation = match method {
-        DateMethod::Now => return Ok(Action::Clock),
-        DateMethod::Constructor if call.new_target.is_none() || call.args.is_empty() => {
-            return Ok(Action::Clock);
+        DateMethod::Now => return Ok(Action::Clock(ClockUse::Now)),
+        DateMethod::Constructor => {
+            return Ok(match call.new_target {
+                Some(target) if !call.args.is_empty() => Action::Convert(Input::Construct(target)),
+                Some(target) => Action::Clock(ClockUse::Construct(target)),
+                // Date(...) ignores its arguments.
+                None => Action::Clock(ClockUse::Format),
+            });
         }
-        DateMethod::Constructor => return Ok(Action::Convert(Input::Construct)),
         DateMethod::Utc => return Ok(Action::Convert(Input::Utc)),
         DateMethod::Parse => return Ok(Action::Convert(Input::Parse)),
         DateMethod::ToJson => return Ok(Action::Convert(Input::Json)),
@@ -183,18 +198,16 @@ where
         DateMethod::GetMilliseconds | DateMethod::GetUtcMilliseconds => {
             DateOperation::Get(|t| f64::from(t.components().millisecond))
         }
-        DateMethod::SetTime => DateOperation::Set(Setter::Time),
-        DateMethod::SetYear => DateOperation::Set(Setter::Year),
-        DateMethod::SetFullYear | DateMethod::SetUtcFullYear => {
-            DateOperation::Set(Setter::FullYear)
-        }
-        DateMethod::SetMonth | DateMethod::SetUtcMonth => DateOperation::Set(Setter::Month),
-        DateMethod::SetDate | DateMethod::SetUtcDate => DateOperation::Set(Setter::Day),
-        DateMethod::SetHours | DateMethod::SetUtcHours => DateOperation::Set(Setter::Hour),
-        DateMethod::SetMinutes | DateMethod::SetUtcMinutes => DateOperation::Set(Setter::Minute),
-        DateMethod::SetSeconds | DateMethod::SetUtcSeconds => DateOperation::Set(Setter::Second),
+        DateMethod::SetTime => return set(Setter::Time),
+        DateMethod::SetYear => return set(Setter::Year),
+        DateMethod::SetFullYear | DateMethod::SetUtcFullYear => return set(Setter::FullYear),
+        DateMethod::SetMonth | DateMethod::SetUtcMonth => return set(Setter::Month),
+        DateMethod::SetDate | DateMethod::SetUtcDate => return set(Setter::Day),
+        DateMethod::SetHours | DateMethod::SetUtcHours => return set(Setter::Hour),
+        DateMethod::SetMinutes | DateMethod::SetUtcMinutes => return set(Setter::Minute),
+        DateMethod::SetSeconds | DateMethod::SetUtcSeconds => return set(Setter::Second),
         DateMethod::SetMilliseconds | DateMethod::SetUtcMilliseconds => {
-            DateOperation::Set(Setter::Millisecond)
+            return set(Setter::Millisecond);
         }
         DateMethod::ToString => DateOperation::Format(Format::Local),
         DateMethod::ToIsoString => DateOperation::Format(Format::Iso),
@@ -208,15 +221,14 @@ where
     let Value::Object(id) = call.receiver else {
         return Ok(Action::Done(TYPE_ERROR));
     };
-    let ObjectKind::Date(number) = heap.kind(id)? else {
+    let ObjectKind::Date(date) = heap.kind(id)? else {
         return Ok(Action::Done(TYPE_ERROR));
     };
-    let time = Time::clip(number);
+    let time = date.time();
     Ok(match operation {
         DateOperation::Get(read) => Action::Done(BuiltinStep::Return(Value::Number(
             time.map_or(f64::NAN, read),
         ))),
-        DateOperation::Set(setter) => Action::Convert(Input::Set(setter, time)),
         DateOperation::Format(format) => Action::Format(format, time),
         DateOperation::Locale(mode) => match time {
             Some(time) => Action::Locale(mode, time),
@@ -246,7 +258,7 @@ where
                 budget,
                 heap,
                 time,
-                resolved.options
+                resolved.options()
             ))
             .await?;
             Ok(CallStep::Complete(BuiltinStep::Return(Value::String(text))))

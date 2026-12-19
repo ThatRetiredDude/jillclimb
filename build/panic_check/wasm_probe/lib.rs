@@ -14,13 +14,13 @@ use willclimb as wasm;
 type Driver = fn(&mut dyn FnMut(&mut Context<'_>) -> bool);
 type Call = fn(
     u32,
-    &[wasm::Value],
-    &mut [wasm::Value],
+    wasm::Values<'_>,
+    usize,
     &mut Context<'_>,
-) -> Poll<Result<(), wasm::HostError>>;
+) -> Poll<Result<&'static [wasm::HostValue], wasm::HostError>>;
 type Module = wasm::Module<Callbacks>;
 type Store<'a> = wasm::Store<'a, Callbacks>;
-type Resolve = fn(&Store<'_>, &str, &str) -> Option<wasm::Extern>;
+type Resolve = for<'s> fn(&'s Store<'_>, &str, &str) -> Option<wasm::ImportGrant<'s>>;
 type Authorize = fn(wasm::Instance, &str, &str, u32) -> Option<u32>;
 
 pub struct Callbacks {
@@ -44,8 +44,8 @@ impl wasm::Storage for Callbacks {
             read: |_| &[],
             write: |_| &mut [],
             reserve: |_, _| Err(wasm::Allocation),
-            push: |_, _| Err(wasm::Allocation),
-            pop: |_| None,
+            vacant: |_| Err(wasm::Allocation),
+            grow: |_, _| None,
             truncate: |_, _| {},
         })
     }
@@ -57,6 +57,13 @@ impl wasm::Storage for Callbacks {
     fn limits(&self) -> Option<&wasm::EmbeddingLimits> {
         self.limits.as_ref()
     }
+}
+
+impl wasm::module::CatalogHost for Callbacks {
+    const RETENTIONS: &'static wasm::module::Retentions = {
+        static IDS: wasm::module::Retentions = wasm::module::Retentions::new();
+        &IDS
+    };
 }
 
 impl wasm::Host for Callbacks {
@@ -71,22 +78,26 @@ impl wasm::Host for Callbacks {
         poll_fn(move |cx| (self.refill)(request, cx))
     }
 
-    fn call(
+    async fn call<'r>(
         &self,
         key: u32,
-        arguments: &[wasm::Value],
-        results: &mut [wasm::Value],
-    ) -> impl Future<Output = Result<(), wasm::HostError>> + Send {
-        poll_fn(move |cx| (self.call)(key, arguments, results, cx))
+        arguments: wasm::Values<'_>,
+        results: wasm::Results<'r>,
+    ) -> Result<wasm::DirectReply<'r>, wasm::HostError> {
+        let values = poll_fn(|cx| (self.call)(key, arguments, results.arity(), cx)).await?;
+        Ok(results.write(values.iter().copied()))
     }
 }
+
+type Append<T> = fn(&mut Buffer<T>, T);
+type Suffix<T> = Option<Result<wasm::SuffixWriter<Buffer<T>, T>, wasm::Allocation>>;
 
 pub struct Buffer<T> {
     read: fn(&Self) -> &[T],
     write: fn(&mut Self) -> &mut [T],
     reserve: fn(&mut Self, usize) -> Result<(), wasm::Allocation>,
-    push: fn(&mut Self, T) -> Result<(), wasm::Allocation>,
-    pop: fn(&mut Self) -> Option<T>,
+    vacant: fn(&mut Self) -> Result<Append<T>, wasm::Allocation>,
+    grow: fn(&mut Self, usize) -> Suffix<T>,
     truncate: fn(&mut Self, usize),
 }
 
@@ -107,12 +118,16 @@ impl<T: Send + Sync> wasm::Buffer<T> for Buffer<T> {
         (self.reserve)(self, capacity)
     }
 
-    fn push(&mut self, item: T) -> Result<(), wasm::Allocation> {
-        (self.push)(self, item)
+    fn vacant(&mut self) -> Result<impl FnOnce(T), wasm::Allocation> {
+        let append = (self.vacant)(self)?;
+        Ok(move |item| append(self, item))
     }
 
-    fn pop(&mut self) -> Option<T> {
-        (self.pop)(self)
+    fn grow_vacant(&mut self, len: usize) -> Suffix<T>
+    where
+        T: Copy,
+    {
+        (self.grow)(self, len)
     }
 
     fn truncate(&mut self, len: usize) {
@@ -139,26 +154,36 @@ impl wasm::SnapshotWriter for Codec {
 
 /// The scheduler supplies an existing pump, so each poll can see a
 /// different request, grant or registered waker.
-pub struct Slot {
-    acquire: fn() -> wasm::FuelState,
-    release: fn(wasm::FuelState),
+pub struct Slot<S> {
+    acquire: fn() -> S,
+    release: fn(S),
 }
 
-impl wasm::FuelLock for Slot {
-    fn new(state: wasm::FuelState) -> Self {
+pub struct Scheduler;
+
+impl wasm::FuelLock for Scheduler {
+    type Slot<S: Send> = Slot<S>;
+
+    fn occupied<S>(state: S) -> Slot<S>
+    where
+        S: Send,
+    {
         observe(state);
-        Self {
+        black_box(Slot {
             acquire: || loop {
                 core::hint::spin_loop();
             },
             release: drop,
-        }
+        })
     }
 
-    fn with<T>(&self, edit: impl FnOnce(&mut wasm::FuelState) -> T) -> T {
-        let mut state = (self.acquire)();
+    fn with<S, T>(slot: &Slot<S>, edit: impl FnOnce(&mut S) -> T) -> T
+    where
+        S: Send,
+    {
+        let mut state = (slot.acquire)();
         let result = edit(&mut state);
-        (self.release)(state);
+        (slot.release)(state);
         result
     }
 }
@@ -167,16 +192,21 @@ pub struct Inputs<'a> {
     instance: wasm::Instance,
     name: &'a str,
     index: usize,
-    export: wasm::Extern,
-    arguments: &'a [wasm::Value],
-    reply: Result<&'a [wasm::Value], wasm::Error>,
-    operand: wasm::Operand,
-    value: wasm::Value,
-    reference: wasm::Reference,
-    mirror: wasm::MirrorId,
-    direction: wasm::SyncDirection,
-    release: fn(wasm::MemoryId) -> Result<(), wasm::Error>,
-    transfer: fn(wasm::MemoryId, wasm::MirrorTransfer<'_>) -> Result<(), wasm::Error>,
+    function: wasm::CallEntry,
+    signature: wasm::SignatureEntry<'a>,
+    owner: wasm::TypeEntry<'a>,
+    global: wasm::GlobalEntry,
+    table: wasm::TableEntry,
+    memory: wasm::MemoryEntry,
+    tag: wasm::TagEntry,
+    arguments: &'a [wasm::HostValue],
+    reply: Result<&'a [wasm::HostValue], wasm::CallbackError>,
+    suspension: &'a wasm::Suspension,
+    operand: wasm::Operand<'a>,
+    value: wasm::HostValue,
+    wrapped: wasm::HostRef<wasm::WrappedId>,
+    reference: wasm::HostRef<wasm::EqRef>,
+    exception: wasm::HostException,
 }
 
 fn observe<T>(value: T) {
@@ -211,12 +241,16 @@ pub fn cache_root(
     host: &Callbacks,
     module: Module,
     catalog_id: usize,
+    retain: fn(Module) -> Result<&'static Module, wasm::Error>,
     bytes: &[u8],
     cache: &wasm::CacheImage<'_>,
     limits: wasm::Limits,
 ) {
-    observe(wasm::export_cache(&module));
-    observe(module.with_catalog_id(catalog_id));
+    observe(module.checked_image(host));
+    if let Some(metadata) = module.metadata() {
+        observe(wasm::export_cache(&metadata));
+    }
+    observe(module.retain(catalog_id, retain));
     observe(wasm::import_cache(host, bytes, cache, limits));
 }
 
@@ -226,9 +260,10 @@ pub fn module_root<'a>(
     store: &mut Store<'a>,
     module: &'a Module,
     resolve: Resolve,
+    mirror: &mut wasm::Mirror<'_>,
     inputs: &Inputs<'_>,
 ) {
-    observe(store.check_module(module));
+    observe(store.admit(module));
     observe(store.begin_import_checks(module));
     expose(drive, store.imports(module));
     expose(drive, store.instantiate(module, resolve));
@@ -237,37 +272,34 @@ pub fn module_root<'a>(
     observe(inputs.instance.index());
     observe(store.export(inputs.instance, inputs.name));
     observe(store.export_at(inputs.instance, inputs.index));
-    observe(store.owner(inputs.export));
-    observe(store.function_index(inputs.export));
-    observe(store.signature(inputs.export));
+    observe(store.entry(inputs.instance, inputs.name));
+    observe(store.global_entry(inputs.instance, inputs.name));
+    observe(store.table_entry(inputs.instance, inputs.name));
+    observe(store.memory_entry(inputs.instance, inputs.name));
+    observe(store.tag_entry(inputs.instance, inputs.name));
+    observe(store.owner(inputs.owner));
+    observe(store.function_index(inputs.function));
+    observe(store.signature(inputs.signature));
     expose(drive, store.new_global(module, inputs.value));
-    observe(store.global_type(inputs.export));
-    observe(store.global(inputs.export));
-    expose(drive, store.global_set(inputs.export, inputs.value));
-    observe(store.table_type(inputs.export));
-    observe(store.table_get(inputs.export, inputs.index));
+    observe(store.global_type(inputs.global));
+    observe(store.global(inputs.global));
+    expose(drive, store.global_set(inputs.global, inputs.value));
+    observe(store.table_type(inputs.table));
+    observe(store.table_get(inputs.table, inputs.index));
     expose(
         drive,
-        store.table_set(inputs.export, inputs.index, inputs.value),
+        store.table_set(inputs.table, inputs.index, inputs.value),
     );
     expose(
         drive,
-        store.table_grow(inputs.export, inputs.index, inputs.value),
+        store.table_grow(inputs.table, inputs.index, inputs.value),
     );
-    observe(store.memory_type(inputs.export));
-    observe(store.memory_epoch(inputs.export));
-    observe(store.memory(inputs.export));
-    observe(store.memory_mut(inputs.export));
-    observe(store.check_memory_alias(inputs.export, Some(inputs.mirror), inputs.index));
-    observe(store.detach_memory_mirror(inputs.export, inputs.mirror, inputs.release));
-    observe(store.sync_memory(
-        inputs.export,
-        inputs.mirror,
-        inputs.index,
-        inputs.direction,
-        inputs.transfer,
-    ));
-    expose(drive, store.memory_grow(inputs.export, inputs.index));
+    observe(store.memory_type(inputs.memory));
+    observe(store.memory_epoch(inputs.memory));
+    observe(store.memory(inputs.memory));
+    observe(store.memory_mut(inputs.memory));
+    observe(store.sync_memory(inputs.memory, mirror));
+    expose(drive, store.memory_grow(inputs.memory, inputs.index));
 }
 
 #[inline(never)]
@@ -276,7 +308,7 @@ pub fn vm_root(
     store: &mut Store<'_>,
     inputs: &Inputs<'_>,
     fuel: u64,
-    pump: &wasm::FuelPump<Slot>,
+    pump: &wasm::FuelPump<Scheduler>,
     request: wasm::Request,
     grant: NonZeroUsize,
 ) {
@@ -290,19 +322,21 @@ pub fn vm_root(
     observe(store.entered_guest());
     observe(store.spent());
     observe(store.live());
-    expose(drive, store.charge(fuel, inputs.index));
-    expose(drive, store.invoke(inputs.export, inputs.arguments));
-    expose(drive, store.begin_invoke(inputs.export, inputs.arguments));
+    expose(drive, store.charge(fuel));
+    expose(drive, store.invoke(inputs.function, inputs.arguments));
+    expose(drive, store.begin_invoke(inputs.function, inputs.arguments));
     observe(store.pending_call());
     observe(store.values());
     observe(store.suspension_depth());
     expose(drive, store.check_operand(inputs.operand, inputs.value));
-    expose(drive, store.resume(inputs.reply));
-    observe(store.abandon_to(inputs.index));
-    observe(store.internal_extern(inputs.index));
+    if let Ok(reply) = store.reply_to(inputs.suspension) {
+        expose(drive, reply.resume(inputs.reply));
+    }
+    observe(store.abandon(inputs.suspension));
+    observe(store.internal_extern(inputs.wrapped));
     expose(drive, store.wrap_extern(inputs.reference));
-    expose(drive, store.exception(inputs.export, inputs.arguments));
-    observe(store.exception_payload(inputs.index));
+    expose(drive, store.exception(inputs.tag, inputs.arguments));
+    observe(store.exception_payload(inputs.exception));
 }
 
 #[inline(never)]
@@ -316,11 +350,10 @@ pub fn snapshot_root(
     authorize: Authorize,
 ) {
     observe(store.retained());
-    for source in store.sources() {
-        observe(source);
-    }
-    for id in store.catalog_ids() {
-        observe(id);
+    if let Ok(sources) = store.sources() {
+        for (bytes, catalog_id) in sources {
+            observe((bytes, catalog_id));
+        }
     }
     observe(store.snapshot(codec));
     expose(

@@ -119,7 +119,7 @@ fn rethrow() {
         else {
             panic!("{source}")
         };
-        assert_eq!(value, expected);
+        assert_eq!(value.raw(), expected);
     }
 }
 
@@ -135,7 +135,7 @@ fn fuel_suspension_does_not_unwind() {
     let result = run(Realm::new(&Local, &policy).execute(&program));
     assert!(matches!(
         result,
-        Err(ExecutionError::Exception(Value::Number(3.0)))
+        Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(3.0)
     ));
     policy.set(Resource::Fuel, Limit::Finite(20));
     assert!(jillclimb_host::poll(Realm::new(&Local, &policy).execute(&program)).is_pending());

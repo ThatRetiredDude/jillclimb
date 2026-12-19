@@ -2,35 +2,41 @@
 //! callback returns control to the dispatch loop, including during unwinding.
 #![no_std]
 
+use core::marker::PhantomData;
 use core::pin::pin;
 
 use jillclimb_async_step::AsyncStep;
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::{BuiltinHost, ClockHost, EntropyHost};
+use jillclimb_builtin_work::{Parked as ParkedWork, Reply as WorkReply, Step as WorkStep};
 use jillclimb_bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Program, Register};
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, OwnQuery, Source, WorkStep};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, OwnQuery, Request, Source};
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_compile_permission::StringCompilationHost;
-use jillclimb_cursor::{Cursor, Origin};
+use jillclimb_cursor::{ConstructError, Cursor, FrameReturn, Origin};
 use jillclimb_derived::{Derived, Fields};
 use jillclimb_environment::{
-    EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
+    EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, EvaluationTarget,
+    ScopeBuffer, TailScopes,
 };
-use jillclimb_extension::{ExtensionHost, HostBuiltin, HostResult, HostResume, RealmSetup, Target};
-use jillclimb_frames::{Arguments, Frame, FrameStack, JobFrame, Stack, StackHost};
-use jillclimb_functions::{Closure, Construction, Invocation};
+use jillclimb_extension::{
+    Completion as HostCompletion, ExtensionHost, HostBuiltin, PendingCall, RealmSetup, Target,
+};
+use jillclimb_frames::{Arguments, Deferred, Frame, FrameStack, JobFrame, Stack, StackHost};
+use jillclimb_functions::{Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
-use jillclimb_import_permission::ImportHost;
+use jillclimb_import_permission::ImportAttributes;
 use jillclimb_intrinsic::{
     ArrayMethod, AsyncFunctionMethod, AsyncIteratorMethod, Builtin, DisposableMethod,
     FunctionMethod, GeneratorMethod, Intrinsic, JsonMethod, PromiseMethod,
 };
 use jillclimb_jobs::{
-    Callbacks, Function as PromiseFunction, Job, JobHost, Jobs, Reactions, Resumption,
+    AwaitOutput, Callbacks, Function as PromiseFunction, JobHost, Jobs, Resumption,
 };
 use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs, ScriptOrModule};
+use jillclimb_promise_builtin::NextJob;
 use jillclimb_promise_objects::DisposalOutput;
 use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_shared_wait::Agent;
@@ -44,6 +50,30 @@ macro_rules! invoke {
     ($output:ident, $family:expr, $handler:expr) => {
         pin!(jillclimb_call::wrap(pin!($handler), $family, &mut $output)).await
     };
+}
+
+// Park exactly the slots read by the selector, with one shared output and
+// no extra poll frame while property writes can grow the heap.
+macro_rules! builtin {
+    ($entry:ident, $vm:ident, $host:ident, $stack:ident, $view:ident, $method:expr, $call:ident) => {{
+        let mut parked = Err(Fault::InvalidState);
+        pin!(park_builtin(
+            pin!(jillclimb_builtin::$entry(
+                $host,
+                $view.budget,
+                $vm.heap,
+                $method,
+                $call
+            )),
+            $view.arguments,
+            &mut parked,
+        ))
+        .await;
+        match parked {
+            Ok(ref step) => advance_builtin($host, $stack, step),
+            Err(error) => Err(error),
+        }
+    }};
 }
 
 /// An opaque storage slot holds either a guest cursor or a native continuation.
@@ -64,17 +94,20 @@ impl Activation {
                 ),
                 Origin::Adapter { replaced } => replaced.map(ActiveSource::Code),
             },
-            Self::Native(native) => match native.origin {
-                NativeOrigin::Tail(Tail::Guest(id)) => Some(ActiveSource::Code(id)),
-                NativeOrigin::Job(job) => {
+            Self::Native(native) => match native.site() {
+                NativeOrigin::Call(site, ()) | NativeOrigin::Finishing(site) => match site.mode {
+                    CallMode::Tail(Tail::Guest(id)) => Some(ActiveSource::Code(id)),
+                    CallMode::Direct
+                    | CallMode::Job
+                    | CallMode::Construct(_)
+                    | CallMode::Tail(Tail::Native) => None,
+                },
+                NativeOrigin::Job(_, job) => {
                     Some(job.source().map_or(ActiveSource::Detached, |source| {
                         ActiveSource::Code(source.code())
                     }))
                 }
-                NativeOrigin::Tail(Tail::Native)
-                | NativeOrigin::DirectJobCall
-                | NativeOrigin::HostBuiltin
-                | NativeOrigin::Forward => None,
+                NativeOrigin::HostBuiltin(..) | NativeOrigin::Instruction(..) => None,
             },
         }
     }
@@ -83,30 +116,39 @@ impl Activation {
     pub const fn disposing(&self) -> bool {
         matches!(
             self,
-            Self::Native(Native {
+            Self::Native(Native(NativeFrame::Bound(Bound {
                 resume: Some(Resume::Method(Method::DisposeAsync(_))),
                 ..
-            })
+            })))
         )
     }
 
     /// The pending output of an awaited function or builtin. Async
     /// generator requests hold their capabilities in the request queue.
-    pub const fn callbacks(&self) -> Option<Callbacks> {
+    pub fn callbacks<H>(&self, heap: &Heap<H>) -> Result<Option<Callbacks>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.await_output()
+            .map(|output| heap.await_callbacks(output))
+            .transpose()
+    }
+
+    pub const fn await_output(&self) -> Option<AwaitOutput> {
         match self {
             Self::Guest(cursor) => {
-                if let Some(body) = cursor.async_body {
+                if let FrameReturn::Async(body) = cursor.returns {
                     return Some(body.callbacks);
                 }
             }
-            Self::Native(native) => {
-                if let Some(Resume::Method(Method::ArrayAsync(state))) = &native.resume {
-                    return Some(state.capability().callbacks);
-                }
-                if let Some(Resume::Method(Method::DisposeAsync(state))) = &native.resume {
+            Self::Native(Native(NativeFrame::Bound(bound))) => match &bound.resume {
+                Some(Resume::Method(Method::ArrayAsync(state))) => return Some(state.callbacks()),
+                Some(Resume::Method(Method::DisposeAsync(state))) => {
                     return Some(state.callbacks());
                 }
-            }
+                _ => {}
+            },
+            Self::Native(_) => {}
         }
         None
     }
@@ -115,19 +157,25 @@ impl Activation {
     /// The continuation and its immediate callee still consume metered
     /// storage. A getter or species callback sees the callee's own frame,
     /// not this continuation, so it must pass normal call admission.
-    const fn invokes_async_intrinsic(&self, callee: &ObjectKind) -> bool {
+    fn invokes_async_intrinsic<H>(
+        &self,
+        heap: &Heap<H>,
+        callee: &ObjectKind,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         if matches!(callee, ObjectKind::Await { .. }) {
-            return self.is_await_job();
+            return self.is_await_job(heap);
         }
-        let Self::Native(Native {
-            target: None,
+        let Self::Native(Native(NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Instruction(..) | NativeOrigin::Finishing(_),
             resume: Some(Resume::Async(next)),
-            ..
-        }) = self
+        }))) = self
         else {
-            return false;
+            return Ok(false);
         };
-        match next {
+        Ok(match next {
             AfterAsync::Await(_) => matches!(
                 callee,
                 ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Resolve))
@@ -139,124 +187,177 @@ impl Activation {
                 )
             ),
             AfterAsync::Returned(_) => false,
-        }
+        })
     }
 
     /// Only the job that selected the private handler can resume an
     /// already admitted frame. A user-supplied reaction is a new call.
-    const fn is_await_job(&self) -> bool {
-        matches!(
-            self,
-            Self::Native(Native {
-                target: None,
-                origin: NativeOrigin::Job(JobDispatch::Continuation(_)),
-                resume: Some(Resume::Method(Method::Promise(next))),
-                ..
-            }) if next.is_internal_handler()
-        )
+    fn is_await_job<H>(&self, heap: &Heap<H>) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Self::Native(Native(NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Job(_, JobDispatch::Continuation(_)),
+            resume: Some(Resume::Method(Method::Promise(next))),
+        }))) = self
+        else {
+            return Ok(false);
+        };
+        next.is_internal_handler(heap)
     }
 
     /// Restore the caller before resuming a suspended or re-entered
     /// operation. A native continuation can have no callee of its own.
-    pub fn activate<H>(
-        &self,
-        heap: &mut Heap<H>,
-        env: &EnvironmentArena<impl ScopeBuffer, H::Error>,
-    ) -> Result<(), Fault<H::Error>>
+    pub fn activate<'a, H>(
+        &'a self,
+        heap: &'a mut Heap<H>,
+        env: &'a EnvironmentArena<impl ScopeBuffer, H::Error>,
+    ) -> Result<RestoredCaller<'a>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let realm = match self {
             Self::Guest(cursor) => env.realm(cursor.base)?,
-            Self::Native(native) => native.realm,
+            Self::Native(native) => native.realm(),
         };
-        heap.enter_realm(realm)
+        heap.enter_realm(realm)?;
+        Ok(RestoredCaller(PhantomData))
+    }
+}
+
+/// The activation and heap stay borrowed while classifying the returned error.
+pub struct RestoredCaller<'a>(PhantomData<&'a mut ()>);
+
+impl RestoredCaller<'_> {
+    pub const fn construct_error(self, reason: ConstructError) -> Flow {
+        Flow::error(match reason {
+            ConstructError::Primitive => ErrorKind::Type,
+            ConstructError::Uninitialized => ErrorKind::Reference,
+        })
     }
 }
 
 impl JobFrame for Activation {
     type JobContext = AdmittedJob;
 
-    fn job(AdmittedJob(plan): AdmittedJob) -> Self {
-        Self::Native(Native {
-            origin: NativeOrigin::Job(plan.dispatch),
-            ..Native::new(plan.realm, None)
-        })
+    fn job(plan: AdmittedJob) -> Self {
+        Self::Native(Native::new(NativeOrigin::Job(plan.realm, plan.dispatch)))
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Native {
-    realm: RealmId,
-    target: Option<Invocation>,
-    destination: Option<Register>,
-    resume: Option<Resume>,
-    origin: NativeOrigin,
-}
+pub struct Native(NativeFrame);
 
 impl Native {
-    const fn new(realm: RealmId, target: Option<Invocation>) -> Self {
-        Self {
-            realm,
-            target,
-            destination: None,
+    const fn new(origin: NativeOrigin<Operands>) -> Self {
+        Self(NativeFrame::Bound(Bound {
+            origin,
             resume: None,
-            origin: NativeOrigin::Forward,
+        }))
+    }
+
+    const fn called(realm: RealmId, target: Invocation, entry: &Entry) -> Self {
+        let Invocation {
+            callee,
+            receiver,
+            new_target,
+            destination,
+        } = target;
+        let mode = match entry {
+            Entry::Push => match new_target {
+                Some(id) => CallMode::Construct(id),
+                None => CallMode::Direct,
+            },
+            Entry::DirectJobCall => CallMode::Job,
+            Entry::Replace(_, tail) => CallMode::Tail(*tail),
+        };
+        let site = CallSite {
+            realm,
+            mode,
+            destination,
+        };
+        Self::new(NativeOrigin::Call(site, Operands { callee, receiver }))
+    }
+
+    const fn site(&self) -> NativeOrigin<()> {
+        match &self.0 {
+            NativeFrame::Bound(bound) => match bound.origin {
+                NativeOrigin::Call(site, _) => NativeOrigin::Call(site, ()),
+                NativeOrigin::HostBuiltin(realm, value) => NativeOrigin::HostBuiltin(realm, value),
+                NativeOrigin::Instruction(realm, dest) => NativeOrigin::Instruction(realm, dest),
+                NativeOrigin::Job(realm, job) => NativeOrigin::Job(realm, job),
+                NativeOrigin::Finishing(site) => NativeOrigin::Finishing(site),
+            },
+            NativeFrame::Work { site, .. } | NativeFrame::Builtin(site, _) => {
+                NativeOrigin::Call(*site, ())
+            }
+        }
+    }
+
+    const fn call_site<E>(&self) -> Result<CallSite, Fault<E>> {
+        match self.site() {
+            NativeOrigin::Call(site, ()) => Ok(site),
+            NativeOrigin::HostBuiltin(..)
+            | NativeOrigin::Instruction(..)
+            | NativeOrigin::Finishing(_)
+            | NativeOrigin::Job(..) => Err(Fault::InvalidState),
+        }
+    }
+
+    const fn destination(&self) -> Option<Register> {
+        match self.site() {
+            NativeOrigin::Call(site, ()) | NativeOrigin::Finishing(site) => site.destination,
+            NativeOrigin::Instruction(_, destination) => destination,
+            NativeOrigin::HostBuiltin(..) | NativeOrigin::Job(..) => None,
         }
     }
 
     /// A native caller retains its realm across a guest activation.
     pub const fn realm(&self) -> RealmId {
-        self.realm
-    }
-
-    fn call<'a, E>(&self, args: &'a [Value]) -> Result<Call<'a>, Fault<E>> {
-        if matches!(self.origin, NativeOrigin::HostBuiltin) {
-            return Ok(Call {
-                receiver: Value::Undefined,
-                new_target: None,
-                args,
-            });
+        match self.site() {
+            NativeOrigin::Call(site, ()) | NativeOrigin::Finishing(site) => site.realm,
+            NativeOrigin::HostBuiltin(realm, _)
+            | NativeOrigin::Instruction(realm, _)
+            | NativeOrigin::Job(realm, _) => realm,
         }
-        let target = self.target.ok_or(Fault::InvalidState)?;
-        Ok(Call {
-            receiver: target.receiver,
-            new_target: target.new_target,
-            args,
-        })
     }
 
     /// Discard only continuations that have finished all observable work.
-    /// Tail calls and direct job calls retain their slot through
-    /// transparent forwarding by bound functions and proxies.
-    const fn forwards(&self) -> bool {
-        if let Some(Resume::Method(Method::Builtin(next))) = &self.resume {
-            return next.forwards();
-        }
-        if !matches!(
-            self.origin,
-            NativeOrigin::Tail(_) | NativeOrigin::DirectJobCall
-        ) {
-            return false;
-        }
-        if let Some(Resume::Method(Method::ProxyCall(next))) = &self.resume {
-            return next.forwards();
-        }
-        matches!(
-            self.resume,
-            Some(Resume::Forward(jillclimb_vm_forward::Resume::Forwarded))
-        )
+    /// Tail calls and admitted job calls can pass through bound functions and proxies.
+    fn forwarding(&self) -> Option<(Option<Register>, Tail)> {
+        let site = match &self.0 {
+            NativeFrame::Builtin(site, Some(next)) if next.forwards() => site,
+            NativeFrame::Bound(Bound {
+                origin: NativeOrigin::Call(site, _),
+                resume,
+            }) if matches!(site.mode, CallMode::Tail(_) | CallMode::Job) => match resume {
+                Some(Resume::Method(Method::ProxyCall(next))) if next.forwards() => site,
+                Some(Resume::Forward(next)) if next.forwards() => site,
+                _ => return None,
+            },
+            NativeFrame::Bound(_) | NativeFrame::Work { .. } | NativeFrame::Builtin(..) => {
+                return None;
+            }
+        };
+        Some((site.destination, site.mode.forwarded()?))
     }
 
     /// A parked Array factory has no parent register or new target.
     pub const fn parked_array(
         &self,
     ) -> Option<(ObjectId, Value, &jillclimb_array_from_async::Resume)> {
-        if let Some(target) = self.target
-            && target.destination.is_none()
-            && target.new_target.is_none()
-            && self.destination.is_none()
-            && let Some(Resume::Method(Method::ArrayAsync(next))) = &self.resume
+        if let NativeFrame::Bound(Bound {
+            origin:
+                NativeOrigin::Call(
+                    CallSite {
+                        mode: CallMode::Direct,
+                        destination: None,
+                        ..
+                    },
+                    target,
+                ),
+            resume: Some(Resume::Method(Method::ArrayAsync(next))),
+        }) = &self.0
         {
             Some((target.callee, target.receiver, next))
         } else {
@@ -270,44 +371,47 @@ impl Native {
         receiver: Value,
         next: jillclimb_array_from_async::Resume,
     ) -> Self {
-        let target = Invocation {
-            callee,
-            receiver,
-            new_target: None,
+        let site = CallSite {
+            realm,
             destination: None,
+            mode: CallMode::Direct,
         };
-        Self {
+        Self(NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Call(site, Operands { callee, receiver }),
             resume: Some(Resume::Method(Method::ArrayAsync(next))),
-            ..Self::new(realm, Some(target))
-        }
+        }))
     }
 
     /// Keep the request's promise below the generator until it yields
     /// control. A receiver with the wrong brand still gets this promise.
     pub fn generator_receiver<E>(&mut self, promise: ObjectId) -> Result<Value, Fault<E>> {
-        let target = self.target.ok_or(Fault::InvalidState)?;
-        if self.resume.is_some() || target.new_target.is_some() {
+        let NativeFrame::Bound(bound) = &mut self.0 else {
+            return Err(Fault::InvalidState);
+        };
+        let target = bound.target()?;
+        if bound.resume.is_some() || target.new_target.is_some() {
             return Err(Fault::InvalidState);
         }
-        self.resume = Some(Resume::Async(AfterAsync::Return(Some(promise))));
+        bound.resume = Some(Resume::Async(AfterAsync::Return(Some(promise))));
         Ok(target.receiver)
     }
 
     /// A completed generator still awaits the argument of a return
     /// request. No guest instruction or lexical environment remains.
     pub const fn awaiting_return(realm: RealmId, owner: ObjectId) -> Self {
-        Self {
+        Self(NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Instruction(realm, None),
             resume: Some(Resume::Async(AfterAsync::Returned(owner))),
-            ..Self::new(realm, None)
-        }
+        }))
     }
 
     /// Only the completed generator's native return frame can drain
     /// requests without a callee or a consumer.
     pub const fn draining(&self) -> Option<ObjectId> {
-        if let Some(Resume::Async(AfterAsync::Returned(owner))) = self.resume
-            && self.target.is_none()
-            && self.destination.is_none()
+        if let NativeFrame::Bound(Bound {
+            resume: Some(Resume::Async(AfterAsync::Returned(owner))),
+            origin: NativeOrigin::Instruction(_, None),
+        }) = self.0
         {
             Some(owner)
         } else {
@@ -318,41 +422,182 @@ impl Native {
     /// An internal await frame has no consumer register of its own.
     /// A native builtin that returns a promise may take its destination
     /// and expose the promise only at its first successful suspension.
-    pub const fn park_output<E>(&mut self) -> Result<(Option<Register>, Value), Fault<E>> {
-        if let Some(Resume::Method(method)) = self.resume.as_mut() {
-            let Some(target) = self.target.as_mut() else {
-                return Err(Fault::InvalidState);
-            };
+    pub fn park_output<H>(
+        &mut self,
+        heap: &Heap<H>,
+    ) -> Result<(Option<Register>, Value), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Call(site, _),
+            resume: Some(Resume::Method(method)),
+        }) = &mut self.0
+        {
             let output = if let Method::ArrayAsync(state) = method {
-                state.take_output()
+                state.take_output(heap)?
             } else if let Method::DisposeAsync(state) = method {
-                state.take_output()
+                state.take_output(heap)?
             } else {
                 return Err(Fault::InvalidState);
             };
-            self.origin = NativeOrigin::Forward;
-            return Ok((target.destination.take(), output));
+            site.mode = CallMode::Direct;
+            return Ok((site.destination.take(), output));
         }
         if self.draining().is_none() {
             return Err(Fault::InvalidState);
         }
         Ok((None, Value::Undefined))
     }
+
+    /// Select without taking the continuation. The consumer rechecks
+    /// the live frame before borrowing its continuation and arguments.
+    pub const fn reply(&self, result: Result<Value, Value>) -> NativeReply {
+        match self.0 {
+            NativeFrame::Builtin(..) => NativeReply::Builtin(BuiltinReply(result)),
+            NativeFrame::Bound(Bound {
+                resume: Some(Resume::Method(Method::Json(_))),
+                ..
+            }) => NativeReply::Json(JsonReply(result)),
+            NativeFrame::Bound(_) => NativeReply::Method(MethodReply(result)),
+            NativeFrame::Work { .. } => NativeReply::Work(GuestWorkReply(result)),
+        }
+    }
+}
+
+pub struct JsonReply(Result<Value, Value>);
+pub struct MethodReply(Result<Value, Value>);
+pub struct GuestWorkReply(Result<Value, Value>);
+pub struct BuiltinReply(Result<Value, Value>);
+
+/// Select a dispatcher from the activated frame. Polling a built-in
+/// must not retain the unrelated bound-method and work stacks.
+#[must_use]
+pub enum NativeReply {
+    Json(JsonReply),
+    Method(MethodReply),
+    Work(GuestWorkReply),
+    Builtin(BuiltinReply),
+}
+
+/// Once a builtin has saved its own operands, only the return site is
+/// needed. Keeping another receiver would grow every metered stack frame.
+#[derive(Clone, Copy, Debug)]
+enum NativeFrame {
+    Bound(Bound),
+    Work {
+        site: CallSite,
+        next: Option<ParkedWork>,
+        prepared: bool,
+    },
+    Builtin(CallSite, Option<jillclimb_builtin::Parked>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    origin: NativeOrigin<Operands>,
+    resume: Option<Resume>,
+}
+
+impl Bound {
+    const fn target<E>(&self) -> Result<Invocation, Fault<E>> {
+        let NativeOrigin::Call(site, target) = self.origin else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Invocation {
+            callee: target.callee,
+            receiver: target.receiver,
+            new_target: site.mode.new_target(),
+            destination: site.destination,
+        })
+    }
+
+    const fn json_call<'a>(&'a self, args: &'a [Value]) -> Option<Call<'a>> {
+        if let NativeOrigin::HostBuiltin(_, args) = &self.origin {
+            return Some(Call {
+                receiver: Value::Undefined,
+                new_target: None,
+                args,
+            });
+        }
+        self.call(args)
+    }
+
+    const fn call<'a>(&self, args: &'a [Value]) -> Option<Call<'a>> {
+        let NativeOrigin::Call(site, target) = self.origin else {
+            return None;
+        };
+        Some(Call {
+            receiver: target.receiver,
+            new_target: site.mode.new_target(),
+            args,
+        })
+    }
+}
+
+/// An instruction without a destination still does not have the authority
+/// of a Promise job. Only calls can replace a tail caller.
+#[derive(Clone, Copy, Debug)]
+enum NativeOrigin<T> {
+    Call(CallSite, T),
+    /// Host-selected JSON owns one input. It never borrows guest argument storage.
+    HostBuiltin(RealmId, [Value; 1]),
+    Instruction(RealmId, Option<Register>),
+    // Settlement still needs the caller's realm, destination and source,
+    // but it can no longer forward the original receiver or arguments.
+    Finishing(CallSite),
+    Job(RealmId, JobDispatch),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CallSite {
+    realm: RealmId,
+    destination: Option<Register>,
+    mode: CallMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Operands {
+    callee: ObjectId,
+    receiver: Value,
+}
+
+// A constructor must keep its caller. It cannot also carry the source
+// of a frame removed by tail-call elimination.
+#[derive(Clone, Copy, Debug)]
+enum CallMode {
+    Direct,
+    Job,
+    Construct(ObjectId),
+    Tail(Tail),
+}
+
+impl CallMode {
+    const fn new_target(self) -> Option<ObjectId> {
+        match self {
+            Self::Construct(id) => Some(id),
+            Self::Direct | Self::Job | Self::Tail(_) => None,
+        }
+    }
+
+    const fn forwarded(self) -> Option<Tail> {
+        match self {
+            Self::Direct | Self::Job => Some(Tail::Native),
+            Self::Tail(tail) => Some(tail),
+            Self::Construct(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
-    Host(HostResume),
+    Host(PendingCall),
     Async(AfterAsync),
     Checkpoint,
     Method(Method),
     Copy(jillclimb_copy_properties::Resume),
-    Work {
-        next: jillclimb_builtin_work::Resume,
-        prepared: bool,
-    },
     Forward(jillclimb_vm_forward::Resume),
-    Prototype,
+    Prototype(jillclimb_constructor_prototype::Lookup),
     Fields(Fields),
     Operand(jillclimb_operand::Resume),
     Property(jillclimb_view_reference::Resume),
@@ -393,7 +638,6 @@ pub enum Method {
     Promise(jillclimb_promise_builtin::Resume),
     ProxyCall(jillclimb_proxy_call::Resume),
     AsyncIterator(jillclimb_async_iterator::Resume),
-    Builtin(jillclimb_builtin::Resume),
     Json(jillclimb_json_builtin::Resume),
     Numeric(jillclimb_numeric_call::Resume),
     Collection(jillclimb_collection_builtin::Resume),
@@ -468,7 +712,12 @@ impl Resumer {
         V: AsRef<[Value]> + AsMut<[Value]>,
     {
         let view = stack.top()?;
-        let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
+        let sent = view
+            .arguments
+            .values()
+            .first()
+            .copied()
+            .unwrap_or(Value::Undefined);
         let request = match self {
             Self::Next => Resumption::Next(sent),
             Self::Return => Resumption::Return(sent),
@@ -485,7 +734,7 @@ impl Resumer {
 
 pub enum Async {
     Generator(Pull),
-    Start(Option<ObjectId>),
+    Start(Option<EvaluationTarget>),
     Value(Value),
     Park(ObjectId),
     FinishDisposal {
@@ -493,8 +742,21 @@ pub enum Async {
         destination: Option<Register>,
         resolution: Result<ObjectId, Value>,
     },
-    Resume(ObjectId, Value),
+    Resume(AwaitReaction),
     Finish(Result<Value, Value>),
+}
+
+/// A direct call by a Promise job. Consume this before checking the
+/// suspended frame against the live handler pair and settlement.
+pub struct AwaitReaction {
+    handler: ObjectId,
+    sent: Value,
+}
+
+impl AwaitReaction {
+    pub const fn into_parts(self) -> (ObjectId, Value) {
+        (self.handler, self.sent)
+    }
 }
 
 /// Steps of an async generator that may enter guest code through a
@@ -611,55 +873,58 @@ pub enum SuperCall {
     Bind(ObjectId),
 }
 
-/// Inspect the FIFO head under the realm's exclusive lease. The host
-/// may grant fuel before admission. No job can pass this one meanwhile.
-struct JobPlan {
-    realm: RealmId,
-    dispatch: JobDispatch,
+/// Hold the selected queue entry through stack admission and publication.
+/// The admitted frame and callback can only come from that entry.
+struct SelectedJob<'a, H: JobHost> {
+    queued: NextJob<'a, H>,
+    frame: AdmittedJob,
 }
 
-impl JobPlan {
-    /// An import at the head belongs to the outer module scheduler.
-    fn next<H>(jobs: &Jobs<H>) -> Result<Option<Self>, Fault<H::Error>>
-    where
-        H: JobHost,
-    {
-        let queued = jobs.peek()?.ok_or(Fault::InvalidState)?;
-        let context = queued.context;
-        let dispatch = match queued.job {
-            Job::Import(_) => return Ok(None),
-            Job::Reaction {
-                reactions: Reactions::Await { .. } | Reactions::Dispose(_),
-                ..
-            } => JobDispatch::Continuation(context.source),
-            Job::Reaction {
-                reactions: Reactions::Then { .. },
-                ..
-            }
-            | Job::Thenable { .. }
-            | Job::Imported { .. }
-            | Job::ImportReaction(_) => JobDispatch::Call(context.source),
+impl<'a, H> SelectedJob<'a, H>
+where
+    H: HeapHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
+        + StackHost<Activation, StackError = <H as Host>::Error>,
+{
+    fn admit(host: &H, stack: &Stack<'_, H, Activation>, queued: NextJob<'a, H>) -> Option<Self> {
+        let context = queued.context();
+        let dispatch = if queued.is_continuation() {
+            JobDispatch::Continuation(context.source)
+        } else if Entry::Push.exhausted(host, stack) {
+            return None;
+        } else {
+            JobDispatch::Call(context.source)
         };
-        Ok(Some(Self {
-            realm: context.realm,
-            dispatch,
-        }))
+        Some(Self {
+            queued,
+            frame: AdmittedJob {
+                realm: context.realm,
+                dispatch,
+            },
+        })
     }
 
-    fn admit<H>(self, host: &H, stack: &Stack<'_, H, Activation>) -> Option<AdmittedJob>
-    where
-        H: StackHost<Activation>,
-    {
-        if matches!(self.dispatch, JobDispatch::Call(_)) && Entry::Push.exhausted(host, stack) {
-            return None;
-        }
-        Some(AdmittedJob(self))
+    async fn dispatch(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        heap: &mut Heap<H>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        heap.enter_realm(self.frame.realm)?;
+        pin!(stack.push_job(host, self.frame)).await?;
+        let step = pin!(self.queued.start(host, stack.budget(), heap)).await?;
+        advance(host, stack, &step, |next| {
+            Resume::Method(Method::Promise(next))
+        })
     }
 }
 
 /// Consumed to create one job frame. Its handler and result resolver
 /// use the same reserved depth until that job leaves the stack.
-pub struct AdmittedJob(JobPlan);
+pub struct AdmittedJob {
+    realm: RealmId,
+    dispatch: JobDispatch,
+}
 
 /// Native already holds the realm. A second copy here would change
 /// the size and saved storage charge of every parked activation.
@@ -680,13 +945,13 @@ impl JobDispatch {
 /// Actions that borrow the call machinery. Guest instructions and dynamic
 /// compilation can run without its argument and dispatch temporaries.
 pub enum CallAction {
+    InvokeBuiltin(BuiltinCall),
     Checkpoint,
     Super(SuperCall),
     Invoke(Invocation, Input),
-    InvokeBuiltin(HostBuiltin, Value),
     /// The native frame owns the arguments. Poll the handler after the
     /// invocation and frame setup futures have returned.
-    Dispatch(ObjectKind),
+    Dispatch(Dispatch),
 }
 
 pub enum Flow {
@@ -699,6 +964,22 @@ pub enum Flow {
     /// never enter this path.
     Complete(Option<Register>, Result<Value, Value>),
     Error(GuestError),
+}
+
+/// Only native frame setup selects a handler. Keep this choice across
+/// the return to the dispatch loop instead of resolving the method twice.
+pub struct Dispatch(Deferred<jillclimb_heap::PendingGetter<Handler>>);
+
+/// Retain the checked host argument with both issuing stores until frame setup.
+pub struct BuiltinCall(
+    Deferred<jillclimb_heap::PendingGetter<PendingIntegers<(HostBuiltin, Value)>>>,
+);
+
+enum Handler {
+    Json(PendingIntegers<JsonMethod>),
+    Work(jillclimb_builtin_work::Method),
+    Native(ObjectKind, Invocation),
+    Array(ArrayMethod, Invocation),
 }
 
 impl Flow {
@@ -817,15 +1098,7 @@ impl Dynamic {
             staged,
         } = code;
         let mut retained = None;
-        // OrdinaryFunctionCreate and PerformEval inherit the active script
-        // or module even across forwarding built-ins such as Reflect.apply.
-        let caller = match ActiveSource::nearest(host, stack)? {
-            ActiveSource::Detached => Caller::Detached,
-            ActiveSource::Code(id) => Caller::Retained(id),
-            ActiveSource::Borrowed => {
-                Caller::Script(root.ok_or(Fault::InvalidState)?, &mut retained)
-            }
-        };
+        let caller = self.caller(host, stack, root, &mut retained)?;
         match self {
             Self::Realm(setup) => {
                 let value = pin!(jillclimb_guest_realm::create(
@@ -839,11 +1112,6 @@ impl Dynamic {
                 complete(host, stack, BuiltinStep::Return(Value::Object(value)))
             }
             Self::Eval(request) => {
-                // An indirect call can carry the replaced guest's source.
-                // Direct eval still needs its caller's lexical environment.
-                if matches!(stack.top()?.context, Activation::Native(_)) {
-                    stack.pop()?;
-                }
                 let outcome =
                     pin!(request.begin(host, stack.budget(), heap, environments, programs, caller))
                         .await?;
@@ -852,7 +1120,7 @@ impl Dynamic {
             }
             Self::Function(function) => {
                 if matches!(function, FunctionCall::Start(..)) {
-                    let count = stack.top()?.arguments.len();
+                    let count = stack.top()?.arguments.values().len();
                     pin!(stack.prepare(host, count)).await?;
                 }
                 let view = stack.top()?;
@@ -913,6 +1181,34 @@ impl Dynamic {
                 Ok(Flow::Run)
             }
         }
+    }
+
+    // Resolve the active program and retire an indirect eval's native
+    // activation before entering the compiler. In particular, keep the
+    // popped frame off the native stack during literal conversion.
+    fn caller<'a, H>(
+        &self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        root: Option<&'a Program<&'a [u8]>>,
+        retained: &'a mut Option<CodeId>,
+    ) -> Result<Caller<'a>, Fault<H::StackError>>
+    where
+        H: StackHost<Activation>,
+    {
+        // OrdinaryFunctionCreate and PerformEval inherit the active script
+        // or module even across forwarding built-ins such as Reflect.apply.
+        let caller = match ActiveSource::nearest(host, stack)? {
+            ActiveSource::Detached => Caller::Detached,
+            ActiveSource::Code(id) => Caller::Retained(id),
+            ActiveSource::Borrowed => Caller::Script(root.ok_or(Fault::InvalidState)?, retained),
+        };
+        // An indirect call can carry the replaced guest's source.
+        // Direct eval still needs its caller's lexical environment.
+        if matches!(self, Self::Eval(_)) && matches!(stack.top()?.context, Activation::Native(_)) {
+            stack.pop()?;
+        }
+        Ok(caller)
     }
 
     fn save_root<H>(
@@ -1018,6 +1314,7 @@ where
     pub buffers: &'a mut Buffers<H>,
     pub agent: Option<&'a Agent<'a>>,
     pub roots: &'a dyn jillclimb_host_roots::Retain<H::Error>,
+    pub epochs: &'a jillclimb_host_value::Epochs,
     pub collections: &'a mut Collections<H>,
     pub json: &'a mut jillclimb_json_builtin::Work<H>,
 }
@@ -1028,7 +1325,7 @@ where
         + ExtensionHost
         + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
         + ProgramHost
-        + JobHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
         + StackHost<Activation, StackError = <H as Host>::Error>
         + BigIntHost
         + BufferHost
@@ -1036,40 +1333,37 @@ where
 {
     async fn extension(
         &mut self,
-        stack: &mut Stack<'_, H, Activation>,
+        budget: &mut Budget,
         target: Target,
-    ) -> Result<Flow, Fault<H::Error>> {
-        let view = stack.top()?;
-        let Activation::Native(native) = view.context else {
-            return Err(Fault::InvalidState);
-        };
-        let response = pin!(jillclimb_extension::invoke(
+        call: jillclimb_extension::HostFrame<'_>,
+    ) -> Result<jillclimb_extension::Response, Fault<H::Error>> {
+        pin!(jillclimb_extension::invoke(
             self.host,
-            view.budget,
+            budget,
             self.heap,
             jillclimb_extension::HostStores {
                 integers: self.integers,
                 buffers: self.buffers,
                 collections: self.collections,
-                roots: Some(self.roots)
+                roots: Some(self.roots),
+                epoch: self.epochs.current().ok_or(Fault::Overflow)?,
             },
             target,
-            native.call(view.arguments)?
+            call
         ))
-        .await?;
-        pin!(self.host_result(stack, response)).await
+        .await
     }
 
     /// Apply the checked response after releasing the host operation.
     async fn host_result(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        result: HostResult,
+        result: jillclimb_extension::Response,
     ) -> Result<Flow, Fault<H::Error>> {
-        let done = match result {
-            HostResult::Return(value) => BuiltinStep::Return(value),
-            HostResult::Throw(value) => BuiltinStep::Throw(value),
-            HostResult::Call {
+        let done = match result.into_completion() {
+            HostCompletion::Return(value) => BuiltinStep::Return(value),
+            HostCompletion::Throw(value) => BuiltinStep::Throw(value),
+            HostCompletion::Call {
                 callee,
                 receiver,
                 new_target,
@@ -1085,51 +1379,41 @@ where
                 };
                 return advance(self.host, stack, &step, Resume::Host);
             }
-            HostResult::CallBuiltin {
+            HostCompletion::CallBuiltin {
                 builtin,
                 value,
                 resume,
             } => {
-                let Activation::Native(native) = stack.top()?.context else {
+                let call = self
+                    .heap
+                    .suspend_getter(self.integers.suspend((builtin, value))?)?;
+                let Activation::Native(Native(NativeFrame::Bound(native))) = stack.top()?.context
+                else {
                     return Err(Fault::InvalidState);
                 };
                 native.resume = Some(Resume::Host(resume));
-                return Ok(Flow::Call(CallAction::InvokeBuiltin(builtin, value)));
+                return Ok(Flow::Call(CallAction::InvokeBuiltin(BuiltinCall(
+                    stack.defer(call)?,
+                ))));
             }
-            HostResult::CollectGarbage => {
+            HostCompletion::CollectGarbage => {
                 pin!(self.collections.collect(self.host, stack.budget())).await?;
                 pin!(self.heap.collect(self.host, stack.budget())).await?;
                 BuiltinStep::Return(Value::Undefined)
             }
-            HostResult::RunPromiseJobs => return Ok(Flow::Call(CallAction::Checkpoint)),
-            HostResult::Error(kind) => BuiltinStep::Error(kind),
-            HostResult::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
-            HostResult::EvaluateScript(source) => {
-                let Activation::Native(native) = stack.top()?.context else {
+            HostCompletion::RunPromiseJobs => return Ok(Flow::Call(CallAction::Checkpoint)),
+            HostCompletion::Error(kind) => BuiltinStep::Error(kind),
+            HostCompletion::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
+            HostCompletion::EvaluateScript(source) => {
+                let Activation::Native(Native(NativeFrame::Bound(native))) = stack.top()?.context
+                else {
                     return Err(Fault::InvalidState);
                 };
-                let target = native.target.ok_or(Fault::InvalidState)?;
+                let target = native.target()?;
                 let script = Eval::script(source, target.destination);
                 return Ok(Flow::Dynamic(Dynamic::Eval(script)));
             }
-            HostResult::BindShared(request) => {
-                let view = stack.top()?;
-                let object = request
-                    .apply(
-                        self.host,
-                        view.budget,
-                        self.heap,
-                        self.buffers,
-                        view.arguments,
-                    )
-                    .await?;
-                BuiltinStep::Return(Value::Object(object))
-            }
-            // Resolved against the original argument list by extension::invoke.
-            HostResult::AliasLocalShared { .. } | HostResult::FunctionIntrinsic { .. } => {
-                return Err(Fault::InvalidState);
-            }
-            HostResult::DetachArrayBuffer { buffer, key } => {
+            HostCompletion::DetachArrayBuffer { buffer, key } => {
                 match self.views(stack.budget()).inputs().buffer(buffer) {
                     // Ordinary buffers have an empty [[ArrayBufferDetachKey]].
                     Ok(backing)
@@ -1162,29 +1446,40 @@ where
         }
     }
 
-    /// Enter the nested call after the host dispatch future has returned.
+    /// Enter the nested call after releasing the host request.
     pub async fn start_builtin(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        builtin: HostBuiltin,
-        value: Value,
+        call: BuiltinCall,
     ) -> Result<Flow, Fault<H::Error>> {
-        let builtin = match builtin {
-            HostBuiltin::JsonParse => Builtin::Json(JsonMethod::Parse),
-            HostBuiltin::JsonStringify => Builtin::Json(JsonMethod::Stringify),
+        let (builtin, value) = stack
+            .enter_deferred(call.0)?
+            .enter(self.heap)?
+            .enter(self.integers)?;
+        let method = match builtin {
+            HostBuiltin::JsonParse => JsonMethod::Parse,
+            HostBuiltin::JsonStringify => JsonMethod::Stringify,
         };
         stack.budget().charge_fuel(self.host, 1).await?;
         self.environments.expose_call();
         if Entry::Push.exhausted(self.host, stack) {
             return Ok(Flow::Error(GuestError::StackOverflow));
         }
-        let frame = Activation::Native(Native {
-            origin: NativeOrigin::HostBuiltin,
-            ..Native::new(self.heap.realm(), None)
-        });
-        pin!(stack.push(self.host, frame, 0, Arguments::Values(&[value]))).await?;
-        Ok(Flow::Call(CallAction::Dispatch(ObjectKind::Builtin(
-            builtin,
+        let selected = self
+            .heap
+            .suspend_getter(Handler::Json(self.integers.suspend(method)?))?;
+        let native = Native::new(NativeOrigin::HostBuiltin(self.heap.realm(), [value]));
+        pin!(stack.push(
+            self.host,
+            Activation::Native(native),
+            0,
+            // Keep the same argument window, fuel and growth charges.
+            // Only the inline copy is authoritative for JSON.
+            Arguments::Values(&[value])
+        ))
+        .await?;
+        Ok(Flow::Call(CallAction::Dispatch(Dispatch(
+            stack.defer(selected)?,
         ))))
     }
 
@@ -1249,17 +1544,17 @@ where
         // built-in (including a default constructor) enters the callee realm.
         let entry = self.entry(stack, &mut target)?;
         if entry.exhausted(host, stack)
-            && (stack.is_empty() || !stack.top()?.context.invokes_async_intrinsic(&kind))
+            && (stack.is_empty()
+                || !stack
+                    .top()?
+                    .context
+                    .invokes_async_intrinsic(self.heap, &kind)?)
         {
             return Ok(Flow::Error(GuestError::StackOverflow));
         }
         let args = match args {
             CallArgs::Ready(args) => args,
-            CallArgs::Own(query, values) => {
-                let [Value::Object(object), key] = values else {
-                    return Err(Fault::InvalidState);
-                };
-                let key = PropertyKey::from_value(key).ok_or(Fault::InvalidState)?;
+            CallArgs::Own(query, object, key) => {
                 let expected =
                     Builtin::Reflect(jillclimb_intrinsic::ReflectMethod::GetOwnPropertyDescriptor);
                 if kind != ObjectKind::Builtin(expected) {
@@ -1321,10 +1616,13 @@ where
                             })
                         }
                         jillclimb_constructor_prototype::Step::Invoke(step) => {
-                            let frame =
-                                Activation::Native(Native::new(self.heap.realm(), Some(target)));
+                            let frame = Activation::Native(Native::called(
+                                self.heap.realm(),
+                                target,
+                                &entry,
+                            ));
                             pin!(stack.push(host, frame, 0, args)).await?;
-                            return advance(host, stack, &step, |()| Resume::Prototype);
+                            return advance(host, stack, &step, Resume::Prototype);
                         }
                     }
                 }
@@ -1342,7 +1640,10 @@ where
         code: CodeId,
         function: FunctionId,
     ) -> Result<FunctionKind, Fault<H::Error>> {
-        Ok(self.programs.function(code, function)?.kind)
+        Ok(self
+            .programs
+            .linked_function(self.heap, code, function)?
+            .kind)
     }
 
     pub async fn derived(
@@ -1364,18 +1665,15 @@ where
             cursor.current,
         )?;
         match op {
-            SuperCall::Constructor(dst) => Ok(Flow::Complete(
-                Some(dst),
-                Ok(derived.constructor(self.heap)?),
-            )),
+            SuperCall::Constructor(dst) => {
+                Ok(Flow::Complete(Some(dst), Ok(derived.constructor()?)))
+            }
             SuperCall::Invoke(mut target, input) => {
                 target.new_target = Some(derived.new_target());
                 Ok(Flow::Call(CallAction::Invoke(target, input)))
             }
             SuperCall::Bind(object) => {
-                let step =
-                    pin!(derived.bind(host, view.budget, self.heap, self.environments, object))
-                        .await?;
+                let step = pin!(derived.bind(host, view.budget, object)).await?;
                 match step {
                     CallStep::Complete(done) => Ok(Flow::completion(None, done)),
                     CallStep::Call { .. } | CallStep::Forward { .. } => {
@@ -1414,39 +1712,31 @@ where
         let view = stack.top()?;
         if matches!(
             view.context,
-            Activation::Native(Native {
-                origin: NativeOrigin::Job(JobDispatch::Call(_)),
+            Activation::Native(Native(NativeFrame::Bound(Bound {
+                origin: NativeOrigin::Job(_, JobDispatch::Call(_)),
                 ..
-            })
+            })))
         ) {
             return Ok(Entry::DirectJobCall);
         }
         if let Activation::Native(native) = view.context
-            && native.forwards()
-            && let Some(caller) = native.target
-            && caller.new_target.is_none()
+            && let Some((destination, tail)) = native.forwarding()
             && target.destination.is_none()
         {
-            target.destination = caller.destination;
-            let tail = match native.origin {
-                NativeOrigin::Tail(tail) => tail,
-                NativeOrigin::Forward | NativeOrigin::HostBuiltin | NativeOrigin::DirectJobCall => {
-                    Tail::Native
-                }
-                NativeOrigin::Job(_) => return Err(Fault::InvalidState),
-            };
+            target.destination = destination;
             return Ok(Entry::Replace(None, tail));
         }
         if let Activation::Guest(caller) = view.context
             && caller.function.is_some()
+            && let FrameReturn::Ordinary(destination) = caller.returns
             && let Some(dst) = target.destination
         {
             let code = caller.code.ok_or(Fault::InvalidState)?;
-            let program = self.programs.borrowed(code)?;
+            let program = self.programs.invocation(view.budget, self.heap, code)?;
             if jillclimb_tail_call::returns_call(self.host, view.budget, &program, caller, dst)
                 .map_err(jillclimb_policy::Stop::fault)?
             {
-                target.destination = caller.destination;
+                target.destination = destination;
                 let previous = if caller.variable_scope == caller.base {
                     Some(TailScopes {
                         base: caller.base,
@@ -1491,10 +1781,7 @@ where
         .await?;
         let step = match args {
             PendingArgs::List(list) => {
-                let view = stack.top()?;
-                self.heap
-                    .copy_arguments(host, view.budget, list, view.registers)?;
-                jillclimb_vm_forward::staged(target, count)
+                jillclimb_vm_forward::list(host, self.heap, stack, target, list)?
             }
             PendingArgs::ArrayLike(object) => {
                 pin!(jillclimb_vm_forward::begin(
@@ -1515,49 +1802,27 @@ where
         new_target: Option<Construction>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        let ObjectKind::Function {
-            program,
-            function,
-            environment,
-            ..
-        } = self.heap.kind(target.callee)?
-        else {
-            return Err(Fault::InvalidState);
-        };
         let target = Invocation {
             callee: target.callee,
             receiver: target.receiver,
             new_target,
             destination: target.destination,
         };
-        let code = CodeId(program);
-        let function = FunctionId(function);
-        let meta = self.programs.function(code, function)?;
-        let environment = self.environments.environment(environment)?;
-        let realm = self.heap.realm_of(target.callee)?;
-        if self.environments.realm(environment)? != realm {
-            return Err(Fault::InvalidState);
-        }
-        self.heap.enter_realm(realm)?;
-        let closure = Closure {
-            code,
-            function,
-            environment,
-        };
-        let Some(mut context) = pin!(closure.enter(
+        let Some((mut context, meta)) = pin!(target.enter(
             host,
             stack.budget(),
             self.heap,
             self.environments,
-            meta,
-            target
+            self.programs,
         ))
         .await?
         else {
             return Ok(Flow::error(ErrorKind::Type));
         };
-        let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
-        if self.programs.is_adapter(code)? {
+        if self
+            .programs
+            .is_adapter(context.code.ok_or(Fault::InvalidState)?)?
+        {
             let replaced = if let Entry::Replace(_, Tail::Guest(id)) = entry {
                 Some(id)
             } else {
@@ -1565,11 +1830,12 @@ where
             };
             context.origin = Origin::Adapter { replaced };
         }
+        let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
         let previous = match entry {
             Entry::Replace(base, _) => base,
             Entry::Push | Entry::DirectJobCall => None,
         };
-        pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
+        pin!(entry.enter(host, stack, &Activation::Guest(context), registers, args)).await?;
         if jillclimb_tail_call::eligible(&meta) && new_target.is_none() {
             self.private_call(stack, previous)?;
         } else if meta.kind.is_async() || meta.kind.is_generator() {
@@ -1637,7 +1903,10 @@ where
             && let Some(method) =
                 jillclimb_builtin_work::resolve_for(builtin, self.heap, target.receiver)?
         {
-            return pin!(self.work(stack, Work::Begin(method), false)).await;
+            let selected = self.heap.suspend_getter(Handler::Work(method))?;
+            return Ok(Flow::Call(CallAction::Dispatch(Dispatch(
+                stack.defer(selected)?,
+            ))));
         }
         if let ObjectKind::Builtin(builtin) = kind
             && let Some(method) = Resumer::builtin(builtin)
@@ -1645,7 +1914,7 @@ where
             return method.call(stack, target, matches!(builtin, Builtin::AsyncFunction(_)));
         }
         if let ObjectKind::Await { .. } = kind {
-            return Self::resume_await(stack, target.callee);
+            return self.resume_await(stack);
         }
         if let ObjectKind::Builtin(Builtin::Array(ArrayMethod::FromAsync)) = kind {
             return pin!(self.async_method(stack, Awaiting::Array(None))).await;
@@ -1668,7 +1937,7 @@ where
             let call = Call {
                 receiver: target.receiver,
                 new_target: target.new_target,
-                args: view.arguments,
+                args: view.arguments.values(),
             };
             let done = pin!(jillclimb_proxy_builtin::create(
                 host,
@@ -1681,7 +1950,22 @@ where
             .await?;
             return complete(host, stack, done);
         }
-        Ok(Flow::Call(CallAction::Dispatch(kind)))
+        // Work and asynchronous array methods were handled above. Keep
+        // ordinary array writes off the specialized dispatcher stack.
+        // Iterator next still needs view dispatch for typed arrays.
+        let handler = if let ObjectKind::Builtin(Builtin::Array(method)) = kind
+            && method != ArrayMethod::Next
+        {
+            Handler::Array(method, target)
+        } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
+            Handler::Json(self.integers.suspend(method)?)
+        } else {
+            Handler::Native(kind, target)
+        };
+        let selected = self.heap.suspend_getter(handler)?;
+        Ok(Flow::Call(CallAction::Dispatch(Dispatch(
+            stack.defer(selected)?,
+        ))))
     }
 
     /// Accessors may be extracted and called with any receiver. Validate
@@ -1704,7 +1988,7 @@ where
         };
         let code = CodeId(program);
         let function = FunctionId(function);
-        let meta = self.programs.function(code, function)?;
+        let meta = self.programs.linked_function(self.heap, code, function)?;
         let realm = self.heap.realm();
         if meta.kind != FunctionKind::Normal || meta.strict || self.heap.realm_of(object)? != realm
         {
@@ -1731,7 +2015,8 @@ where
                 return Ok(absent);
             };
             let callee = cursor.callee.ok_or(Fault::InvalidState)?;
-            let caller = self.programs.function(
+            let caller = self.programs.linked_function(
+                self.heap,
                 cursor.code.ok_or(Fault::InvalidState)?,
                 cursor.function.ok_or(Fault::InvalidState)?,
             )?;
@@ -1765,14 +2050,12 @@ where
             env: self.environments,
             scope: scope.ok_or(Fault::InvalidState)?,
         };
-        let program = self.programs.borrowed(code)?;
         let copy = pin!(jillclimb_arguments::create(
             &mut bindings,
-            &program,
+            self.programs,
             function,
-            object,
             args.values,
-            false,
+            None,
         ))
         .await?;
         Ok(BuiltinStep::Return(Value::Object(copy)))
@@ -1783,27 +2066,50 @@ where
     pub async fn dispatch(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
+        dispatch: Dispatch,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
+    {
+        match stack.enter_deferred(dispatch.0)?.enter(self.heap)? {
+            Handler::Json(method) => {
+                let method = method.enter(self.integers)?;
+                pin!(self.dispatch_json(stack, method)).await
+            }
+            Handler::Work(method) => pin!(self.work(stack, Work::Begin(method), false)).await,
+            Handler::Array(method, target) => {
+                pin!(self.dispatch_array(stack, method, target)).await
+            }
+            Handler::Native(kind, target) => pin!(self.dispatch_native(stack, kind, target)).await,
+        }
+    }
+
+    // Work handlers can allocate a buffer while constructing its view. Keep
+    // the unrelated native argument and forwarding temporaries off that stack.
+    async fn dispatch_native(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
         kind: ObjectKind,
+        target: Invocation,
     ) -> Result<Flow, Fault<H::Error>>
     where
         H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
     {
         let host = self.host;
-        let view = stack.top()?;
-        let Activation::Native(native) = view.context else {
-            return Err(Fault::InvalidState);
-        };
-        let call = native.call(view.arguments)?;
         if let ObjectKind::Builtin(Builtin::Function(
             method @ (FunctionMethod::Caller | FunctionMethod::Arguments),
         )) = kind
         {
-            let receiver = call.receiver;
-            let step = pin!(self.legacy_function(stack, method, receiver)).await?;
+            let step = pin!(self.legacy_function(stack, method, target.receiver)).await?;
             return complete(host, stack, step);
         }
+        let view = stack.top()?;
+        let call = Call {
+            receiver: target.receiver,
+            new_target: target.new_target,
+            args: view.arguments.values(),
+        };
         if let ObjectKind::Builtin(builtin) = kind
-            && let Some(target) = native.target
             && let Some(dynamic) = Dynamic::builtin(builtin, target, call.arg(0))
         {
             return Ok(Flow::Dynamic(dynamic));
@@ -1829,7 +2135,8 @@ where
                 Method::AsyncIterator,
                 operation.invoke(host, view.budget, self.heap, call)
             );
-        } else if let ObjectKind::PromiseFunction(function) = kind {
+        } else if matches!(kind, ObjectKind::PromiseFunction(_)) {
+            let callee = self.heap.suspend_getter(target.callee)?;
             invoke!(
                 output,
                 Method::Promise,
@@ -1838,7 +2145,7 @@ where
                     view.budget,
                     self.heap,
                     self.jobs,
-                    function,
+                    callee,
                     call,
                     constructor_check(host, self.programs)
                 )
@@ -1853,21 +2160,27 @@ where
             ))
             .await?;
             return complete(host, stack, done);
-        } else if let ObjectKind::Proxy { slots, .. } = kind {
+        } else if matches!(kind, ObjectKind::Proxy { .. }) {
             invoke!(
                 output,
                 Method::ProxyCall,
-                jillclimb_proxy_call::begin(host, view.budget, self.heap, slots, call)
+                jillclimb_proxy_call::begin(host, view.budget, self.heap, target.callee, call)
             );
         } else if matches!(
             kind,
-            ObjectKind::HostFunction(_)
-                | ObjectKind::KeyedHostFunction { .. }
-                | ObjectKind::HostMethod { .. }
-                | ObjectKind::HtmlDda(_)
+            ObjectKind::HostFunction(..) | ObjectKind::HostMethod { .. }
         ) {
-            let target = native.target.ok_or(Fault::InvalidState)?;
-            return pin!(self.extension(stack, Target::Start(target.callee))).await;
+            let response = pin!(self.extension(
+                view.budget,
+                Target::Start(target.callee),
+                jillclimb_extension::HostFrame {
+                    receiver: call.receiver,
+                    new_target: call.new_target,
+                    args: view.arguments
+                }
+            ))
+            .await?;
+            return pin!(self.host_result(stack, response)).await;
         } else if let Some(method) = jillclimb_numeric_call::resolve(self.heap, kind)? {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(
@@ -1918,33 +2231,10 @@ where
                 Method::Buffer,
                 jillclimb_view_vm::begin(self.agent, &mut self.views(view.budget), method, call)
             );
-        } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
-            jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
-            let context = jillclimb_json_builtin::Context::new(host, self.integers.view()?);
-            invoke!(
-                output,
-                Method::Json,
-                jillclimb_json_builtin::begin(
-                    context,
-                    view.budget,
-                    self.heap,
-                    self.json,
-                    method,
-                    call
-                )
-            );
         } else if let ObjectKind::FormatFunction(formatter) = kind {
-            invoke!(
-                output,
-                Method::Builtin,
-                jillclimb_builtin::format(host, view.budget, self.heap, formatter, call)
-            );
+            return builtin!(format, self, host, stack, view, formatter, call);
         } else if let ObjectKind::Builtin(builtin) = kind {
-            invoke!(
-                output,
-                Method::Builtin,
-                jillclimb_builtin::begin(host, view.budget, self.heap, builtin, call)
-            );
+            return builtin!(begin, self, host, stack, view, builtin, call);
         } else {
             return Err(Fault::Unsupported);
         }
@@ -1954,13 +2244,61 @@ where
         }
     }
 
-    fn resume_await(
+    async fn dispatch_json(
+        &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        handler: ObjectId,
+        method: JsonMethod,
     ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
+        let Activation::Native(Native(NativeFrame::Bound(native))) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let call = native
+            .json_call(view.arguments.values())
+            .ok_or(Fault::InvalidState)?;
+        jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
+        let context = jillclimb_json_builtin::Context::new(host, view.budget, self.integers)?;
+        let step = pin!(jillclimb_json_builtin::begin(
+            context,
+            view.budget,
+            self.heap,
+            self.json,
+            method,
+            call
+        ))
+        .await?;
+        advance(host, stack, &step, |next| {
+            Resume::Method(Method::Json(next))
+        })
+    }
+
+    // Leave specialized frames before polling the general builtin. It may
+    // grow a property table or resume a getter on a small native stack.
+    async fn dispatch_array(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        method: ArrayMethod,
+        target: Invocation,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
+    {
+        let host = self.host;
+        let view = stack.top()?;
+        let call = Call {
+            receiver: target.receiver,
+            new_target: target.new_target,
+            args: view.arguments.values(),
+        };
+        builtin!(begin, self, host, stack, view, Builtin::Array(method), call)
+    }
+
+    fn resume_await(&self, stack: &mut Stack<'_, H, Activation>) -> Result<Flow, Fault<H::Error>> {
         let sent = stack
             .top()?
             .arguments
+            .values()
             .first()
             .copied()
             .unwrap_or(Value::Undefined);
@@ -1969,13 +2307,27 @@ where
         };
         // Dropping an intervening tail caller cannot make its call a
         // direct invocation of an intrinsic reaction by a Promise job.
-        if matches!(native.origin, NativeOrigin::Tail(_))
-            || stack.is_empty()
-            || !stack.top()?.context.is_await_job()
-        {
+        let NativeFrame::Bound(Bound {
+            origin:
+                NativeOrigin::Call(
+                    CallSite {
+                        mode: CallMode::Direct,
+                        ..
+                    },
+                    target,
+                ),
+            ..
+        }) = native.0
+        else {
+            return Ok(Flow::error(ErrorKind::Type));
+        };
+        if stack.is_empty() || !stack.top()?.context.is_await_job(self.heap)? {
             return Ok(Flow::error(ErrorKind::Type));
         }
-        Ok(Flow::Async(Async::Resume(handler, sent)))
+        Ok(Flow::Async(Async::Resume(AwaitReaction {
+            handler: target.callee,
+            sent,
+        })))
     }
 
     /// Mark the turn only after admission. Refusal leaves the realm usable.
@@ -1987,14 +2339,15 @@ where
         if !stack.is_empty() {
             return Err(Fault::InvalidState);
         }
-        let plan = JobPlan::next(self.jobs)?.ok_or(Fault::MissingCapability(
-            jillclimb_policy::Capability::ModuleLoader,
-        ))?;
-        let Some(admitted) = plan.admit(self.host, stack) else {
+        self.heap.check_jobs(self.jobs, stack.budget())?;
+        let queued = NextJob::select(self.jobs)?.ok_or(Fault::InvalidState)?;
+        let Some(admitted) = SelectedJob::admit(self.host, stack, queued) else {
             return Ok(None);
         };
         mark();
-        pin!(self.dispatch_job(stack, admitted)).await.map(Some)
+        pin!(admitted.dispatch(self.host, stack, self.heap))
+            .await
+            .map(Some)
     }
 
     /// The module scheduler must be ready for nested jobs. If the head
@@ -2007,47 +2360,129 @@ where
         if permit.is_none() || self.jobs.ready() == 0 {
             return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
         }
-        let Some(plan) = JobPlan::next(self.jobs)? else {
-            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+        self.heap.check_jobs(self.jobs, stack.budget())?;
+        let queued = match NextJob::select(self.jobs) {
+            Ok(Some(queued)) => queued,
+            Ok(None) => return Err(Fault::InvalidState),
+            Err(Fault::MissingCapability(jillclimb_policy::Capability::ModuleLoader)) => {
+                return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+            }
+            Err(fault) => return Err(fault),
         };
         stack.budget().charge_fuel(self.host, 1).await?;
-        let Some(admitted) = plan.admit(self.host, stack) else {
+        let Some(admitted) = SelectedJob::admit(self.host, stack, queued) else {
             return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
         };
-        let Activation::Native(native) = stack.top()?.context else {
+        let Activation::Native(Native(NativeFrame::Bound(native))) = stack.top()?.context else {
             return Err(Fault::InvalidState);
         };
         native.resume = Some(Resume::Checkpoint);
-        pin!(self.dispatch_job(stack, admitted)).await
+        pin!(admitted.dispatch(self.host, stack, self.heap)).await
     }
 
-    async fn dispatch_job(
+    /// Resume work without retaining the bound-method dispatcher while
+    /// polling getters, formatting results or resuming a module job.
+    pub async fn resume_work(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        admitted: AdmittedJob,
+        GuestWorkReply(result): GuestWorkReply,
     ) -> Result<Flow, Fault<H::Error>> {
-        self.heap.enter_realm(admitted.0.realm)?;
-        pin!(stack.push_job(self.host, admitted)).await?;
-        let step = pin!(jillclimb_promise_builtin::next_job(
-            self.host,
-            stack.budget(),
-            self.heap,
-            self.jobs
+        let view = stack.top()?;
+        let Activation::Native(Native(NativeFrame::Work { next, prepared, .. })) = view.context
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let next = next.take().ok_or(Fault::InvalidState)?;
+        let prepared = *prepared;
+        pin!(self.work(
+            stack,
+            Work::Resume(&WorkReply::Guest(next, result)),
+            prepared
         ))
-        .await?
-        .ok_or(Fault::InvalidState)?;
-        advance(self.host, stack, &step, |next| {
-            Resume::Method(Method::Promise(next))
+        .await
+    }
+
+    /// Use one frame view for both continuation and arguments, without
+    /// retaining the independent work and bound-method dispatcher.
+    pub async fn resume_builtin(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        BuiltinReply(result): BuiltinReply,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + ImportAttributes,
+    {
+        let view = stack.top()?;
+        let Activation::Native(Native(NativeFrame::Builtin(_, next))) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let host = self.host;
+        let Some(next) = next.take().and_then(|next| next.in_frame(view.arguments)) else {
+            return Err(Fault::InvalidState);
+        };
+        let mut parked = Err(Fault::InvalidState);
+        pin!(park_builtin(
+            pin!(jillclimb_builtin::resume(
+                host,
+                view.budget,
+                self.heap,
+                next,
+                result
+            )),
+            view.arguments,
+            &mut parked,
+        ))
+        .await;
+        match parked {
+            Ok(ref step) => advance_builtin(host, stack, step),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// JSON getters and conversions resume without retaining the method
+    /// dispatcher on the native poll stack.
+    pub async fn resume_json(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        JsonReply(result): JsonReply,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
+        let Activation::Native(Native(NativeFrame::Bound(native))) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let Some(Resume::Method(Method::Json(next))) = native.resume else {
+            return Err(Fault::InvalidState);
+        };
+        native.resume = None;
+        let call = native
+            .json_call(view.arguments.values())
+            .ok_or(Fault::InvalidState)?;
+        jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
+        let (Ok(value) | Err(value)) = result;
+        self.heap.check_value(value)?;
+        let context = jillclimb_json_builtin::Context::new(host, view.budget, self.integers)?;
+        let step = pin!(jillclimb_json_builtin::resume(
+            context,
+            view.budget,
+            self.heap,
+            self.json,
+            next,
+            result
+        ))
+        .await?;
+        advance(host, stack, &step, |next| {
+            Resume::Method(Method::Json(next))
         })
     }
 
-    pub async fn resume(
+    pub async fn resume_method(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        result: Result<Value, Value>,
+        MethodReply(result): MethodReply,
     ) -> Result<Flow, Fault<H::Error>>
     where
-        H: ClockHost<<H as Host>::Error> + ImportHost,
+        H: ClockHost<<H as Host>::Error> + ImportAttributes,
     {
         let view = stack.top()?;
         let Activation::Native(native) = view.context else {
@@ -2055,11 +2490,31 @@ where
         };
         let host = self.host;
         let mut output = Err(Fault::InvalidState);
-        match native.resume.take().ok_or(Fault::InvalidState)? {
+        // Use the same frame view for the continuation and its arguments.
+        // Polling a second dispatcher here would also retain both frames.
+        let NativeFrame::Bound(native) = &mut native.0 else {
+            return Err(Fault::InvalidState);
+        };
+        let Some(resume) = native.resume.take() else {
+            return Err(Fault::InvalidState);
+        };
+        match resume {
             Resume::Host(resume) => {
-                let target = native.target.ok_or(Fault::InvalidState)?;
-                return pin!(self.extension(stack, Target::Resume(target.callee, resume, result)))
-                    .await;
+                let target = Target::Resume(resume, result);
+                let Some(call) = native.call(view.arguments.values()) else {
+                    return Err(Fault::InvalidState);
+                };
+                let response = pin!(self.extension(
+                    view.budget,
+                    target,
+                    jillclimb_extension::HostFrame {
+                        receiver: call.receiver,
+                        new_target: call.new_target,
+                        args: view.arguments
+                    }
+                ))
+                .await?;
+                return pin!(self.host_result(stack, response)).await;
             }
             Resume::Checkpoint => {
                 return match result {
@@ -2068,45 +2523,160 @@ where
                 };
             }
             Resume::Async(next) => {
-                let dst = native
-                    .target
-                    .map_or(native.destination, |target| target.destination);
+                let dst = match native.origin {
+                    NativeOrigin::Instruction(_, dst) => dst,
+                    NativeOrigin::Finishing(site) | NativeOrigin::Call(site, _) => site.destination,
+                    NativeOrigin::HostBuiltin(..) | NativeOrigin::Job(..) => {
+                        return Err(Fault::InvalidState);
+                    }
+                };
                 return next.complete(stack, dst, result);
-            }
-            Resume::Work { next, prepared } => {
-                return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
             }
             Resume::Dynamic(next) => {
                 let function = FunctionCall::Resume(next, result);
                 return Ok(Flow::Dynamic(Dynamic::Function(function)));
             }
-            Resume::Method(next) => {
-                return pin!(self.resume_method(stack, next, result)).await;
+            Resume::Method(Method::Enumerate(next)) => invoke!(
+                output,
+                |next| Resume::Method(Method::Enumerate(next)),
+                jillclimb_enumerate::resume(host, view.budget, self.heap, next, result)
+            ),
+            Resume::Method(Method::Import(next)) => invoke!(
+                output,
+                |next| Resume::Method(Method::Import(next)),
+                jillclimb_module_import::resume(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.integers,
+                    self.jobs,
+                    next,
+                    result
+                )
+            ),
+            Resume::Method(Method::Buffer(next)) => invoke!(
+                output,
+                |next| Resume::Method(Method::Buffer(next)),
+                jillclimb_view_vm::resume(self.agent, &mut self.views(view.budget), next, result)
+            ),
+            Resume::Method(Method::ArrayAsync(ref next)) => {
+                return pin!(self.async_method(stack, Awaiting::Array(Some((next, result))))).await;
             }
-            Resume::Fields(next) => return self.resume_fields(stack, next, result),
-            Resume::Prototype => match result {
-                Err(reason) => return complete(host, stack, BuiltinStep::Throw(reason)),
-                Ok(value) => {
-                    let mut target = native.target.ok_or(Fault::InvalidState)?;
-                    let new = target.new_target.ok_or(Fault::InvalidState)?;
-                    let Some(prototype) = jillclimb_constructor_prototype::finish(
+            Resume::Method(Method::IteratorDispose(ref next)) => {
+                return pin!(
+                    self.async_method(stack, Awaiting::IteratorDispose(Some((next, result))))
+                )
+                .await;
+            }
+            Resume::Method(Method::DisposeAsync(ref next)) => {
+                return pin!(self.async_method(stack, Awaiting::Dispose(Some((next, result)))))
+                    .await;
+            }
+            Resume::Method(Method::Json(_)) => {
+                native.resume = Some(resume);
+                return Err(Fault::InvalidState);
+            }
+            Resume::Method(Method::AsyncIterator(next)) => invoke!(
+                output,
+                |next| Resume::Method(Method::AsyncIterator(next)),
+                next.resume(host, view.budget, self.heap, self.jobs, result)
+            ),
+            Resume::Method(Method::Promise(next)) => invoke!(
+                output,
+                |next| Resume::Method(Method::Promise(next)),
+                jillclimb_promise_builtin::resume(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.jobs,
+                    next,
+                    result,
+                    constructor_check(host, self.programs)
+                )
+            ),
+            Resume::Method(Method::Numeric(next)) => {
+                if !matches!(native.origin, NativeOrigin::Call(..)) {
+                    return Err(Fault::InvalidState);
+                }
+                invoke!(
+                    output,
+                    |next| Resume::Method(Method::Numeric(next)),
+                    jillclimb_numeric_call::resume(
                         host,
                         view.budget,
                         self.heap,
-                        new,
-                        value,
-                        Intrinsic::ObjectPrototype,
-                    )?
+                        self.integers,
+                        next,
+                        result
+                    )
+                );
+            }
+            Resume::Method(Method::Collection(next)) => {
+                invoke!(
+                    output,
+                    |next| Resume::Method(Method::Collection(next)),
+                    jillclimb_collection_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.collections,
+                        next,
+                        result
+                    )
+                );
+            }
+            Resume::Method(Method::Temporal(next)) => {
+                native.target()?;
+                invoke!(
+                    output,
+                    |next| Resume::Method(Method::Temporal(next)),
+                    jillclimb_temporal_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.integers,
+                        next,
+                        result
+                    )
+                );
+            }
+            Resume::Method(Method::ProxyCall(next)) => {
+                let Some(call) = native.call(view.arguments.values()) else {
+                    return Err(Fault::InvalidState);
+                };
+                invoke!(
+                    output,
+                    |next| Resume::Method(Method::ProxyCall(next)),
+                    jillclimb_proxy_call::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        next,
+                        call.args,
+                        result
+                    )
+                );
+            }
+            Resume::Fields(next) => return self.resume_fields(stack, next, result),
+            Resume::Prototype(lookup) => match result {
+                Err(reason) => return complete(host, stack, BuiltinStep::Throw(reason)),
+                Ok(value) => {
+                    let mut target = native.target()?;
+                    let Some(selection) =
+                        lookup.finish_with_target(host, view.budget, self.heap, value)?
                     else {
                         return complete(host, stack, BuiltinStep::Error(ErrorKind::Type));
                     };
+                    target.new_target = Some(selection.target);
                     let construction = Construction::Base {
-                        target: new,
-                        prototype,
+                        target: selection.target,
+                        prototype: selection.prototype,
                     };
                     // The forwarding frame retains the original destination,
                     // so the constructor needs another frame after the getter.
-                    native.resume = Some(Resume::Forward(jillclimb_vm_forward::Resume::Forwarded));
+                    native.resume = Some(Resume::Forward(jillclimb_vm_forward::Resume::forwarded(
+                        self.heap,
+                    )?));
                     target.destination = None;
                     if Entry::Push.exhausted(host, stack) {
                         return Ok(Flow::Error(GuestError::StackOverflow));
@@ -2121,14 +2691,11 @@ where
                     .await;
                 }
             },
-            Resume::Forward(next) => {
-                let target = native.target.ok_or(Fault::InvalidState)?;
-                invoke!(
-                    output,
-                    Resume::Forward,
-                    jillclimb_vm_forward::resume(host, self.heap, stack, target, next, result)
-                );
-            }
+            Resume::Forward(next) => invoke!(
+                output,
+                Resume::Forward,
+                jillclimb_vm_forward::resume(host, self.heap, stack, next, result)
+            ),
             Resume::Copy(next) => invoke!(
                 output,
                 Resume::Copy,
@@ -2166,10 +2733,12 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
         let view = stack.top()?;
-        let Activation::Native(native) = view.context else {
+        let Activation::Native(Native(NativeFrame::Bound(native))) = view.context else {
             return Err(Fault::InvalidState);
         };
-        let call = native.call(view.arguments)?;
+        let Some(call) = native.call(view.arguments.values()) else {
+            return Err(Fault::InvalidState);
+        };
         if matches!(
             method,
             Awaiting::Array(None) | Awaiting::Dispose(None) | Awaiting::IteratorDispose(None)
@@ -2187,9 +2756,8 @@ where
                         host,
                         view.budget,
                         self.heap,
-                        call,
-                        check,
-                        next.map(|(state, value)| (*state, value))
+                        request(call, next),
+                        check
                     )),
                     |step| step.map_resume(Method::ArrayAsync),
                     &mut output
@@ -2202,8 +2770,7 @@ where
                         host,
                         view.budget,
                         self.heap,
-                        call.receiver,
-                        next
+                        request(call, next)
                     )),
                     |step| step.map_resume(Method::IteratorDispose),
                     &mut output
@@ -2216,8 +2783,7 @@ where
                         host,
                         view.budget,
                         self.heap,
-                        call,
-                        next.map(|(state, value)| (*state, value))
+                        request(call, next)
                     )),
                     |step| step.map_resume(Method::DisposeAsync),
                     &mut output
@@ -2228,11 +2794,11 @@ where
         let step = match output {
             Ok(AsyncStep::Run(ref step)) => return advance(host, stack, step, Resume::Method),
             Ok(AsyncStep::Settle(owner, result)) => {
-                let capability = owner.capability();
-                capability.check_intrinsic(self.heap)?;
-                AfterAsync::Return(owner.output()).settle(capability.callbacks, result)
+                let (capability, initial) = owner.settlement(self.heap)?;
+                AfterAsync::Return(initial).settle(capability.callbacks, result)
             }
             Ok(AsyncStep::AwaitDisposal(value, output)) => {
+                output.check(self.heap, view.budget)?;
                 AwaitPoint::Disposal(output).resolve(self.heap, value)?
             }
             Ok(AsyncStep::Await(value, resume)) => {
@@ -2243,8 +2809,10 @@ where
         };
         // No more native work can resume. Reuse its metered frame so
         // Promise resolution has the same call budget as a direct call.
-        let target = native.target.take().ok_or(Fault::InvalidState)?;
-        native.destination = target.destination;
+        let NativeOrigin::Call(site, _) = native.origin else {
+            return Err(Fault::InvalidState);
+        };
+        native.origin = NativeOrigin::Finishing(site);
         advance(host, stack, &step, Into::into)
     }
 
@@ -2282,188 +2850,22 @@ where
         }
     }
 
-    async fn resume_method(
-        &mut self,
-        stack: &mut Stack<'_, H, Activation>,
-        method: Method,
-        result: Result<Value, Value>,
-    ) -> Result<Flow, Fault<H::Error>>
-    where
-        H: ClockHost<<H as Host>::Error> + ImportHost,
-    {
-        let host = self.host;
-        let view = stack.top()?;
-        let Activation::Native(native) = view.context else {
-            return Err(Fault::InvalidState);
-        };
-        let mut output = Err(Fault::InvalidState);
-        match method {
-            Method::Enumerate(next) => invoke!(
-                output,
-                Method::Enumerate,
-                jillclimb_enumerate::resume(host, view.budget, self.heap, next, result)
-            ),
-            Method::Import(next) => invoke!(
-                output,
-                Method::Import,
-                jillclimb_module_import::resume(
-                    host,
-                    view.budget,
-                    self.heap,
-                    self.integers,
-                    self.jobs,
-                    next,
-                    result
-                )
-            ),
-            Method::Buffer(next) => invoke!(
-                output,
-                Method::Buffer,
-                jillclimb_view_vm::resume(
-                    self.agent,
-                    &mut self.views(view.budget),
-                    next,
-                    native.call(view.arguments)?,
-                    result
-                )
-            ),
-            Method::ArrayAsync(ref next) => {
-                return pin!(self.async_method(stack, Awaiting::Array(Some((next, result))))).await;
-            }
-            Method::IteratorDispose(ref next) => {
-                return pin!(
-                    self.async_method(stack, Awaiting::IteratorDispose(Some((next, result))))
-                )
-                .await;
-            }
-            Method::DisposeAsync(ref next) => {
-                return pin!(self.async_method(stack, Awaiting::Dispose(Some((next, result)))))
-                    .await;
-            }
-            Method::Builtin(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Method::Builtin,
-                    jillclimb_builtin::resume(host, view.budget, self.heap, next, call, result)
-                );
-            }
-            Method::Json(next) => {
-                let call = native.call(view.arguments)?;
-                jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
-                let (Ok(value) | Err(value)) = result;
-                self.heap.check_value(value)?;
-                let context = jillclimb_json_builtin::Context::new(host, self.integers.view()?);
-                invoke!(
-                    output,
-                    Method::Json,
-                    jillclimb_json_builtin::resume(
-                        context,
-                        view.budget,
-                        self.heap,
-                        self.json,
-                        next,
-                        call,
-                        result
-                    )
-                );
-            }
-            Method::AsyncIterator(next) => invoke!(
-                output,
-                Method::AsyncIterator,
-                next.resume(host, view.budget, self.heap, self.jobs, result)
-            ),
-            Method::Promise(next) => invoke!(
-                output,
-                Method::Promise,
-                jillclimb_promise_builtin::resume(
-                    host,
-                    view.budget,
-                    self.heap,
-                    self.jobs,
-                    next,
-                    result,
-                    constructor_check(host, self.programs)
-                )
-            ),
-            Method::Numeric(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Method::Numeric,
-                    jillclimb_numeric_call::resume(
-                        host,
-                        view.budget,
-                        self.heap,
-                        self.integers,
-                        next,
-                        call,
-                        result
-                    )
-                );
-            }
-            Method::Collection(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Method::Collection,
-                    jillclimb_collection_builtin::resume(
-                        host,
-                        view.budget,
-                        self.heap,
-                        self.collections,
-                        next,
-                        call,
-                        result
-                    )
-                );
-            }
-            Method::Temporal(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Method::Temporal,
-                    jillclimb_temporal_builtin::resume(
-                        host,
-                        view.budget,
-                        self.heap,
-                        self.integers,
-                        next,
-                        call,
-                        result
-                    )
-                );
-            }
-            Method::ProxyCall(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Method::ProxyCall,
-                    jillclimb_proxy_call::resume(host, view.budget, self.heap, next, call, result)
-                );
-            }
-        }
-        match output {
-            Ok(ref step) => advance(host, stack, step, Into::into),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Only native frames may grow. A guest callback returns through
     /// normal dispatch with the same arguments and scratch window.
     async fn work(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        mut work: Work,
+        input: Work<'_>,
         mut prepared: bool,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
+        let mut work = input;
+        let mut reply;
         loop {
             let view = stack.top()?;
             let Activation::Native(native) = view.context else {
                 return Err(Fault::InvalidState);
             };
-            let call = native.call(view.arguments)?;
             view.budget.charge_fuel(host, 1).await?;
             let context = jillclimb_builtin_work::Context {
                 host,
@@ -2473,6 +2875,12 @@ where
             };
             let step = match work {
                 Work::Begin(method) => {
+                    let NativeFrame::Bound(bound) = &native.0 else {
+                        return Err(Fault::InvalidState);
+                    };
+                    let call = bound
+                        .call(view.arguments.values())
+                        .ok_or(Fault::InvalidState)?;
                     jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
                     pin!(jillclimb_builtin_work::begin(
                         context,
@@ -2481,44 +2889,77 @@ where
                         method,
                         call
                     ))
-                    .await?
+                    .await
                 }
-                Work::Resume(next, result) => {
-                    let (Ok(value) | Err(value)) = result;
-                    self.heap.check_value(value)?;
+                Work::Resume(reply) => {
                     pin!(jillclimb_builtin_work::resume(
                         context,
                         view.budget,
                         self.heap,
-                        call,
                         view.registers,
-                        next,
-                        result
+                        reply.in_frame(view.arguments).ok_or(Fault::InvalidState)?
                     ))
-                    .await?
+                    .await
                 }
             };
-            match step {
-                WorkStep::Run(step) => {
-                    return advance(host, stack, &step, |next| Resume::Work { next, prepared });
+            // Finish the argument loan before the stack can grow or
+            // publish another call. Keep the parked step borrowed below.
+            match step.and_then(|step| ParkedStep::new(&step, view.arguments)) {
+                Err(error) => return Err(error),
+                Ok(ParkedStep::Run(ref step)) => {
+                    return advance_with(host, stack, step, |native, next| {
+                        let site = native.call_site()?;
+                        native.0 = NativeFrame::Work {
+                            site,
+                            next: Some(next),
+                            prepared,
+                        };
+                        Ok(())
+                    });
                 }
-                WorkStep::Prepare { slots, resume } => {
+                Ok(ParkedStep::Prepare { slots, request }) => {
                     if prepared {
                         pin!(stack.grow(host, slots)).await?;
                     } else {
                         pin!(stack.prepare(host, slots)).await?;
                         prepared = true;
                     }
-                    work = Work::Resume(resume, Ok(Value::Undefined));
+                    reply = WorkReply::Prepared(request);
+                    work = Work::Resume(&reply);
                 }
             }
         }
     }
 }
 
-enum Work {
+enum Work<'a> {
     Begin(jillclimb_builtin_work::Method),
-    Resume(jillclimb_builtin_work::Resume, Result<Value, Value>),
+    Resume(&'a WorkReply<ParkedWork>),
+}
+
+enum ParkedStep {
+    Run(CallStep<ParkedWork>),
+    Prepare {
+        slots: usize,
+        request: jillclimb_builtin_work::Preparation<ParkedWork>,
+    },
+}
+
+impl ParkedStep {
+    fn new<E>(
+        step: &WorkStep<'_>,
+        slots: jillclimb_frames::ArgumentSlots<'_>,
+    ) -> Result<Self, Fault<E>> {
+        match *step {
+            WorkStep::Run(step) => step
+                .try_map_resume(|next| next.park(slots).ok_or(Fault::InvalidState))
+                .map(Self::Run),
+            WorkStep::Prepare(request) => Ok(Self::Prepare {
+                slots: request.slots(),
+                request: request.park(slots).ok_or(Fault::InvalidState)?,
+            }),
+        }
+    }
 }
 
 /// Native forwarding must preserve the defining `ScriptOrModule` of a
@@ -2527,16 +2968,6 @@ enum Work {
 enum Tail {
     Native,
     Guest(CodeId),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum NativeOrigin {
-    Forward,
-    /// A host-selected built-in has no guest function object or receiver.
-    HostBuiltin,
-    DirectJobCall,
-    Tail(Tail),
-    Job(JobDispatch),
 }
 
 enum Entry {
@@ -2575,22 +3006,15 @@ impl Entry {
     where
         H: StackHost<Activation>,
     {
-        let frame = Activation::Native(Native {
-            origin: match self {
-                Self::Push => NativeOrigin::Forward,
-                Self::DirectJobCall => NativeOrigin::DirectJobCall,
-                Self::Replace(_, tail) => NativeOrigin::Tail(tail),
-            },
-            ..Native::new(realm, Some(*target))
-        });
-        pin!(self.enter(host, stack, frame, registers, args)).await
+        let frame = Activation::Native(Native::called(realm, *target, &self));
+        pin!(self.enter(host, stack, &frame, registers, args)).await
     }
 
     async fn enter<H>(
         self,
         host: &H,
         stack: &mut Stack<'_, H, Activation>,
-        frame: Activation,
+        frame: &Activation,
         registers: usize,
         args: Arguments<'_>,
     ) -> Result<(), Fault<H::StackError>>
@@ -2599,16 +3023,16 @@ impl Entry {
     {
         match self {
             Self::Push | Self::DirectJobCall => {
-                pin!(stack.push(host, frame, registers, args)).await
+                pin!(stack.push(host, *frame, registers, args)).await
             }
-            Self::Replace(..) => pin!(stack.replace(host, frame, registers, args)).await,
+            Self::Replace(..) => pin!(stack.replace(host, *frame, registers, args)).await,
         }
     }
 }
 
 pub enum CallArgs<'a> {
     Ready(Arguments<'a>),
-    Own(OwnQuery, [Value; 2]),
+    Own(OwnQuery, ObjectId, PropertyKey),
     Pending(PendingArgs),
 }
 
@@ -2621,8 +3045,8 @@ impl<'a> From<&'a Input> for CallArgs<'a> {
                 first: *first,
                 count: *count,
             },
-            Input::Native(Source::Values(jillclimb_call::Arguments::Own(query, values))) => {
-                return Self::Own(*query, *values);
+            Input::Native(Source::Own(query, target, key)) => {
+                return Self::Own(*query, *target, *key);
             }
             Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
             Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
@@ -2641,6 +3065,32 @@ pub enum PendingArgs {
     ArrayLike(ObjectId),
 }
 
+/// Park while the native handler still borrows the argument window
+/// that must own its continuation.
+async fn park_builtin<'a, E>(
+    step: impl Future<Output = Result<CallStep<jillclimb_builtin::Resume<'a>>, Fault<E>>>,
+    slots: jillclimb_frames::ArgumentSlots<'a>,
+    output: &mut Result<CallStep<jillclimb_builtin::Parked>, Fault<E>>,
+) {
+    *output = step
+        .await
+        .and_then(|step| step.try_map_resume(|next| next.park(slots).ok_or(Fault::InvalidState)));
+}
+
+fn advance_builtin<H>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    step: &CallStep<jillclimb_builtin::Parked>,
+) -> Result<Flow, Fault<H::StackError>>
+where
+    H: StackHost<Activation>,
+{
+    advance_with(host, stack, step, |native, next| {
+        native.0 = NativeFrame::Builtin(native.call_site()?, Some(next));
+        Ok(())
+    })
+}
+
 /// An instruction has no callee of its own. Preserve its destination
 /// until all guest callbacks finish, or a throw unwinds this frame.
 pub async fn suspend<H>(
@@ -2653,10 +3103,7 @@ pub async fn suspend<H>(
 where
     H: StackHost<Activation>,
 {
-    let native = Native {
-        destination,
-        ..Native::new(realm, None)
-    };
+    let native = Native::new(NativeOrigin::Instruction(realm, destination));
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
     advance(host, stack, &step, Into::into)
 }
@@ -2668,6 +3115,25 @@ fn advance<H, R>(
     stack: &mut Stack<'_, H, Activation>,
     step: &CallStep<R>,
     convert: impl FnOnce(R) -> Resume,
+) -> Result<Flow, Fault<H::StackError>>
+where
+    H: StackHost<Activation>,
+    R: Copy,
+{
+    advance_with(host, stack, step, |native, next| {
+        let NativeFrame::Bound(bound) = &mut native.0 else {
+            return Err(Fault::InvalidState);
+        };
+        bound.resume = Some(convert(next));
+        Ok(())
+    })
+}
+
+fn advance_with<H, R>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    step: &CallStep<R>,
+    save: impl FnOnce(&mut Native, R) -> Result<(), Fault<H::StackError>>,
 ) -> Result<Flow, Fault<H::StackError>>
 where
     H: StackHost<Activation>,
@@ -2713,7 +3179,7 @@ where
     };
     // Convert only the callback stored on the frame. A complete method
     // can pop without materializing a second, larger call step.
-    native.resume = Some(convert(*resume));
+    save(native, *resume)?;
     Ok(Flow::Call(CallAction::Invoke(target, Input::Native(input))))
 }
 
@@ -2731,10 +3197,18 @@ where
     let Activation::Native(native) = stack.pop()? else {
         return Err(Fault::InvalidState);
     };
-    let destination = native
-        .target
-        .map_or(native.destination, |target| target.destination);
+    let destination = native.destination();
     Ok(Flow::completion(destination, done))
+}
+
+const fn request<'a, R>(call: Call<'a>, next: Option<(&R, Result<Value, Value>)>) -> Request<'a, R>
+where
+    R: Copy,
+{
+    match next {
+        Some((state, result)) => Request::Resume(*state, result),
+        None => Request::Begin(call),
+    }
 }
 
 /// The VM already holds these two references. Capturing them directly

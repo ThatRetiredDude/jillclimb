@@ -2,16 +2,15 @@
 
 #![no_std]
 
+use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_bytecode::{Constant, ConstantId, Instruction, Program, Target, Text};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, TemplateSite};
-use jillclimb_intrinsic::Intrinsic;
+use jillclimb_heap::{Heap, HeapHost, TemplateSite, TemplateStrings};
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
-use jillclimb_property::Partial;
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_value::ObjectId;
 
 struct Parts<'a, B> {
     program: &'a Program<B>,
@@ -113,93 +112,35 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
     where
         H: HeapHost,
     {
-        let prototype = Some(heap.intrinsic(Intrinsic::ArrayPrototype)?);
-        let kind = ObjectKind::Array {
-            length: self.count,
-            writable: false,
-        };
-        let mut batch = heap.batch();
-        let cooked = batch.create_object(host, budget, kind, prototype)?;
-        let raw = batch.create_object(host, budget, kind, prototype)?;
-        for index in 0..self.count {
-            budget.enter(host).await?;
-            let key = PropertyKey::String(batch.intern_index(host, budget, index)?);
-            let (value, source) = self.pair(index)?;
-            for (object, text) in [(cooked, value), (raw, Some(source))] {
-                let value = if let Some(text) = text {
-                    let units = self.program.text(text).ok_or(Fault::InvalidState)?;
-                    Value::String(
-                        pin!(batch.generate_string_funded(host, budget, units.len(), Part(units)))
-                            .await?,
-                    )
-                } else {
-                    Value::Undefined
-                };
-                let descriptor = Partial {
-                    enumerable: Some(true),
-                    ..Partial::value(value)
-                };
-                if !batch.define(host, budget, object, key, descriptor)? {
-                    return Err(Fault::InvalidState);
-                }
-            }
-        }
-        let key = PropertyKey::String(batch.intern_str(host, budget, "raw")?);
-        if !batch.define(
-            host,
-            budget,
-            cooked,
-            key,
-            Partial::value(Value::Object(raw)),
-        )? {
-            return Err(Fault::InvalidState);
-        }
-        // All own properties, including length, are non-writable and non-configurable.
-        batch.prevent_extensions(host, budget, raw)?;
-        batch.prevent_extensions(host, budget, cooked)?;
-        pin!(batch.commit_template(host, budget, site, cooked)).await?;
-        Ok(cooked)
+        let length = NonZeroU32::new(self.count).ok_or(Fault::InvalidState)?;
+        pin!(heap.create_template(host, budget, site, length, |index| {
+            let (cooked, raw) = self.pair(index)?;
+            let text = |t| self.program.literal(t).ok_or(Fault::InvalidState);
+            Ok(TemplateStrings {
+                cooked: cooked.map(text).transpose()?,
+                raw: text(raw)?,
+            })
+        }))
+        .await
     }
 }
 
-struct Part<I>(I);
-
-impl<H, I> jillclimb_heap::Generate<H> for Part<I>
-where
-    H: Host,
-    I: Iterator<Item = u16> + Send,
-{
-    async fn generate(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        _: jillclimb_heap::Strings<'_>,
-        output: &mut jillclimb_heap::UnitWriter<'_>,
-    ) -> Result<(), Fault<H::Error>> {
-        for unit in self.0 {
-            budget.charge_fuel(host, 1).await?;
-            output.push(unit).map_err(Fault::widen)?;
-        }
-        Ok(())
-    }
-}
-
-/// The caller supplies the realm's retained id for this exact program.
+/// Resolve the site and its strings from the realm's retained code table.
 /// Identical text at separate sites never shares a template object.
-pub async fn get<H, B>(
+pub async fn get<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    program: &Program<B>,
+    programs: &Programs<H>,
     id: CodeId,
     target: Target,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
-    H: HeapHost,
-    B: AsRef<[u8]>,
+    H: HeapHost + ProgramHost,
 {
+    let program = programs.invocation(budget, heap, id)?;
     budget.charge_fuel(host, 1).await?;
-    let parts = Parts::at(program, target).ok_or(Fault::InvalidState)?;
+    let parts = Parts::at(&program, target).ok_or(Fault::InvalidState)?;
     let site = TemplateSite {
         program: id.0,
         target: target.0,

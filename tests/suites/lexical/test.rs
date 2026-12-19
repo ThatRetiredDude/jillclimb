@@ -15,10 +15,10 @@ use jillclimb_call::ErrorKind;
 use jillclimb_environment::{
     BindingKind, EnvironmentAccess, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
 };
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::{Access, Bindings, intern_name, intern_text};
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Policy};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
 
@@ -578,11 +578,11 @@ fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> jillclimb_value::Objec
     .unwrap()
 }
 
-fn global() -> (Heap<Local>, Environments<Local>, Budget) {
+fn global() -> (OwnedHeap<Local>, Environments<Local>, OwnedBudget) {
     global_with(&Policy::default())
 }
 
-fn global_with(policy: &Policy) -> (Heap<Local>, Environments<Local>, Budget) {
+fn global_with(policy: &Policy) -> (OwnedHeap<Local>, Environments<Local>, OwnedBudget) {
     let mut budget = Budget::new(policy);
     (
         rooted_heap(&mut budget),
@@ -591,7 +591,7 @@ fn global_with(policy: &Policy) -> (Heap<Local>, Environments<Local>, Budget) {
     )
 }
 
-fn rooted_heap(budget: &mut Budget) -> Heap<Local> {
+fn rooted_heap(budget: &mut Budget) -> OwnedHeap<Local> {
     let mut heap = Heap::new();
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
     run(heap.reserve(&READY, budget, roots + 9, 12)).unwrap();
@@ -1301,7 +1301,7 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
         let reads = Reads::default();
         let storage = &reads;
         let mut memory = Budget::new(&limits);
-        let (retained, lease) = run(code.duplicate(&storage, &mut memory)).unwrap();
+        let retained = run(code.duplicate(&storage, &mut memory)).unwrap();
         let attempt = |short_at: usize| {
             let (mut heap, mut env, mut budget) = global_with(&limits);
             run(env.reserve(&READY, &mut budget, 1)).unwrap();
@@ -1316,7 +1316,7 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
             let bytes = b.budget.used(Resource::MemoryBytes);
             reads.count.store(0, Ordering::Relaxed);
             reads.short_at.store(short_at, Ordering::Relaxed);
-            let result = run(b.instantiate(&retained, Target(0)));
+            let result = run(b.instantiate(retained.program(), Target(0)));
             let observed = reads.count.load(Ordering::Relaxed);
             if short_at == 0 {
                 assert_eq!(result, Ok(Ok(Target(2))));
@@ -1328,7 +1328,10 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
                 assert_eq!(b.heap.find(b.host, b.budget, &units[..2]), Ok(None));
                 assert_eq!(b.heap.find(b.host, b.budget, &units[2..]), Ok(None));
                 reads.short_at.store(0, Ordering::Relaxed);
-                assert_eq!(run(b.instantiate(&retained, Target(0))), Ok(Ok(Target(2))));
+                assert_eq!(
+                    run(b.instantiate(retained.program(), Target(0))),
+                    Ok(Ok(Target(2)))
+                );
             }
             let local = b.heap.find(b.host, b.budget, &units[..2]).unwrap().unwrap();
             let function = b.heap.find(b.host, b.budget, &units[2..]).unwrap().unwrap();
@@ -1343,7 +1346,6 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
             attempt(index);
         }
         drop(retained);
-        drop(lease);
         assert_eq!(memory.used(Resource::MemoryBytes), 0);
     }
 }
@@ -1394,12 +1396,11 @@ fn mapped_parameters_and_capture() {
             )
             .unwrap()
     );
+    let mut map = batch.parameter_map(args, params.index()).unwrap();
     run(
         env.map_arguments(&READY, &mut budget, params, |meter: &mut Budget, id| {
             assert_eq!(id, name);
-            batch
-                .map_parameter(&READY, meter, args, index, params.index())
-                .map(Some)
+            map.link(&READY, meter, index).map(Some)
         }),
     )
     .unwrap();

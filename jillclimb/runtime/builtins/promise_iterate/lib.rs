@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_bootstrap::guest_error;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_iterator_record::{Progress, Record};
+use jillclimb_iterator_record::{Acquisition, Progress, Record};
 use jillclimb_jobs::Callbacks;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_aggregate::Collector;
@@ -32,8 +32,10 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
+    Close(Capability, jillclimb_iterator_record::Closing),
     Resolve(Capability, ObjectId, Value, Option<Kind>),
-    Iterator(Phase, jillclimb_iterator_record::Resume),
+    Open(Configuration, jillclimb_iterator_record::Opening),
+    Iterator(Consumer, jillclimb_iterator_record::Resume),
     Element(Consumer),
     Then(Consumer, Value, Callbacks),
     Continue(Consumer),
@@ -43,10 +45,29 @@ enum Next {
 
 #[derive(Clone, Copy, Debug)]
 struct Configuration {
-    capability: Capability,
+    promise: ObjectId,
     ctor: ObjectId,
     resolve: ObjectId,
-    collector: Option<Collector>,
+    combinator: Combinator,
+}
+
+impl Configuration {
+    const fn capability(self) -> Capability {
+        let callbacks = match self.combinator {
+            Combinator::Race(pair) => pair,
+            Combinator::Ordered(collector) => collector.callbacks(),
+        };
+        Capability {
+            promise: self.promise,
+            callbacks,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Combinator {
+    Race(Callbacks),
+    Ordered(Collector),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,58 +76,37 @@ struct Consumer {
     record: Record,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Open(Configuration),
-    Step(Consumer),
-    Close(Capability),
-}
-
-impl Phase {
-    const fn capability(self) -> Capability {
-        match self {
-            Self::Open(config) | Self::Step(Consumer { config, .. }) => config.capability,
-            Self::Close(capability) => capability,
+impl Configuration {
+    fn acquired<E>(self, first: Acquisition) -> Result<Action, Fault<E>> {
+        match first {
+            Acquisition::Opened(record) => Ok(Action::Step(Consumer {
+                config: self,
+                record,
+            })),
+            Acquisition::Step(step) => Action::pending(
+                self.capability(),
+                step.map_resume(|r| Resume(Next::Open(self, r))),
+            ),
         }
     }
+}
 
+impl Consumer {
     /// A throwing `IteratorStepValue` is already done. Only an abrupt
     /// completion from consuming a value requires `IteratorClose`.
     fn accept<E>(self, progress: Progress) -> Result<Action, Fault<E>> {
         match progress {
-            Progress::Opened(record) => {
-                let Self::Open(config) = self else {
-                    return Err(Fault::InvalidState);
-                };
-                Ok(Action::Step(Consumer { config, record }))
-            }
-            Progress::Value(value) => {
-                let Self::Step(consumer) = self else {
-                    return Err(Fault::InvalidState);
-                };
-                Ok(Action::call(
-                    consumer.config.resolve,
-                    Value::Object(consumer.config.ctor),
-                    Arguments::One(value),
-                    Next::Element(consumer),
-                ))
-            }
-            Progress::Done => {
-                let Self::Step(consumer) = self else {
-                    return Err(Fault::InvalidState);
-                };
-                Ok(Action::Done(consumer.config))
-            }
-            Progress::Step(CallStep::Complete(BuiltinStep::Error(kind))) => {
-                Ok(Action::Error(self.capability(), kind))
-            }
-            Progress::Step(CallStep::Complete(BuiltinStep::Throw(reason))) => {
-                Ok(Action::reject(self.capability(), reason))
-            }
-            Progress::Step(CallStep::Complete(BuiltinStep::Return(_))) => Err(Fault::InvalidState),
-            Progress::Step(step) => Ok(Action::Yield(
-                step.map_resume(|next| Resume(Next::Iterator(self, next))),
+            Progress::Done => Ok(Action::Done(self.config)),
+            Progress::Value(value) => Ok(Action::call(
+                self.config.resolve,
+                Value::Object(self.config.ctor),
+                Arguments::One(value),
+                Next::Element(self),
             )),
+            Progress::Step(step) => Action::pending(
+                self.config.capability(),
+                step.map_resume(|r| Resume(Next::Iterator(self, r))),
+            ),
         }
     }
 }
@@ -122,6 +122,24 @@ enum Action {
 }
 
 impl Action {
+    fn closing<E>(
+        capability: Capability,
+        step: CallStep<jillclimb_iterator_record::Closing>,
+    ) -> Result<Self, Fault<E>> {
+        Self::pending(
+            capability,
+            step.map_resume(|r| Resume(Next::Close(capability, r))),
+        )
+    }
+    const fn pending<E>(capability: Capability, step: CallStep<Resume>) -> Result<Self, Fault<E>> {
+        match step {
+            CallStep::Complete(BuiltinStep::Error(kind)) => Ok(Self::Error(capability, kind)),
+            CallStep::Complete(BuiltinStep::Throw(reason)) => Ok(Self::reject(capability, reason)),
+            CallStep::Complete(BuiltinStep::Return(_)) => Err(Fault::InvalidState),
+            CallStep::Call { .. } | CallStep::Forward { .. } => Ok(Self::Yield(step)),
+        }
+    }
+
     const fn returned(object: ObjectId) -> Self {
         Self::Yield(CallStep::Complete(BuiltinStep::Return(Value::Object(
             object,
@@ -198,7 +216,7 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn step(&mut self, consumer: Consumer) -> Result<Action, Fault<H::Error>> {
         let progress = consumer.record.step(self.host, self.budget, self.heap)?;
-        Phase::Step(consumer).accept(progress)
+        consumer.accept(Progress::Step(progress))
     }
 
     fn close(
@@ -209,7 +227,7 @@ impl<H: HeapHost> Context<'_, H> {
         let progress = consumer
             .record
             .close(self.host, self.budget, self.heap, reason)?;
-        Phase::Close(consumer.config.capability).accept(progress)
+        Action::closing(consumer.config.capability(), progress)
     }
 
     fn advance(
@@ -218,8 +236,15 @@ impl<H: HeapHost> Context<'_, H> {
         result: Result<Value, Value>,
     ) -> Result<Action, Fault<H::Error>> {
         match next {
-            Next::Iterator(phase, resume) => {
-                phase.accept(resume.resume(self.host, self.budget, self.heap, result)?)
+            Next::Close(capability, next) => {
+                let step = next.resume(self.host, self.budget, self.heap, result)?;
+                Action::closing(capability, step)
+            }
+            Next::Open(config, next) => {
+                config.acquired(next.resume(self.host, self.budget, self.heap, result)?)
+            }
+            Next::Iterator(consumer, resume) => {
+                consumer.accept(resume.resume(self.host, self.budget, self.heap, result)?)
             }
             Next::Finalized(capability) => match result {
                 Ok(_) => Ok(Action::returned(capability.promise)),
@@ -241,10 +266,17 @@ impl<H: HeapHost> Context<'_, H> {
                 {
                     Ok(Action::Open(
                         Configuration {
-                            capability,
+                            promise: capability.promise,
                             ctor,
                             resolve,
-                            collector: kind.map(Collector::new),
+                            combinator: match kind {
+                                Some(kind) => Combinator::Ordered(Collector::new(
+                                    self.heap,
+                                    kind,
+                                    capability.callbacks,
+                                )?),
+                                None => Combinator::Race(capability.callbacks),
+                            },
                         },
                         iterable,
                     ))
@@ -303,14 +335,13 @@ where
             Action::Yield(step) => return Ok(step),
             Action::Open(config, iterable) => {
                 let progress = pin!(Record::open(host, c.budget, c.heap, iterable)).await?;
-                Phase::Open(config).accept(progress)
+                config.acquired(progress)
             }
             Action::Step(consumer) => c.step(consumer),
             Action::Done(config) => {
-                let cap = config.capability;
-                if let Some(collector) = config.collector
-                    && let Some(delivery) =
-                        pin!(collector.finish(host, c.budget, c.heap, cap.callbacks)).await?
+                let cap = config.capability();
+                if let Combinator::Ordered(collector) = config.combinator
+                    && let Some(delivery) = pin!(collector.finish(host, c.budget, c.heap)).await?
                 {
                     Ok(Action::call(
                         delivery.callee,
@@ -323,10 +354,12 @@ where
                 }
             }
             Action::Then(mut consumer, receiver) => {
-                let mut pair = consumer.config.capability.callbacks;
-                if let Some(collector) = &mut consumer.config.collector {
-                    pair = pin!(collector.register(host, c.budget, c.heap, pair)).await?;
-                }
+                let pair = match &mut consumer.config.combinator {
+                    Combinator::Race(pair) => *pair,
+                    Combinator::Ordered(collector) => {
+                        pin!(collector.register(host, c.budget, c.heap)).await?
+                    }
+                };
                 let step = pin!(jillclimb_proxy_trap::read_named_v(
                     host,
                     c.budget,

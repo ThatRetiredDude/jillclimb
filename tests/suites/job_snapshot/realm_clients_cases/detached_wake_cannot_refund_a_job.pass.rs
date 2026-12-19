@@ -1,0 +1,9 @@
+//@ check-pass
+use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_jobs::{Promise, Resolver, Waiter};
+use jillclimb_policy::Budget;
+pub fn wake<H:HeapHost+jillclimb_buffers::BufferHost>(host:&H,budget:&mut Budget,heap:&mut Heap<H>,
+                        buffers:&jillclimb_buffers::Buffers<H>,
+                        mut copy:Promise,pair:Resolver,waiter:Waiter) {
+    let _ = heap.prepare_wake(host, budget, buffers, pair.promise(), waiter);
+}

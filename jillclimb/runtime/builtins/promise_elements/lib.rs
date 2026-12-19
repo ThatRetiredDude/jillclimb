@@ -19,12 +19,24 @@ pub struct Element {
 }
 
 impl Element {
-    pub const fn new(id: ObjectId, link: Link) -> Self {
-        Self {
-            id,
-            link,
-            result: None,
+    pub const fn head(
+        id: ObjectId,
+        kind: Kind,
+        callback: ObjectId,
+    ) -> Result<Self, Fault<Infallible>> {
+        if callback.index() >= id.index() {
+            return Err(Fault::InvalidState);
         }
+        Ok(Self {
+            id,
+            link: Link::Head(Group {
+                kind,
+                callback,
+                last: id,
+                closed: false,
+            }),
+            result: None,
+        })
     }
 
     pub const fn id(&self) -> ObjectId {
@@ -38,26 +50,19 @@ impl Element {
         }
     }
 
-    pub const fn extend(&mut self, next: ObjectId) -> Result<(), Fault<Infallible>> {
-        let Link::Head(group) = &mut self.link else {
+    /// Recheck the heap record when iteration resumes after a guest call.
+    pub fn open(self, kind: Kind, callback: ObjectId) -> Result<OpenHead, Fault<Infallible>> {
+        let Some(group) = self.group() else {
             return Err(Fault::InvalidState);
         };
-        if group.closed || next.index() <= group.last.index() {
+        if group.closed || group.kind != kind || group.callback != callback {
             return Err(Fault::InvalidState);
         }
-        group.last = next;
-        Ok(())
-    }
-
-    pub fn close(&mut self, kind: Kind) -> Result<Group, Fault<Infallible>> {
-        let Link::Head(group) = &mut self.link else {
-            return Err(Fault::InvalidState);
-        };
-        if group.closed || group.kind != kind {
-            return Err(Fault::InvalidState);
-        }
-        group.closed = true;
-        Ok(*group)
+        Ok(OpenHead {
+            id: self.id,
+            group,
+            result: self.result,
+        })
     }
 
     pub const fn result(&self) -> Option<Result<Value, Value>> {
@@ -78,15 +83,13 @@ impl Element {
         }
     }
 
-    /// Validate the predecessor before a traversal follows it.
+    /// Only the head ends the walk. Appending and decoding establish
+    /// first <= previous < id for every following element.
     pub const fn previous(self) -> Option<ObjectId> {
-        if let Link::Following { first, previous } = self.link
-            && previous.index() < self.id.index()
-            && previous.index() >= first.index()
-        {
-            return Some(previous);
+        match self.link {
+            Link::Head(_) => None,
+            Link::Following { previous, .. } => Some(previous),
         }
-        None
     }
 
     pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
@@ -175,7 +178,7 @@ impl Element {
             };
             let callback = ObjectId::new(input.named_u32("callback_id")?);
             let last = ObjectId::new(input.named_u32("last_id")?);
-            if last.index() < id.index() {
+            if callback.index() >= id.index() || last.index() < id.index() {
                 return Err(SnapshotError::Invalid);
             }
             Link::Head(Group {
@@ -197,18 +200,89 @@ impl Element {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Link {
+enum Link {
     Head(Group),
     Following { first: ObjectId, previous: ObjectId },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Group {
-    pub kind: Kind,
-    pub callback: ObjectId,
-    pub last: ObjectId,
-    /// The iterator must finish normally before a collection may settle.
-    pub closed: bool,
+    kind: Kind,
+    callback: ObjectId,
+    last: ObjectId,
+    closed: bool,
+}
+
+impl Group {
+    pub const fn kind(self) -> Kind {
+        self.kind
+    }
+
+    pub const fn callback(self) -> ObjectId {
+        self.callback
+    }
+
+    pub const fn last(self) -> ObjectId {
+        self.last
+    }
+
+    pub const fn closed(self) -> Option<ClosedGroup> {
+        if self.closed {
+            Some(ClosedGroup(self))
+        } else {
+            None
+        }
+    }
+}
+
+/// An open collection read from its owner. Stage both sides of an append
+/// from the same record so callers cannot supply an unrelated predecessor.
+pub struct OpenHead {
+    id: ObjectId,
+    group: Group,
+    result: Option<Result<Value, Value>>,
+}
+
+impl OpenHead {
+    pub const fn append(&mut self, next: ObjectId) -> Result<Element, Fault<Infallible>> {
+        let previous = self.group.last;
+        if next.index() <= previous.index() {
+            return Err(Fault::InvalidState);
+        }
+        self.group.last = next;
+        Ok(Element {
+            id: next,
+            link: Link::Following {
+                first: self.id,
+                previous,
+            },
+            result: None,
+        })
+    }
+
+    pub const fn element(self) -> Element {
+        Element {
+            id: self.id,
+            link: Link::Head(self.group),
+            result: self.result,
+        }
+    }
+
+    pub const fn close(mut self) -> (Element, ClosedGroup) {
+        self.group.closed = true;
+        let closed = ClosedGroup(self.group);
+        (self.element(), closed)
+    }
+}
+
+/// Only normal iterator exhaustion or a restored closed record permits
+/// publishing a nonempty collection.
+pub struct ClosedGroup(Group);
+
+impl ClosedGroup {
+    pub const fn group(&self) -> Group {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

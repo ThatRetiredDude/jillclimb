@@ -53,7 +53,7 @@ impl Record {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         source: Value,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Acquisition, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -71,7 +71,7 @@ impl Record {
         heap: &mut Heap<H>,
         source: Value,
         strings: Strings,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Acquisition, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -86,7 +86,7 @@ impl Record {
         heap: &mut Heap<H>,
         source: Value,
         strings: Strings,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -109,11 +109,16 @@ impl Record {
         heap: &Heap<H>,
         source: Value,
         method: Value,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<CallStep<Opening>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        Ok(Self::check_method(host, budget, heap, source, method)?.plain())
+        Ok(
+            match Self::check_method(host, budget, heap, source, method)? {
+                Checked::Ready(step) => step,
+                Checked::Rejected(_) => CallStep::Complete(TYPE_ERROR),
+            },
+        )
     }
 
     fn check_method<H>(
@@ -122,7 +127,7 @@ impl Record {
         heap: &Heap<H>,
         source: Value,
         method: Value,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<CallStep<Opening>>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -130,10 +135,10 @@ impl Record {
         if let Value::Object(callee) = method
             && heap.kind(callee)?.is_callable()
         {
-            Ok(Checked::Ready(Progress::call(
+            Ok(Checked::Ready(call(
                 callee,
                 source,
-                Stage::Iterator,
+                Opening(OpeningStage::Iterator),
             )))
         } else {
             Ok(Checked::Rejected(Rejection::Callable(method)))
@@ -147,15 +152,15 @@ impl Record {
         budget: &mut Budget,
         heap: &Heap<H>,
         object: ObjectId,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Acquisition, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let step = field(host, budget, heap, object, IteratorField::Next)?;
         if let CallStep::Complete(BuiltinStep::Return(next)) = step {
-            return Ok(Progress::Opened(Self::new(object, next)));
+            return Ok(Acquisition::Opened(Self::new(object, next)));
         }
-        Ok(Progress::pending(step, Stage::Next(object)))
+        Ok(Acquisition::pending(step, OpeningStage::Next(object)))
     }
 
     /// `IteratorStepValue`. The returned call uses the cached next method.
@@ -164,7 +169,7 @@ impl Record {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -178,7 +183,7 @@ impl Record {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -191,7 +196,7 @@ impl Record {
         budget: &mut Budget,
         heap: &Heap<H>,
         read: Read,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -200,13 +205,13 @@ impl Record {
         if let Some(callee) = self.next
             && heap.kind(callee)?.is_callable()
         {
-            Ok(Progress::call(
+            Ok(call(
                 callee,
                 Value::Object(self.object),
-                Stage::Result(read),
+                Resume(Stage::Result(read)),
             ))
         } else {
-            Ok(Progress::complete(TYPE_ERROR))
+            Ok(CallStep::Complete(TYPE_ERROR))
         }
     }
 
@@ -218,11 +223,11 @@ impl Record {
         budget: &mut Budget,
         heap: &Heap<H>,
         completion: BuiltinStep,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<CallStep<Closing>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        close(host, budget, heap, self.object, completion)
+        Closing::begin(host, budget, heap, self.object, completion)
     }
 }
 
@@ -248,7 +253,7 @@ impl Protocol {
         budget: &mut Budget,
         heap: &Heap<H>,
         source: Value,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Acquisition, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -261,7 +266,7 @@ impl Protocol {
         budget: &mut Budget,
         heap: &Heap<H>,
         source: Value,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -280,7 +285,7 @@ impl Protocol {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         source: Value,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -300,16 +305,16 @@ impl Protocol {
         heap: &Heap<H>,
         source: Value,
         step: CallStep<()>,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         if let CallStep::Complete(BuiltinStep::Return(method)) = step {
             return self.method(host, budget, heap, source, method);
         }
-        Ok(Checked::Ready(Progress::pending(
+        Ok(Checked::Ready(Acquisition::pending(
             step,
-            Stage::Method(source, self),
+            OpeningStage::Method(source, self),
         )))
     }
 
@@ -320,7 +325,7 @@ impl Protocol {
         heap: &Heap<H>,
         source: Value,
         method: Value,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -330,23 +335,28 @@ impl Protocol {
         {
             return Record::direct(host, budget, heap, object).map(Checked::Ready);
         }
-        Record::check_method(host, budget, heap, source, method)
+        Ok(
+            match Record::check_method(host, budget, heap, source, method)? {
+                Checked::Ready(step) => Checked::Ready(Acquisition::Step(step)),
+                Checked::Rejected(reason) => Checked::Rejected(reason),
+            },
+        )
     }
 }
 
 /// Rejections belong to this protocol. An exception from a proxy,
 /// getter or guest method remains a completion in Ready.
-pub enum Checked {
-    Ready(Progress),
+pub enum Checked<T> {
+    Ready(T),
     Rejected(Rejection),
 }
 
-impl Checked {
+impl<T: From<BuiltinStep>> Checked<T> {
     /// Synchronous consumers leave error creation to the VM.
-    const fn plain(self) -> Progress {
+    fn plain(self) -> T {
         match self {
             Self::Ready(progress) => progress,
-            Self::Rejected(_) => Progress::complete(TYPE_ERROR),
+            Self::Rejected(_) => T::from(TYPE_ERROR),
         }
     }
 
@@ -355,7 +365,7 @@ impl Checked {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<T, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -363,69 +373,121 @@ impl Checked {
             Self::Ready(progress) => Ok(progress),
             Self::Rejected(reason) => {
                 let error = pin!(reason.create(host, budget, heap)).await?;
-                Ok(Progress::complete(BuiltinStep::Throw(Value::Object(error))))
+                Ok(T::from(BuiltinStep::Throw(Value::Object(error))))
             }
         }
     }
 }
 
+/// An iterator is either acquired or still needs a guest call or abrupt completion.
+#[derive(Clone, Copy, Debug)]
+pub enum Acquisition {
+    Opened(Record),
+    Step(CallStep<Opening>),
+}
+
+impl Acquisition {
+    fn pending(step: CallStep<()>, stage: OpeningStage) -> Self {
+        Self::Step(step.map_resume(|()| Opening(stage)))
+    }
+}
+
+impl From<BuiltinStep> for Acquisition {
+    fn from(completion: BuiltinStep) -> Self {
+        Self::Step(CallStep::Complete(completion))
+    }
+}
+
+/// An acquired iterator can step, produce an item, or finish.
 #[derive(Clone, Copy, Debug)]
 pub enum Progress {
-    Opened(Record),
     Value(Value),
     Done,
-    /// A guest call, exception or final completion from closing.
+    /// A guest call or abrupt completion.
     Step(CallStep<Resume>),
 }
 
 impl Progress {
-    fn closing(step: CallStep<Closing>) -> Self {
-        Self::Step(step.map_resume(|next| Resume(Stage::Close(next))))
-    }
-
     fn pending(step: CallStep<()>, stage: Stage) -> Self {
         Self::Step(step.map_resume(|()| Resume(stage)))
     }
+}
 
-    const fn complete(outcome: BuiltinStep) -> Self {
-        Self::Step(CallStep::Complete(outcome))
-    }
-    const fn call(callee: ObjectId, receiver: Value, stage: Stage) -> Self {
-        Self::Step(CallStep::Call {
-            callee,
-            receiver,
-            args: Arguments::None,
-            resume: Resume(stage),
-        })
+impl From<BuiltinStep> for Progress {
+    fn from(completion: BuiltinStep) -> Self {
+        Self::Step(CallStep::Complete(completion))
     }
 }
 
+/// A pending method lookup, invocation, or capture of next.
+#[derive(Clone, Copy, Debug)]
+pub struct Opening(OpeningStage);
+
+impl Opening {
+    pub fn resume<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<Acquisition, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(self.check(host, budget, heap, result)?.plain())
+    }
+
+    pub fn check<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<Checked<Acquisition>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let value = match result {
+            Ok(value) => value,
+            Err(reason) => {
+                return Ok(Checked::Ready(Acquisition::from(BuiltinStep::Throw(
+                    reason,
+                ))));
+            }
+        };
+        match self.0 {
+            OpeningStage::Method(source, kind) => kind.method(host, budget, heap, source, value),
+            OpeningStage::Iterator => {
+                let Value::Object(object) = value else {
+                    return Ok(Checked::Rejected(Rejection::Object(value)));
+                };
+                Record::direct(host, budget, heap, object).map(Checked::Ready)
+            }
+            OpeningStage::Next(object) => Ok(Checked::Ready(Acquisition::Opened(Record::new(
+                object, value,
+            )))),
+        }
+    }
+}
+
+/// A pending next call or a read from its result object.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Stage);
 
 impl Resume {
-    /// Only the value-producing next call and the close call can be
-    /// parked by an async consumer. Getters cannot be installed by restore.
-    pub const fn parked(self) -> Option<Await> {
-        match self.0 {
-            Stage::Result(Read::Value) => Some(Await::Next),
-            Stage::Close(next) => match next.stage {
-                Return::Method(_) => None,
-                Return::Result => Some(Await::Close(next.original)),
-            },
-            Stage::Method(..)
-            | Stage::Iterator
-            | Stage::Next(_)
-            | Stage::Result(Read::Result)
-            | Stage::Done(..)
-            | Stage::Value => None,
-        }
+    /// Restore a value-producing next call. Getter continuations cannot
+    /// be installed through a parked record.
+    pub const fn after_next() -> Self {
+        Self(Stage::Result(Read::Value))
     }
 
-    /// Async iteration awaits the result of calling next or return.
-    /// It reads the iterator's getters synchronously.
+    pub const fn can_park(self) -> bool {
+        matches!(self.0, Stage::Result(Read::Value))
+    }
+
     pub const fn awaits_result(self) -> bool {
-        matches!(self.0, Stage::Result(_)) || self.parked().is_some()
+        matches!(self.0, Stage::Result(_))
     }
 
     /// Only guest throw completions pass through here. Terminal faults
@@ -449,24 +511,13 @@ impl Resume {
         budget: &mut Budget,
         heap: &Heap<H>,
         result: Result<Value, Value>,
-    ) -> Result<Checked, Fault<H::Error>>
+    ) -> Result<Checked<Progress>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
         let progress = match (self.0, result) {
-            (Stage::Close(next), result) => next.accept(heap, result).map(Progress::closing),
-            (_, Err(error)) => Ok(Progress::complete(BuiltinStep::Throw(error))),
-            (Stage::Method(source, kind), Ok(value)) => {
-                return kind.method(host, budget, heap, source, value);
-            }
-            (Stage::Iterator, Ok(value)) => {
-                let Value::Object(object) = value else {
-                    return Ok(Checked::Rejected(Rejection::Object(value)));
-                };
-                Record::direct(host, budget, heap, object)
-            }
-            (Stage::Next(object), Ok(value)) => Ok(Progress::Opened(Record::new(object, value))),
+            (_, Err(error)) => Ok(Progress::from(BuiltinStep::Throw(error))),
             (Stage::Result(read), Ok(value)) => {
                 let Value::Object(object) = value else {
                     return Ok(Checked::Rejected(Rejection::Next));
@@ -486,34 +537,17 @@ impl Resume {
     }
 }
 
-/// A captured iterator call awaiting its result.
 #[derive(Clone, Copy, Debug)]
-pub enum Await {
-    Next,
-    Close(BuiltinStep),
-}
-
-impl Await {
-    pub const fn resume(self) -> Resume {
-        match self {
-            Self::Next => Resume(Stage::Result(Read::Value)),
-            Self::Close(original) => Resume(Stage::Close(Closing {
-                stage: Return::Result,
-                original,
-            })),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Stage {
+enum OpeningStage {
     Method(Value, Protocol),
     Iterator,
     Next(ObjectId),
+}
+#[derive(Clone, Copy, Debug)]
+enum Stage {
     Result(Read),
     Done(ObjectId, Read),
     Value,
-    Close(Closing),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -531,6 +565,21 @@ pub struct Closing {
 }
 
 impl Closing {
+    /// Restore a parked return method, never a return getter.
+    pub const fn after_return(original: BuiltinStep) -> Self {
+        Self {
+            stage: Return::Result,
+            original,
+        }
+    }
+
+    pub const fn parked(self) -> Option<BuiltinStep> {
+        match self.stage {
+            Return::Result => Some(self.original),
+            Return::Method(_) => None,
+        }
+    }
+
     pub fn begin<H>(
         host: &H,
         budget: &mut Budget,
@@ -623,21 +672,6 @@ enum Return {
     Result,
 }
 
-/// Close using only the original iterator. A promise rejection handler
-/// need not retain the next method or retrieve it again.
-pub fn close<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    object: ObjectId,
-    completion: BuiltinStep,
-) -> Result<Progress, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    Closing::begin(host, budget, heap, object, completion).map(Progress::closing)
-}
-
 /// Resolve a retained protocol key through the original Reflect method
 /// when an object or a prototype intercepts the read.
 pub fn field<H>(
@@ -693,4 +727,16 @@ where
         return Ok(Progress::Value(value));
     }
     Ok(Progress::pending(step, Stage::Value))
+}
+
+const fn call<R>(callee: ObjectId, receiver: Value, resume: R) -> CallStep<R>
+where
+    R: Copy,
+{
+    CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        resume,
+    }
 }

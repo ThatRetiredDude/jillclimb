@@ -8,16 +8,18 @@ use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, live};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, FieldKind, OLDEST_SNAPSHOT_VERSION, Reader,
     SNAPSHOT_VERSION, Schema, Snapshot, SnapshotError, SnapshotRecordError, Structure,
-    ValidateSnapshot, Writer,
+    StructureCallback, ValidateSnapshot, Writer,
 };
 use jillclimb_snapshot_derive::Snapshot;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 const VERSION: u32 = 1;
+// This experimental writer did not share the v34 storage layout.
+const TAGGED_STORAGE_VERSION: u32 = 0x0001_0022;
 
 #[derive(Default)]
 struct TestHost(AtomicBool);
@@ -77,10 +79,10 @@ struct Structured {
 impl Writer for Structured {
     type Error = Infallible;
 
-    fn structure(&mut self, event: Structure) -> Result<(), Infallible> {
-        self.events.push_back(event);
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|codec, event| {
+        codec.events.push_back(event);
         Ok(())
-    }
+    });
 
     fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
         self.fields.write(atom)
@@ -90,13 +92,13 @@ impl Writer for Structured {
 impl Reader for Structured {
     type Error = fmt::Error;
 
-    fn structure(&mut self, event: Structure) -> Result<(), fmt::Error> {
-        if self.events.pop_front() == Some(event) {
+    const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|codec, event| {
+        if codec.events.pop_front() == Some(event) {
             Ok(())
         } else {
             Err(fmt::Error)
         }
-    }
+    });
 
     fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
         Ok(self.fields.0.pop_front())
@@ -313,6 +315,7 @@ fn unsupported_realm_version() {
         OLDEST_SNAPSHOT_VERSION - 1,
         31,
         SNAPSHOT_VERSION + 1,
+        TAGGED_STORAGE_VERSION,
         u32::MAX,
     ] {
         let mut fields = Fields([Atom::U32(version), Atom::U8(42)].into());
@@ -479,6 +482,7 @@ fn rejects_malformed() {
             _ => (input.u64().unwrap_err(), SnapshotRecordError::FieldType),
         };
         assert_eq!(error, SnapshotError::Record(expected));
+        assert_eq!(input.finish(), Err(SnapshotError::Incomplete));
         assert_eq!(
             error
                 .source()
@@ -559,7 +563,7 @@ fn busy_refusal_and_cancellation() {
     let mut budget = Budget::new(&policy);
     let mut tape = Fields::default();
     {
-        let guard = budget.reserve(&host, Resource::Frames, 1).unwrap();
+        let guard = budget.reserve(&host, live::Frames, 1).unwrap();
         assert!(matches!(
             Encoder::new(&host, &mut tape, &guard, VERSION),
             Err(SnapshotError::Busy)
@@ -662,4 +666,320 @@ fn current_store_boundaries() {
     restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
     input.reconcile(&restored).unwrap();
     input.finish().unwrap();
+}
+
+/// A codec error can leave a partial field. A caller that discards the
+/// error must not receive a checkpoint from this attempt.
+#[test]
+fn failed_field_invalidates_export() {
+    struct HeaderOnly;
+
+    impl Writer for HeaderOnly {
+        type Error = fmt::Error;
+
+        fn write(&mut self, atom: Atom) -> Result<(), fmt::Error> {
+            if atom == Atom::U32(VERSION) {
+                Ok(())
+            } else {
+                Err(fmt::Error)
+            }
+        }
+    }
+
+    let host = TestHost::default();
+    let budget = Budget::new(&Policy::default());
+    let mut writer = HeaderOnly;
+    let mut stream = Encoder::new(&host, &mut writer, &budget, VERSION).unwrap();
+    assert!(matches!(stream.u8(42), Err(SnapshotError::Codec(_))));
+    assert!(matches!(
+        stream.u32(VERSION),
+        Err(SnapshotError::Incomplete)
+    ));
+    assert!(matches!(stream.finish(), Err(SnapshotError::Incomplete)));
+}
+
+/// A reader might have consumed part of a refused field. Neither a
+/// nested reader nor the next record may resume from that offset.
+#[test]
+fn failed_field_invalidates_import() {
+    struct Interrupted(usize);
+
+    impl Reader for Interrupted {
+        type Error = fmt::Error;
+
+        fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
+            self.0 += 1;
+            match self.0 {
+                1 => Ok(Some(Atom::U32(VERSION))),
+                2 => Err(fmt::Error),
+                3 => Ok(Some(Atom::U8(42))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let saved = Checkpoint::from_trusted_parts(&host, &budget, 5).unwrap();
+    let mut reader = Interrupted(0);
+    let (mut input, _) = Decoder::new(&host, &mut reader, &saved, &policy, VERSION).unwrap();
+    let result = input.fields(|fields| {
+        let _ = fields.u8();
+        let _ = fields.u8();
+        Ok(())
+    });
+    assert!(matches!(result, Err(SnapshotError::Codec(_))));
+    assert!(matches!(input.u8(), Err(SnapshotError::Incomplete)));
+    assert!(matches!(input.finish(), Err(SnapshotError::Incomplete)));
+    assert_eq!(reader.0, 2);
+}
+
+/// A refused atom cannot be skipped, even by a nested reader that returns success.
+#[test]
+fn malformed_field_retires_input() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u8(1).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let mut changed = tape.clone();
+    changed.0.insert(1, Atom::U64(0));
+    let (mut input, _) = Decoder::new(&host, &mut changed, &checkpoint, &policy, VERSION).unwrap();
+    let result = input.fields(|fields| {
+        assert_eq!(fields.u8(), Err(SnapshotError::Incomplete));
+        let _ = fields.u8();
+        Ok(())
+    });
+    assert_eq!(input.finish(), Err(SnapshotError::Incomplete));
+    assert_eq!(result, Err(SnapshotError::Incomplete));
+    assert_eq!(changed.0.front(), Some(&Atom::U8(1)));
+
+    let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert!(input.flag().unwrap());
+    input.finish().unwrap();
+}
+
+/// Identical checkpoints cannot reconcile a different, less restrictive receiver.
+#[test]
+fn storage_preflight_and_reconciliation_keep_the_receiver() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    budget.charge(&host, Resource::MemoryBytes, 4).unwrap();
+    let mut fields = Fields::default();
+    let checkpoint = Encoder::new(&host, &mut fields, &budget, VERSION)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let mut other = fields.clone();
+    let mut strict = Policy::default();
+    strict.set(Resource::MemoryBytes, Limit::Finite(0));
+    let (input, mut limited) =
+        Decoder::new(&host, &mut fields, &checkpoint, &strict, VERSION).unwrap();
+    let (peer, mut full) = Decoder::new(&host, &mut other, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(
+        limited.charge(&host, Resource::MemoryBytes, 4),
+        Err(Fault::Exhausted(Resource::MemoryBytes))
+    );
+    assert_eq!(
+        input.require_memory(&full, 4),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    );
+    peer.require_memory(&full, 4).unwrap();
+    full.charge(&host, Resource::MemoryBytes, 4).unwrap();
+    assert_eq!(
+        input.reconcile(&full),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    );
+    peer.reconcile(&full).unwrap();
+    peer.finish().unwrap();
+    input.finish().unwrap();
+}
+
+/// A codec that stops the export cannot acknowledge the final atom.
+#[test]
+fn writer_cancellation_retires_the_stream() {
+    struct Cancel<'a>(&'a AtomicBool);
+    impl Writer for Cancel<'_> {
+        type Error = Infallible;
+
+        fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+            if matches!(atom, Atom::U8(_)) {
+                self.0.store(true, Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    let host = TestHost::default();
+    let budget = Budget::new(&Policy::default());
+    let mut writer = Cancel(&host.0);
+    let mut output = Encoder::new(&host, &mut writer, &budget, VERSION).unwrap();
+    let result = output.u8(42);
+    host.0.store(false, Relaxed);
+    assert!(matches!(
+        output.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    assert_eq!(result, Err(SnapshotError::Fault(Fault::Cancelled)));
+    Encoder::new(&host, &mut writer, &budget, VERSION)
+        .unwrap()
+        .finish()
+        .unwrap();
+}
+
+/// A record boundary is a codec call even though it consumes no logical bytes.
+#[test]
+fn structure_cancellation_retires_the_stream() {
+    struct Cancel<'a>(&'a AtomicBool, Fields);
+
+    impl Writer for Cancel<'_> {
+        type Error = Infallible;
+
+        const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|writer, event| {
+            if event == Structure::Begin("body") {
+                writer.0.store(true, Relaxed);
+            }
+            Ok(())
+        });
+
+        fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+            self.1.write(atom)
+        }
+    }
+
+    impl Reader for Cancel<'_> {
+        type Error = Infallible;
+
+        const STRUCTURE: Option<StructureCallback<Self, Self::Error>> = Some(|reader, event| {
+            if event == Structure::Field("byte", FieldKind::U8) {
+                reader.0.store(false, Relaxed);
+            }
+            Ok(())
+        });
+
+        fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+            self.1.read()
+        }
+    }
+
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let mut writer = Cancel(&host.0, Fields::default());
+    let mut out = Encoder::new(&host, &mut writer, &budget, VERSION).unwrap();
+    let result = out.begin("body");
+    host.0.store(false, Relaxed);
+    assert_eq!(result, Err(SnapshotError::Fault(Fault::Cancelled)));
+    assert!(matches!(
+        out.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.named_u8("byte", 42).unwrap();
+    let saved = out.finish().unwrap();
+    let mut reader = Cancel(&host.0, tape);
+    let (mut input, _) = Decoder::new(&host, &mut reader, &saved, &policy, VERSION).unwrap();
+    // A nested callback must not clear cancellation before the atom read.
+    let result = input.fields(|fields| {
+        host.0.store(true, Relaxed);
+        fields.named_u8("byte")
+    });
+    host.0.store(false, Relaxed);
+    assert_eq!(result, Err(SnapshotError::Fault(Fault::Cancelled)));
+    assert!(matches!(
+        input.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    assert_eq!(reader.1.read().unwrap(), Some(Atom::U8(42)));
+}
+
+/// Cancellation inside the codec hides the decoded field even from nested readers.
+#[test]
+fn reader_cancellation_retires_the_stream() {
+    struct Cancel<'a>(&'a AtomicBool, Fields);
+    impl Reader for Cancel<'_> {
+        type Error = Infallible;
+
+        fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+            let atom = self.1.read()?;
+            if matches!(atom, Some(Atom::U8(_))) {
+                self.0.store(true, Relaxed);
+            }
+            Ok(atom)
+        }
+    }
+
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut output = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    output.u8(42).unwrap();
+    let saved = output.finish().unwrap();
+
+    let mut reader = Cancel(&host.0, tape.clone());
+    let (mut input, _) = Decoder::new(&host, &mut reader, &saved, &policy, VERSION).unwrap();
+    let mut exposed = false;
+    let result = input.fields(|fields| {
+        exposed = fields.u8().is_ok();
+        host.0.store(false, Relaxed);
+        Ok(())
+    });
+    assert!(matches!(
+        input.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    assert_eq!(result, Err(SnapshotError::Fault(Fault::Cancelled)));
+    assert!(!exposed);
+    let (mut input, _) = Decoder::new(&host, &mut tape, &saved, &policy, VERSION).unwrap();
+    assert_eq!(input.u8().unwrap(), 42);
+    input.finish().unwrap();
+}
+
+/// Cancellation at either record boundary prevents publication and
+/// cannot be cleared by a callback or by the next consumer.
+#[test]
+fn cancelled_record_cannot_complete_restore() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u8(37).unwrap();
+    let checkpoint = out.finish().unwrap();
+
+    for before in [false, true] {
+        let mut source = tape.clone();
+        let (mut input, mut receiver) =
+            Decoder::new(&host, &mut source, &checkpoint, &policy, VERSION).unwrap();
+        let mut entered = false;
+        host.0.store(before, Relaxed);
+        let result = input.fields(|fields| {
+            entered = true;
+            host.0.store(false, Relaxed);
+            let byte = fields.u8()?;
+            host.0.store(!before, Relaxed);
+            Ok(byte)
+        });
+        host.0.store(false, Relaxed);
+        let finish = input.finish_restore(&mut receiver).map(|_| ());
+        assert_eq!(entered, !before);
+        assert_eq!(
+            result,
+            Err(SnapshotError::Fault(Fault::Cancelled)),
+            "{finish:?}"
+        );
+        assert_eq!(finish, Err(SnapshotError::Fault(Fault::Cancelled)));
+        assert_eq!(source.0.len(), usize::from(before));
+    }
+    let (mut retry, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(retry.fields(|fields| Ok(fields.u8()? == 37)), Ok(true));
+    retry.finish().unwrap();
+    assert_eq!(budget.used(Resource::Fuel), 0);
 }

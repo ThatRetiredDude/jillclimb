@@ -38,6 +38,8 @@ host_library(
     visibility = ["//tests/suites/compatibility:__pkg__"],
     deps = [
         "//jillclimb",
+        "//lib/runtime/buffer_bytes",
+        "//lib/runtime/mirror",
         "//tests/conformance/host",
         "//tests/suites/compatibility/fixture_text",
         "//tests/suites/snapshot_examples",

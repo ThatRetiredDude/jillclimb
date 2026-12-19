@@ -1,35 +1,18 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_bytecode::{Function, FunctionId, FunctionKind, FunctionShape, Register, Target};
+use jillclimb_bytecode::{FunctionKind, FunctionShape, Register};
+use jillclimb_closure_fixture::Script;
 use jillclimb_environment::{EnvironmentId, Environments};
 use jillclimb_functions::{Closure, Construction, Heritage, Invocation, rest};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
-use jillclimb_programs::CodeId;
+use jillclimb_policy::{Budget, Fault, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const FUNCTION: Function = Function {
-    kind: FunctionKind::Normal,
-    strict: false,
-    entry: Target(3),
-    registers: 2,
-    length: 1,
-    name: None,
-    source_start: 0,
-    source_end: 0,
-};
-
-const CLOSURE: Closure = Closure {
-    code: CodeId(5),
-    function: FunctionId(2),
-    environment: EnvironmentId::GLOBAL,
-};
-
-fn setup() -> (Heap<Local>, Budget) {
+fn setup() -> (OwnedHeap<Local>, OwnedBudget) {
     let mut budget = Budget::new(&Policy::default());
     let heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     (heap, budget)
@@ -78,8 +61,10 @@ fn call(callee: ObjectId, receiver: Value) -> Invocation<Construction> {
 #[test]
 fn constructor_objects() {
     let (mut heap, mut budget) = setup();
+    let script = Script::new(&mut budget, &mut heap);
     let mut scopes = Environments::<Local>::new();
-    let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, FUNCTION, None)).unwrap();
+    let ordinary = script.closure(&budget, FunctionKind::Normal);
+    let f = ready(ordinary.create(&Local, &mut budget, &mut heap, None)).unwrap();
     assert_eq!(
         data(&heap, &mut budget, f, "length", false, true),
         Value::Number(1.0)
@@ -102,17 +87,16 @@ fn constructor_objects() {
         }),
         ..call(f, Value::Null)
     };
-    let cursor = ready(CLOSURE.enter(
+    let (cursor, _) = ready(invocation.enter(
         &Local,
         &mut budget,
         &mut heap,
         &mut scopes,
-        FUNCTION,
-        invocation,
+        &script.programs,
     ))
     .unwrap()
     .unwrap();
-    assert_eq!(cursor.pc, FUNCTION.entry);
+    assert_eq!(cursor.pc, ordinary.meta().entry);
     let Value::Object(instance) = cursor
         .returned(&Local, &mut budget, &scopes, Value::Number(7.0))
         .unwrap()
@@ -135,22 +119,16 @@ fn constructor_objects() {
     assert_eq!(binding.new_target, Some(f));
     assert_eq!(binding.callee, Some(f));
     assert_eq!(binding.receiver(), Some(Value::Object(instance)));
-    let arrow = Closure {
-        environment: cursor.base,
-        function: FunctionId(3),
-        ..CLOSURE
-    };
     for kind in [FunctionKind::Arrow, FunctionKind::AsyncArrow] {
-        let meta = Function { kind, ..FUNCTION };
-        let g = ready(arrow.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let arrow = script.capture(&budget, kind, cursor.base, None);
+        let g = ready(arrow.create(&Local, &mut budget, &mut heap, None)).unwrap();
         assert!(get(&heap, &mut budget, g, "prototype").is_none());
-        let lexical = ready(arrow.enter(
+        let (lexical, _) = ready(call(g, Value::Null).enter(
             &Local,
             &mut budget,
             &mut heap,
             &mut scopes,
-            meta,
-            call(g, Value::Null),
+            &script.programs,
         ))
         .unwrap()
         .unwrap();
@@ -176,9 +154,15 @@ fn constructor_objects() {
             ..call(g, Value::Null)
         };
         assert!(
-            ready(arrow.enter(&Local, &mut budget, &mut heap, &mut scopes, meta, invalid))
-                .unwrap()
-                .is_none()
+            ready(invalid.enter(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &mut scopes,
+                &script.programs
+            ))
+            .unwrap()
+            .is_none()
         );
     }
 }
@@ -188,22 +172,23 @@ fn constructor_objects() {
 #[test]
 fn receivers() {
     let (mut heap, mut budget) = setup();
+    let script = Script::new(&mut budget, &mut heap);
     let mut scopes = Environments::<Local>::new();
     for strict in [true, false] {
-        let meta = Function {
-            kind: FunctionKind::Method,
-            strict,
-            ..FUNCTION
-        };
-        let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let closure = script.capture(
+            &budget,
+            FunctionKind::Method,
+            EnvironmentId::GLOBAL,
+            Some(strict),
+        );
+        let f = ready(closure.create(&Local, &mut budget, &mut heap, None)).unwrap();
         for receiver in [Value::Number(5.0), Value::Null, Value::Undefined] {
-            let cursor = ready(CLOSURE.enter(
+            let (cursor, _) = ready(call(f, receiver).enter(
                 &Local,
                 &mut budget,
                 &mut heap,
                 &mut scopes,
-                meta,
-                call(f, receiver),
+                &script.programs,
             ))
             .unwrap()
             .unwrap();
@@ -267,13 +252,10 @@ fn rest_array() {
 #[test]
 fn base_class() {
     let (mut heap, mut budget) = setup();
+    let script = Script::new(&mut budget, &mut heap);
     let mut scopes = Environments::<Local>::new();
-    let meta = Function {
-        kind: FunctionKind::Class,
-        strict: true,
-        ..FUNCTION
-    };
-    let constructor = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+    let closure = script.closure(&budget, FunctionKind::Class);
+    let constructor = ready(closure.create(&Local, &mut budget, &mut heap, None)).unwrap();
     let Value::Object(prototype) = data(&heap, &mut budget, constructor, "prototype", false, false)
     else {
         panic!()
@@ -284,13 +266,12 @@ fn base_class() {
     );
     let mut invocation = call(constructor, Value::Undefined);
     assert!(
-        ready(CLOSURE.enter(
+        ready(invocation.enter(
             &Local,
             &mut budget,
             &mut heap,
             &mut scopes,
-            meta,
-            invocation
+            &script.programs
         ))
         .unwrap()
         .is_none()
@@ -299,13 +280,12 @@ fn base_class() {
         target: constructor,
         prototype,
     });
-    let cursor = ready(CLOSURE.enter(
+    let (cursor, _) = ready(invocation.enter(
         &Local,
         &mut budget,
         &mut heap,
         &mut scopes,
-        meta,
-        invocation,
+        &script.programs,
     ))
     .unwrap()
     .unwrap();
@@ -324,6 +304,7 @@ fn base_class() {
 #[test]
 fn generator_prototypes() {
     let (mut heap, mut budget) = setup();
+    let script = Script::new(&mut budget, &mut heap);
     let mut scopes = Environments::<Local>::new();
     for kind in [
         FunctionKind::Generator,
@@ -331,8 +312,8 @@ fn generator_prototypes() {
         FunctionKind::AsyncGenerator,
         FunctionKind::AsyncGeneratorMethod,
     ] {
-        let meta = Function { kind, ..FUNCTION };
-        let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let closure = script.closure(&budget, kind);
+        let f = ready(closure.create(&Local, &mut budget, &mut heap, None)).unwrap();
         let (parent, root) = if kind.is_async() {
             (
                 Intrinsic::AsyncGeneratorFunctionPrototype,
@@ -357,29 +338,27 @@ fn generator_prototypes() {
         );
         assert!(get(&heap, &mut budget, proto, "constructor").is_none());
         let mut invocation = call(f, Value::Null);
-        let cursor = ready(CLOSURE.enter(
+        let (cursor, _) = ready(invocation.enter(
             &Local,
             &mut budget,
             &mut heap,
             &mut scopes,
-            meta,
-            invocation,
+            &script.programs,
         ))
         .unwrap()
         .unwrap();
-        assert!(cursor.generator.is_none());
+        assert!(cursor.returns.generator().is_none());
         invocation.new_target = Some(Construction::Base {
             target: f,
             prototype: proto,
         });
         assert!(
-            ready(CLOSURE.enter(
+            ready(invocation.enter(
                 &Local,
                 &mut budget,
                 &mut heap,
                 &mut scopes,
-                meta,
-                invocation
+                &script.programs
             ))
             .unwrap()
             .is_none()
@@ -392,24 +371,19 @@ fn generator_prototypes() {
 #[test]
 fn initializer() {
     let (mut heap, mut budget) = setup();
+    let script = Script::new(&mut budget, &mut heap);
     let mut scopes = Environments::<Local>::new();
-    let meta = Function {
-        kind: FunctionKind::Initializer,
-        strict: true,
-        length: 0,
-        ..FUNCTION
-    };
-    let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+    let closure = script.closure(&budget, FunctionKind::Initializer);
+    let f = ready(closure.create(&Local, &mut budget, &mut heap, None)).unwrap();
     assert!(get(&heap, &mut budget, f, "prototype").is_none());
     let receiver = Value::Object(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap());
     let mut invocation = call(f, receiver);
-    let cursor = ready(CLOSURE.enter(
+    let (cursor, _) = ready(invocation.enter(
         &Local,
         &mut budget,
         &mut heap,
         &mut scopes,
-        meta,
-        invocation,
+        &script.programs,
     ))
     .unwrap()
     .unwrap();
@@ -424,13 +398,12 @@ fn initializer() {
         prototype: f,
     });
     assert!(
-        ready(CLOSURE.enter(
+        ready(invocation.enter(
             &Local,
             &mut budget,
             &mut heap,
             &mut scopes,
-            meta,
-            invocation
+            &script.programs
         ))
         .unwrap()
         .is_none()
@@ -444,57 +417,55 @@ fn entry_rejects_unrelated_closures() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let script = Script::new(&mut budget, &mut heap);
         let mut scopes = Environments::<Local>::new();
-        let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, FUNCTION, None)).unwrap();
+        let ordinary = script.closure(&budget, FunctionKind::Normal);
+        let f = ready(ordinary.create(&Local, &mut budget, &mut heap, None)).unwrap();
         let object = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
         let first = call(f, Value::Object(object));
-        let cursor =
-            ready(CLOSURE.enter(&Local, &mut budget, &mut heap, &mut scopes, FUNCTION, first))
-                .unwrap()
-                .unwrap();
+        let (cursor, _) = ready(first.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            &script.programs,
+        ))
+        .unwrap()
+        .unwrap();
 
-        let bad_code = Closure {
-            code: CodeId(6),
-            ..CLOSURE
-        };
-        let bad_function = Closure {
-            function: FunctionId(3),
-            ..CLOSURE
-        };
-        let bad_environment = Closure {
-            environment: cursor.base,
-            ..CLOSURE
-        };
+        let mut peer_heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let peer = Script::new(&mut budget, &mut peer_heap);
+        let other = peer.closure(&budget, FunctionKind::Normal);
         let slots = heap.slot_count().unwrap();
         let memory = budget.used(Resource::MemoryBytes);
         let wrong_mode = Invocation {
             new_target: Some(Construction::Derived(f)),
             ..first
         };
-        for (closure, attempt) in [
-            (CLOSURE, call(object, Value::Null)),
-            (CLOSURE, wrong_mode),
-            (bad_code, first),
-            (bad_function, first),
-            (bad_environment, first),
+        assert!(matches!(
+            ready(other.create(&Local, &mut budget, &mut heap, None)),
+            Err(Fault::InvalidState)
+        ));
+        for (table, attempt) in [
+            (&script.programs, call(object, Value::Null)),
+            (&script.programs, wrong_mode),
+            (&peer.programs, first),
         ] {
-            let got = ready(closure.enter(
-                &Local,
-                &mut budget,
-                &mut heap,
-                &mut scopes,
-                FUNCTION,
-                attempt,
-            ));
+            let got = ready(attempt.enter(&Local, &mut budget, &mut heap, &mut scopes, table));
             assert!(matches!(got, Err(Fault::InvalidState)));
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
             assert_eq!(heap.slot_count().unwrap(), slots);
         }
         let retry = call(f, Value::Object(f));
-        let next =
-            ready(CLOSURE.enter(&Local, &mut budget, &mut heap, &mut scopes, FUNCTION, retry))
-                .unwrap()
-                .unwrap();
+        let (next, _) = ready(retry.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            &script.programs,
+        ))
+        .unwrap()
+        .unwrap();
         assert_ne!(cursor.base, next.base);
         for (scope, receiver) in [(cursor.base, object), (next.base, f)] {
             let binding = scopes.this(&Local, &mut budget, scope).unwrap().unwrap();
@@ -508,25 +479,22 @@ fn entry_rejects_unrelated_closures() {
 /// uninitialized receiver even when the selected heritage is null.
 #[test]
 fn derived_creation_and_entry_require_matching_construction() {
-    let derived = Function {
-        kind: FunctionKind::DerivedClass,
-        strict: true,
-        ..FUNCTION
-    };
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let script = Script::new(&mut budget, &mut heap);
         let mut scopes = Environments::<Local>::new();
-        let (slots, units) = Closure::capacity(derived.kind);
+        let derived = script.closure(&budget, FunctionKind::DerivedClass);
+        let ordinary = script.closure(&budget, FunctionKind::Normal);
+        let (slots, units) = Closure::capacity(derived.meta().kind);
         ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
         let count = heap.slot_count().unwrap();
         let null = Some(Heritage::Null);
-        for (meta, heritage) in [(derived, None), (FUNCTION, null)] {
-            let result = CLOSURE.create_with_heritage(
+        for (closure, heritage) in [(derived, None), (ordinary, null)] {
+            let result = closure.create_with_heritage(
                 &Local,
                 &mut budget,
                 &mut heap.batch(),
-                meta,
                 None,
                 heritage,
             );
@@ -534,8 +502,8 @@ fn derived_creation_and_entry_require_matching_construction() {
             assert_eq!(heap.slot_count().unwrap(), count);
         }
         let mut batch = heap.batch();
-        let f = CLOSURE
-            .create_with_heritage(&Local, &mut budget, &mut batch, derived, None, null)
+        let f = derived
+            .create_with_heritage(&Local, &mut budget, &mut batch, None, null)
             .unwrap();
         batch.commit();
         let Value::Object(prototype) = data(&heap, &mut budget, f, "prototype", false, false)
@@ -551,16 +519,27 @@ fn derived_creation_and_entry_require_matching_construction() {
         });
         let count = heap.slot_count().unwrap();
         let memory = budget.used(Resource::MemoryBytes);
-        let got = ready(CLOSURE.enter(&Local, &mut budget, &mut heap, &mut scopes, derived, call));
+        let got = ready(call.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            &script.programs,
+        ));
         assert!(matches!(got, Err(Fault::InvalidState)));
         assert_eq!(heap.slot_count().unwrap(), count);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
 
         call.new_target = Some(Construction::Derived(f));
-        let cursor =
-            ready(CLOSURE.enter(&Local, &mut budget, &mut heap, &mut scopes, derived, call))
-                .unwrap()
-                .unwrap();
+        let (cursor, _) = ready(call.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            &script.programs,
+        ))
+        .unwrap()
+        .unwrap();
         let binding = scopes
             .this(&Local, &mut budget, cursor.base)
             .unwrap()
@@ -595,12 +574,14 @@ fn function_shapes_match_created_objects() {
         ),
     ];
     let (mut heap, mut budget) = setup();
-    let base = ready(CLOSURE.create(&Local, &mut budget, &mut heap, FUNCTION, None)).unwrap();
+    let script = Script::new(&mut budget, &mut heap);
+    let ordinary = script.closure(&budget, FunctionKind::Normal);
+    let base = ready(ordinary.create(&Local, &mut budget, &mut heap, None)).unwrap();
     let Value::Object(root) = data(&heap, &mut budget, base, "prototype", true, false) else {
         panic!()
     };
     let name = heap.intern_str(&Local, &mut budget, "constructor").unwrap();
-    for (index, (kind, shape)) in (10..).zip(kinds) {
+    for (kind, shape) in kinds {
         assert_eq!(kind.shape(), shape);
         assert_eq!(kind.is_constructor(), shape == FunctionShape::Constructor);
         assert_eq!(
@@ -639,21 +620,13 @@ fn function_shapes_match_created_objects() {
         } else {
             None
         };
-        let meta = Function {
-            kind,
-            strict: true,
-            ..FUNCTION
-        };
-        let closure = Closure {
-            function: FunctionId(index),
-            ..CLOSURE
-        };
+        let closure = script.closure(&budget, kind);
         let before = heap.slot_count().unwrap();
         let (slots, units) = Closure::capacity(kind);
         ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
         let mut batch = heap.batch();
         let object = closure
-            .create_with_heritage(&Local, &mut budget, &mut batch, meta, Some(name), heritage)
+            .create_with_heritage(&Local, &mut budget, &mut batch, Some(name), heritage)
             .unwrap();
         batch.commit();
         assert!(usize::try_from(heap.slot_count().unwrap() - before).unwrap() <= slots);
@@ -678,4 +651,50 @@ fn function_shapes_match_created_objects() {
             assert!(get(&heap, &mut budget, object, "prototype").is_none());
         }
     }
+}
+
+/// A peer program can put an arrow at the same code and function numbers
+/// as a constructor. A shared payer must not confer its constructibility.
+#[test]
+fn original_constructibility() {
+    let (mut heap, mut budget) = setup();
+    let mut peer = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let source = Script::from_source(
+        &mut budget,
+        &mut heap,
+        include_str!("cases/original_constructibility.js"),
+    );
+    let other = Script::from_source(
+        &mut budget,
+        &mut peer,
+        include_str!("cases/original_constructibility_2.js"),
+    );
+    let ctor = ready(source.closure(&budget, FunctionKind::Normal).create(
+        &Local,
+        &mut budget,
+        &mut heap,
+        None,
+    ))
+    .unwrap();
+    let arrow = ready(other.closure(&budget, FunctionKind::Arrow).create(
+        &Local,
+        &mut budget,
+        &mut peer,
+        None,
+    ))
+    .unwrap();
+    let check = jillclimb_constructors::is_constructor;
+    assert!(check(&Local, &mut budget, &heap, &source.programs, ctor).unwrap());
+    assert!(!check(&Local, &mut budget, &peer, &other.programs, arrow).unwrap());
+
+    assert!(matches!(
+        check(&Local, &mut budget, &peer, &source.programs, arrow),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        check(&Local, &mut budget, &heap, &other.programs, ctor),
+        Err(Fault::InvalidState)
+    ));
+    assert!(check(&Local, &mut budget, &heap, &source.programs, ctor).unwrap());
+    assert!(!check(&Local, &mut budget, &peer, &other.programs, arrow).unwrap());
 }

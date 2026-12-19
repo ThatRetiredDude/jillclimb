@@ -182,15 +182,27 @@ impl<'a> Database<'a> {
         }
         let count = u16::try_from(zones.len()).unwrap();
         assert!(Zone::from_token(Zone::VERSION, count).is_none());
-        println!("Tables {{ start: {} * DAY, zones: &[", start / DAY);
+        println!(
+            "Tables {{ start: {} * DAY, zones: &jillclimb_time_zone::zone_table![",
+            start / DAY
+        );
         for token in 0..count {
             let zone = Zone::from_token(Zone::VERSION, token).unwrap();
             assert_eq!(zone.token(), token);
             assert_eq!(zones[zone.name()], zones[zone.primary().name()]);
+            if zone != zone.primary().zone() {
+                continue;
+            }
             let (initial, standard, history, cycle) = &zones[zone.name()];
             println!(
-                "Offsets {{ initial: {initial}, standard: rows({}, {}), history: rows({}, {}), cycle: rows({}, {}) }},",
-                standard.start, standard.end, history.start, history.end, cycle.start, cycle.end
+                "{:?} => Offsets {{ initial: {initial}, standard: rows({}, {}), history: rows({}, {}), cycle: rows({}, {}) }},",
+                zone.name(),
+                standard.start,
+                standard.end,
+                history.start,
+                history.end,
+                cycle.start,
+                cycle.end
             );
         }
         println!("] }}");

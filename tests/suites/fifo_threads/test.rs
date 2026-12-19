@@ -11,8 +11,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, ThreadId};
 
 use jillclimb::{
-    Checkpoint, CompileOptions, ExecutionError, Fault, Host, Policy, Program, Realm, Resource,
-    SnapshotError, Value, compile,
+    CapturedCheckpoint, CompileOptions, ExecutionError, Fault, Host, Policy, Program, Realm,
+    Resource, SnapshotError, Value, compile,
 };
 use jillclimb_host::run;
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -87,7 +87,7 @@ impl AsMut<[u8]> for Block {
 
 struct Saved<'a> {
     output: Output,
-    checkpoint: Checkpoint,
+    checkpoint: CapturedCheckpoint,
     policy: &'a Policy,
     read: &'a Program<Vec<u8>>,
     encoding: Encoding,
@@ -104,7 +104,7 @@ impl Saved<'_> {
         .unwrap()
     }
 
-    fn finish(&self, realm: &Realm<'_, Service>) -> (Output, Checkpoint) {
+    fn finish(&self, realm: &Realm<'_, Service>) -> (Output, CapturedCheckpoint) {
         assert!(run(pin!(realm.run_next_job())).unwrap());
         assert!(run(pin!(realm.run_next_job())).unwrap());
         assert!(!run(pin!(realm.run_next_job())).unwrap());
@@ -165,7 +165,7 @@ impl Saved<'_> {
         }
     }
 
-    fn replay(&self, action: Action) -> (Output, Checkpoint) {
+    fn replay(&self, action: Action) -> (Output, CapturedCheckpoint) {
         let host = Service::default();
         let mut realm = self.open(&host);
         self.handoff(&host, &realm, action);

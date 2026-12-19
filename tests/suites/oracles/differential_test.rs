@@ -14,8 +14,8 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Capability, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    Host, HostBinding, HostCall, HostResult, Limit, ObjectHandle, Policy, Realm, Resource, Runtime,
-    StringId, Value, compile, export_cache, import_cache,
+    Host, HostBinding, HostDispatch, HostResult, Limit, ObjectHandle, Policy, Realm, Resource,
+    Runtime, StringHandle, Value, ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -31,7 +31,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn install_probe<'r>(realm: &'r Realm<'_, Self>) -> ObjectHandle<'r> {
+    fn install_probe(realm: &Realm<'_, Self>) -> ObjectHandle {
         let binding = HostBinding::Function {
             arity: 2,
             service: PROBE,
@@ -82,27 +82,24 @@ jillclimb_host::implement_storage!(Recorder);
 
 impl ExtensionHost for Recorder {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (host, service, call) = request.into_parts();
         assert_eq!(service, PROBE);
-        let arg = call
-            .arguments()
-            .first()
-            .copied()
-            .unwrap_or(Value::Undefined);
-        let text = primitive(arg, |id| utf16(call.string(id).unwrap()));
+        let arg = call.values().next().unwrap_or(ValueHandle::Undefined);
+        let text = primitive(arg, |_| {
+            utf16(call.string(jillclimb::HostInput::Argument(0)).unwrap())
+        });
         let count = {
-            let mut trace = self.trace.lock().unwrap();
+            let mut trace = host.trace.lock().unwrap();
             trace.events.push(format!("call:{text}"));
             trace.calls += 1;
             trace.calls
         };
         let result = if call.arguments().get(1) == Some(&Value::Boolean(true)) {
-            HostResult::Throw(arg)
+            call.throw_argument(0).unwrap()
         } else {
-            HostResult::Return(Value::Number(f64::from(count)))
+            HostResult::Return(jillclimb::Immediate::Number(f64::from(count)))
         };
         let mut ready = false;
         poll_fn(|cx| {
@@ -781,12 +778,12 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
     };
     if !grant_probe {
         let realm = Realm::new(&Local, &policy);
-        return completion(&realm, run(realm.execute(&program)));
+        return completion(&realm, run(realm.execute_value(&program)));
     }
     let host = Recorder::default();
     let realm = Realm::new(&host, &policy);
     Recorder::install_probe(&realm);
-    let outcome = completion(&realm, host.drive(realm.execute(&program)));
+    let outcome = completion(&realm, host.drive(realm.execute_value(&program)));
     host.trace.lock().unwrap().events.push(outcome);
     if let Err(error) = host.drain(&realm) {
         return error;
@@ -797,7 +794,7 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
 fn resume_jobs(
     host: &Recorder,
     realm: &Realm<'_, Recorder>,
-    probe: ObjectHandle<'_>,
+    probe: &jillclimb::OwnedObject<'_>,
     source: &str,
 ) -> Vec<u32> {
     let calls = host.trace.lock().unwrap().calls;
@@ -823,9 +820,12 @@ fn resume_jobs(
             &mut output.input(),
         ))
         .unwrap();
-        let result = denied.drive(unbound.call_object(
-            &unbound.trusted_restored_object(probe.id()).unwrap(),
-            Value::Undefined,
+        let local = unbound
+            .restored_object(checkpoint.object(probe.key()).unwrap())
+            .unwrap();
+        let result = denied.drive(unbound.call(
+            unbound.object_handle(&local).unwrap(),
+            ValueHandle::Undefined,
             &[],
         ));
         assert!(
@@ -838,6 +838,7 @@ fn resume_jobs(
             "{source} {result:?}"
         );
         assert_eq!(denied.trace.lock().unwrap().calls, 0);
+        drop(local);
         drop(unbound);
 
         // Service identity and response position stay with the host.
@@ -850,8 +851,12 @@ fn resume_jobs(
             &mut output.input(),
         ))
         .unwrap();
-        let probe = restored.trusted_restored_object(probe.id()).unwrap();
-        restored.bind_function(&probe, Some(PROBE)).unwrap();
+        let probe = restored
+            .restored_object(checkpoint.object(probe.key()).unwrap())
+            .unwrap();
+        restored
+            .bind_function(restored.object_handle(&probe).unwrap(), Some(PROBE))
+            .unwrap();
         assert_eq!(resumed.drain(&restored).unwrap(), jobs, "{source}");
         assert_eq!(
             resumed.trace.lock().unwrap().events.as_slice(),
@@ -873,7 +878,10 @@ fn resume_jobs(
     jobs
 }
 
-fn completion<H>(realm: &Realm<'_, H>, outcome: Result<Value, ExecutionError<H::Error>>) -> String
+fn completion<H>(
+    realm: &Realm<'_, H>,
+    outcome: Result<ValueHandle, ExecutionError<H::Error>>,
+) -> String
 where
     H: Runtime,
 {
@@ -891,14 +899,14 @@ where
     format!("{kind}:{result}")
 }
 
-fn primitive(value: Value, read_string: impl FnOnce(StringId) -> String) -> String {
+fn primitive(value: ValueHandle, read_string: impl FnOnce(StringHandle) -> String) -> String {
     match value {
-        Value::Undefined => "undefined".to_owned(),
-        Value::Null => "null".to_owned(),
-        Value::Boolean(value) => value.to_string(),
-        Value::Number(value) if value.is_nan() => "NaN".to_owned(),
-        Value::Number(value) => format!("f64:{:016x}", value.to_bits()),
-        Value::String(id) => read_string(id),
+        ValueHandle::Undefined => "undefined".to_owned(),
+        ValueHandle::Null => "null".to_owned(),
+        ValueHandle::Boolean(value) => value.to_string(),
+        ValueHandle::Number(value) if value.is_nan() => "NaN".to_owned(),
+        ValueHandle::Number(value) => format!("f64:{:016x}", value.to_bits()),
+        ValueHandle::String(id) => read_string(id),
         unexpected => format!("unexpected:{unexpected:?}"),
     }
 }
@@ -1154,8 +1162,10 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
             policy.set(Resource::VerifyWork, Limit::Finite(program.verify_work()));
             let host = Recorder::default();
             let realm = Realm::new(&host, &policy);
-            let probe = Recorder::install_probe(&realm);
-            let outcome = completion(&realm, host.drive(realm.execute(&program)));
+            let probe = realm
+                .retain_object(Recorder::install_probe(&realm))
+                .unwrap();
+            let outcome = completion(&realm, host.drive(realm.execute_value(&program)));
             host.trace.lock().unwrap().events.push(outcome);
             drop(program);
             let mut prefix = 0;
@@ -1166,7 +1176,7 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
                 prefix += 1;
             }
             let calls = host.trace.lock().unwrap().calls;
-            let jobs = resume_jobs(&host, &realm, probe, source);
+            let jobs = resume_jobs(&host, &realm, &probe, source);
             let trace = host.trace.lock().unwrap().events.join(" ");
             assert_eq!(trace, observe(source, strict, true), "{source}");
             writeln!(

@@ -48,7 +48,7 @@ fn scan(
         },
     )
     .unwrap();
-    let mut bytes = vec![0; image.bytes];
+    let mut bytes = vec![0; image.bytes()];
     Constant::String(Text { start: 0, len: 0 })
         .encode(&mut bytes[image.constant(ConstantId(0)).unwrap()])
         .unwrap();
@@ -110,4 +110,27 @@ fn isolated_verification() {
             Err(Fault::Exhausted(Resource::VerifyWork))
         );
     }
+}
+
+/// Overflow must leave the traversal charge unchanged.
+#[test]
+fn fixed_work_never_decreases() {
+    let mut image = Image::new(
+        0,
+        Layout {
+            registers: 1,
+            constants: 0,
+            instructions: 1,
+        },
+        Sections::default(),
+    )
+    .unwrap();
+    assert_eq!(image.work(), 2);
+    image.add_work(0).unwrap();
+    assert_eq!(image.work(), 2);
+    assert_eq!(image.add_work(usize::MAX), None);
+    assert_eq!(image.work(), 2);
+    image.add_work(usize::MAX - image.work()).unwrap();
+    assert_eq!(image.add_work(1), None);
+    assert_eq!(image.work(), usize::MAX);
 }

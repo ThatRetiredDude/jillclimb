@@ -1,0 +1,11 @@
+(module
+  (type (func))
+  (type (func))
+  (type (func))
+  (type (func))
+  (type (func))
+  (type (func))
+  (type (func))
+  (type (func))
+  (global (export "g") (mut i32)
+    (i32.const 1)))

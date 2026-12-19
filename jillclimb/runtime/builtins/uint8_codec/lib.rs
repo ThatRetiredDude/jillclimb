@@ -15,17 +15,42 @@ pub enum Decode {
 impl Decode {
     /// Determine the prefix to write, including when the following chunk
     /// causes a `SyntaxError`. Lookahead can extend past the reported prefix.
-    pub fn measure<H>(
+    pub fn measure<'a, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        input: &'a [u16],
+        maximum: usize,
+    ) -> Result<Decoded<'a>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let prefix = self.run(host, budget, input, maximum, None)?;
+        Ok(Decoded {
+            source: input.get(..prefix.read).ok_or(Fault::InvalidState)?,
+            codec: self,
+            written: prefix.written,
+            invalid: prefix.invalid,
+        })
+    }
+
+    /// Decode the complete input into unpublished storage. Discard that
+    /// storage on failure, including malformed input or an inexact size.
+    pub fn decode_exact<H>(
         self,
         host: &H,
         budget: &mut Budget,
         input: &[u16],
-        maximum: usize,
-    ) -> Result<Decoded, Fault<H::Error>>
+        out: &mut [u8],
+    ) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        self.run(host, budget, input, maximum, None)
+        let decoded = self.run(host, budget, input, usize::MAX, Some(out))?;
+        if decoded.invalid || decoded.written != out.len() || decoded.read != input.len() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
     }
 
     fn run<H>(
@@ -35,13 +60,12 @@ impl Decode {
         input: &[u16],
         maximum: usize,
         mut output: Option<&mut [u8]>,
-    ) -> Result<Decoded, Fault<H::Error>>
+    ) -> Result<Prefix, Fault<H::Error>>
     where
         H: Host,
     {
         budget.check(host)?;
-        let mut result = Decoded {
-            codec: self,
+        let mut result = Prefix {
             read: 0,
             written: 0,
             invalid: false,
@@ -110,24 +134,24 @@ impl Decode {
 }
 
 /// A prefix of the original immutable string. A malformed suffix is excluded.
-#[derive(Clone, Copy, Debug)]
-pub struct Decoded {
+#[derive(Debug)]
+pub struct Decoded<'a> {
+    source: &'a [u16],
     codec: Decode,
-    read: usize,
     written: usize,
     invalid: bool,
 }
 
-impl Decoded {
-    pub const fn read(self) -> usize {
-        self.read
+impl Decoded<'_> {
+    pub const fn read(&self) -> usize {
+        self.source.len()
     }
 
-    pub const fn written(self) -> usize {
+    pub const fn written(&self) -> usize {
         self.written
     }
 
-    pub const fn invalid(self) -> bool {
+    pub const fn invalid(&self) -> bool {
         self.invalid
     }
 
@@ -137,7 +161,6 @@ impl Decoded {
         self,
         host: &H,
         budget: &mut Budget,
-        input: &[u16],
         out: &mut [u8],
     ) -> Result<(), Fault<H::Error>>
     where
@@ -146,15 +169,14 @@ impl Decoded {
         if out.len() != self.written {
             return Err(Fault::Capacity);
         }
-        let prefix = input.get(..self.read).ok_or(Fault::InvalidState)?;
-        let decoded = self
-            .codec
-            .run(host, budget, prefix, usize::MAX, Some(out))?;
-        if decoded.invalid || decoded.written != self.written || decoded.read != self.read {
-            return Err(Fault::InvalidState);
-        }
-        Ok(())
+        self.codec.decode_exact(host, budget, self.source, out)
     }
+}
+
+struct Prefix {
+    read: usize,
+    written: usize,
+    invalid: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

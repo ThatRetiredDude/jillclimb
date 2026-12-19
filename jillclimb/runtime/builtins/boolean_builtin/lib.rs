@@ -5,40 +5,30 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{BooleanMethod, Intrinsic};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 /// Boolean data computed before looking up the new target's prototype.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    target: ObjectId,
-    boolean: bool,
-}
+pub struct Resume(PendingGetter<(jillclimb_constructor_prototype::Lookup, bool)>);
 
-impl Resume {
-    async fn construct<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        prototype: ObjectId,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        pin!(heap.reserve(host, budget, 1, 0)).await?;
-        let object = heap.create_object(
-            host,
-            budget,
-            ObjectKind::Boolean(self.boolean),
-            Some(prototype),
-        )?;
-        Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
-            object,
-        ))))
-    }
+async fn construct<H>(
+    boolean: bool,
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    prototype: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let object = heap.create_object(host, budget, ObjectKind::Boolean(boolean), Some(prototype))?;
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+        object,
+    ))))
 }
 
 /// Direct entry for callers without a guest callback stack.
@@ -69,6 +59,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.check(host)?;
     match method {
         BooleanMethod::Constructor => {
@@ -78,7 +69,6 @@ where
                     boolean,
                 ))));
             };
-            let resume = Resume { target, boolean };
             let step = pin!(jillclimb_constructor_prototype::begin(
                 host,
                 budget,
@@ -88,8 +78,10 @@ where
             ))
             .await?;
             match step {
-                Step::Ready(id) => pin!(resume.construct(host, budget, heap, id)).await,
-                Step::Invoke(step) => Ok(step.map_resume(|()| resume)),
+                Step::Ready(id) => pin!(construct(boolean, host, budget, heap, id)).await,
+                Step::Invoke(step) => {
+                    step.try_map_resume(|lookup| heap.suspend_getter((lookup, boolean)).map(Resume))
+                }
             }
         }
         BooleanMethod::ValueOf | BooleanMethod::ToString => {
@@ -129,21 +121,15 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let (lookup, boolean) = next.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     match result {
         Ok(value) => {
-            let Some(id) = jillclimb_constructor_prototype::finish(
-                host,
-                budget,
-                heap,
-                next.target,
-                value,
-                Intrinsic::BooleanPrototype,
-            )?
-            else {
+            let Some(id) = lookup.finish(host, budget, heap, value)? else {
                 return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
             };
-            pin!(next.construct(host, budget, heap, id)).await
+            pin!(construct(boolean, host, budget, heap, id)).await
         }
         Err(thrown) => {
             heap.check_value(thrown)?;

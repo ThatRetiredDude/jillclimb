@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_json_output::{Children, Key, Member};
+use jillclimb_json_output::{Children, Frame, Key, Member, Source};
 use jillclimb_json_work::{Entry, JsonHost, Work};
 use jillclimb_own_properties::Properties;
 use jillclimb_policy::{Budget, Fault};
@@ -21,7 +21,8 @@ pub enum Step {
 impl Step {
     fn length(step: jillclimb_array_length::Step) -> Self {
         match step {
-            jillclimb_array_length::Step::Length(length) => Self::Ready(Children::Array {
+            jillclimb_array_length::Step::Length(length) => Self::Ready(Children::Indexed {
+                source: Source::Elements,
                 next: 0,
                 end: length.get(),
             }),
@@ -32,7 +33,7 @@ impl Step {
     }
 
     fn names<H>(
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         step: CallStep<jillclimb_own_properties::Resume>,
     ) -> Result<Self, Fault<H::Error>>
     where
@@ -69,6 +70,22 @@ impl Resume {
     }
 }
 
+/// A child cannot be the synthetic root. Its holder is the
+/// container that owns the enumeration.
+pub enum Child {
+    Element(usize),
+    Property(Key),
+}
+
+impl Child {
+    pub fn of(self, frame: &Frame) -> Option<Member> {
+        match self {
+            Self::Element(index) => Some(Member::Element(frame.object, index)),
+            Self::Property(key) => frame.property(key),
+        }
+    }
+}
+
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
@@ -82,7 +99,8 @@ where
 {
     let kind = heap.kind(object)?;
     if let ObjectKind::Array { length, .. } = kind {
-        return Ok(Step::Ready(Children::Array {
+        return Ok(Step::Ready(Children::Indexed {
+            source: Source::Elements,
             next: 0,
             end: usize::try_from(length).map_err(|_| Fault::Overflow)?,
         }));
@@ -116,7 +134,8 @@ where
     } else {
         pin!(work.names(host, budget, heap, object)).await?
     };
-    Ok(Step::Ready(Children::Names {
+    Ok(Step::Ready(Children::Indexed {
+        source: Source::Names,
         next: names.start,
         end: names.end,
     }))
@@ -157,32 +176,33 @@ pub fn member<H>(
     budget: &mut Budget,
     heap: &Heap<H>,
     work: &Work<H>,
-    object: ObjectId,
     cursor: &mut Children,
-) -> Result<Option<Member>, Fault<H::Error>>
+) -> Result<Option<Child>, Fault<H::Error>>
 where
     H: JsonHost,
 {
     let member = match cursor {
-        Children::Array { next, end } if *next < *end => {
-            let member = Member::Element(object, *next);
+        Children::Indexed { source, next, end } => {
+            if *next >= *end {
+                return Ok(None);
+            }
+            let member = match source {
+                Source::Elements => Child::Element(*next),
+                Source::Names => {
+                    let Entry::Key(key) = work.read(*next)? else {
+                        return Err(Fault::InvalidState);
+                    };
+                    Child::Property(key)
+                }
+            };
             *next = next.checked_add(1).ok_or(Fault::Overflow)?;
             member
         }
-        Children::Names { next, end } if *next < *end => {
-            let (Entry::Key(key) | Entry::Listed(key, ..)) = work.read(*next)? else {
-                return Err(Fault::InvalidState);
-            };
-            *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-            Member::Property(object, key)
-        }
         Children::Captured(array) => match array.next(host, budget, heap)? {
-            Some(PropertyKey::String(id)) => Member::Property(object, Key::Name(id)),
+            Some(PropertyKey::String(id)) => Child::Property(Key::Name(id)),
             Some(PropertyKey::Symbol(_)) => return Err(Fault::InvalidState),
             None => return Ok(None),
         },
-        Children::Array { .. } | Children::Names { .. } => return Ok(None),
-        Children::None => return Err(Fault::InvalidState),
     };
     Ok(Some(member))
 }

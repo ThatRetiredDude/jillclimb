@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/date",
         "//jillclimb/runtime/builtins/date_style",
         "//jillclimb/runtime/builtins/display_style",
         "//jillclimb/runtime/builtins/duration_style",
@@ -21,7 +22,9 @@ interpreter_library(
         "//jillclimb/runtime/gc",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/weak_cell",
+        "//lib/runtime/identity",
     ],
 )

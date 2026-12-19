@@ -14,6 +14,8 @@ cases.every(([ctor, args]) => {
   target.prototype = 123;
   const a = Reflect.construct(ctor, args, target);
   const b = Reflect.construct(ctor, args, target.bind(null));
+  const proxy = new Proxy(ctor.bind(null), {});
+  const wrapped = new proxy(...args);
   target.prototype = Object.prototype;
   const c = Reflect.construct(ctor, args, target);
   class Derived extends ctor {}
@@ -25,6 +27,7 @@ cases.every(([ctor, args]) => {
     && d instanceof Derived && d instanceof ctor
     && Object.getPrototypeOf(a) === ctor.prototype
     && Object.getPrototypeOf(b) === ctor.prototype
+    && Object.getPrototypeOf(wrapped) === ctor.prototype
     && Object.getPrototypeOf(c) === Object.prototype
     && Object.getPrototypeOf(ctor.prototype) === Object.prototype;
 });

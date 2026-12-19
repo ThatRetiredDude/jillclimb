@@ -12,7 +12,6 @@ interpreter_library(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/descriptor_value",
         "//jillclimb/runtime/heap",
-        "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/key_list",
         "//jillclimb/runtime/key_scope",
         "//jillclimb/runtime/policy",

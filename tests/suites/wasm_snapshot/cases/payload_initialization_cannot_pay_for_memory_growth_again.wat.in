@@ -1,0 +1,4 @@
+(module (memory (export "mem") 0)
+           (type $a (array i32))
+           (tag (export "tag") (param i32))
+           (func (export "make") (drop (array.new_default $a (i32.const {CELLS})))))

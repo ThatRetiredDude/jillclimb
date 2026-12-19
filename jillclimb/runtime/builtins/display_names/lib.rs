@@ -7,7 +7,7 @@ use core::iter::once;
 
 use jillclimb_canonical_tag::{Error, canonicalize_with};
 use jillclimb_display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
-use jillclimb_language_tag::{LanguageField, LanguageTag, Work, synchronous, type_with};
+use jillclimb_language_tag::{Immediate, LanguageField, LanguageTag, Work, synchronous, type_with};
 use jillclimb_number_unit::Currency;
 
 const LABELS: &Labels = &include!("tables.in");
@@ -222,9 +222,10 @@ pub fn of<E>(
     settings: Settings,
     input: &[u16],
     output: Option<&mut [u16]>,
-    mut step: impl FnMut() -> Result<(), E>,
+    step: impl FnMut() -> Result<(), E>,
 ) -> Result<Name, Error<E>> {
-    synchronous(of_with(settings, input, output, &mut step)).unwrap_or(Err(Error::Overflow))
+    synchronous(of_with(settings, input, output, &mut Immediate(step)))
+        .unwrap_or(Err(Error::Overflow))
 }
 
 pub async fn of_with<E>(

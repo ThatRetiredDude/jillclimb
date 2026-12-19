@@ -5,9 +5,10 @@ use core::pin::pin;
 
 use jillclimb_activation_site::{Site, site};
 use jillclimb_call::ErrorKind;
+use jillclimb_cursor::FrameReturn;
 use jillclimb_frames::{Arguments, Stack, StackHost};
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
-use jillclimb_jobs::{Callbacks, JobHost, Jobs, Request, Requests, Resumption};
+use jillclimb_jobs::{Callbacks, JobHost, Jobs, Request, Resumption};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_promise_objects::Capability;
@@ -30,7 +31,7 @@ where
 impl<H> Generators<'_, H>
 where
     H: HeapHost
-        + JobHost
+        + JobHost<RequestOwner = jillclimb_heap::RequestOwner>
         + ProgramHost
         + StackHost<Activation, StackError = <H as Host>::Error>
         + SuspensionAccess<Activation>,
@@ -40,14 +41,14 @@ where
         stack: &mut Stack<'_, H, Activation>,
         action: Pull,
     ) -> Result<Flow, Fault<H::Error>> {
-        let (owner, result, done, mut queue) = match action {
+        let (owner, result, done, state) = match action {
             Pull::Call(request) => return pin!(self.call(stack, request)).await,
             Pull::More(owner) => return pin!(self.more(stack, owner)).await,
             Pull::Yield(owner, value) => {
-                let AsyncGenerator::Executing(queue) = self.state(owner)? else {
+                let state @ AsyncGenerator::Executing(_) = self.state(owner)? else {
                     return Err(Fault::InvalidState);
                 };
-                (owner, Ok(value), false, queue)
+                (owner, Ok(value), false, state)
             }
             Pull::Finish(owner, result) => {
                 // AsyncGeneratorStart removes the body context before
@@ -56,34 +57,24 @@ where
                     return Err(Fault::InvalidState);
                 };
                 self.heap.enter_realm(caller.realm())?;
-                let AsyncGenerator::Executing(queue) = self.state(owner)? else {
+                let state @ AsyncGenerator::Executing(_) = self.state(owner)? else {
                     return Err(Fault::InvalidState);
                 };
-                (owner, result, true, queue)
+                (owner, result, true, state)
             }
             Pull::Returned(owner, result) => {
-                let AsyncGenerator::Draining(queue) = self.state(owner)? else {
+                let state @ AsyncGenerator::Draining(_) = self.state(owner)? else {
                     return Err(Fault::InvalidState);
                 };
-                (owner, result, true, queue)
+                (owner, result, true, state)
             }
         };
         // A resolving function can run a guest getter. Unlink first and
         // keep the executing/draining state visible until that call returns.
-        let mut callbacks = None;
-        self.heap
-            .transition(self.host, stack.budget(), owner, |budget| {
-                let request = self
-                    .jobs
-                    .pop_request(self.host, budget, owner, &mut queue)?;
-                callbacks = Some(request.callbacks);
-                Ok(ObjectKind::AsyncGenerator(if done {
-                    AsyncGenerator::Draining(queue)
-                } else {
-                    AsyncGenerator::Executing(queue)
-                }))
-            })?;
-        let callbacks = callbacks.ok_or(Fault::InvalidState)?;
+        let callbacks = self
+            .heap
+            .edit_async_generator(self.host, stack.budget(), owner, state)?
+            .complete(self.jobs, done)?;
         pin!(self.settle(stack, callbacks, result, done, AfterAsync::More(owner))).await
     }
 
@@ -138,19 +129,24 @@ where
         request: Request,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        if state == AsyncGenerator::SuspendedStart
-            && !matches!(request.completion, Resumption::Next(_))
-        {
-            self.heap
-                .transition(host, stack.budget(), owner, |budget| {
-                    self.suspensions
-                        .discard(host, budget, owner)
-                        .map_err(Fault::widen)?;
-                    Ok(ObjectKind::AsyncGenerator(AsyncGenerator::Completed))
-                })?;
-            state = AsyncGenerator::Completed;
-        }
-        if state == AsyncGenerator::Completed
+        let action = match state {
+            AsyncGenerator::SuspendedStart => match request.completion {
+                Resumption::Next(_) => Enqueue::Resume(Injection::Start),
+                Resumption::Return(_) | Resumption::Throw(_) => {
+                    self.suspensions.close(
+                        self.heap
+                            .edit_async_generator(host, stack.budget(), owner, state)?
+                            .prepare_close()?,
+                    )?;
+                    state = AsyncGenerator::Completed;
+                    Enqueue::Completed
+                }
+            },
+            AsyncGenerator::SuspendedYield => Enqueue::Resume(Injection::Yield(request.completion)),
+            AsyncGenerator::Completed => Enqueue::Completed,
+            AsyncGenerator::Executing(_) | AsyncGenerator::Draining(_) => Enqueue::Active,
+        };
+        if matches!(action, Enqueue::Completed)
             && let Some(result) = completed(request.completion)
         {
             return pin!(self.settle(
@@ -162,40 +158,16 @@ where
             ))
             .await;
         }
-        let mut queue = match state {
-            AsyncGenerator::Executing(q) | AsyncGenerator::Draining(q) => q,
-            AsyncGenerator::SuspendedStart
-            | AsyncGenerator::SuspendedYield
-            | AsyncGenerator::Completed => Requests::EMPTY,
-        };
         pin!(self.jobs.reserve(host, stack.budget())).await?;
         self.heap
-            .transition(host, stack.budget(), owner, |budget| {
-                self.jobs
-                    .push_request(host, budget, owner, &mut queue, request)?;
-                let updated = if matches!(
-                    state,
-                    AsyncGenerator::Draining(_) | AsyncGenerator::Completed
-                ) {
-                    AsyncGenerator::Draining(queue)
-                } else {
-                    AsyncGenerator::Executing(queue)
-                };
-                Ok(ObjectKind::AsyncGenerator(updated))
-            })?;
-        match state {
-            AsyncGenerator::Executing(_) | AsyncGenerator::Draining(_) => {
-                Ok(Flow::Complete(None, Ok(Value::Undefined)))
-            }
-            AsyncGenerator::Completed => Ok(Flow::Async(Async::Generator(Pull::More(owner)))),
-            AsyncGenerator::SuspendedStart | AsyncGenerator::SuspendedYield => {
+            .edit_async_generator(host, stack.budget(), owner, state)?
+            .enqueue(self.jobs, request)?;
+        match action {
+            Enqueue::Active => Ok(Flow::Complete(None, Ok(Value::Undefined))),
+            Enqueue::Completed => Ok(Flow::Async(Async::Generator(Pull::More(owner)))),
+            Enqueue::Resume(injection) => {
                 pin!(self.suspensions.resume(host, stack, owner)).await?;
-                self.inject(
-                    stack,
-                    owner,
-                    request.completion,
-                    state == AsyncGenerator::SuspendedStart,
-                )
+                self.inject(stack, owner, injection)
             }
         }
     }
@@ -208,18 +180,19 @@ where
         owner: ObjectId,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        match self.state(owner)? {
+        let state = self.state(owner)?;
+        match state {
             AsyncGenerator::Executing(queue) => {
-                if let Some(request) = self.jobs.first_request(owner, queue)? {
-                    return self.inject(stack, owner, request.completion, false);
+                if let Some(request) = queue.first(self.jobs, owner)? {
+                    return self.inject(stack, owner, Injection::Yield(request.completion));
                 }
-                self.heap.transition(host, stack.budget(), owner, |_| {
-                    Ok(ObjectKind::AsyncGenerator(AsyncGenerator::SuspendedYield))
-                })?;
+                self.heap
+                    .edit_async_generator(host, stack.budget(), owner, state)?
+                    .rest()?;
                 pin!(self.suspensions.suspend(host, stack, owner)).await?;
             }
             AsyncGenerator::Draining(queue) => {
-                if let Some(request) = self.jobs.first_request(owner, queue)? {
+                if let Some(request) = queue.first(self.jobs, owner)? {
                     if let Resumption::Return(value) = request.completion {
                         let native =
                             Activation::Native(Native::awaiting_return(self.heap.realm(), owner));
@@ -229,9 +202,9 @@ where
                     let result = completed(request.completion).ok_or(Fault::InvalidState)?;
                     return Ok(Flow::Async(Async::Generator(Pull::Returned(owner, result))));
                 }
-                self.heap.transition(host, stack.budget(), owner, |_| {
-                    Ok(ObjectKind::AsyncGenerator(AsyncGenerator::Completed))
-                })?;
+                self.heap
+                    .edit_async_generator(host, stack.budget(), owner, state)?
+                    .rest()?;
             }
             AsyncGenerator::SuspendedStart
             | AsyncGenerator::SuspendedYield
@@ -246,36 +219,19 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         owner: ObjectId,
-        completion: Resumption,
-        start: bool,
+        injection: Injection,
     ) -> Result<Flow, Fault<H::Error>> {
         let view = stack.top()?;
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
         };
-        if cursor.generator != Some(owner)
-            || cursor.async_body.is_some()
-            || cursor.destination.is_some()
-        {
+        if !matches!(cursor.returns, FrameReturn::AsyncGenerator(id) if id == owner) {
             return Err(Fault::InvalidState);
         }
         let instruction = site(self.heap, self.programs, *cursor, view.registers.len())?;
-        if start {
-            if !matches!(instruction, Site::Start { asynchronous: true })
-                || !matches!(completion, Resumption::Next(_))
-            {
-                return Err(Fault::InvalidState);
-            }
-        } else {
-            let Site::Yield {
-                dst,
-                asynchronous: true,
-                ..
-            } = instruction
-            else {
-                return Err(Fault::InvalidState);
-            };
-            match completion {
+        match (injection, instruction) {
+            (Injection::Start, Site::Start { asynchronous: true }) => {}
+            (Injection::Yield(completion), Site::AsyncYield { dst, .. }) => match completion {
                 Resumption::Next(value) => write(view.registers, dst, value)?,
                 Resumption::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
                 Resumption::Return(value) => {
@@ -284,7 +240,8 @@ where
                     self.heap.enter_realm(self.heap.realm_of(owner)?)?;
                     return Ok(Flow::Async(Async::Value(value)));
                 }
-            }
+            },
+            _ => return Err(Fault::InvalidState),
         }
         cursor.advance()?;
         Ok(Flow::Run)
@@ -319,6 +276,19 @@ where
         ))
         .await
     }
+}
+
+enum Enqueue {
+    Resume(Injection),
+    Active,
+    Completed,
+}
+
+/// Only a yield receives a completion. An abrupt request on a fresh
+/// generator closes it without ever entering the body.
+enum Injection {
+    Start,
+    Yield(Resumption),
 }
 
 const fn completed(request: Resumption) -> Option<Result<Value, Value>> {

@@ -4,10 +4,10 @@
 
 use jillclimb_bootstrap::initialize;
 use jillclimb_error_object::{Aggregate, Details, Diagnostic, TypeMessage, suppressed};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -66,7 +66,7 @@ fn disposal() {
     assert_eq!(field(&heap, &mut budget, id, "message"), None);
 }
 
-fn setup(policy: &Policy) -> (Heap<Local>, Budget, ObjectId) {
+fn setup(policy: &Policy) -> (OwnedHeap<Local>, OwnedBudget, ObjectId) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     ready(heap.reserve(&Local, &mut budget, 16, 48)).unwrap();
@@ -114,20 +114,24 @@ fn publication_boundaries() {
 #[test]
 fn diagnostic_cutoffs() {
     let mut policy = Policy::permissive();
-    let mut budget = Budget::new(&policy);
-    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
-    let value = Value::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap());
-    let count = heap.slot_count().unwrap();
+    let mut initial = Budget::new(&policy);
+    let template = ready(initialize(&Local, &mut initial)).unwrap();
+    let value = Value::Symbol(template.well_known(WellKnownSymbol::Iterator).unwrap());
+    let count = template.slot_count().unwrap();
     for fuel in 0..1024 {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(template.duplicate(&Local, budget.host_setup().budget())).unwrap();
         let message = TypeMessage {
             before: "[",
             value,
             after: "]",
         };
-        match ready(message.create(&Local, &mut Budget::new(&policy), &mut heap)) {
+        match ready(message.create(&Local, &mut budget, &mut heap)) {
             Ok(id) => {
-                let Some(Value::String(text)) = field(&heap, &mut budget, id, "message") else {
+                let Some(Value::String(text)) =
+                    field(&heap, budget.host_setup().budget(), id, "message")
+                else {
                     panic!("missing message")
                 };
                 assert_eq!(
@@ -187,7 +191,7 @@ fn shared_message_at_capacity() {
     }
 }
 
-fn with_root(policy: &Policy, root: Intrinsic) -> (Heap<Local>, Budget, ObjectId) {
+fn with_root(policy: &Policy, root: Intrinsic) -> (OwnedHeap<Local>, OwnedBudget, ObjectId) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 20;

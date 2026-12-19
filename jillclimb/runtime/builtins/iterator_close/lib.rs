@@ -3,7 +3,7 @@
 #![no_std]
 
 use jillclimb_call::{BuiltinStep, CallStep};
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{Heap, HeapHost, PendingGetter};
 use jillclimb_iterator_record::Closing;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
@@ -11,7 +11,7 @@ use jillclimb_value::{ObjectId, Value};
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     remaining: u32,
-    closing: Closing,
+    closing: PendingGetter<Closing>,
 }
 
 impl Resume {
@@ -33,7 +33,7 @@ pub struct CloseAll {
 
 enum State {
     Start(BuiltinStep),
-    Returned(Closing, Result<Value, Value>),
+    Returned(PendingGetter<Closing>, Result<Value, Value>),
 }
 
 impl CloseAll {
@@ -48,24 +48,22 @@ impl CloseAll {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
-        at: impl Fn(u32) -> Result<Option<ObjectId>, Fault<H::Error>>,
+        heap: &mut Heap<H>,
+        at: impl Fn(&Heap<H>, u32) -> Result<Option<ObjectId>, Fault<H::Error>>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         budget.check(host)?;
+        heap.check_payer(budget)?;
         let mut completion = match self.state {
             State::Start(value) => value,
             State::Returned(closing, result) => {
-                let step = closing.resume(host, budget, heap, result)?;
+                let step = closing.enter(heap)?.resume(host, budget, heap, result)?;
                 match step {
                     CallStep::Complete(value) => value,
                     CallStep::Call { .. } | CallStep::Forward { .. } => {
-                        return Ok(step.map_resume(|closing| Resume {
-                            remaining: self.remaining,
-                            closing,
-                        }));
+                        return suspend(heap, self.remaining, step);
                     }
                 }
             }
@@ -76,7 +74,7 @@ impl CloseAll {
         let mut completed = None;
         for remaining in (0..self.remaining).rev() {
             budget.charge_fuel(host, 1).await?;
-            let Some(object) = at(remaining)? else {
+            let Some(object) = at(heap, remaining)? else {
                 continue;
             };
             if completed == Some(object) {
@@ -89,11 +87,28 @@ impl CloseAll {
                     completion = outcome;
                 }
                 CallStep::Call { .. } | CallStep::Forward { .. } => {
-                    return Ok(step.map_resume(|closing| Resume { remaining, closing }));
+                    return suspend(heap, remaining, step);
                 }
             }
         }
         budget.check(host)?;
         Ok(CallStep::Complete(completion))
     }
+}
+
+/// Both a return getter and its resulting call retain heap-local values.
+fn suspend<H>(
+    heap: &mut Heap<H>,
+    remaining: u32,
+    step: CallStep<Closing>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    step.try_map_resume(|closing| {
+        Ok(Resume {
+            remaining,
+            closing: heap.suspend_getter(closing)?,
+        })
+    })
 }

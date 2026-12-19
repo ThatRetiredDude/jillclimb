@@ -12,7 +12,7 @@ use jillclimb_coerce::to_number;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_typed_array::{Buffer, Error, Transfer};
+use jillclimb_typed_array::{Buffer, Error};
 use jillclimb_value::{ObjectId, Value};
 
 /// Synchronous argument processing before requesting any storage. The VM
@@ -65,7 +65,7 @@ impl<H: HeapHost + BufferHost> Inputs<'_, H> {
         Ok(Backing {
             object,
             id,
-            shape: self.buffers.shape(self.host, id)?,
+            shape: self.heap.buffer_shape(self.host, self.buffers, id)?,
         })
     }
 }
@@ -95,8 +95,7 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
         }
     }
 
-    /// Publish the object and its backing together. Transfer detaches
-    /// the source only after all fallible storage requests have succeeded.
+    /// Publish the object and its backing together.
     pub async fn create(
         &mut self,
         shape: Buffer,
@@ -117,16 +116,11 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
             }))
             .await?;
         }
-        pin!(self.heap.reserve(host, prepared.budget(), 1, 0)).await?;
-        let mut batch = self.heap.batch();
-        let kind = ObjectKind::ArrayBuffer(prepared.id());
-        let object = batch.create_object(host, prepared.budget(), kind, Some(prototype))?;
-        match source {
-            Source::Transfer(id, mode) => prepared.commit_transfer(id, mode)?,
-            Source::Empty | Source::Slice(..) => prepared.commit()?,
-        };
-        batch.commit();
-        Ok(object)
+        pin!(
+            self.heap
+                .publish_buffer(prepared.ready(), Some(prototype), None)
+        )
+        .await
     }
 
     /// Replace the requested prefix of an existing species result. Shrinkage
@@ -143,7 +137,10 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
         if size == 0 {
             return Ok(());
         }
-        let length = self.buffers.shape(host, source)?.byte_length();
+        let length = self
+            .heap
+            .buffer_shape(host, self.buffers, source)?
+            .byte_length();
         let size = size.min(length.saturating_sub(start));
         if size == 0 {
             return Ok(());
@@ -158,7 +155,6 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
 pub enum Source {
     Empty,
     Slice(BufferId, usize),
-    Transfer(BufferId, Transfer),
 }
 
 /// Buffer argument errors throw in guest code. Resource and storage

@@ -68,10 +68,7 @@ fn publish(policy: &Policy, left: usize) -> bool {
         .unwrap();
     let key = PropertyKey::String(heap.intern_str(&host, &mut budget, "p").unwrap());
     let desc = Partial {
-        change: Change::Accessor {
-            get: Some(Some(get)),
-            set: None,
-        },
+        change: Change::Getter(Some(get)),
         ..Partial::default()
     };
     assert!(heap.define(&host, &mut budget, proto, key, desc).unwrap());

@@ -11,20 +11,23 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, OwnedHeap};
 use jillclimb_intrinsic::{Builtin, Intrinsic, JsonMethod, WellKnownSymbol};
-use jillclimb_json_builtin::{JsonHost, JsonRecord, call};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_json_builtin::{Edit, JsonHost, JsonRecord, call};
+use jillclimb_policy::{Budget, Fault, Host, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
 struct TestHost {
+    replace_text: Option<Arc<AtomicBool>>,
+    reorder: bool,
     depth: Option<usize>,
     request: Mutex<Request>,
     skip: AtomicUsize,
     cancelled: Arc<AtomicBool>,
     cancel_drop: Arc<AtomicBool>,
+    panic_drop: Arc<AtomicBool>,
 }
 
 impl Host for TestHost {
@@ -37,14 +40,17 @@ impl Host for TestHost {
 
 impl HeapHost for TestHost {
     type HeapSlots = Vec<HeapSlot>;
-    type StringUnits = Vec<u16>;
+    type StringUnits = Units;
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Refusal> {
         Ok(vec![HeapSlot::default(); count])
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Refusal> {
-        Ok(vec![0; count])
+        Ok(Units {
+            replace: self.replace_text.clone(),
+            text: vec![0; count],
+        })
     }
 }
 
@@ -52,6 +58,9 @@ impl JsonHost for TestHost {
     type JsonBuffer = Scratch;
 
     fn max_json_depth(&self) -> usize {
+        if let Some(replace) = &self.replace_text {
+            replace.store(true, Relaxed);
+        }
         self.depth.unwrap_or(usize::MAX)
     }
 
@@ -77,17 +86,51 @@ impl JsonHost for TestHost {
             }
         };
         Ok(Scratch {
+            reorder: self.reorder,
+            // Swap only after both scalar output rows have been filled.
+            swap_at: if self.reorder && count == 4 { 4 } else { 0 },
             records: vec![JsonRecord::default(); count],
             cancelled: Arc::clone(&self.cancelled),
             cancel_drop: Arc::clone(&self.cancel_drop),
+            panic_drop: Arc::clone(&self.panic_drop),
         })
     }
 }
 
+struct Units {
+    replace: Option<Arc<AtomicBool>>,
+    text: Vec<u16>,
+}
+
+impl AsRef<[u16]> for Units {
+    fn as_ref(&self) -> &[u16] {
+        // "[[[]]] " has the same length and node count as "[[],[]]".
+        const DEEPER: &[u16] = &[91, 91, 91, 93, 93, 93, 32];
+        if self
+            .replace
+            .as_ref()
+            .is_some_and(|f| f.swap(false, Relaxed))
+            && self.text.len() == DEEPER.len()
+        {
+            return DEEPER;
+        }
+        &self.text
+    }
+}
+
+impl AsMut<[u16]> for Units {
+    fn as_mut(&mut self) -> &mut [u16] {
+        &mut self.text
+    }
+}
+
 struct Scratch {
+    reorder: bool,
+    swap_at: usize,
     records: Vec<JsonRecord>,
     cancelled: Arc<AtomicBool>,
     cancel_drop: Arc<AtomicBool>,
+    panic_drop: Arc<AtomicBool>,
 }
 impl AsRef<[JsonRecord]> for Scratch {
     fn as_ref(&self) -> &[JsonRecord] {
@@ -96,11 +139,24 @@ impl AsRef<[JsonRecord]> for Scratch {
 }
 impl AsMut<[JsonRecord]> for Scratch {
     fn as_mut(&mut self) -> &mut [JsonRecord] {
+        if self.reorder
+            && let [root, first, second] = self.records.as_mut_slice()
+            && root.parsed().is_some()
+        {
+            std::mem::swap(first, second);
+        }
+        if self.swap_at > 0 {
+            self.swap_at -= 1;
+            if self.swap_at == 0 {
+                self.records.swap(1, 2);
+            }
+        }
         &mut self.records
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        assert!(!self.panic_drop.swap(false, Relaxed), "scratch drop");
         if self.cancel_drop.swap(false, Relaxed) {
             self.cancelled.store(true, Relaxed);
         }
@@ -131,8 +187,8 @@ impl std::error::Error for Refusal {}
 
 struct Fixture {
     host: TestHost,
-    budget: Budget,
-    heap: Heap<TestHost>,
+    budget: OwnedBudget,
+    heap: OwnedHeap<TestHost>,
 }
 
 impl Fixture {
@@ -877,7 +933,6 @@ fn integer_input_publication() {
         let mut scope = jillclimb_json_builtin::WorkScope::new(&mut test.budget);
         let (budget, work) = scope.split();
         let memory = budget.used(Resource::MemoryBytes);
-        let context = || jillclimb_json_builtin::Context::new(&test.host, integers.view().unwrap());
         for skip in [0, 1] {
             for request in [
                 Request::Refuse,
@@ -889,7 +944,8 @@ fn integer_input_publication() {
                 *test.host.request.lock().unwrap() = request;
                 {
                     let future = jillclimb_json_builtin::begin(
-                        context(),
+                        jillclimb_json_builtin::Context::new(&test.host, budget, &mut integers)
+                            .unwrap(),
                         budget,
                         &mut test.heap,
                         work,
@@ -917,7 +973,7 @@ fn integer_input_publication() {
         }
         *test.host.request.lock().unwrap() = Request::Exact;
         let result = ready(jillclimb_json_builtin::begin(
-            context(),
+            jillclimb_json_builtin::Context::new(&test.host, budget, &mut integers).unwrap(),
             budget,
             &mut test.heap,
             work,
@@ -936,7 +992,7 @@ fn integer_input_publication() {
                 .is_none()
         );
         let result = ready(jillclimb_json_builtin::begin(
-            context(),
+            jillclimb_json_builtin::Context::new(&test.host, budget, &mut integers).unwrap(),
             budget,
             &mut test.heap,
             work,
@@ -962,27 +1018,7 @@ fn integer_input_publication() {
 #[test]
 fn conversion_precedes_json_syntax() {
     let mut test = Fixture::new(&Policy::default());
-    let input = test.parse("{}");
-    let function = test.callable();
-    ready(test.heap.reserve(&test.host, &mut test.budget, 2, 0)).unwrap();
-    let hook = test
-        .heap
-        .create_symbol(&test.host, &mut test.budget, None)
-        .unwrap();
-    test.heap
-        .install_symbol(WellKnownSymbol::ToPrimitive, hook)
-        .unwrap();
-    assert!(
-        test.heap
-            .define(
-                &test.host,
-                &mut test.budget,
-                object(input),
-                PropertyKey::Symbol(hook),
-                Descriptor::data(Value::Object(function)).into()
-            )
-            .unwrap()
-    );
+    let (input, function) = coercible_input(&mut test);
     let params = [input];
     for (method, response) in [
         (JsonMethod::Parse, Err(input)),
@@ -1021,7 +1057,6 @@ fn conversion_precedes_json_syntax() {
             &mut test.heap,
             work,
             resume,
-            arguments(&params),
             response,
         ))
         .unwrap();
@@ -1058,7 +1093,10 @@ fn scoped_work() {
         {
             let mut scope = jillclimb_json_builtin::WorkScope::new(&mut test.budget);
             let (budget, work) = scope.split();
-            let outer = ready(work.extend(&test.host, budget, 2)).unwrap();
+            for _ in 0..2 {
+                ready(work.push(&test.host, budget, Edit::Empty)).unwrap();
+            }
+            let outer = 0..work.end();
             *test.host.request.lock().unwrap() = Request::Suspend;
             {
                 let future = jillclimb_json_builtin::begin(
@@ -1315,7 +1353,6 @@ fn deep_postorder_callbacks() {
                     &mut test.heap,
                     work,
                     resume,
-                    arguments(&params),
                     Ok(value),
                 ))
                 .unwrap();
@@ -1363,7 +1400,6 @@ fn cancellation_during_final_reviver_cleanup() {
                 &mut t.heap,
                 work,
                 resume,
-                arguments(&params),
                 reply,
             ));
             assert_eq!(work.end(), 0);
@@ -1482,7 +1518,6 @@ fn callable_replacer_storage_and_cleanup() {
             &mut t.heap,
             work,
             resume,
-            arguments(&args),
             Ok(Value::Number(234_567.0)),
         ));
         assert!(matches!(step, Err(Fault::Cancelled)));
@@ -1497,4 +1532,356 @@ fn callable_replacer_storage_and_cleanup() {
                 .is_none()
         );
     }
+}
+
+/// Original rows and suspended revivers must fit their scratch and VM slot budgets.
+#[test]
+fn compact_json_records() {
+    const MAX_RECORD_BYTES: usize = 96;
+    assert!(size_of::<jillclimb_json_builtin::Resume>() <= 160);
+    assert!(size_of::<jillclimb_json_builtin::JsonRecord>() <= MAX_RECORD_BYTES);
+}
+
+/// A changed mutable host view cannot replace measured parse tokens.
+#[test]
+fn materialize_measured_records() {
+    let mut test = Fixture::new(&Policy::default());
+    test.host.reorder = true;
+    let root = object(test.parse(r#"{"x":false,"x":true}"#));
+    assert_eq!(test.data(root, "x"), Value::Boolean(true));
+}
+
+/// Admission must parse the same text whose depth satisfied the host bound.
+#[test]
+fn parse_measured_depth() {
+    let mut test = Fixture::new(&Policy::default());
+    test.host.replace_text = Some(Arc::new(AtomicBool::new(false)));
+    test.host.depth = Some(2);
+    let root = object(test.parse("[[],[]]"));
+    let ObjectKind::Array { length, .. } = test.heap.kind(root).unwrap() else {
+        panic!("expected an array")
+    };
+    assert_eq!(length, 2);
+}
+
+/// An equal live charge in another account cannot pay for or refund this scratch.
+#[test]
+fn scratch_belongs_to_the_budget_borrowed_by_its_scope() {
+    use jillclimb_json_builtin::WorkScope;
+
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut left = Budget::new(&policy);
+    let mut right = Budget::new(&policy);
+    {
+        let mut a = WorkScope::new(&mut left);
+        let mut b = WorkScope::new(&mut right);
+        let (owner, work) = a.split();
+        let (other, separate) = b.split();
+        ready(work.push(&host, owner, Edit::Empty)).unwrap();
+        ready(separate.push(&host, other, Edit::Empty)).unwrap();
+        let live = owner.used(Resource::MemoryBytes);
+        assert_ne!(live, 0);
+        assert_eq!(other.used(Resource::MemoryBytes), live);
+        let fuel = other.used(Resource::Fuel);
+
+        let refund = work.truncate::<Refusal>(other, 0);
+        assert_eq!(other.used(Resource::MemoryBytes), live);
+        assert!(matches!(refund, Err(Fault::InvalidState)));
+        assert!(matches!(
+            ready(work.push(&host, other, Edit::Empty)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            work.set(&host, other, 0, Edit::Empty),
+            Err(Fault::InvalidState)
+        ));
+        let mut heap = Heap::new();
+        assert!(matches!(
+            ready(jillclimb_json_builtin::begin(
+                &host,
+                other,
+                &mut heap,
+                work,
+                JsonMethod::IsRawJson,
+                arguments(&[]),
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(other.used(Resource::Fuel), fuel);
+        assert_eq!(work.end(), 1);
+        assert_eq!(owner.used(Resource::MemoryBytes), live);
+        ready(work.push(&host, owner, Edit::Empty)).unwrap();
+    }
+    assert_eq!(left.used(Resource::MemoryBytes), 0);
+    assert_eq!(right.used(Resource::MemoryBytes), 0);
+    left.check(&host).unwrap();
+    right.check(&host).unwrap();
+}
+
+// A peer table can hold a different decimal input at the same guest ID.
+#[test]
+fn integer_input_requires_its_payer() {
+    let mut owner = Fixture::new(&Policy::default());
+    let mut peer = Fixture::new(&Policy::default());
+    let host = jillclimb_heap_test_host::Local;
+    let mut source = BigInts::new();
+    let mut another = BigInts::new();
+    let id = ready(source.intern_i128(&host, &mut owner.budget, 12)).unwrap();
+    assert_eq!(
+        id,
+        ready(another.intern_i128(&host, &mut peer.budget, 37)).unwrap()
+    );
+    let args = [Value::BigInt(id), Value::Object(owner.callable())];
+    // Matching the peer meter and records still cannot claim this heap.
+    {
+        let mut records = jillclimb_json_builtin::WorkScope::new(&mut peer.budget);
+        let (budget, work) = records.split();
+        assert!(matches!(
+            work.begin(
+                budget,
+                &mut owner.heap,
+                &jillclimb_json_builtin::Context::from(&owner.host)
+            ),
+            Err(Fault::InvalidState)
+        ));
+    }
+    let mut scope = jillclimb_json_builtin::WorkScope::new(&mut owner.budget);
+    let (budget, work) = scope.split();
+    let usage = |budget: &Budget, end| {
+        (
+            budget.used(Resource::Fuel),
+            budget.used(Resource::MemoryBytes),
+            end,
+        )
+    };
+    let before = usage(budget, work.end());
+    assert!(matches!(
+        jillclimb_json_builtin::Context::new(&owner.host, budget, &mut another),
+        Err(Fault::InvalidState)
+    ));
+    let wrong =
+        jillclimb_json_builtin::Context::new(&owner.host, &mut peer.budget, &mut another).unwrap();
+    let got = ready(jillclimb_json_builtin::begin(
+        wrong,
+        budget,
+        &mut owner.heap,
+        work,
+        JsonMethod::Parse,
+        arguments(&args),
+    ));
+    assert!(matches!(got, Err(Fault::InvalidState)));
+    assert_eq!(usage(budget, work.end()), before);
+    assert_eq!(work.end(), 0);
+    let right = jillclimb_json_builtin::Context::new(&owner.host, budget, &mut source).unwrap();
+    let CallStep::Call {
+        args: callback,
+        resume,
+        ..
+    } = ready(jillclimb_json_builtin::begin(
+        right,
+        budget,
+        &mut owner.heap,
+        work,
+        JsonMethod::Parse,
+        arguments(&args),
+    ))
+    .unwrap()
+    else {
+        panic!("missing reviver")
+    };
+    assert_eq!(callback.as_ref().get(1), Some(&Value::Number(12.0)));
+
+    // A peer context cannot claim the callback records before a valid retry.
+    let wrong =
+        jillclimb_json_builtin::Context::new(&owner.host, &mut peer.budget, &mut another).unwrap();
+    let before = usage(budget, work.end());
+    assert!(matches!(
+        ready(jillclimb_json_builtin::resume(
+            wrong,
+            budget,
+            &mut owner.heap,
+            work,
+            resume,
+            Ok(Value::Number(37.0)),
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(usage(budget, work.end()), before);
+    let right = jillclimb_json_builtin::Context::new(&owner.host, budget, &mut source).unwrap();
+    assert!(matches!(
+        ready(jillclimb_json_builtin::resume(
+            right,
+            budget,
+            &mut owner.heap,
+            work,
+            resume,
+            Ok(Value::Number(12.0)),
+        )),
+        Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(12.0))))
+    ));
+    assert_eq!(work.end(), 0);
+}
+
+/// Relocating serialized elements must not change the returned JSON.
+#[test]
+fn moved_parts() {
+    let mut test = Fixture::new(&Policy::default());
+    let value = test.parse("[5,6,7]");
+    let memory = test.budget.used(Resource::MemoryBytes);
+    test.host.reorder = true;
+    assert!(matches!(
+        test.invoke(JsonMethod::Stringify, &[value]),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    test.host.reorder = false;
+    assert_eq!(
+        stringify(&mut test, &[value]),
+        "[5,6,7]".encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+fn coercible_input(test: &mut Fixture) -> (Value, ObjectId) {
+    let input = test.parse("{}");
+    let function = test.callable();
+    ready(test.heap.reserve(
+        &test.host,
+        &mut test.budget,
+        3,
+        WellKnownSymbol::ToPrimitive.description().len(),
+    ))
+    .unwrap();
+    let hook = test
+        .heap
+        .create_well_known(&test.host, &mut test.budget, WellKnownSymbol::ToPrimitive)
+        .unwrap();
+    assert!(
+        test.heap
+            .define(
+                &test.host,
+                &mut test.budget,
+                object(input),
+                PropertyKey::Symbol(hook),
+                Descriptor::data(Value::Object(function)).into()
+            )
+            .unwrap()
+    );
+    (input, function)
+}
+
+/// Switching tables at reentry would parse 37 instead of the 12 that
+/// belongs to the conversion's result ID, even with a shared budget.
+#[test]
+fn primitive_reply_keeps_integer_table() {
+    let mut test = Fixture::new(&Policy::default());
+    let (input, _) = coercible_input(&mut test);
+    let host = jillclimb_heap_test_host::Local;
+    let mut source = BigInts::new();
+    let mut sibling = BigInts::new();
+    let id = ready(source.intern_i128(&host, &mut test.budget, 12)).unwrap();
+    assert_eq!(
+        id,
+        ready(sibling.intern_i128(&host, &mut test.budget, 37)).unwrap()
+    );
+    let mut scope = jillclimb_json_builtin::WorkScope::new(&mut test.budget);
+    let (budget, work) = scope.split();
+    let context = jillclimb_json_builtin::Context::new(&test.host, budget, &mut source).unwrap();
+    let CallStep::Call { resume, .. } = ready(jillclimb_json_builtin::begin(
+        context,
+        budget,
+        &mut test.heap,
+        work,
+        JsonMethod::Parse,
+        arguments(&[input]),
+    ))
+    .unwrap() else {
+        panic!("expected primitive conversion")
+    };
+    let answer = Ok(Value::BigInt(id));
+    let context = jillclimb_json_builtin::Context::new(&test.host, budget, &mut sibling).unwrap();
+    let before = (
+        budget.used(Resource::Fuel),
+        budget.used(Resource::MemoryBytes),
+        work.end(),
+    );
+    // Reentry into the same active scratch stack has the same owner.
+    assert!(matches!(
+        work.begin(budget, &mut test.heap, &context),
+        Err(Fault::InvalidState)
+    ));
+    let wrong = ready(jillclimb_json_builtin::resume(
+        context,
+        budget,
+        &mut test.heap,
+        work,
+        resume,
+        answer,
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+    assert_eq!(
+        before,
+        (
+            budget.used(Resource::Fuel),
+            budget.used(Resource::MemoryBytes),
+            work.end()
+        )
+    );
+    let missing = ready(jillclimb_json_builtin::resume(
+        &test.host,
+        budget,
+        &mut test.heap,
+        work,
+        resume,
+        answer,
+    ));
+    assert!(matches!(missing, Err(Fault::InvalidState)));
+    assert_eq!(
+        before,
+        (
+            budget.used(Resource::Fuel),
+            budget.used(Resource::MemoryBytes),
+            work.end()
+        )
+    );
+    let context = jillclimb_json_builtin::Context::new(&test.host, budget, &mut source).unwrap();
+    let right = ready(jillclimb_json_builtin::resume(
+        context,
+        budget,
+        &mut test.heap,
+        work,
+        resume,
+        answer,
+    ))
+    .unwrap();
+    assert!(matches!(
+        right,
+        CallStep::Complete(BuiltinStep::Return(Value::Number(12.0)))
+    ));
+}
+
+/// Retiring scratch refunds exactly once even if the host destructor unwinds.
+#[test]
+fn retiring_scratch_can_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    {
+        let mut scope = jillclimb_json_builtin::WorkScope::new(&mut budget);
+        let (owner, work) = scope.split();
+        ready(work.push(&host, owner, Edit::Empty)).unwrap();
+        let live = owner.used(Resource::MemoryBytes);
+        let fuel = owner.used(Resource::Fuel);
+        host.panic_drop.store(true, Relaxed);
+        let result = catch_unwind(AssertUnwindSafe(|| work.truncate::<Refusal>(owner, 0)));
+        let panic = result.unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"scratch drop"));
+        assert_eq!(work.end(), 0);
+        assert_eq!(owner.used(Resource::MemoryBytes), 0);
+        assert_eq!(owner.used(Resource::Fuel), fuel);
+        assert_eq!(ready(work.push(&host, owner, Edit::Empty)).unwrap(), 0);
+        assert_eq!(owner.used(Resource::MemoryBytes), live);
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }

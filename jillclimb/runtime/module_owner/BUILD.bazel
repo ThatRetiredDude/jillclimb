@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "module_owner",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/environment:__pkg__",
+        "//jillclimb/runtime/heap:__pkg__",
+        "//jillclimb/runtime/jobs:__pkg__",
+        "//jillclimb/runtime/programs:__pkg__",
+        "//tests/suites/heap:__pkg__",
+        "//tests/suites/jobs:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//lib/runtime/identity",
+    ],
+)

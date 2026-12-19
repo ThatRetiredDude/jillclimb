@@ -1,18 +1,18 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Data {
-    heap: Heap<Local>,
+    heap: OwnedHeap<Local>,
     id: ObjectId,
     length: PropertyKey,
     keys: [PropertyKey; 7],
-    budget: Budget,
+    budget: OwnedBudget,
 }
 
 impl Data {
@@ -56,7 +56,7 @@ impl Data {
     fn truncate(&mut self) -> Result<bool, Fault<std::collections::TryReserveError>> {
         let change = Partial {
             change: Change::Data {
-                value: Some(Value::Number(0.0)),
+                value: Value::Number(0.0),
                 writable: Some(false),
             },
             ..Partial::default()
@@ -222,10 +222,7 @@ fn holes_and_negative_zero() {
         assert!(heap.own(&Local, &mut budget, id, one).unwrap().is_none());
     }
     let flags = Partial {
-        change: Change::Data {
-            writable: Some(false),
-            value: None,
-        },
+        change: Change::Writable(false),
         ..Partial::default()
     };
     assert!(heap.define(&Local, &mut budget, id, length, flags).unwrap());
@@ -320,32 +317,31 @@ fn refill_obeys_the_batch_floor_and_fuel_limit() {
             .define(&Local, &mut data.budget, data.id, key, descriptor.into()),
         Err(Fault::InvalidState)
     );
-    let mut exact = Budget::new(&Policy::permissive());
+    let start = data.budget.used(Resource::Fuel);
     assert!(
         data.heap
-            .define(&Local, &mut exact, data.id, key, descriptor.into())
+            .define(&Local, &mut data.budget, data.id, key, descriptor.into())
             .unwrap()
     );
-    assert!(
-        data.heap
-            .set_array_length(&Local, &mut data.budget, data.id, 5)
-            .unwrap()
-    );
-    let fuel = exact.used(Resource::Fuel);
+    let fuel = data.budget.used(Resource::Fuel) - start;
     for limit in 0..=fuel {
+        // Replay the prefix on its own payer, leaving exactly the tested credit.
         let mut p = Policy::permissive();
-        p.set(Resource::Fuel, Limit::Finite(limit));
-        let result = data.heap.define(
-            &Local,
-            &mut Budget::new(&p),
-            data.id,
-            key,
-            descriptor.into(),
+        p.set(Resource::Fuel, Limit::Finite(start + limit));
+        let mut data = Data::new(&p);
+        assert!(
+            data.heap
+                .set_array_length(&Local, &mut data.budget, data.id, 5)
+                .unwrap()
         );
-        let present = data
+        assert_eq!(data.budget.used(Resource::Fuel), start);
+        let key = data.keys[5];
+        let descriptor = Descriptor::data(Value::Object(data.id));
+        let result = data
             .heap
-            .own(&Local, &mut data.budget, data.id, key)
-            .unwrap();
+            .define(&Local, &mut data.budget, data.id, key, descriptor.into());
+        let mut probe = Budget::new(&Policy::default());
+        let present = data.heap.own(&Local, &mut probe, data.id, key).unwrap();
         let length = if limit < fuel {
             assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
             assert!(present.is_none());

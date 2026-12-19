@@ -7,6 +7,7 @@ interpreter_library(
         "//jillclimb/runtime/heap:__pkg__",
         "//jillclimb/runtime/heap_fields:__pkg__",
         "//jillclimb/runtime/heap_record:__pkg__",
+        "//tests/suites/heap:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/policy",

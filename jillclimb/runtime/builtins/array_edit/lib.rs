@@ -7,9 +7,8 @@ use core::pin::pin;
 use jillclimb_array_copy::{Mode, Range};
 use jillclimb_array_write::Action;
 use jillclimb_binary::to_integer_saturating;
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intrinsic::ArrayMethod;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
@@ -35,10 +34,18 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Method {
+pub enum Method {
     Reverse,
-    CopyWithin,
-    Fill,
+    CopyWithin {
+        target: Value,
+        start: Value,
+        end: Value,
+    },
+    Fill {
+        value: Value,
+        start: Value,
+        end: Value,
+    },
 }
 
 impl Method {
@@ -48,7 +55,6 @@ impl Method {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         receiver: Value,
-        call: Call<'_>,
         step: jillclimb_array_length::Step,
     ) -> Result<Step, Fault<H::Error>>
     where
@@ -76,15 +82,19 @@ impl Method {
                 };
                 return pin!(cursor.run(host, budget, heap, None)).await;
             }
-            Self::CopyWithin => Bound::Target,
-            Self::Fill => Bound::Start(None),
+            Self::CopyWithin { target, start, end } => Bound::Target { target, start, end },
+            Self::Fill { value, start, end } => Bound::Start {
+                edit: Edit::Fill(value),
+                start,
+                end,
+            },
         };
         let bounds = Bounds {
             receiver,
             length,
             arg,
         };
-        pin!(bounds.run(host, budget, heap, call, None)).await
+        pin!(bounds.run(host, budget, heap, None)).await
     }
 }
 
@@ -101,22 +111,21 @@ impl Bounds {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        call: Call<'_>,
         mut resumed: Option<(jillclimb_primitive::Resume, Value)>,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let (target, start, end) = loop {
-            let offset = match self.arg {
-                Bound::Target => 0,
-                Bound::Start(_) => 1,
-                Bound::End(to, from) => {
-                    if matches!(call.arg(2), Value::Undefined) {
-                        break (to, from, self.length.get());
-                    }
-                    2
-                }
+        let (edit, start, end) = loop {
+            let input = match self.arg {
+                Bound::Target { target, .. } => target,
+                Bound::Start { start, .. } => start,
+                Bound::End {
+                    edit,
+                    start,
+                    end: Value::Undefined,
+                } => break (edit, start, self.length.get()),
+                Bound::End { end, .. } => end,
             };
             let step = if let Some((r, value)) = resumed.take() {
                 pin!(jillclimb_primitive::resume(
@@ -132,7 +141,7 @@ impl Bounds {
                     host,
                     budget,
                     heap,
-                    call.arg(offset),
+                    input,
                     Hint::Number
                 ))
                 .await?
@@ -143,16 +152,25 @@ impl Bounds {
             let Some(n) = jillclimb_coerce::to_number(host, budget, heap, value)? else {
                 return Ok(TYPE_ERROR);
             };
-            let n = to_integer_saturating(n);
+            let index = self.length.clamped_index(to_integer_saturating(n));
             self.arg = match self.arg {
-                Bound::Target => Bound::Start(Some(self.length.clamped_index(n))),
-                Bound::Start(to) => Bound::End(to, self.length.clamped_index(n)),
-                Bound::End(to, from) => break (to, from, self.length.clamped_index(n)),
+                Bound::Target { start, end, .. } => Bound::Start {
+                    edit: Edit::CopyWithin(index),
+                    start,
+                    end,
+                },
+                Bound::Start { edit, end, .. } => Bound::End {
+                    edit,
+                    start: index,
+                    end,
+                },
+                Bound::End { edit, start, .. } => break (edit, start, index),
             };
         };
         // Every UTF-16 index within a primitive string is an immutable
         // own property. Complete all conversions before reporting failure.
-        let writes = start < end && target.is_none_or(|to| to < self.length.get());
+        let writes =
+            start < end && !matches!(edit, Edit::CopyWithin(to) if to >= self.length.get());
         if writes && matches!(self.receiver, Value::String(_)) {
             return Ok(TYPE_ERROR);
         }
@@ -162,50 +180,73 @@ impl Bounds {
         if !writes {
             return Ok(returned(object));
         }
-        if let Some(target) = target {
-            let available = self
-                .length
-                .get()
-                .checked_sub(target)
-                .ok_or(Fault::InvalidState)?;
-            let count = end.saturating_sub(start).min(available);
-            let last = start.checked_add(count).ok_or(Fault::Overflow)?;
-            let mode = if start < target && target < last {
-                Mode::MoveBackward
-            } else {
-                Mode::MoveForward
-            };
-            let range = Range {
-                source: object,
-                target: object,
-                from: start,
-                to: target,
-                count,
-                mode,
-            };
-            let pending = pin!(range.begin(host, budget, heap)).await?;
-            Ok(copied(pending, object))
-        } else {
-            let cursor = Fill {
-                object,
-                index: start,
-                end,
-            };
-            pin!(cursor.run(host, budget, heap, call.arg(0))).await
+        match edit {
+            Edit::CopyWithin(target) => {
+                let available = self
+                    .length
+                    .get()
+                    .checked_sub(target)
+                    .ok_or(Fault::InvalidState)?;
+                let count = end.saturating_sub(start).min(available);
+                let last = start.checked_add(count).ok_or(Fault::Overflow)?;
+                let mode = if start < target && target < last {
+                    Mode::MoveBackward
+                } else {
+                    Mode::MoveForward
+                };
+                let range = Range {
+                    source: object,
+                    target: object,
+                    from: start,
+                    to: target,
+                    count,
+                    mode,
+                };
+                let pending = pin!(range.begin(host, budget, heap)).await?;
+                Ok(copied(pending, object))
+            }
+            Edit::Fill(value) => {
+                let cursor = Fill {
+                    object,
+                    value,
+                    index: start,
+                    end,
+                };
+                pin!(cursor.run(host, budget, heap)).await
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Bound {
-    Target,
-    Start(Option<usize>),
-    End(Option<usize>, usize),
+    Target {
+        target: Value,
+        start: Value,
+        end: Value,
+    },
+    Start {
+        edit: Edit,
+        start: Value,
+        end: Value,
+    },
+    End {
+        edit: Edit,
+        start: usize,
+        end: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    CopyWithin(usize),
+    Fill(Value),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Fill {
     object: ObjectId,
+    value: Value,
     index: usize,
     end: usize,
 }
@@ -216,7 +257,6 @@ impl Fill {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        value: Value,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
@@ -230,7 +270,7 @@ impl Fill {
                 heap,
                 self.object,
                 index,
-                Action::Set(value)
+                Action::Set(self.value)
             ))
             .await?;
             if let Some(step) = pending {
@@ -282,7 +322,7 @@ impl Reverse {
                     self.upper
                 };
                 let got = if let Some((next, value)) = resumed.take() {
-                    pin!(next.resume(host, budget, heap, self.object, index, value)).await?
+                    pin!(next.resume(host, budget, heap, value)).await?
                 } else {
                     pin!(jillclimb_array_read::begin(
                         host,
@@ -341,22 +381,13 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: ArrayMethod,
-    call: Call<'_>,
+    method: Method,
+    receiver: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let method = if method == ArrayMethod::CopyWithin {
-        Method::CopyWithin
-    } else if method == ArrayMethod::Fill {
-        Method::Fill
-    } else if method == ArrayMethod::Reverse {
-        Method::Reverse
-    } else {
-        return Err(Fault::Unsupported);
-    };
-    let Some(mut receiver) = Receiver::new(call.receiver) else {
+    let Some(mut receiver) = Receiver::new(receiver) else {
         return Ok(TYPE_ERROR);
     };
     let step = pin!(jillclimb_array_length::of(
@@ -366,7 +397,7 @@ where
         &mut receiver
     ))
     .await?;
-    pin!(method.length(host, budget, heap, receiver.value(), call, step)).await
+    pin!(method.length(host, budget, heap, receiver.value(), step)).await
 }
 
 /// The enclosing native frame propagates any throw from a nested call.
@@ -375,7 +406,6 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     value: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
@@ -393,16 +423,16 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(method.length(host, budget, heap, receiver, call, step)).await
+            pin!(method.length(host, budget, heap, receiver, step)).await
         }
         Phase::Bound(bounds, next) => {
-            pin!(bounds.run(host, budget, heap, call, Some((next, value)))).await
+            pin!(bounds.run(host, budget, heap, Some((next, value)))).await
         }
         Phase::Fill(cursor, next) => {
             if !next.accepted(value)? {
                 return Ok(TYPE_ERROR);
             }
-            pin!(cursor.run(host, budget, heap, call.arg(0))).await
+            pin!(cursor.run(host, budget, heap)).await
         }
         Phase::Read(cursor, next) => {
             pin!(cursor.run(host, budget, heap, Some((next, value)))).await
@@ -414,7 +444,7 @@ where
             pin!(cursor.run(host, budget, heap, None)).await
         }
         Phase::Copy(next) => {
-            let target = next.range().target;
+            let target = next.range(heap)?.target;
             let pending = pin!(next.resume(host, budget, heap, value)).await?;
             Ok(copied(pending, target))
         }

@@ -3,8 +3,45 @@
 
 #![no_std]
 
+use core::num::NonZeroU8;
+
 static ID_START: &[u8] = include_bytes!("start.bin");
 static ID_CONTINUE: &[u8] = include_bytes!("continue.bin");
+
+/// A base accepted by Number and `BigInt` text conversions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Radix(NonZeroU8);
+
+impl Radix {
+    pub const DECIMAL: Self = Self::literal(LiteralRadix::Decimal);
+    pub const HEXADECIMAL: Self = Self::literal(LiteralRadix::Hexadecimal);
+
+    /// Admit the result of guest integer coercion without truncation.
+    pub fn new(value: i64) -> Option<Self> {
+        let base @ 2..=36 = u8::try_from(value).ok()? else {
+            return None;
+        };
+        Some(Self(NonZeroU8::new(base)?))
+    }
+
+    const fn literal(value: LiteralRadix) -> Self {
+        Self(NonZeroU8::MIN.saturating_add(value.base().saturating_sub(1)))
+    }
+
+    pub const fn base(self) -> u8 {
+        self.0.get()
+    }
+
+    pub const fn divisor(self) -> NonZeroU8 {
+        self.0
+    }
+}
+
+impl From<LiteralRadix> for Radix {
+    fn from(value: LiteralRadix) -> Self {
+        Self::literal(value)
+    }
+}
 
 /// Integer bases shared by numeric literals, `StringToNumber` and `StringToBigInt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

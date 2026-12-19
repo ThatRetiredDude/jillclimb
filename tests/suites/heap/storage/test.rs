@@ -2,12 +2,12 @@
 #![cfg(test)]
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, PrivateElement, copy, snapshot_keys};
 use jillclimb_heap_test_host::ready;
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, live};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{PrivateId, PropertyKey, Value};
@@ -17,6 +17,8 @@ struct Provider {
     slots: Arc<AtomicIsize>,
     slot_write: Arc<AtomicIsize>,
     units: Arc<AtomicIsize>,
+    retire_slots: Arc<AtomicBool>,
+    retire_units: Arc<AtomicBool>,
     requests: AtomicUsize,
     checks_left: Mutex<Option<usize>>,
 }
@@ -42,18 +44,19 @@ impl HeapHost for Provider {
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Infallible> {
         self.requests.fetch_add(1, Relaxed);
-        let mut view = View::new(count, &self.slots);
+        let mut view = View::new(count, &self.slots, &self.retire_slots);
         view.write_delta = Some(Arc::clone(&self.slot_write));
         Ok(view)
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Infallible> {
         self.requests.fetch_add(1, Relaxed);
-        Ok(View::new(count, &self.units))
+        Ok(View::new(count, &self.units, &self.retire_units))
     }
 }
 
 struct View<T> {
+    retire: Arc<AtomicBool>,
     data: Vec<T>,
     count: usize,
     delta: Arc<AtomicIsize>,
@@ -61,8 +64,9 @@ struct View<T> {
 }
 
 impl<T: Default + Clone> View<T> {
-    fn new(count: usize, delta: &Arc<AtomicIsize>) -> Self {
+    fn new(count: usize, delta: &Arc<AtomicIsize>, retire: &Arc<AtomicBool>) -> Self {
         Self {
+            retire: Arc::clone(retire),
             data: vec![T::default(); count + 1],
             count,
             delta: Arc::clone(delta),
@@ -90,6 +94,12 @@ impl<T> AsMut<[T]> for View<T> {
             count = count.checked_add_signed(delta.load(Relaxed)).unwrap();
         }
         &mut self.data[..count]
+    }
+}
+
+impl<T> Drop for View<T> {
+    fn drop(&mut self) {
+        assert!(!self.retire.swap(false, Relaxed), "host retirement");
     }
 }
 
@@ -270,6 +280,7 @@ fn check_string_publication(shared: bool) {
         );
         for checks in 0..=polls {
             let mut attempt = Budget::new(&policy);
+            let mut heap = ready(heap.duplicate(&host, attempt.host_setup().budget())).unwrap();
             assert_eq!(
                 write(&mut heap, &mut attempt, 0, checks),
                 (Err(Fault::Cancelled), checks)
@@ -288,7 +299,8 @@ fn check_string_publication(shared: bool) {
         assert_eq!(heap.string(prefix).unwrap(), &new[..2]);
         assert_eq!(heap.slot_count(), Ok(3));
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(host.requests.load(Relaxed), 2);
+        // Only the initial pair of buffers and one pair per copy.
+        assert_eq!(host.requests.load(Relaxed), 2 + 2 * (polls + 1));
     }
 }
 
@@ -583,47 +595,53 @@ fn replacement_rechecks_both_published_extents() {
 }
 
 /// Every cancelled search or link construction leaves the previously
-/// published head unchanged. A retry can reuse the same reserved slot.
+/// published head unchanged. Replay with fresh credit uses the reserved slot.
 #[test]
 fn interrupted_property_links() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let host = Provider::default();
-        let mut budget = Budget::new(&policy);
-        let mut heap = Heap::new();
-        ready(heap.reserve(&host, &mut budget, 66, 0)).unwrap();
-        let owner = heap
-            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
-            .unwrap();
-        let mut keys = Vec::new();
-        let data = Descriptor::data(Value::Null);
-        for unit in 0..64 {
-            let key = PropertyKey::String(heap.intern(&host, &mut budget, &[unit]).unwrap());
-            assert!(
-                heap.define(&host, &mut budget, owner, key, data.into())
-                    .unwrap()
-            );
-            keys.push(key);
-        }
-        let key = PropertyKey::String(heap.intern(&host, &mut budget, &[65535]).unwrap());
-        let count = heap.slot_count().unwrap();
         let mut committed = false;
         for checks in 0..150 {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 66, 0)).unwrap();
+            let owner = heap
+                .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let mut keys = Vec::new();
+            let data = Descriptor::data(Value::Null);
+            for unit in 0..64 {
+                let key = PropertyKey::String(heap.intern(&host, &mut budget, &[unit]).unwrap());
+                assert!(
+                    heap.define(&host, &mut budget, owner, key, data.into())
+                        .unwrap()
+                );
+                keys.push(key);
+            }
+            let key = PropertyKey::String(heap.intern(&host, &mut budget, &[65535]).unwrap());
+            let count = heap.slot_count().unwrap();
             *host.checks_left.lock().unwrap() = Some(checks);
-            let result = heap.define(&host, &mut Budget::new(&policy), owner, key, data.into());
+            let result = heap.define(&host, &mut budget, owner, key, data.into());
             *host.checks_left.lock().unwrap() = None;
             if result == Ok(true) {
+                for key in keys.into_iter().chain([key]) {
+                    assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_some());
+                }
+                assert_eq!(host.requests.load(Relaxed), 1);
                 committed = true;
                 break;
             }
             assert_eq!(result, Err(Fault::Cancelled));
+            assert_eq!(budget.status::<Infallible>(), Err(Fault::Cancelled));
             assert_eq!(heap.slot_count().unwrap(), count);
-            assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_none());
+            let mut probe = Budget::new(&policy);
+            assert!(heap.own(&host, &mut probe, owner, key).unwrap().is_none());
+            for key in keys {
+                assert!(heap.own(&host, &mut probe, owner, key).unwrap().is_some());
+            }
+            assert_eq!(host.requests.load(Relaxed), 1);
         }
         assert!(committed);
-        for key in keys.into_iter().chain([key]) {
-            assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_some());
-        }
-        assert_eq!(host.requests.load(Relaxed), 1);
     }
 }
 
@@ -647,13 +665,14 @@ fn private_link_publication() {
         let old = PrivateElement::Field(Value::Null);
         let new = PrivateElement::Field(Value::Object(owner));
         assert_eq!(
-            heap.add_private(&host, &mut budget, owner, first, old),
+            heap.add_private_field(&host, &mut budget, owner, first, Value::Null),
             Ok(true)
         );
         let memory = budget.used(Resource::MemoryBytes);
         for delta in [-1, 1] {
             host.slot_write.store(delta, Relaxed);
-            let result = heap.add_private(&host, &mut budget, owner, second, new);
+            let result =
+                heap.add_private_field(&host, &mut budget, owner, second, Value::Object(owner));
             host.slot_write.store(0, Relaxed);
             assert_eq!(result, Err(Fault::Capacity));
             assert_eq!(heap.slot_count(), Ok(4));
@@ -666,8 +685,12 @@ fn private_link_publication() {
         let lookup = usize::MAX - host.checks_left.lock().unwrap().take().unwrap();
         for cut in 0..=lookup {
             let mut attempt = Budget::new(&policy);
+            let host = Provider::default();
+            let mut heap = ready(heap.duplicate(&host, &mut attempt)).unwrap();
+            ready(heap.reserve(&host, &mut attempt, 1, 0)).unwrap();
             *host.checks_left.lock().unwrap() = Some(cut);
-            let result = heap.add_private(&host, &mut attempt, owner, second, new);
+            let result =
+                heap.add_private_field(&host, &mut attempt, owner, second, Value::Object(owner));
             *host.checks_left.lock().unwrap() = None;
             assert_eq!(
                 heap.private(&host, &mut budget, owner, first),
@@ -679,7 +702,7 @@ fn private_link_publication() {
             assert_eq!(heap.private(&host, &mut budget, owner, second), Ok(None));
         }
         assert_eq!(
-            heap.add_private(&host, &mut budget, owner, second, new),
+            heap.add_private_field(&host, &mut budget, owner, second, Value::Object(owner)),
             Ok(true)
         );
         assert_eq!(
@@ -785,7 +808,7 @@ fn interrupt_provisional_copy() {
         let signal = Signal(AtomicUsize::new(0));
         let mut budget = Budget::new(&policy);
         let mut memory = budget
-            .reserve_live(&signal, Resource::MemoryBytes, source.len())
+            .reserve_live(&signal, live::MemoryBytes, source.len())
             .unwrap();
         let mut target = [0; 257];
         let short: Result<_, Fault<Infallible>> =
@@ -835,25 +858,29 @@ fn exact_copy_meter() {
 #[test]
 fn refill_rechecks_storage_and_cancellation() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let host = Provider::default();
-        let mut budget = Budget::new(&policy);
-        let mut heap = Heap::new();
-        ready(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
-        let short = ObjectKind::Array {
-            length: 0,
-            writable: true,
+        let prepare = || {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
+            let short = ObjectKind::Array {
+                length: 0,
+                writable: true,
+            };
+            let array = heap.create_object(&host, &mut budget, short, None).unwrap();
+            let key = PropertyKey::String(heap.intern_index(&host, &mut budget, 51).unwrap());
+            let data = Descriptor::data(Value::Object(array));
+            assert_eq!(
+                heap.define(&host, &mut budget, array, key, data.into()),
+                Ok(true)
+            );
+            assert_eq!(
+                heap.set_array_length(&host, &mut budget, array, 0),
+                Ok(true)
+            );
+            (host, budget, heap, short, array, key, data)
         };
-        let array = heap.create_object(&host, &mut budget, short, None).unwrap();
-        let key = PropertyKey::String(heap.intern_index(&host, &mut budget, 51).unwrap());
-        let data = Descriptor::data(Value::Object(array));
-        assert_eq!(
-            heap.define(&host, &mut budget, array, key, data.into()),
-            Ok(true)
-        );
-        assert_eq!(
-            heap.set_array_length(&host, &mut budget, array, 0),
-            Ok(true)
-        );
+        let (host, mut budget, mut heap, short, array, key, data) = prepare();
         let requests = host.requests.load(Relaxed);
         let memory = budget.used(Resource::MemoryBytes);
         for delta in [-1, 1] {
@@ -876,14 +903,22 @@ fn refill_rechecks_storage_and_cancellation() {
             Ok(true)
         );
         for cut in 0..polls {
-            let mut attempt = Budget::new(&policy);
+            // Cancellation latches on the payer. Each cutoff needs a fresh arena.
+            let (host, mut attempt, mut heap, short, array, key, data) = prepare();
             *host.checks_left.lock().unwrap() = Some(cut);
             let result = heap.define(&host, &mut attempt, array, key, data.into());
             *host.checks_left.lock().unwrap() = None;
             assert_eq!(result, Err(Fault::Cancelled));
             assert_eq!(attempt.status::<Infallible>(), Err(Fault::Cancelled));
             assert_eq!(heap.kind(array), Ok(short));
-            assert!(heap.own(&host, &mut budget, array, key).unwrap().is_none());
+            assert!(
+                heap.own(&host, &mut Budget::new(&policy), array, key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(heap.slot_count(), Ok(3));
+            assert_eq!(host.requests.load(Relaxed), requests);
+            assert_eq!(attempt.used(Resource::MemoryBytes), memory);
         }
         assert_eq!(
             heap.define(&host, &mut budget, array, key, data.into()),
@@ -895,4 +930,77 @@ fn refill_rechecks_storage_and_cancellation() {
         assert_eq!(host.requests.load(Relaxed), requests);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }
+}
+
+/// Metadata for one object kind must not increase every heap allocation.
+/// Slot width also contributes to the trusted snapshot memory balance.
+#[test]
+fn compact_slots() {
+    const MAX_SLOT_BYTES: usize = 80;
+    assert!(size_of::<HeapSlot>() <= MAX_SLOT_BYTES);
+}
+
+/// Neither host destructor can interrupt the transfer of the two live charges.
+#[test]
+fn retire_after_publication() {
+    for collect in [false, true] {
+        let mut expected = None;
+        for (slots, units) in [(false, false), (true, false), (false, true)] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&Policy::default());
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 4, 4)).unwrap();
+            let name = heap.intern(&host, &mut budget, &[42]).unwrap();
+            host.retire_slots.store(slots, Relaxed);
+            host.retire_units.store(units, Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if collect {
+                    ready(heap.collect(&host, &mut budget))
+                } else {
+                    ready(heap.reserve(&host, &mut budget, 32, 32))
+                }
+            }));
+            if !slots && !units {
+                result.unwrap().unwrap();
+                expected = Some(budget.used(Resource::MemoryBytes));
+            } else {
+                result.unwrap_err();
+            }
+            assert_eq!(Some(budget.used(Resource::MemoryBytes)), expected);
+            assert_eq!(heap.string(name).unwrap(), [42]);
+            ready(heap.collect(&host, &mut budget)).unwrap();
+        }
+    }
+}
+
+/// Scratch growth can retire its previous buffer before returning a new
+/// cursor. Unwinding must leave the previous cursor and all scratch funded.
+#[test]
+fn retire_key_storage() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 4, 4)).unwrap();
+    let key = PropertyKey::String(heap.intern(&host, &mut budget, &[42]).unwrap());
+    let bytes = budget.used(Resource::MemoryBytes);
+    let mut builder = jillclimb_heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+    ready(builder.push(&host, &mut budget, &mut heap, key)).unwrap();
+    host.retire_slots.store(true, Relaxed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ready(builder.push(&host, &mut budget, &mut heap, key))
+    }));
+    result.unwrap_err();
+    ready(builder.push(&host, &mut budget, &mut heap, key)).unwrap();
+    let mut keys = builder.keys();
+    for expected in [Some(key), Some(key), None] {
+        assert_eq!(keys.next(&host, &mut budget, &heap), Ok(expected));
+    }
+    host.retire_slots.store(true, Relaxed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        keys.release(&mut budget, &mut heap)
+    }));
+    result.unwrap_err();
+    assert!(!heap.has_work());
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    ready(heap.collect(&host, &mut budget)).unwrap();
 }

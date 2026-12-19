@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "derived",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/vm_function:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",

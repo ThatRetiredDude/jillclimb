@@ -5,6 +5,7 @@ use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 
 use jillclimb_bigint_square::Square;
@@ -201,50 +202,115 @@ pub enum Arithmetic {
 }
 
 impl Arithmetic {
+    pub fn plan<'a>(self, left: BigInt<'a>, right: BigInt<'a>) -> Result<Calculation<'a>, Error> {
+        let lhs = left.limbs.len();
+        let rhs = right.limbs.len();
+        let (method, capacity) = match self {
+            Self::Add | Self::Subtract => {
+                let right = if self == Self::Subtract {
+                    right.negated()
+                } else {
+                    right
+                };
+                let grow = lhs > 0 && rhs > 0 && left.negative == right.negative;
+                let capacity = lhs
+                    .max(rhs)
+                    .checked_add(usize::from(grow))
+                    .ok_or(Error::SizeOverflow)?;
+                (Method::Add(right), capacity)
+            }
+            Self::Multiply => return Calculation::product(left, right),
+            Self::Divide => {
+                let divisor = Divisor::new(right)?;
+                let capacity = if lhs < rhs {
+                    0
+                } else {
+                    lhs.checked_add(rhs).ok_or(Error::SizeOverflow)?
+                };
+                (Method::Quotient(divisor), capacity)
+            }
+            Self::Remainder => (Method::Remainder(Divisor::new(right)?), lhs.min(rhs)),
+        };
+        Ok(Calculation {
+            left,
+            method,
+            capacity,
+        })
+    }
+}
+
+/// Arithmetic and its scratch requirement borrow the same immutable operands.
+/// Execution cannot substitute another operand after resource admission.
+pub struct Calculation<'a> {
+    left: BigInt<'a>,
+    method: Method<'a>,
+    capacity: usize,
+}
+
+impl<'a> Calculation<'a> {
+    fn product<E>(left: BigInt<'a>, right: BigInt<'a>) -> Result<Self, Error<E>> {
+        let capacity = if left.limbs.is_empty() || right.limbs.is_empty() {
+            0
+        } else {
+            left.limbs
+                .len()
+                .checked_add(right.limbs.len())
+                .ok_or(Error::SizeOverflow)?
+        };
+        Ok(Self {
+            left,
+            method: Method::Multiply(right),
+            capacity,
+        })
+    }
+
     /// Number of u32 limbs required for both output and temporary storage.
-    pub fn capacity(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error> {
-        self.required(left, right)
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Initialize a result at the start of `buffer`. The host must discard
     /// the buffer on error and commit only the returned prefix on success.
-    pub async fn apply<'a, E>(
-        self,
-        left: BigInt<'_>,
-        right: BigInt<'_>,
-        buffer: &'a mut [u32],
+    pub async fn apply<'b, E>(
+        &self,
+        buffer: &'b mut [u32],
         tick: &mut impl Work<E>,
-    ) -> Result<BigInt<'a>, Error<E>> {
+    ) -> Result<BigInt<'b>, Error<E>> {
         tick.step().await.map_err(Error::Interrupted)?;
-        let size = self.required(left, right)?;
-        let buffer = buffer.get_mut(..size).ok_or(Error::Capacity)?;
-        match self {
-            Self::Add => pin!(add(left, right, buffer, tick)).await,
-            Self::Subtract => pin!(add(left, right.negated(), buffer, tick)).await,
-            Self::Multiply => pin!(multiply(left, right, buffer, tick)).await,
-            Self::Divide | Self::Remainder => {
-                pin!(divide(left, right, self == Self::Divide, buffer, tick)).await
-            }
+        let buffer = buffer.get_mut(..self.capacity).ok_or(Error::Capacity)?;
+        match self.method {
+            Method::Add(right) => pin!(add(self.left, right, buffer, tick)).await,
+            Method::Multiply(right) => pin!(multiply(self.left, right, buffer, tick)).await,
+            Method::Quotient(right) => pin!(divide(self.left, right, true, buffer, tick)).await,
+            Method::Remainder(right) => pin!(divide(self.left, right, false, buffer, tick)).await,
         }
     }
+}
 
-    fn required<E>(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error<E>> {
-        let lhs = left.limbs.len();
-        let rhs = right.limbs.len();
-        match self {
-            Self::Add | Self::Subtract => {
-                let same_sign = left.negative == right.negative;
-                let grow = lhs > 0 && rhs > 0 && same_sign == (self == Self::Add);
-                lhs.max(rhs)
-                    .checked_add(usize::from(grow))
-                    .ok_or(Error::SizeOverflow)
-            }
-            Self::Multiply if lhs == 0 || rhs == 0 => Ok(0),
-            Self::Divide | Self::Remainder if rhs == 0 => Err(Error::ZeroDivisor),
-            Self::Divide if lhs < rhs => Ok(0),
-            Self::Remainder => Ok(lhs.min(rhs)),
-            Self::Multiply | Self::Divide => lhs.checked_add(rhs).ok_or(Error::SizeOverflow),
-        }
+enum Method<'a> {
+    Add(BigInt<'a>),
+    Multiply(BigInt<'a>),
+    Quotient(Divisor<'a>),
+    Remainder(Divisor<'a>),
+}
+
+/// Every divisor has a significant high limb.
+#[derive(Clone, Copy)]
+struct Divisor<'a> {
+    low: &'a [u32],
+    high: NonZeroU32,
+    negative: bool,
+}
+
+impl<'a> Divisor<'a> {
+    fn new(value: BigInt<'a>) -> Result<Self, Error> {
+        let (&high, low) = value.limbs.split_last().ok_or(Error::ZeroDivisor)?;
+        let high = NonZeroU32::new(high).ok_or(Error::ZeroDivisor)?;
+        Ok(Self {
+            low,
+            high,
+            negative: value.negative,
+        })
     }
 }
 
@@ -314,6 +380,7 @@ impl<'a> Power<'a> {
         {
             capacity = capacity.max(size);
         }
+        let exponent = NonZeroUsize::new(exponent).ok_or(Error::SizeOverflow)?;
         Ok(Self {
             method: PowerMethod::Square { base, exponent },
             capacity,
@@ -357,18 +424,16 @@ impl<'a> Power<'a> {
         let mut len = base.copy_into(buffer, tick).await?.limbs.len();
         // Start with the leading 1 and consume each remaining exponent
         // bit by squaring, then multiplying by the base if the bit is set.
-        let Some(top) = exponent.checked_ilog2() else {
-            return Err(Error::SizeOverflow);
-        };
+        let top = exponent.ilog2();
         for bit in (0..top).rev() {
-            let factor = (exponent.unbounded_shr(bit) & 1 != 0).then_some(base);
+            let factor = (exponent.get().unbounded_shr(bit) & 1 != 0).then_some(base);
             len = pin!(square_step(buffer, len, factor, tick)).await?;
         }
         let Some(limbs) = buffer.get(..len) else {
             return Err(Error::Capacity);
         };
         Ok(BigInt {
-            negative: base.negative && exponent & 1 != 0,
+            negative: base.negative && exponent.get() & 1 != 0,
             limbs,
         })
     }
@@ -376,8 +441,14 @@ impl<'a> Power<'a> {
 
 enum PowerMethod<'a> {
     Copy(BigInt<'a>),
-    Bit { high: u32, negative: bool },
-    Square { base: BigInt<'a>, exponent: usize },
+    Bit {
+        high: u32,
+        negative: bool,
+    },
+    Square {
+        base: BigInt<'a>,
+        exponent: NonZeroUsize,
+    },
 }
 
 /// Capacity, size overflow and interruption are terminal. Only the
@@ -389,9 +460,7 @@ pub enum Error<E = Infallible> {
     SizeOverflow,
     ZeroDivisor,
     NegativeExponent,
-    InvalidRadix,
     InvalidSyntax,
-    NonIntegral,
 }
 
 impl<E> From<jillclimb_bigint_square::Error> for Error<E> {
@@ -411,9 +480,7 @@ impl<E> fmt::Display for Error<E> {
             Self::SizeOverflow => f.write_str("BigInt size exceeds the representation"),
             Self::ZeroDivisor => f.write_str("BigInt division by zero"),
             Self::NegativeExponent => f.write_str("negative BigInt exponent"),
-            Self::InvalidRadix => f.write_str("BigInt radix must be between 2 and 36"),
             Self::InvalidSyntax => f.write_str("invalid BigInt syntax"),
-            Self::NonIntegral => f.write_str("cannot convert a non-integer Number to BigInt"),
         }
     }
 }
@@ -426,9 +493,7 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
             | Self::SizeOverflow
             | Self::ZeroDivisor
             | Self::NegativeExponent
-            | Self::InvalidRadix
-            | Self::InvalidSyntax
-            | Self::NonIntegral => None,
+            | Self::InvalidSyntax => None,
         }
     }
 }
@@ -499,10 +564,12 @@ async fn square_step<E>(
     let square = if in_place {
         current.copy_into(scratch, tick).await
     } else {
-        pin!(Arithmetic::Multiply.apply(current, current, scratch, tick)).await
+        let product = Calculation::product(current, current)?;
+        pin!(product.apply(scratch, tick)).await
     }?;
     let next = if let Some(base) = factor {
-        pin!(Arithmetic::Multiply.apply(square, base, result, tick)).await
+        let product = Calculation::product(square, base)?;
+        pin!(product.apply(result, tick)).await
     } else {
         square.copy_into(result, tick).await
     };
@@ -575,12 +642,12 @@ async fn multiply<'a, E>(
 
 async fn divide<'a, E>(
     left: BigInt<'_>,
-    right: BigInt<'_>,
+    right: Divisor<'_>,
     want_quotient: bool,
     buffer: &'a mut [u32],
     tick: &mut impl Work<E>,
 ) -> Result<BigInt<'a>, Error<E>> {
-    if left.limbs.len() < right.limbs.len() {
+    if left.limbs.len() <= right.low.len() {
         if want_quotient {
             return Ok(BigInt::ZERO);
         }
@@ -591,6 +658,7 @@ async fn divide<'a, E>(
         .split_at_mut_checked(quotient_len)
         .ok_or(Error::Capacity)?;
     pin!(zero(remainder, tick)).await?;
+    let (high, low) = remainder.split_last_mut().ok_or(Error::Capacity)?;
     for (index, &limb) in left.limbs.iter().enumerate().rev() {
         let mut dividend = limb;
         let mut result = 0;
@@ -600,24 +668,31 @@ async fn divide<'a, E>(
             // carry. One subtraction restores the invariant.
             let mut carry = dividend & 0x8000_0000 != 0;
             dividend <<= 1;
-            for digit in &mut *remainder {
+            for digit in low.iter_mut().chain(core::iter::once(&mut *high)) {
                 tick.step().await.map_err(Error::Interrupted)?;
                 (*digit, carry) = digit.carrying_add(*digit, carry);
             }
             result <<= 1;
-            if carry
-                || pin!(compare(remainder, right.limbs, tick))
-                    .await
-                    .map_err(Error::Interrupted)?
-                    != Ordering::Less
-            {
-                result |= 1;
-                let mut borrow = false;
-                for (digit, divisor) in remainder.iter_mut().zip(right.limbs) {
-                    tick.step().await.map_err(Error::Interrupted)?;
-                    (*digit, borrow) = digit.borrowing_sub(*divisor, borrow);
+            if !carry {
+                tick.step().await.map_err(Error::Interrupted)?;
+                if *high < right.high.get()
+                    || (*high == right.high.get()
+                        && pin!(compare(low, right.low, tick))
+                            .await
+                            .map_err(Error::Interrupted)?
+                            == Ordering::Less)
+                {
+                    continue;
                 }
             }
+            result |= 1;
+            let mut borrow = false;
+            for (digit, divisor) in low.iter_mut().zip(right.low) {
+                tick.step().await.map_err(Error::Interrupted)?;
+                (*digit, borrow) = digit.borrowing_sub(*divisor, borrow);
+            }
+            tick.step().await.map_err(Error::Interrupted)?;
+            *high = high.borrowing_sub(right.high.get(), borrow).0;
         }
         if want_quotient {
             *quotient.get_mut(index).ok_or(Error::Capacity)? = result;

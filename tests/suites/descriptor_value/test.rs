@@ -4,7 +4,7 @@
 use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::{
-    Exposure, LengthError, SLOTS, UNITS, from_descriptor, normalize_length, publish,
+    LengthError, SLOTS, UNITS, from_descriptor, normalize_length, publish,
 };
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
 use jillclimb_heap_test_host::{Local, ready};
@@ -55,14 +55,9 @@ fn array_length() {
             normalize_length(&Local, &mut budget, &heap, object, key, &mut update).unwrap(),
             None
         );
-        assert!(
-            matches!(update.change, Change::Data { value: Some(v), .. } if v.same_value(input))
-        );
+        assert!(matches!(update.change, Change::Data { value: v, .. } if v.same_value(input)));
         let error = normalize_length(&Local, &mut budget, &heap, array, key, &mut update).unwrap();
-        let Change::Data {
-            value: Some(after), ..
-        } = update.change
-        else {
+        let Change::Data { value: after, .. } = update.change else {
             panic!()
         };
         match expected {
@@ -114,19 +109,13 @@ fn inherited_attributes() {
         .unwrap()
     );
     let Read::Complete(descriptor) =
-        jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+        jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap()
     else {
         panic!("expected an accessor descriptor")
     };
     assert_eq!(descriptor.enumerable, Some(true));
     assert_eq!(descriptor.configurable, None);
-    assert!(matches!(
-        descriptor.change,
-        Change::Accessor {
-            get: Some(None),
-            set: None
-        }
-    ));
+    assert!(matches!(descriptor.change, Change::Getter(None)));
     let value = PropertyKey::String(heap.intern_str(&Local, &mut budget, "value").unwrap());
     assert!(
         heap.define(
@@ -139,7 +128,7 @@ fn inherited_attributes() {
         .unwrap()
     );
     assert!(matches!(
-        jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap(),
+        jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap(),
         Read::Invalid
     ));
 }
@@ -172,17 +161,32 @@ fn sparse_descriptors() {
     let update = Partial {
         configurable: Some(false),
         enumerable: None,
-        change: Change::Accessor {
-            get: None,
-            set: Some(None),
-        },
+        change: Change::Setter(None),
     };
-    for exposure in [Exposure::Internal, Exposure::Guest] {
-        let object = ready(publish(&Local, &mut budget, &mut heap, update, exposure)).unwrap();
-        assert_eq!(
-            heap.prototype(object).unwrap(),
-            (exposure == Exposure::Guest).then_some(parent)
-        );
+    let builtin = Builtin::Reflect(ReflectMethod::DefineProperty);
+    let id = heap
+        .create_object(&Local, &mut budget, ObjectKind::Builtin(builtin), None)
+        .unwrap();
+    heap.install_intrinsic(builtin.original().unwrap(), id)
+        .unwrap();
+    let CallStep::Call { args, .. } = ready(jillclimb_descriptor_value::request(
+        &Local,
+        &mut budget,
+        &mut heap,
+        parent,
+        key,
+        update,
+        (),
+    ))
+    .unwrap() else {
+        panic!("missing definition")
+    };
+    let [_, _, Value::Object(internal)] = args.as_ref() else {
+        panic!("missing attributes")
+    };
+    let guest = ready(publish(&Local, &mut budget, &mut heap, update)).unwrap();
+    for (object, prototype) in [(*internal, None), (guest, Some(parent))] {
+        assert_eq!(heap.prototype(object).unwrap(), prototype);
         let mut keys = heap.own_keys(&Local, &mut budget, object).unwrap();
         for name in ["set", "configurable"] {
             let Some(PropertyKey::String(text)) =
@@ -196,20 +200,15 @@ fn sparse_descriptors() {
             );
         }
         assert!(keys.next(&Local, &mut budget, &mut heap).unwrap().is_none());
-        let decoded = jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
-        if exposure == Exposure::Internal {
+        let decoded =
+            jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap();
+        if prototype.is_none() {
             let Read::Complete(got) = decoded else {
                 panic!("expected internal descriptor")
             };
             assert_eq!(got.enumerable, None);
             assert_eq!(got.configurable, Some(false));
-            assert!(matches!(
-                got.change,
-                Change::Accessor {
-                    get: None,
-                    set: Some(None)
-                }
-            ));
+            assert!(matches!(got.change, Change::Setter(None)));
         } else {
             assert!(matches!(decoded, Read::Invalid));
         }
@@ -218,21 +217,12 @@ fn sparse_descriptors() {
     for update in [
         Partial::value(Value::Object(ObjectId::new(before))),
         Partial {
-            change: Change::Accessor {
-                get: Some(Some(parent)),
-                set: None,
-            },
+            change: Change::Getter(Some(parent)),
             ..Partial::default()
         },
     ] {
         assert!(matches!(
-            ready(publish(
-                &Local,
-                &mut budget,
-                &mut heap,
-                update,
-                Exposure::Guest
-            )),
+            ready(publish(&Local, &mut budget, &mut heap, update)),
             Err(Fault::InvalidState)
         ));
         assert_eq!(heap.slot_count().unwrap(), before);
@@ -256,13 +246,19 @@ fn intercepted_fields() {
         heap.install_intrinsic(builtin.original().unwrap(), id)
             .unwrap();
     }
+    let handler = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
     let proxy = heap
         .create_object(
             &Local,
             &mut budget,
             ObjectKind::Proxy {
                 kind: ProxyKind::Object,
-                slots: None,
+                slots: Some(jillclimb_heap::ProxySlots {
+                    target: handler,
+                    handler,
+                }),
             },
             None,
         )
@@ -270,7 +266,7 @@ fn intercepted_fields() {
     let object = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
         .unwrap();
-    let mut read = jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
+    let mut read = jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap();
     for (name, method, returned) in [
         ("enumerable", ReflectMethod::Has, Value::Boolean(false)),
         ("configurable", ReflectMethod::Has, Value::Boolean(false)),
@@ -280,6 +276,15 @@ fn intercepted_fields() {
         let Read::Intercept(next) = read else {
             panic!("missing intercept")
         };
+        // Neither Has nor Get can intern its spelling on a foreign heap.
+        let mut other = Heap::new();
+        let mut payer = Budget::new(&Policy::default());
+        assert!(matches!(
+            ready(next.intercept(&Local, &mut payer, &mut other)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(payer.used(Resource::Fuel), 0);
+        assert_eq!(payer.used(Resource::MemoryBytes), 0);
         let CallStep::Call {
             callee,
             args,
@@ -307,7 +312,14 @@ fn intercepted_fields() {
                     .unwrap()
             );
         }
-        read = resume.read(&Local, &mut budget, &heap, returned).unwrap();
+        // A copied Has(true) result cannot authorize Get on another heap.
+        assert!(matches!(
+            resume.read(&Local, &mut payer, &mut other, Value::Boolean(true)),
+            Err(Fault::InvalidState)
+        ));
+        read = resume
+            .read(&Local, &mut budget, &mut heap, returned)
+            .unwrap();
     }
     let Read::Complete(update) = read else {
         panic!("unresolved descriptor")
@@ -317,7 +329,7 @@ fn intercepted_fields() {
     assert!(matches!(
         update.change,
         Change::Data {
-            value: Some(Value::Undefined),
+            value: Value::Undefined,
             writable: None
         }
     ));
@@ -393,7 +405,7 @@ fn internal_definition() {
         1
     );
     let Read::Complete(decoded) =
-        jillclimb_descriptor_read::read(&Local, &mut budget, &heap, *attributes).unwrap()
+        jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, *attributes).unwrap()
     else {
         panic!("expected internal descriptor")
     };
@@ -436,14 +448,14 @@ fn accessor_roundtrip() {
     batch.commit();
     assert_eq!(heap.prototype(object).unwrap(), Some(proto));
     let Read::Complete(converted) =
-        jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+        jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap()
     else {
         panic!("expected an accessor descriptor")
     };
     assert_eq!(converted.configurable, Some(true));
     assert_eq!(converted.enumerable, Some(false));
     assert!(
-        matches!(converted.change, Change::Accessor { get: Some(Some(id)), set: Some(None) } if id == function)
+        matches!(converted.change, Change::Accessors { get: Some(id), set: None } if id == function)
     );
 }
 
@@ -537,7 +549,7 @@ fn getter_order() {
         );
         (key, callee)
     });
-    let mut read = jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
+    let mut read = jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap();
     for (index, (_, expected)) in getters.into_iter().enumerate() {
         let Read::Getter {
             callee,
@@ -552,19 +564,19 @@ fn getter_order() {
         if index == 4 {
             assert!(matches!(
                 resume
-                    .read(&Local, &mut budget, &heap, Value::Null)
+                    .read(&Local, &mut budget, &mut heap, Value::Null)
                     .unwrap(),
                 Read::Invalid
             ));
         }
         read = resume
-            .read(&Local, &mut budget, &heap, Value::Undefined)
+            .read(&Local, &mut budget, &mut heap, Value::Undefined)
             .unwrap();
     }
     assert!(matches!(read, Read::Invalid));
 
     let Read::Getter { resume, .. } =
-        jillclimb_descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+        jillclimb_descriptor_read::read(&Local, &mut budget, &mut heap, object).unwrap()
     else {
         panic!("missing enumerable getter");
     };
@@ -572,7 +584,7 @@ fn getter_order() {
         assert!(heap.delete(&Local, &mut budget, parent, key).unwrap());
     }
     let Read::Complete(update) = resume
-        .read(&Local, &mut budget, &heap, Value::Object(parent))
+        .read(&Local, &mut budget, &mut heap, Value::Object(parent))
         .unwrap()
     else {
         panic!("observed stale attributes");

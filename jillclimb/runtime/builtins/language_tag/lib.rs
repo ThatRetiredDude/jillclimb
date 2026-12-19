@@ -18,29 +18,31 @@ pub trait Work {
 
     fn tick(&mut self) -> Result<(), Self::Error>;
 
-    fn step(&mut self) -> impl Future<Output = Result<(), Self::Error>> {
-        async { self.tick() }
-    }
+    fn step(&mut self) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
-impl<E, F> Work for F
+/// Explicit non-suspending work for synchronous locale entry points.
+pub struct Immediate<F>(pub F);
+
+impl<E, F> Work for Immediate<F>
 where
     F: FnMut() -> Result<(), E>,
 {
     type Error = E;
 
     fn tick(&mut self) -> Result<(), E> {
-        self()
+        (self.0)()
+    }
+
+    async fn step(&mut self) -> Result<(), Self::Error> {
+        self.tick()
     }
 }
 
 /// A well-formed tag. Subtags retain the caller's spelling and order.
 #[derive(Clone, Copy, Debug)]
 pub struct LanguageTag<'a> {
-    language: &'a [u16],
-    script: Option<&'a [u16]>,
-    region: Option<&'a [u16]>,
-    variants: &'a [u16],
+    base: LanguageId<'a>,
     extensions: &'a [u16],
 }
 
@@ -49,9 +51,9 @@ impl<'a> LanguageTag<'a> {
     /// A failed debit is terminal. Malformed tags return `Ok(None)`.
     pub fn parse<E>(
         units: &'a [u16],
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
-        synchronous(Self::parse_with(units, &mut step)).unwrap_or(Ok(None))
+        synchronous(Self::parse_with(units, &mut Immediate(step))).unwrap_or(Ok(None))
     }
 
     pub async fn parse_with<E>(
@@ -63,11 +65,15 @@ impl<'a> LanguageTag<'a> {
             return Ok(None);
         }
         let mut subtags = Subtags(units);
-        let Some(tag) = pin!(subtags.language_id(step)).await? else {
+        let Some(base) = pin!(subtags.language_id(step)).await? else {
             return Ok(None);
         };
+        let extensions = subtags.0;
         let mut seen = 0_u128;
-        while !subtags.0.is_empty() {
+        loop {
+            if subtags.0.is_empty() {
+                return Ok(Some(Self { base, extensions }));
+            }
             step.step().await?;
             let Some([unit]) = subtags.take_if(|s| s.len() == 1) else {
                 return Ok(None);
@@ -97,7 +103,6 @@ impl<'a> LanguageTag<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(tag))
     }
 
     /// The first matching keyword in the Unicode extension, in its original
@@ -165,28 +170,37 @@ impl<'a> LanguageTag<'a> {
         }
         Ok(None)
     }
-
     pub const fn language(&self) -> &'a [u16] {
-        self.language
+        self.base.language
     }
 
     pub const fn script(&self) -> Option<&'a [u16]> {
-        self.script
+        self.base.script
     }
 
     pub const fn region(&self) -> Option<&'a [u16]> {
-        self.region
+        self.base.region
     }
 
     /// Hyphen-separated variants, without an initial separator.
     pub const fn variants(&self) -> &'a [u16] {
-        self.variants
+        self.base.variants
     }
 
     /// Hyphen-separated extensions, including private use and their singletons.
     pub const fn extensions(&self) -> &'a [u16] {
         self.extensions
     }
+}
+
+/// A base name can also occur inside a transformed extension. Its
+/// trailing subtags still belong to the enclosing grammar.
+#[derive(Clone, Copy, Debug)]
+struct LanguageId<'a> {
+    language: &'a [u16],
+    script: Option<&'a [u16]>,
+    region: Option<&'a [u16]>,
+    variants: &'a [u16],
 }
 
 #[derive(Clone, Copy)]
@@ -226,7 +240,7 @@ impl<'a> Subtags<'a> {
     async fn language_id<E>(
         &mut self,
         step: &mut impl Work<Error = E>,
-    ) -> Result<Option<LanguageTag<'a>>, E> {
+    ) -> Result<Option<LanguageId<'a>>, E> {
         let Some(language) = self.take_if(language) else {
             return Ok(None);
         };
@@ -235,12 +249,11 @@ impl<'a> Subtags<'a> {
         let Some(variants) = pin!(self.variants(step)).await? else {
             return Ok(None);
         };
-        Ok(Some(LanguageTag {
+        Ok(Some(LanguageId {
             language,
             script,
             region,
             variants,
-            extensions: self.0,
         }))
     }
 
@@ -318,12 +331,8 @@ pub enum LanguageField {
 }
 
 impl LanguageField {
-    pub fn accepts<E>(
-        self,
-        text: &[u16],
-        mut step: impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, E> {
-        synchronous(self.accepts_with(text, &mut step)).unwrap_or(Ok(false))
+    pub fn accepts<E>(self, text: &[u16], step: impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+        synchronous(self.accepts_with(text, &mut Immediate(step))).unwrap_or(Ok(false))
     }
 
     pub async fn accepts_with<E>(
@@ -414,9 +423,9 @@ pub fn weekday_number(text: &[u16]) -> Option<u8> {
 /// of length 3 to 8, separated by single hyphens.
 pub fn is_well_formed_type<E>(
     input: &[u16],
-    mut step: impl FnMut() -> Result<(), E>,
+    step: impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    synchronous(type_with(input, &mut step)).unwrap_or(Ok(false))
+    synchronous(type_with(input, &mut Immediate(step))).unwrap_or(Ok(false))
 }
 
 pub async fn type_with<E>(input: &[u16], step: &mut impl Work<Error = E>) -> Result<bool, E> {

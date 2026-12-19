@@ -101,23 +101,17 @@ fn nested_bindings() {
         (Some(alt), Some(alt)),
     ] {
         let plan = BoundCall::new(&Local, &mut budget, &heap, outer, new_target, 1).unwrap();
-        assert_eq!(plan.callee, ctor);
-        assert_eq!(plan.new_target, expected);
-        assert!(plan.receiver.same_value(if expected.is_some() {
+        assert_eq!(plan.callee(), ctor);
+        assert_eq!(plan.new_target(), expected);
+        assert!(plan.receiver().same_value(if expected.is_some() {
             Value::Undefined
         } else {
             args[0]
         }));
-        assert_eq!(plan.count, 4);
+        assert_eq!(plan.count(), 4);
         let mut window = [Value::Null; 4];
-        plan.fill(
-            &Local,
-            &mut budget,
-            &heap,
-            &mut window,
-            &[Value::Number(3.0)],
-        )
-        .unwrap();
+        plan.fill(&mut budget, &mut window, &[Value::Number(3.0)])
+            .unwrap();
         assert_eq!(
             window,
             [args[1], args[2], Value::Number(2.0), Value::Number(3.0)]
@@ -186,20 +180,101 @@ fn getter_order() {
         heap.set_prototype(&Local, &mut budget, target, Some(other))
             .unwrap()
     );
+    // A second payer cannot issue or resume a binding getter, even on
+    // the issuing heap. Refusal leaves the original continuation live.
+    let mut foreign = Budget::new(&Policy::default());
+    let read = jillclimb_function_builtin::ReadMetadata::new(&mut heap, target).unwrap();
+    assert!(matches!(
+        ready(read.advance(&Local, &mut foreign, &mut heap, Value::Undefined)),
+        Err(Fault::InvalidState)
+    ));
+    let start = ready(bind(&Local, &mut foreign, &mut heap, call));
+    assert!(matches!(start, Err(Fault::InvalidState)), "{start:?}");
+    for input in [Ok(Value::Number(4.75)), Err(Value::Null)] {
+        assert!(matches!(
+            ready(resume_bind(
+                &Local,
+                &mut foreign,
+                &mut heap,
+                &args[1..],
+                length,
+                input
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(foreign.used(Resource::Fuel), 0);
+    // Direct capture must not exhaust a foreign meter checking arguments.
+    let mut limited = Policy::default();
+    limited.set(Resource::Fuel, Limit::Finite(1));
+    let mut foreign = Budget::new(&limited);
+    assert_eq!(
+        heap.create_bound_function(&Local, &mut foreign, target, None, args[0], &args[1..]),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(foreign.used(Resource::Fuel), 0);
     let name = getter(
         ready(resume_bind(
             &Local,
             &mut budget,
             &mut heap,
-            call,
+            &args[1..],
             length,
             Ok(Value::Number(4.75)),
         ))
         .unwrap(),
     );
+    // A getter result belongs to its issuing heap even when the peer has
+    // a different callable at the same slot. Both outcomes must be rejected.
+    let mut peer_budget = Budget::new(&Policy::default());
+    let mut peer = ready(jillclimb_bootstrap::initialize(&Local, &mut peer_budget)).unwrap();
+    ready(peer.reserve(&Local, &mut peer_budget, 2, 0)).unwrap();
+    peer.create_object(&Local, &mut peer_budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let other_kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Apply));
+    assert_eq!(
+        peer.create_object(&Local, &mut peer_budget, other_kind, Some(base))
+            .unwrap(),
+        target
+    );
+    let fuel = peer_budget.used(Resource::Fuel);
+    let storage = peer_budget.used(Resource::MemoryBytes);
+    let slots = peer.slot_count().unwrap();
+    for outcome in [Ok(Value::Undefined), Err(Value::Null)] {
+        let reply = ready(resume_bind(
+            &Local,
+            &mut peer_budget,
+            &mut peer,
+            &args[1..],
+            name,
+            outcome,
+        ));
+        assert!(matches!(reply, Err(Fault::InvalidState)));
+        assert_eq!(peer_budget.used(Resource::Fuel), fuel);
+        assert_eq!(peer_budget.used(Resource::MemoryBytes), storage);
+        assert_eq!(peer.slot_count().unwrap(), slots);
+    }
+    // Reject a truncated tail or a repeated receiver before any charge.
+    let fuel = budget.used(Resource::Fuel);
+    let slots = heap.slot_count().unwrap();
+    for tail in [&args[..0], &args[..]] {
+        assert!(matches!(
+            ready(resume_bind(
+                &Local,
+                &mut budget,
+                &mut heap,
+                tail,
+                name,
+                Ok(Value::Undefined)
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::Fuel), fuel);
+    assert_eq!(heap.slot_count().unwrap(), slots);
     let thrown = Value::Object(other);
     assert!(
-        matches!(ready(resume_bind(&Local,&mut budget,&mut heap,call,name,Err(thrown))).unwrap(),CallStep::Complete(BuiltinStep::Throw(v)) if v==thrown)
+        matches!(ready(resume_bind(&Local,&mut budget,&mut heap,&args[1..],name,Err(thrown))).unwrap(),CallStep::Complete(BuiltinStep::Throw(v)) if v==thrown)
     );
     let tail = heap.intern(&Local, &mut budget, &[0xdfff]).unwrap();
     let bound = result(
@@ -207,13 +282,15 @@ fn getter_order() {
             &Local,
             &mut budget,
             &mut heap,
-            call,
+            &args[1..],
             name,
             Ok(Value::String(tail)),
         ))
         .unwrap(),
     );
     assert_eq!(heap.prototype(bound).unwrap(), Some(base));
+    assert_eq!(heap.bound_argument(bound, 0).unwrap(), args[0]);
+    assert_eq!(heap.bound_argument(bound, 1).unwrap(), args[1]);
     assert_eq!(
         field(&heap, &mut budget, bound, "length"),
         Value::Number(3.0)
@@ -318,10 +395,9 @@ fn bounded_dispatch() {
     }
     let plan = BoundCall::new(&Local, &mut budget, &heap, outer, None, 0).unwrap();
     let mut values = vec![Value::Null; 2000];
-    plan.fill(&Local, &mut budget, &heap, &mut values, &[])
-        .unwrap();
-    assert_eq!(plan.callee, first);
-    assert_eq!(plan.receiver, Value::Number(0.0));
+    plan.fill(&mut budget, &mut values, &[]).unwrap();
+    assert_eq!(plan.callee(), first);
+    assert_eq!(plan.receiver(), Value::Number(0.0));
     for (value, i) in values.iter().zip(0..2000) {
         assert_eq!(*value, Value::Number(f64::from(i)));
     }
@@ -332,7 +408,7 @@ fn bounded_dispatch() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
     assert!(matches!(
-        plan.fill(&Local, &mut Budget::new(&policy), &heap, &mut values, &[]),
+        plan.fill(&mut Budget::new(&policy), &mut values, &[]),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
@@ -383,7 +459,15 @@ fn intercepted_metadata() {
     for present in [false, true] {
         let step = ready(bind(&Local, &mut budget, &mut heap, call)).unwrap();
         let mut resume = |heap: &mut Heap<Local>, next, outcome| {
-            ready(resume_bind(&Local, &mut budget, heap, call, next, outcome)).unwrap()
+            ready(resume_bind(
+                &Local,
+                &mut budget,
+                heap,
+                &call.args[1..],
+                next,
+                outcome,
+            ))
+            .unwrap()
         };
         let next = original(
             &heap,
@@ -441,7 +525,7 @@ fn intercepted_metadata() {
 /// skips an inherited length and substitutes an empty name for other values.
 #[test]
 fn unprefixed_copy() {
-    use jillclimb_function_builtin::{Metadata, MetadataStep, ReadMetadata};
+    use jillclimb_function_builtin::{MetadataStep, ReadMetadata};
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     let parent = heap.intrinsic(Intrinsic::Date).unwrap();
@@ -465,30 +549,18 @@ fn unprefixed_copy() {
                 .unwrap()
             );
         }
-        let MetadataStep::Ready(fields) = ready(ReadMetadata::new(target).advance(
-            &Local,
-            &mut budget,
-            &mut heap,
-            Value::Undefined,
-        ))
-        .unwrap() else {
+        let MetadataStep::Ready(fields) =
+            ready(ReadMetadata::new(&mut heap, target).unwrap().advance(
+                &Local,
+                &mut budget,
+                &mut heap,
+                Value::Undefined,
+            ))
+            .unwrap()
+        else {
             panic!("no getter is installed")
         };
-        ready(heap.reserve(
-            &Local,
-            &mut budget,
-            Metadata::SLOTS + 1,
-            Metadata::KEY_UNITS,
-        ))
-        .unwrap();
-        let mut batch = heap.batch();
-        let copy = batch
-            .create_object(&Local, &mut budget, kind, None)
-            .unwrap();
-        fields
-            .define(&Local, &mut budget, &mut batch, copy)
-            .unwrap();
-        batch.commit();
+        let copy = ready(fields.copy(kind, None)).unwrap();
         assert!(field(&heap, &mut budget, copy, "length").same_value(Value::Number(0.0)));
         let Value::String(name) = field(&heap, &mut budget, copy, "name") else {
             panic!("missing copied name")
@@ -500,4 +572,45 @@ fn unprefixed_copy() {
                 .eq(heap.string(name).unwrap().iter().copied())
         );
     }
+}
+
+/// A rolled-back target cannot leave a detached reader for a reused slot.
+/// A failed copy also leaves the destination untouched and readable.
+#[test]
+fn metadata_publication() {
+    use jillclimb_function_builtin::{MetadataStep, ReadMetadata};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let slots = heap.slot_count().unwrap();
+    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    {
+        let mut batch = heap.batch();
+        let unpublished = batch
+            .create_object(&Local, &mut budget, kind, None)
+            .unwrap();
+        assert!(matches!(
+            ReadMetadata::new(&mut batch, unpublished),
+            Err(Fault::InvalidState)
+        ));
+    }
+    let target = heap.intrinsic(Intrinsic::Object).unwrap();
+    let read = ReadMetadata::new(&mut heap, target).unwrap();
+    let MetadataStep::Ready(fields) =
+        ready(read.advance(&Local, &mut budget, &mut heap, Value::Undefined)).unwrap()
+    else {
+        panic!("expected ordinary metadata")
+    };
+    assert!(matches!(
+        ready(fields.copy(ObjectKind::Ordinary, None)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), slots);
+    let ordinary = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(matches!(
+        ReadMetadata::new(&mut heap, ordinary),
+        Err(Fault::InvalidState)
+    ));
 }

@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "date_locale",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/date_format_builtin:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/date",
         "//jillclimb/runtime/builtins/date_pattern",

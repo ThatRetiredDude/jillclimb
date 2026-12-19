@@ -1,37 +1,19 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_bytecode::{Function, FunctionId, FunctionKind, MethodKind, Target};
-use jillclimb_environment::EnvironmentId;
-use jillclimb_functions::Closure;
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_bytecode::{FunctionKind, MethodKind};
+use jillclimb_closure_fixture::Script;
+use jillclimb_heap::{ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_method::{Definition, create_function};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
-use jillclimb_programs::CodeId;
+use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const METHOD: Function = Function {
-    kind: FunctionKind::Method,
-    strict: true,
-    entry: Target(1),
-    registers: 1,
-    length: 0,
-    name: None,
-    source_start: 0,
-    source_end: 0,
-};
-
-const CLOSURE: Closure = Closure {
-    code: CodeId(0),
-    function: FunctionId(0),
-    environment: EnvironmentId::GLOBAL,
-};
-
 struct Sample {
-    budget: Budget,
-    heap: Heap<Local>,
+    script: Script,
+    budget: OwnedBudget,
+    heap: OwnedHeap<Local>,
     target: ObjectId,
 }
 
@@ -39,11 +21,13 @@ impl Sample {
     fn new(policy: &Policy) -> Self {
         let mut budget = Budget::new(policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let script = Script::new(&mut budget, &mut heap);
         ready(heap.reserve(&Local, &mut budget, 8, 64)).unwrap();
         let target = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
             .unwrap();
         Self {
+            script,
             heap,
             budget,
             target,
@@ -56,9 +40,9 @@ impl Sample {
             key,
             kind,
         };
+        let method = self.script.closure(&self.budget, FunctionKind::Method);
         assert!(
-            ready(definition.install(&Local, &mut self.budget, &mut self.heap, CLOSURE, METHOD))
-                .unwrap()
+            ready(definition.install(&Local, &mut self.budget, &mut self.heap, method)).unwrap()
         );
         self.heap
             .own(&Local, &mut self.budget, self.target, key)
@@ -205,11 +189,8 @@ fn symbol_names() {
 fn rejected_definition() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut s = Sample::new(&policy);
-        let class = Function {
-            kind: FunctionKind::Class,
-            ..METHOD
-        };
-        let class = ready(CLOSURE.create(&Local, &mut s.budget, &mut s.heap, class, None)).unwrap();
+        let constructor = s.script.closure(&s.budget, FunctionKind::Class);
+        let class = ready(constructor.create(&Local, &mut s.budget, &mut s.heap, None)).unwrap();
         let units: Vec<_> = "prototype".encode_utf16().collect();
         let key = PropertyKey::String(s.heap.find(&Local, &mut s.budget, &units).unwrap().unwrap());
         let original = s
@@ -228,10 +209,8 @@ fn rejected_definition() {
             key,
             kind: MethodKind::ClassGetter,
         };
-        assert!(
-            !ready(definition.install(&Local, &mut s.budget, &mut s.heap, CLOSURE, METHOD))
-                .unwrap()
-        );
+        let method = s.script.closure(&s.budget, FunctionKind::Method);
+        assert!(!ready(definition.install(&Local, &mut s.budget, &mut s.heap, method)).unwrap());
         let name: Vec<_> = "get prototype".encode_utf16().collect();
         assert!(s.heap.find(&Local, &mut s.budget, &name).unwrap().is_none());
         let current = s
@@ -268,7 +247,8 @@ fn fuel_boundary() {
             key,
             kind: MethodKind::ClassGetter,
         };
-        let result = ready(definition.install(&Local, &mut s.budget, &mut s.heap, CLOSURE, METHOD));
+        let method = s.script.closure(&s.budget, FunctionKind::Method);
+        let result = ready(definition.install(&Local, &mut s.budget, &mut s.heap, method));
         (s, key, result)
     };
     let (s, _, outcome) = run(&policy);
@@ -313,13 +293,12 @@ fn computed_closure_name() {
         FunctionKind::Arrow,
         FunctionKind::Generator,
     ] {
-        let meta = Function { kind, ..METHOD };
+        let closure = s.script.closure(&s.budget, kind);
         let f = ready(create_function(
             &Local,
             &mut s.budget,
             &mut s.heap,
-            CLOSURE,
-            meta,
+            closure,
             jillclimb_method::FunctionName::Inferred(key),
             None,
         ))
@@ -331,13 +310,8 @@ fn computed_closure_name() {
         key,
         kind: MethodKind::ClassMethod,
     };
-    let generator = Function {
-        kind: FunctionKind::GeneratorMethod,
-        ..METHOD
-    };
-    assert!(
-        ready(definition.install(&Local, &mut s.budget, &mut s.heap, CLOSURE, generator)).unwrap()
-    );
+    let generator = s.script.closure(&s.budget, FunctionKind::GeneratorMethod);
+    assert!(ready(definition.install(&Local, &mut s.budget, &mut s.heap, generator)).unwrap());
     let property = s
         .heap
         .own(&Local, &mut s.budget, s.target, key)

@@ -1,74 +1,85 @@
 //! Error constructors and generic, ordered error string conversion.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_error_object::{Aggregate, Details};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter, Strings};
 use jillclimb_intrinsic::{Builtin, ErrorMethod, Intrinsic, Role};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, StringId, Value};
 
-const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-/// Only values and the next operation are saved across guest execution.
+/// Ordinary calls carry an uninhabited collection marker. Only aggregate
+/// options can carry the marker through guest calls to a collection request.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume<A = Infallible>(PendingGetter<Next<A>>);
 
-impl Resume {
-    const fn received<E>(self, value: Value) -> Result<Work, Fault<E>> {
-        match self.0 {
-            Next::Prototype(default, flavor) => Ok(Work::Prototype(default, flavor, Some(value))),
-            Next::Property(read) => read.received(value),
-            Next::Convert(then, previous) => Ok(Work::Text(value, then, Some(previous))),
-        }
+/// Only the aggregate constructor uses a metered collection frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Collection(Value);
+
+impl Collection {
+    pub const fn iterable(self) -> Value {
+        self.0
     }
+}
+
+/// A callback can provide a result only for the captured constructor.
+pub enum AggregateInput<'a> {
+    Start(Call<'a>),
+    Reply(Resume<Collection>, Result<Value, Value>),
 }
 
 /// An aggregate needs an iterator and a variable-size native frame only
 /// after all ordinary error option reads and conversions have finished.
-pub enum Preparation {
-    Step(CallStep<Resume>),
-    Collect(Aggregate),
+pub enum Preparation<A: Copy = Collection> {
+    Step(CallStep<Resume<A>>),
+    Collect(A, Aggregate),
 }
 
-impl Preparation {
-    const fn step<E>(self) -> Result<CallStep<Resume>, Fault<E>> {
+impl Preparation<Infallible> {
+    const fn step(self) -> CallStep<Resume> {
         match self {
-            Self::Step(step) => Ok(step),
-            Self::Collect(_) => Err(Fault::InvalidState),
+            Self::Step(step) => step,
+            Self::Collect(never, _) => match never {},
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Next {
-    Prototype(Intrinsic, Flavor),
-    Property(Read),
-    Convert(AfterText, jillclimb_text_primitive::Resume),
+enum Next<A> {
+    Prototype(jillclimb_constructor_prototype::Lookup, Flavor<A>, Value),
+    Property(Read<A>),
+    Convert(AfterText<A>, jillclimb_text_primitive::Resume),
+}
+
+impl<A: Copy> Next<A> {
+    const fn received<E>(self, value: Value) -> Result<Work<A>, Fault<E>> {
+        match self {
+            Self::Prototype(lookup, flavor, message) => {
+                Ok(Work::Received(lookup, flavor, message, value))
+            }
+            Self::Property(read) => read.received(value),
+            Self::Convert(then, previous) => Ok(Work::Text(value, then, Some(previous))),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Constructor {
+struct Constructor<A> {
     prototype: ObjectId,
-    flavor: Flavor,
+    collection: Option<A>,
 }
 
-impl Constructor {
-    fn start(self, call: Call<'_>) -> Work {
-        let message = match self.flavor {
-            Flavor::Native => call.arg(0),
-            Flavor::Aggregate => call.arg(1),
-            Flavor::Suppressed => call.arg(2),
-        };
-        Work::Text(message, AfterText::Construct(self), None)
-    }
-
-    const fn with_cause(self, message: Option<Value>, cause: Option<Value>) -> Work {
-        if matches!(self.flavor, Flavor::Aggregate) {
-            Work::Collect(Aggregate::new(self.prototype, message, cause))
+impl<A: Copy> Constructor<A> {
+    const fn with_cause(self, message: Option<Value>, cause: Option<Value>) -> Work<A> {
+        if let Some(marker) = self.collection {
+            Work::Collect(marker, Aggregate::new(self.prototype, message, cause))
         } else {
             Work::Create(self.prototype, message, Details::Cause(cause))
         }
@@ -76,21 +87,20 @@ impl Constructor {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Flavor {
-    Native,
-    Suppressed,
-    Aggregate,
+enum Flavor<A> {
+    Options(Option<A>, Value),
+    Suppressed(Value, Value),
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Read {
-    HasCause(ObjectId, Constructor, Option<Value>),
-    Cause(ObjectId, Constructor, Option<Value>),
+enum Read<A> {
+    HasCause(ObjectId, Constructor<A>, Option<Value>),
+    Cause(ObjectId, Constructor<A>, Option<Value>),
     Name(ObjectId),
     Message(ObjectId, Option<Value>),
 }
 
-impl Read {
+impl<A: Copy> Read<A> {
     async fn begin<H>(
         self,
         host: &H,
@@ -118,7 +128,7 @@ impl Read {
         .await
     }
 
-    const fn received<E>(self, value: Value) -> Result<Work, Fault<E>> {
+    const fn received<E>(self, value: Value) -> Result<Work<A>, Fault<E>> {
         let next = match self {
             Self::HasCause(id, constructor, message) => {
                 let Value::Boolean(present) = value else {
@@ -141,26 +151,22 @@ impl Read {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum AfterText {
-    Construct(Constructor),
+enum AfterText<A> {
+    Construct(ObjectId, Flavor<A>),
     Name(ObjectId),
     Message(Option<Value>),
 }
 
-impl AfterText {
-    fn received(self, call: Call<'_>, value: Option<Value>) -> Work {
+impl<A: Copy> AfterText<A> {
+    const fn received(self, value: Option<Value>) -> Work<A> {
         match self {
-            Self::Construct(constructor) => {
-                let options = match constructor.flavor {
-                    Flavor::Native => call.arg(1),
-                    Flavor::Aggregate => call.arg(2),
-                    Flavor::Suppressed => {
-                        let fields = Details::Suppressed {
-                            error: call.arg(0),
-                            suppressed: call.arg(1),
-                        };
-                        return Work::Create(constructor.prototype, value, fields);
-                    }
+            Self::Construct(prototype, Flavor::Suppressed(error, suppressed)) => {
+                Work::Create(prototype, value, Details::Suppressed { error, suppressed })
+            }
+            Self::Construct(prototype, Flavor::Options(collection, options)) => {
+                let constructor = Constructor {
+                    prototype,
+                    collection,
                 };
                 if let Value::Object(options) = options {
                     Work::Read(Read::HasCause(options, constructor, value))
@@ -174,13 +180,23 @@ impl AfterText {
     }
 }
 
-enum Work {
-    Prototype(Intrinsic, Flavor, Option<Value>),
-    Read(Read),
-    Text(Value, AfterText, Option<jillclimb_text_primitive::Resume>),
+enum Work<A> {
+    Prototype(Intrinsic, Flavor<A>, Value, Option<ObjectId>),
+    Received(
+        jillclimb_constructor_prototype::Lookup,
+        Flavor<A>,
+        Value,
+        Value,
+    ),
+    Read(Read<A>),
+    Text(
+        Value,
+        AfterText<A>,
+        Option<jillclimb_text_primitive::Resume>,
+    ),
     Create(ObjectId, Option<Value>, Details),
     Render(Option<Value>, Option<Value>),
-    Collect(Aggregate),
+    Collect(A, Aggregate),
 }
 
 /// Dispatch on internal identity. All ordinary and native error constructors
@@ -195,6 +211,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let work = if let Role::Constructor { prototype, .. } = Builtin::Error(method).definition().role
     {
@@ -202,14 +219,14 @@ where
         if method == ErrorMethod::AggregateError {
             return Err(Fault::Unsupported);
         }
-        let flavor = if method == ErrorMethod::SuppressedError {
-            Flavor::Suppressed
+        let (flavor, message) = if method == ErrorMethod::SuppressedError {
+            (Flavor::Suppressed(call.arg(0), call.arg(1)), call.arg(2))
         } else {
-            Flavor::Native
+            (Flavor::Options(None, call.arg(1)), call.arg(0))
         };
-        Work::Prototype(prototype, flavor, None)
+        Work::Prototype(prototype, flavor, message, call.new_target)
     } else if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
+        return Ok(CallStep::Complete(TYPE_ERROR));
     } else if method == ErrorMethod::IsError {
         let branded =
             matches!(call.arg(0), Value::Object(id) if heap.kind(id)? == ObjectKind::Error);
@@ -219,13 +236,13 @@ where
         ))));
     } else if method == ErrorMethod::ToString {
         let Value::Object(object) = call.receiver else {
-            return Ok(TYPE_ERROR);
+            return Ok(CallStep::Complete(TYPE_ERROR));
         };
         Work::Read(Read::Name(object))
     } else {
         return Err(Fault::InvalidState);
     };
-    pin!(advance(host, budget, heap, call, work)).await?.step()
+    Ok(pin!(advance(host, budget, heap, work)).await?.step())
 }
 
 pub async fn resume<H>(
@@ -233,19 +250,20 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     resume: Resume,
-    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    let resume = resume.0.enter(heap)?;
+    heap.check_payer(budget)?;
     budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     let work = resume.received(value)?;
-    pin!(advance(host, budget, heap, call, work)).await?.step()
+    Ok(pin!(advance(host, budget, heap, work)).await?.step())
 }
 
 /// Read the new target's prototype, convert the message and look up the
@@ -254,74 +272,88 @@ pub async fn prepare_aggregate<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
-    previous: Option<(Resume, Value)>,
+    input: AggregateInput<'_>,
 ) -> Result<Preparation, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    budget.charge_fuel(host, 1).await?;
-    let work = if let Some((resume, value)) = previous {
-        resume.received(value)?
-    } else {
-        Work::Prototype(Intrinsic::AggregateErrorPrototype, Flavor::Aggregate, None)
+    heap.check_payer(budget)?;
+    let work = match input {
+        AggregateInput::Start(call) => {
+            budget.charge_fuel(host, 1).await?;
+            Work::Prototype(
+                Intrinsic::AggregateErrorPrototype,
+                Flavor::Options(Some(Collection(call.arg(0))), call.arg(2)),
+                call.arg(1),
+                call.new_target,
+            )
+        }
+        AggregateInput::Reply(next, result) => {
+            let next = next.0.enter(heap)?;
+            budget.check(host)?;
+            let value = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    return Ok(Preparation::Step(CallStep::Complete(BuiltinStep::Throw(
+                        error,
+                    ))));
+                }
+            };
+            budget.charge_fuel(host, 1).await?;
+            next.received(value)?
+        }
     };
-    pin!(advance(host, budget, heap, call, work)).await
+    pin!(advance(host, budget, heap, work)).await
 }
 
-async fn advance<H>(
+async fn advance<H, A>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    call: Call<'_>,
-    mut work: Work,
-) -> Result<Preparation, Fault<H::Error>>
+    mut work: Work<A>,
+) -> Result<Preparation<A>, Fault<H::Error>>
 where
     H: HeapHost,
+    A: Copy + Send,
 {
     let step = loop {
         budget.charge_fuel(host, 1).await?;
         work = match work {
-            Work::Prototype(default, flavor, previous) => {
-                let prototype = match (call.new_target, previous) {
-                    (Some(target), None) => {
-                        match pin!(jillclimb_constructor_prototype::begin(
-                            host, budget, heap, target, default
-                        ))
-                        .await?
-                        {
-                            jillclimb_constructor_prototype::Step::Ready(id) => id,
-                            jillclimb_constructor_prototype::Step::Invoke(step) => {
-                                break step
-                                    .map_resume(|()| Resume(Next::Prototype(default, flavor)));
-                            }
+            Work::Prototype(default, flavor, message, target) => {
+                let prototype = if let Some(target) = target {
+                    match pin!(jillclimb_constructor_prototype::begin(
+                        host, budget, heap, target, default
+                    ))
+                    .await?
+                    {
+                        jillclimb_constructor_prototype::Step::Ready(id) => id,
+                        jillclimb_constructor_prototype::Step::Invoke(step) => {
+                            break step
+                                .map_resume(|lookup| Next::Prototype(lookup, flavor, message));
                         }
                     }
-                    (Some(target), Some(value)) => {
-                        let Some(id) = jillclimb_constructor_prototype::finish(
-                            host, budget, heap, target, value, default,
-                        )?
-                        else {
-                            break TYPE_ERROR;
-                        };
-                        id
-                    }
+                } else {
                     // Without new, the active built-in has an immutable prototype.
-                    (None, None) => heap.intrinsic(default)?,
-                    (None, Some(_)) => return Err(Fault::InvalidState),
+                    heap.intrinsic(default)?
                 };
-                Constructor { prototype, flavor }.start(call)
+                Work::Text(message, AfterText::Construct(prototype, flavor), None)
+            }
+            Work::Received(lookup, flavor, message, value) => {
+                let Some(prototype) = lookup.finish(host, budget, heap, value)? else {
+                    break CallStep::Complete(TYPE_ERROR);
+                };
+                Work::Text(message, AfterText::Construct(prototype, flavor), None)
             }
             Work::Read(read) => {
                 let step = pin!(read.begin(host, budget, heap)).await?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    break step.map_resume(|()| Resume(Next::Property(read)));
+                    break step.map_resume(|()| Next::Property(read));
                 };
                 read.received(value)?
             }
             // An initially absent value selects a default. A conversion
             // method that returns undefined instead spells "undefined".
-            Work::Text(Value::Undefined, then, None) => then.received(call, None),
+            Work::Text(Value::Undefined, then, None) => then.received(None),
             Work::Text(value, then, previous) => {
                 let step = if let Some(previous) = previous {
                     pin!(jillclimb_text_primitive::resume(
@@ -336,12 +368,12 @@ where
                     pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?
                 };
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    break step.map_resume(|next| Resume(Next::Convert(then, next)));
+                    break step.map_resume(|next| Next::Convert(then, next));
                 };
                 if Text::new(value)?.is_none() {
-                    break TYPE_ERROR;
+                    break CallStep::Complete(TYPE_ERROR);
                 }
-                then.received(call, Some(value))
+                then.received(Some(value))
             }
             Work::Create(prototype, message, fields) => {
                 let id = pin!(fields.create(host, budget, heap, prototype, message)).await?;
@@ -351,10 +383,15 @@ where
                 let text = pin!(render(host, budget, heap, name, message)).await?;
                 break CallStep::Complete(BuiltinStep::Return(Value::String(text)));
             }
-            Work::Collect(input) => return Ok(Preparation::Collect(input)),
+            Work::Collect(marker, input) => return Ok(Preparation::Collect(marker, input)),
         };
     };
-    Ok(Preparation::Step(step))
+    let next = match step {
+        CallStep::Complete(result) => return Ok(Preparation::Step(CallStep::Complete(result))),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    let pending = heap.suspend_getter(next)?;
+    Ok(Preparation::Step(step.map_resume(|_| Resume(pending))))
 }
 
 fn spelling<E>(value: Option<Value>) -> Result<Option<Text>, Fault<E>> {

@@ -6,7 +6,7 @@ use std::collections::TryReserveError;
 
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, SnapshotError,
+    HostBinding, HostDispatch, HostResult, Limit, Policy, Realm, Resource, SnapshotError,
     SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_host::{Local, run};
@@ -24,17 +24,16 @@ impl Host for Service {
 
 impl ExtensionHost for Service {
     async fn extension(
-        &self,
-        service: ExtensionId,
-        call: HostCall<'_, Self>,
-    ) -> Result<Option<HostResult>, Self::Error> {
+        request: HostDispatch<'_, Self>,
+    ) -> Result<Option<HostResult<'_, Self>>, Self::Error> {
+        let (_, service, call) = request.into_parts();
         assert!(matches!(
             call.arguments(),
             [Value::Object(_), Value::Undefined, Value::Object(_)]
         ));
-        Ok(Some(HostResult::Return(Value::Number(f64::from(
-            service.index(),
-        )))))
+        Ok(Some(HostResult::Return(jillclimb::Immediate::Number(
+            f64::from(service.index()),
+        ))))
     }
 }
 
@@ -114,7 +113,8 @@ fn host_trap_requires_rebinding() {
                 },
             ))
             .unwrap();
-            let Some(proxy) = run(original.execute_object(&setup)).unwrap() else {
+            let function = original.retain_object(function).unwrap();
+            let Some(proxy) = run(original.execute_owned_object(&setup)).unwrap() else {
                 panic!("missing trap")
             };
             let mut output = Output::new(encoding);
@@ -138,13 +138,19 @@ fn host_trap_requires_rebinding() {
             ));
             let allowed = restore();
             let service = Some(ExtensionId::new(13));
-            let proxy = allowed.trusted_restored_object(proxy.id()).unwrap();
-            let function = allowed.trusted_restored_object(function.id()).unwrap();
+            let proxy = allowed
+                .restored_object(checkpoint.object(proxy.key()).unwrap())
+                .unwrap();
+            let function = allowed
+                .restored_object(checkpoint.object(function.key()).unwrap())
+                .unwrap();
             assert!(matches!(
-                allowed.bind_function(&proxy, service),
+                allowed.bind_function(allowed.object_handle(&proxy).unwrap(), service),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
-            allowed.bind_function(&function, service).unwrap();
+            allowed
+                .bind_function(allowed.object_handle(&function).unwrap(), service)
+                .unwrap();
             assert_eq!(run(allowed.execute(&call)).unwrap(), Value::Number(13.0));
         }
     }
@@ -164,12 +170,11 @@ fn malformed_links() {
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Some(proxy) = run(realm.execute_object(&setup)).unwrap() else {
+        let Value::Object(proxy) = run(realm.execute(&setup)).unwrap() else {
             panic!("missing proxy")
         };
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
-        let proxy = proxy.get().unwrap();
         let mut atoms = Vec::new();
         let mut input = output.input();
         while let Some(atom) = input.read().unwrap() {

@@ -1,8 +1,17 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+# Include the exact historical installer beside the generated test crate root.
+genrule(
+    name = "legacy_adapter",
+    testonly = True,
+    srcs = ["//jillclimb/runtime/bytecode:wasm_adapter_v9.raw.js"],
+    outs = ["cases/wasm_adapter_v9.raw.js"],
+    cmd = "cp $< $@",
+)
 
 host_test(
     name = "module_jobs_test",
-    size = "small",
     src = "test.rs",
     compile_data = glob([
         "cases/*.js",
@@ -10,16 +19,44 @@ host_test(
     ]) + [
         "private-26.textproto",
         "shared-26.textproto",
+        ":legacy_adapter",
     ],
-    data = ["//jillclimb/runtime/bytecode:wasm_adapter_v9.raw.js"],
     # Include the embedding futures and the complete poll and drop chains.
     env = {"RUST_MIN_STACK": "131072"},
     visibility = ["//build/coverage:__pkg__"],
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_state",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/snapshot",
         "//tests/conformance/host",
         "//tests/suites/compatibility",
         "//tests/suites/compatibility/fixture_text",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "module_jobs_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_graph/table",
+        "//jillclimb/runtime/module_jobs",
+        "//jillclimb/runtime/module_state",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/value",
     ],
 )

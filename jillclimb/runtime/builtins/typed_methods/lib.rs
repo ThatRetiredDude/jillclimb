@@ -5,22 +5,45 @@ use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::Numeric;
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
-use jillclimb_call::{Call, ErrorKind};
+use jillclimb_call::Call;
 use jillclimb_heap::HeapHost;
-use jillclimb_intrinsic::{Role, TypedArrayMethod};
-use jillclimb_length::{Length, absolute_index};
+use jillclimb_intrinsic::TypedArrayMethod;
+use jillclimb_length::Length;
 use jillclimb_policy::{Fault, Resource};
-use jillclimb_typed_create::{Creation, Selection, Source, constructor};
+use jillclimb_typed_create::Creation;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::{Indexed, Views};
 
-/// Copying methods that always use the same intrinsic element type.
-pub fn copy<H>(
+pub use jillclimb_typed_create::with;
+
+/// Only these methods share the typed array search kernel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Search {
+    Includes,
+    IndexOf,
+    LastIndexOf,
+}
+
+impl Search {
+    pub const fn select(method: TypedArrayMethod) -> Option<Self> {
+        if matches!(method, TypedArrayMethod::Includes) {
+            Some(Self::Includes)
+        } else if matches!(method, TypedArrayMethod::IndexOf) {
+            Some(Self::IndexOf)
+        } else if matches!(method, TypedArrayMethod::LastIndexOf) {
+            Some(Self::LastIndexOf)
+        } else {
+            None
+        }
+    }
+}
+
+/// Capture the original length before converting the replacement index.
+pub fn replace<H>(
     state: &mut Views<'_, H>,
     indexed: Indexed,
     object: ObjectId,
-    method: TypedArrayMethod,
     call: Call<'_>,
 ) -> Result<Creation<'static>, Failure<H::Error>>
 where
@@ -29,60 +52,15 @@ where
     let shape = indexed.backing.shape;
     indexed.view.bounds(shape)?;
     let len = Length::new(indexed.view.length(shape)).ok_or(Fault::Overflow)?;
-    if method == TypedArrayMethod::With {
-        let index = state.inputs().integer(call.arg(0))?;
-        return with(state, object, len, index, call.arg(1));
-    }
-    if method != TypedArrayMethod::ToReversed {
-        return Err(Fault::InvalidState.into());
-    }
-    let element = indexed.view.element();
-    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
-        return Err(Fault::InvalidState.into());
-    };
-    Ok(Creation::Allocate {
-        prototype: state.heap.intrinsic(prototype)?,
-        element,
-        length: len.get(),
-        source: Source::View(indexed, Selection::Reverse),
-    })
-}
-
-/// The index is relative to the captured length. Validity is decided
-/// after both conversions using the current length.
-pub fn with<H>(
-    state: &mut Views<'_, H>,
-    object: ObjectId,
-    len: Length,
-    index: i64,
-    value: Value,
-) -> Result<Creation<'static>, Failure<H::Error>>
-where
-    H: HeapHost + BufferHost + BigIntHost,
-{
-    let indexed = state.indexed(object)?;
-    let element = indexed.view.element();
-    let value = state.numeric(element, value)?;
-    let position = absolute_index(index, len.get());
-    let Some(index) = position.filter(|&i| indexed.range(Index::At(i)).is_some()) else {
-        return Err(Failure::Guest(ErrorKind::Range));
-    };
-    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
-        return Err(Fault::InvalidState.into());
-    };
-    Ok(Creation::Allocate {
-        prototype: state.heap.intrinsic(prototype)?,
-        element,
-        length: len.get(),
-        source: Source::View(indexed, Selection::With { index, value }),
-    })
+    let index = state.inputs().integer(call.arg(0))?;
+    with(state, object, len, index, call.arg(1))
 }
 
 pub fn search<H>(
     state: &mut Views<'_, H>,
     indexed: Indexed,
     object: ObjectId,
-    method: TypedArrayMethod,
+    method: Search,
     call: Call<'_>,
 ) -> Result<Value, Failure<H::Error>>
 where
@@ -92,7 +70,7 @@ where
     let len = Length::new(indexed.view.length(indexed.backing.shape)).ok_or(Fault::Overflow)?;
     let from = if len.get() == 0 {
         0
-    } else if method == TypedArrayMethod::LastIndexOf && call.args.len() < 2 {
+    } else if method == Search::LastIndexOf && call.args.len() < 2 {
         i64::MAX
     } else {
         state.inputs().integer(call.arg(1))?
@@ -106,20 +84,20 @@ pub fn search_from<H>(
     state: &mut Views<'_, H>,
     object: ObjectId,
     len: Length,
-    method: TypedArrayMethod,
+    method: Search,
     wanted: Value,
     from: i64,
 ) -> Result<Value, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    let includes = method == TypedArrayMethod::Includes;
+    let includes = method == Search::Includes;
     let missing = if includes {
         Value::Boolean(false)
     } else {
         Value::Number(-1.0)
     };
-    let backward = method == TypedArrayMethod::LastIndexOf;
+    let backward = method == Search::LastIndexOf;
     let mut position = if backward {
         len.last_index(from)
     } else {

@@ -42,15 +42,16 @@ fn interrupted_render() {
                 assert_eq!(heap.slot_count().unwrap(), slots);
             }
             let mut spent = 0;
-            let result = loop {
+            let (heap, result) = loop {
                 policy.set(Resource::Fuel, Limit::Finite(spent));
                 let mut trial = Budget::new(&policy);
+                let mut heap = ready(heap.duplicate(&Local, trial.host_setup().budget())).unwrap();
                 match ready(render(
                     &Local, &mut trial, &mut heap, format, output, &items,
                 )) {
                     Ok(value) => {
                         assert_eq!(trial.used(Resource::Fuel), spent);
-                        break value;
+                        break (heap, value);
                     }
                     Err(Fault::Exhausted(Resource::Fuel)) => {
                         assert_eq!(heap.slot_count().unwrap(), slots);

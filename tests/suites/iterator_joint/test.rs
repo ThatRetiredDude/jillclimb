@@ -9,7 +9,7 @@ use jillclimb::{
 use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
 use jillclimb_heap::{GeneratorState, Heap, JointItem, JointKind, ObjectKind, ZipMode};
 use jillclimb_host::{Local, run};
-use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorMethod, WellKnownSymbol};
+use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use jillclimb_iterator_joint_step::Resume;
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -328,7 +328,7 @@ fn prepare_pair(heap: &mut Heap<Local>, budget: &mut Budget, id: ObjectId) -> Re
         &Local,
         budget,
         heap,
-        IteratorMethod::HelperNext,
+        jillclimb_iterator_state::Command::Next,
         call,
     ))
     .unwrap();
@@ -468,6 +468,73 @@ fn resumed_step_rechecks_the_kind_and_live_input() {
     }
 }
 
+/// Even identical helpers in different heaps cannot exchange a prepared
+/// window or a reply to a guest next call. Rejection leaves both retryable.
+#[test]
+fn matching_joint_ids_on_distinct_heaps() {
+    let policy = Policy::permissive();
+    let [
+        (mut heap, mut budget, id, first),
+        (mut other, mut second, same, prepare),
+    ] = [(), ()].map(|()| {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let (id, _) = create_pair(&mut heap, &mut budget, JointKind::Zip(ZipMode::Shortest));
+        let prepare = prepare_pair(&mut heap, &mut budget, id);
+        (heap, budget, id, prepare)
+    });
+    assert_eq!(id, same);
+    let mut row = [Value::Null; 2];
+    let fuel = second.used(Resource::Fuel);
+    // Rejoining the matching heap with a different payer must also fail before work.
+    let wrong = run(first.resume(
+        &Local,
+        &mut second,
+        &mut heap,
+        &mut row,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(row, [Value::Null; 2]);
+    assert_eq!(second.used(Resource::Fuel), fuel);
+    let wrong = run(first.resume(
+        &Local,
+        &mut second,
+        &mut other,
+        &mut row,
+        Ok(Value::Undefined),
+    ));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(row, [Value::Null; 2]);
+    assert_eq!(second.used(Resource::Fuel), fuel);
+    let first = run(first.resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut row,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    let WorkStep::Run(CallStep::Call { resume, .. }) = first else {
+        panic!("{first:?}")
+    };
+    run(prepare.resume(
+        &Local,
+        &mut second,
+        &mut other,
+        &mut row,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    let fuel = second.used(Resource::Fuel);
+    let wrong = run(resume.resume(&Local, &mut second, &mut other, &mut row, Err(Value::Null)));
+    assert!(matches!(wrong, Err(Fault::InvalidState)));
+    assert_eq!(second.used(Resource::Fuel), fuel);
+    assert!(!other.joint_item(id, 0).unwrap().done);
+    run(resume.resume(&Local, &mut budget, &mut heap, &mut row, Err(Value::Null))).unwrap();
+    assert!(heap.joint_item(id, 0).unwrap().done);
+}
+
 /// Each resumed row needs the entire prepared register window. Invalid
 /// views must neither write a prefix nor request another guest call.
 #[test]
@@ -483,7 +550,7 @@ fn changed_registers_do_not_consume_a_row() {
                 &Local,
                 &mut budget,
                 &mut heap,
-                IteratorMethod::HelperNext,
+                jillclimb_iterator_state::Command::Next,
                 Call {
                     receiver,
                     new_target: None,
@@ -599,4 +666,128 @@ fn restored_failure_and_message_keep_their_identities_and_cost() {
         include_str!("cases/restored_failure_and_message_keep_their_identities_and_cost_setup.js"),
         include_str!("cases/restored_failure_and_message_keep_their_identities_and_cost_check.js"),
     );
+}
+
+/// Concatenation retains the method it called and never reopens an earlier input.
+#[test]
+fn concat_yields_keep_the_current_capture() {
+    use jillclimb_heap::{ActiveIterator, JointStep};
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let (id, item) = create_pair(&mut heap, &mut budget, JointKind::Concat(None));
+    let second = ActiveIterator {
+        index: 1,
+        iterator: item.object,
+        next: item.method.unwrap(),
+    };
+    let first = ActiveIterator { index: 0, ..second };
+    let replaced = ActiveIterator {
+        iterator: second.next,
+        ..second
+    };
+    run(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let kind = heap.kind(second.next).unwrap();
+    let other_method = ActiveIterator {
+        next: heap.create_object(&Local, &mut budget, kind, None).unwrap(),
+        ..second
+    };
+    let mut publish = |step| heap.batch().commit_joint(&Local, &mut budget, id, step);
+    for active in [first, second] {
+        publish(JointStep::Enter).unwrap();
+        publish(JointStep::YieldConcat(active)).unwrap();
+    }
+    publish(JointStep::Enter).unwrap();
+    for stale in [first, replaced, other_method] {
+        assert_eq!(
+            publish(JointStep::YieldConcat(stale)),
+            Err(Fault::InvalidState)
+        );
+    }
+    publish(JointStep::YieldConcat(second)).unwrap();
+}
+
+/// Prepared concatenation captures the original heap even if the same
+/// budget funds a second realm with identical local object indices.
+#[test]
+fn prepared_concat_owns_its_sources() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut other = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let array = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+        assert_eq!(other.intrinsic(Intrinsic::ArrayPrototype).unwrap(), array);
+        let args = [Value::Object(array)];
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &args,
+        };
+        let work = run(jillclimb_iterator_joint::begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            jillclimb_iterator_joint::Method::Concat,
+            call,
+        ))
+        .unwrap();
+        let WorkStep::Prepare { slots, resume } = work else {
+            panic!("{work:?}")
+        };
+        let mut row = vec![Value::Null; slots];
+        let before = other.slot_count().unwrap();
+        let spent = budget.used(Resource::Fuel);
+        let wrong = run(resume.resume(
+            &Local,
+            &mut budget,
+            &mut other,
+            &args,
+            &mut row,
+            Ok(Value::Undefined),
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+        let mut peer = Budget::new(&policy);
+        let wrong = run(resume.resume(
+            &Local,
+            &mut peer,
+            &mut heap,
+            &args,
+            &mut row,
+            Ok(Value::Undefined),
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)));
+        assert_eq!(other.slot_count().unwrap(), before);
+        assert_eq!(budget.used(Resource::Fuel), spent);
+        assert_eq!(peer.used(Resource::Fuel), 0);
+        assert!(row.iter().all(|v| matches!(v, Value::Null)));
+        // A shorter argument window must not publish an empty helper;
+        // a longer one must not start another source after the reserved row.
+        for replacement in [&[][..], &[Value::Object(array); 2]] {
+            let before = heap.slot_count().unwrap();
+            let wrong = run(resume.resume(
+                &Local,
+                &mut budget,
+                &mut heap,
+                replacement,
+                &mut row,
+                Ok(Value::Undefined),
+            ));
+            assert!(matches!(wrong, Err(Fault::InvalidState)), "{wrong:?}");
+            assert_eq!(budget.used(Resource::Fuel), spent);
+            assert_eq!(heap.slot_count().unwrap(), before);
+            assert!(row.iter().all(|v| matches!(v, Value::Null)));
+        }
+        let ok = run(resume.resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &args,
+            &mut row,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        let WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::Object(id)))) = ok else {
+            panic!("{ok:?}")
+        };
+        assert_eq!(heap.joint_item(id, 0).unwrap().object, array);
+    }
 }

@@ -1,0 +1,9 @@
+// Each repeated import must reuse its staged key after the live prefix.
+const value = {{}};
+const old = new WebAssembly.Global({{value: "externref"}}, value);
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+for (const v of [{{}}, undefined, -0, NaN, 1n, Symbol(), "s", value]) {{
+  const exports = new WebAssembly.Instance(module, {{m: {{a: v, b: v}}}}).exports;
+  if (!Object.is(exports.a.value, v) || !Object.is(exports.b.value, v)) throw 1;
+}}
+old.value === value;

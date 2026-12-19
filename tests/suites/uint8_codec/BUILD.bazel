@@ -1,9 +1,19 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "uint8_codec_test",
     size = "small",
     src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/uint8_codec",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
+    name = "source",
+    src = "source.rs",
     deps = [
         "//jillclimb/runtime/builtins/uint8_codec",
         "//jillclimb/runtime/policy",
