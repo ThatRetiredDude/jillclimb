@@ -17,14 +17,14 @@ use jillclimb_derived::{Derived, Fields};
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
 };
-use jillclimb_extension::{ExtensionHost, HostResult, HostResume, RealmSetup, Target};
+use jillclimb_extension::{ExtensionHost, HostBuiltin, HostResult, HostResume, RealmSetup, Target};
 use jillclimb_frames::{Arguments, Frame, FrameStack, JobFrame, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
 use jillclimb_intrinsic::{
     ArrayMethod, AsyncFunctionMethod, AsyncIteratorMethod, Builtin, DisposableMethod,
-    FunctionMethod, GeneratorMethod, Intrinsic, PromiseMethod,
+    FunctionMethod, GeneratorMethod, Intrinsic, JsonMethod, PromiseMethod,
 };
 use jillclimb_jobs::{
     Callbacks, Function as PromiseFunction, Job, JobHost, Jobs, Reactions, Resumption,
@@ -73,6 +73,7 @@ impl Activation {
                 }
                 NativeOrigin::Tail(Tail::Native)
                 | NativeOrigin::DirectJobCall
+                | NativeOrigin::HostBuiltin
                 | NativeOrigin::Forward => None,
             },
         }
@@ -210,6 +211,13 @@ impl Native {
     }
 
     fn call<'a, E>(&self, args: &'a [Value]) -> Result<Call<'a>, Fault<E>> {
+        if matches!(self.origin, NativeOrigin::HostBuiltin) {
+            return Ok(Call {
+                receiver: Value::Undefined,
+                new_target: None,
+                args,
+            });
+        }
         let target = self.target.ok_or(Fault::InvalidState)?;
         Ok(Call {
             receiver: target.receiver,
@@ -675,9 +683,10 @@ pub enum CallAction {
     Checkpoint,
     Super(SuperCall),
     Invoke(Invocation, Input),
+    InvokeBuiltin(HostBuiltin, Value),
     /// The native frame owns the arguments. Poll the handler after the
     /// invocation and frame setup futures have returned.
-    Dispatch(ObjectKind, Invocation),
+    Dispatch(ObjectKind),
 }
 
 pub enum Flow {
@@ -1076,6 +1085,17 @@ where
                 };
                 return advance(self.host, stack, &step, Resume::Host);
             }
+            HostResult::CallBuiltin {
+                builtin,
+                value,
+                resume,
+            } => {
+                let Activation::Native(native) = stack.top()?.context else {
+                    return Err(Fault::InvalidState);
+                };
+                native.resume = Some(Resume::Host(resume));
+                return Ok(Flow::Call(CallAction::InvokeBuiltin(builtin, value)));
+            }
             HostResult::CollectGarbage => {
                 pin!(self.collections.collect(self.host, stack.budget())).await?;
                 pin!(self.heap.collect(self.host, stack.budget())).await?;
@@ -1140,6 +1160,32 @@ where
             buffers: self.buffers,
             integers: self.integers,
         }
+    }
+
+    /// Enter the nested call after the host dispatch future has returned.
+    pub async fn start_builtin(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        builtin: HostBuiltin,
+        value: Value,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let builtin = match builtin {
+            HostBuiltin::JsonParse => Builtin::Json(JsonMethod::Parse),
+            HostBuiltin::JsonStringify => Builtin::Json(JsonMethod::Stringify),
+        };
+        stack.budget().charge_fuel(self.host, 1).await?;
+        self.environments.expose_call();
+        if Entry::Push.exhausted(self.host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow));
+        }
+        let frame = Activation::Native(Native {
+            origin: NativeOrigin::HostBuiltin,
+            ..Native::new(self.heap.realm(), None)
+        });
+        pin!(stack.push(self.host, frame, 0, Arguments::Values(&[value]))).await?;
+        Ok(Flow::Call(CallAction::Dispatch(ObjectKind::Builtin(
+            builtin,
+        ))))
     }
 
     pub async fn start(
@@ -1384,7 +1430,9 @@ where
             target.destination = caller.destination;
             let tail = match native.origin {
                 NativeOrigin::Tail(tail) => tail,
-                NativeOrigin::Forward | NativeOrigin::DirectJobCall => Tail::Native,
+                NativeOrigin::Forward | NativeOrigin::HostBuiltin | NativeOrigin::DirectJobCall => {
+                    Tail::Native
+                }
                 NativeOrigin::Job(_) => return Err(Fault::InvalidState),
             };
             return Ok(Entry::Replace(None, tail));
@@ -1633,7 +1681,7 @@ where
             .await?;
             return complete(host, stack, done);
         }
-        Ok(Flow::Call(CallAction::Dispatch(kind, target)))
+        Ok(Flow::Call(CallAction::Dispatch(kind)))
     }
 
     /// Accessors may be extracted and called with any receiver. Validate
@@ -1736,26 +1784,26 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         kind: ObjectKind,
-        target: Invocation,
     ) -> Result<Flow, Fault<H::Error>>
     where
         H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
     {
         let host = self.host;
+        let view = stack.top()?;
+        let Activation::Native(native) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let call = native.call(view.arguments)?;
         if let ObjectKind::Builtin(Builtin::Function(
             method @ (FunctionMethod::Caller | FunctionMethod::Arguments),
         )) = kind
         {
-            let step = pin!(self.legacy_function(stack, method, target.receiver)).await?;
+            let receiver = call.receiver;
+            let step = pin!(self.legacy_function(stack, method, receiver)).await?;
             return complete(host, stack, step);
         }
-        let view = stack.top()?;
-        let call = Call {
-            receiver: target.receiver,
-            new_target: target.new_target,
-            args: view.arguments,
-        };
         if let ObjectKind::Builtin(builtin) = kind
+            && let Some(target) = native.target
             && let Some(dynamic) = Dynamic::builtin(builtin, target, call.arg(0))
         {
             return Ok(Flow::Dynamic(dynamic));
@@ -1818,6 +1866,7 @@ where
                 | ObjectKind::HostMethod { .. }
                 | ObjectKind::HtmlDda(_)
         ) {
+            let target = native.target.ok_or(Fault::InvalidState)?;
             return pin!(self.extension(stack, Target::Start(target.callee))).await;
         } else if let Some(method) = jillclimb_numeric_call::resolve(self.heap, kind)? {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
@@ -2483,6 +2532,8 @@ enum Tail {
 #[derive(Clone, Copy, Debug)]
 enum NativeOrigin {
     Forward,
+    /// A host-selected built-in has no guest function object or receiver.
+    HostBuiltin,
     DirectJobCall,
     Tail(Tail),
     Job(JobDispatch),

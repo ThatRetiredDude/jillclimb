@@ -3423,7 +3423,11 @@ impl<H: Runtime> Stores<'_, H> {
                 changes.mark();
                 pin!(calls.start(stack, target, CallArgs::from(&input))).await
             }
-            CallAction::Dispatch(kind, target) => pin!(calls.dispatch(stack, kind, target)).await,
+            CallAction::InvokeBuiltin(builtin, value) => {
+                changes.mark();
+                pin!(calls.start_builtin(stack, builtin, value)).await
+            }
+            CallAction::Dispatch(kind) => pin!(calls.dispatch(stack, kind)).await,
             CallAction::Super(op) => {
                 changes.mark();
                 pin!(calls.derived(stack, op)).await

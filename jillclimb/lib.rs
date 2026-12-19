@@ -36,8 +36,8 @@ pub use jillclimb_cursor::Cursor;
 pub use jillclimb_dynamic::{DynamicHost, SourceAccess};
 pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentSlot};
 pub use jillclimb_extension::{
-    BigInt, ExtensionHost, ExtensionId, HostArguments, HostAttributes, HostBinding, HostCall,
-    HostFunctionKey, HostKey, HostResult, HostResume, IsolatedShared, OrdinaryProperty,
+    BigInt, ExtensionHost, ExtensionId, HostArguments, HostAttributes, HostBinding, HostBuiltin,
+    HostCall, HostFunctionKey, HostKey, HostResult, HostResume, IsolatedShared, OrdinaryProperty,
     OutputError, OwnValue, PendingPromise, RealmIntrinsic, RealmSetup, SharedArgument,
     SharedRequest,
 };

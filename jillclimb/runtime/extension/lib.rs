@@ -349,6 +349,16 @@ pub struct HostResume {
     pub state: Value,
 }
 
+/// Built-ins available through [`HostResult::CallBuiltin`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostBuiltin {
+    /// `JSON.stringify(value)` may invoke getters and `toJSON`.
+    /// It returns a string or `undefined`.
+    JsonStringify,
+    /// `JSON.parse(value)` may run guest code during string coercion.
+    JsonParse,
+}
+
 /// Fixed arguments or an object read with `CreateListFromArrayLike`.
 /// Reading its length or elements can run guest code and throw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1436,6 +1446,16 @@ pub enum HostResult {
         args: HostArguments,
         resume: HostResume,
     },
+    /// Invoke a built-in with one argument in the host function's realm,
+    /// without looking up a guest property. Like [`Self::Call`], this releases
+    /// the host request before running guest code on the active stack.
+    /// Commit effects only after [`HostCall::resumed`] reports success.
+    /// Forward guest exceptions with [`Self::Throw`].
+    CallBuiltin {
+        builtin: HostBuiltin,
+        value: Value,
+        resume: HostResume,
+    },
     /// Resolve the original intrinsic in the function's realm, following
     /// bound and proxy targets without invoking guest code. Only expose
     /// this through a private, trusted binding: intrinsics carry authority.
@@ -1868,6 +1888,7 @@ where
                 | HostResult::Throw(_)
                 | HostResult::Error(_)
                 | HostResult::Call { .. }
+                | HostResult::CallBuiltin { .. }
                 | HostResult::FunctionIntrinsic { .. }
         )
     {
@@ -1894,6 +1915,10 @@ where
                 HostArguments::Three(values) => values.into_iter().try_for_each(check_value)?,
                 HostArguments::ArrayLike(id) => check_value(Value::Object(id))?,
             }
+        }
+        HostResult::CallBuiltin { value, resume, .. } => {
+            check_value(resume.state)?;
+            check_value(value)?;
         }
         HostResult::Return(value) => {
             check_value(value)?;

@@ -5,18 +5,26 @@
 use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::Poll;
 
 use jillclimb::{
-    CompileOptions, ExtensionHost, FuelPump, FuelState, Host, Limit, Policy, PumpError, Realm,
+    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump, FuelState, Host,
+    HostBinding, HostBuiltin, HostCall, HostResult, HostResume, Limit, Policy, PumpError, Realm,
     Request, Resource, Value, compile,
 };
-use jillclimb_host::{RealmSlot, poll, run};
+use jillclimb_host::{Local, RealmSlot, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+const WRITE: ExtensionId = ExtensionId::new(1);
+const PARSE: ExtensionId = ExtensionId::new(2);
 
 #[derive(Default)]
 struct Metered {
+    requests: AtomicUsize,
+    writes: Mutex<Vec<Vec<u16>>>,
+    cancelled: AtomicBool,
     checks: AtomicUsize,
     pump: FuelPump<RealmSlot<FuelState>>,
 }
@@ -26,7 +34,7 @@ impl Host for Metered {
 
     fn cancelled(&self) -> bool {
         self.checks.fetch_add(1, Relaxed);
-        false
+        self.cancelled.load(Relaxed)
     }
 
     fn refill(
@@ -37,7 +45,46 @@ impl Host for Metered {
     }
 }
 
-impl ExtensionHost for Metered {}
+impl ExtensionHost for Metered {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        let builtin = match service {
+            WRITE => HostBuiltin::JsonStringify,
+            PARSE => HostBuiltin::JsonParse,
+            _ => return Ok(None),
+        };
+        self.requests.fetch_add(1, Relaxed);
+        Ok(Some(match call.resumed() {
+            None => HostResult::CallBuiltin {
+                builtin,
+                value: call
+                    .arguments()
+                    .first()
+                    .copied()
+                    .unwrap_or(Value::Undefined),
+                resume: HostResume {
+                    step: 0,
+                    state: Value::Undefined,
+                },
+            },
+            Some((_, Err(reason))) => HostResult::Throw(reason),
+            Some((_, Ok(value))) => {
+                if service == WRITE
+                    && let Value::String(id) = value
+                {
+                    self.writes
+                        .lock()
+                        .unwrap()
+                        .push(call.string(id).unwrap().to_vec());
+                }
+                HostResult::Return(value)
+            }
+        }))
+    }
+}
 
 impl jillclimb::StringCompilationHost for Metered {
     type Compilation = jillclimb_host::ScriptGrant;
@@ -949,4 +996,88 @@ fn text_work_custom_match() {
         include_str!("guest_work_cases/custom_match_setup.js"),
         include_str!("guest_work_cases/custom_match_check.js"),
     );
+}
+
+/// Only a completed serialization to a string commits the host write.
+#[test]
+fn host_json_before_effect() {
+    let mut policy = Policy::default();
+    let program = run(compile(
+        &Local,
+        include_str!("guest_work_cases/host_json.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    // Replay with just enough initial fuel for installation. Each refill
+    // continues the same turn, including nested callbacks inside toJSON.
+    let exercise = |policy: &Policy, limited| {
+        let host = Metered::default();
+        let realm = Realm::new(&host, policy);
+        for (name, service) in [("write", WRITE), ("parse", PARSE)] {
+            run(realm.install(None, name, HostBinding::Function { arity: 1, service })).unwrap();
+        }
+        let setup_fuel = realm.used(Resource::Fuel).unwrap();
+        let mut paused_in_call = false;
+        {
+            let mut turn = pin!(realm.execute(&program));
+            loop {
+                if let Poll::Ready(result) = poll(turn.as_mut()) {
+                    assert_eq!(result.unwrap(), Value::Boolean(true));
+                    break;
+                }
+                let ticket = host.pump.request().unwrap();
+                let request = ticket.request();
+                assert_eq!(request.resource, Resource::Fuel);
+                if host.requests.load(Relaxed) == 2 {
+                    // write and its nested parse have started. Neither has resumed.
+                    paused_in_call = true;
+                    assert!(host.writes.lock().unwrap().is_empty());
+                }
+                ticket.grant(request.minimum).unwrap();
+            }
+        }
+        assert_eq!(paused_in_call, limited);
+        let expected: Vec<_> = r#"{"item":42}"#.encode_utf16().collect();
+        assert_eq!(*host.writes.lock().unwrap(), [expected]);
+        (setup_fuel, realm.used(Resource::Fuel).unwrap())
+    };
+    let reference = exercise(&policy, false);
+    policy.set(Resource::Fuel, Limit::Finite(reference.0));
+    assert_eq!(exercise(&policy, true), reference);
+}
+
+/// Cancelling fuel-starved serialization never resumes the host effect.
+#[test]
+fn cancel_host_json() {
+    let host = Metered::default();
+    let mut policy = Policy::permissive();
+    let program = run(compile(
+        &Local,
+        include_str!("guest_work_cases/host_json_fuel.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    policy.set(Resource::Fuel, Limit::Finite(32_768));
+    let realm = Realm::new(&host, &policy);
+    run(realm.install(
+        None,
+        "write",
+        HostBinding::Function {
+            arity: 1,
+            service: WRITE,
+        },
+    ))
+    .unwrap();
+    let mut request = pin!(realm.execute(&program));
+    assert!(poll(request.as_mut()).is_pending());
+    assert_eq!(host.requests.load(Relaxed), 1);
+    host.cancelled.store(true, Relaxed);
+    assert!(matches!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+    ));
+    assert_eq!(host.requests.load(Relaxed), 1);
+    assert!(host.writes.lock().unwrap().is_empty());
 }
