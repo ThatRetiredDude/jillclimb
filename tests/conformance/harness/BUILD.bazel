@@ -28,15 +28,12 @@ host_test(
     data = [
         "empty.txt",
         ":peer",
-        "//tests/conformance:capacity",
     ],
     env = {
         "BASELINE": "$(rootpath empty.txt)",
         "CASE_COUNT": "9",
         "CASE_DIGEST": "7fb4d19c6e34b88a",
         "EMBEDDER": "$(rootpath :peer)",
-        "JILLCLIMB_WORKER_CAPACITY": "$(rootpath //tests/conformance:capacity)",
-        "JILLCLIMB_WORKER_MEMORY_MIB": "12288",
         "SUITE": "transport_test",
         "SUITE_EXCEPTIONS": "$(rootpath empty.txt)",
     },

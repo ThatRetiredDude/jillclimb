@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use jillclimb_case_worker::Worker;
 use jillclimb_harness::{Ordered, Result, Suite};
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 const SMALL: (usize, usize, &str) = (4, 33, "564f36ba39a54150");
 const LARGE: (usize, usize, &str) = (16, 129, "fc314ba62e714f24");
 
-/// Force the second reply to arrive first and reuse every worker. A transport
-/// failure must reject the run, preserve its prefix and close the request stream.
+/// Ordered and manual requests must agree. Transport failures preserve
+/// the recorded prefix and close the request stream.
 #[test]
 fn report_order_and_incomplete_runs() -> Result<()> {
     let report = Path::new(&env::var("TEST_UNDECLARED_OUTPUTS_DIR")?).join("results.tsv");
@@ -36,6 +36,26 @@ fn report_order_and_incomplete_runs() -> Result<()> {
     ordered.finish()?;
     assert_eq!(fs::read(&report)?, reference);
 
+    // Splitting observations from grading must not change the score. Even
+    // identical replies cannot cover an absent, reordered or extra ordinal.
+    let mut cases = String::new();
+    let mut replies = String::new();
+    for i in 0..9 {
+        let n = i + 1;
+        writeln!(cases, "{i}\t{n}\tordered\tok {n}\t\trequired")?;
+        writeln!(replies, "{i}\tok {n}")?;
+    }
+    Ordered::grade(cases.as_bytes(), replies.as_bytes())?;
+    assert_eq!(fs::read(&report)?, reference);
+    for invalid in [
+        replies.replacen("0\tok 1\n", "", 1),
+        replies.replacen("1\tok 2", "0\tok 2", 1),
+        replies.replacen("0\tok 1", "0\tbogus", 1),
+        format!("{replies}9\tok 10\n"),
+    ] {
+        assert!(Ordered::grade(cases.as_bytes(), invalid.as_bytes()).is_err());
+    }
+
     for (mode, error, count) in [
         ("silent", "invalid or missing response", 1),
         ("malformed", "invalid or missing response", 1),
@@ -45,8 +65,11 @@ fn report_order_and_incomplete_runs() -> Result<()> {
     ] {
         let mut suite = Ordered::start()?;
         suite.submit("ordinary", parts, "1".to_owned(), "ok 1")?;
-        suite.submit(mode, parts, "2".to_owned(), "ok 2")?;
-        let message = suite.finish().unwrap_err().to_string();
+        let message = suite
+            .submit(mode, parts, "2".to_owned(), "ok 2")
+            .and_then(|()| suite.finish())
+            .unwrap_err()
+            .to_string();
         assert!(message.contains(error), "{mode}: {message}");
         if mode == "malformed" {
             assert!(
@@ -68,7 +91,7 @@ fn report_order_and_incomplete_runs() -> Result<()> {
 fn watchdog_preserves_lanes() -> Result<()> {
     let parts: &[&[u8]] = &[b"\0\xff\n", b""];
     let timeout = Duration::from_secs(2);
-    let limits = Workers::new(2)?;
+    let limits = WorkerLimits::new()?;
     let mut peer = Worker::start(3, 16, timeout, limits)?;
     let mut sibling = Worker::start(7, 16, timeout, limits)?;
     sibling.send("ordinary", parts)?;
@@ -94,7 +117,7 @@ fn watchdog_preserves_lanes() -> Result<()> {
 fn watchdog_preserves_failures() -> Result<()> {
     let parts: &[&[u8]] = &[b"\0\xff\n", b""];
     let timeout = Duration::from_secs(2);
-    let limits = Workers::new(1)?;
+    let limits = WorkerLimits::new()?;
     let mut peer = Worker::start(1, 1, timeout, limits)?;
     peer.send("stalled", parts)?;
     assert_eq!(peer.receive()?, "timeout");
@@ -149,7 +172,6 @@ fn interrupted_workers() -> Result<()> {
         .env("JILLCLIMB_WORKER_MEMORY_MIB", "256")
         .output()?;
     assert!(!single.status.success());
-    assert!(String::from_utf8(single.stderr)?.contains("worker lanes=1 "));
     assert_eq!(fs::read_to_string(dir.join("results.tsv"))?, original);
     let output = probe(&dir, 0, (1, 9, "7fb4d19c6e34b88a"))?
         .arg("paired")

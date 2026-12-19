@@ -1,5 +1,6 @@
 load("//build:rust.bzl", "host_library", "host_test")
 load("//tests/conformance:catalog.bzl", "describe")
+load("//tests/conformance:resources.bzl", "SHARD_TAGS")
 
 describe(
     name = "core",
@@ -20,6 +21,7 @@ host_test(
         "@wasm_spec//:core",
     ],
     env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
+    tags = SHARD_TAGS,
     visibility = ["//tests/conformance:__pkg__"],
     deps = [":wasm"],
 )

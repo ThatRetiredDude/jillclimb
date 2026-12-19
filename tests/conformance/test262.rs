@@ -1,15 +1,15 @@
 //! Execution rules from the pinned Test262 revision of `INTERPRETING.md`.
 #![forbid(unsafe_code)]
-#![cfg(test)]
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::iter::Peekable;
 use std::path::Path;
 
-use jillclimb_harness::{Ordered, Requirement, Result};
+use jillclimb_harness::{Requirement, Result};
 use jillclimb_support::{Support, frontmatter_lines, skipped_checks_with};
 
 // The circular export fixture references this standalone test as a sibling.
@@ -17,6 +17,82 @@ use jillclimb_support::{Support, frontmatter_lines, skipped_checks_with};
 const CIRCULAR: &str = "language/module-code/instn-iee-err-circular.js";
 
 type Files = BTreeMap<String, Vec<u8>>;
+
+// Store inputs in pages so that common helpers and module fixtures have one
+// copy per page, not per variant. Each action reads just its own request.
+// The result of a prerequisite probe belongs to the grader, never the worker.
+struct Plan {
+    grades: BufWriter<File>,
+    count: usize,
+    page: usize,
+    offsets: Vec<u64>,
+    data: Vec<u8>,
+    parts: BTreeMap<Vec<u8>, usize>,
+    files: std::iter::Skip<env::ArgsOs>,
+}
+
+impl Plan {
+    fn add(
+        &mut self,
+        mode: &str,
+        parts: &[&[u8]],
+        id: String,
+        expected: &str,
+        missing: Option<&str>,
+        requirement: Requirement,
+    ) -> Result<()> {
+        let kind = match requirement {
+            Requirement::Required => "required",
+            Requirement::Proposal => "proposal",
+        };
+        let missing = missing.unwrap_or_default();
+        if [id.as_str(), mode, expected, missing]
+            .iter()
+            .any(|s| s.chars().any(char::is_control))
+        {
+            return Err("invalid case metadata".into());
+        }
+        writeln!(
+            self.grades,
+            "{}\t{id}\t{mode}\t{expected}\t{missing}\t{kind}",
+            self.count
+        )?;
+        let mut row = format!("{} {mode}", self.count);
+        for &part in parts {
+            let start = if let Some(&start) = self.parts.get(part) {
+                start
+            } else {
+                let start = self.data.len();
+                self.data.extend_from_slice(part);
+                self.parts.insert(part.to_vec(), start);
+                start
+            };
+            use std::fmt::Write;
+            write!(row, " {start}:{}", part.len())?;
+        }
+        self.offsets.push(self.data.len().try_into()?);
+        writeln!(self.data, "{row}")?;
+        self.count += 1;
+        if self.offsets.len() == self.page {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.offsets.is_empty() {
+            return Ok(());
+        }
+        // The nth offset is n+1 words back from EOF, even on a short last page.
+        for offset in self.offsets.drain(..).rev() {
+            self.data.extend_from_slice(&offset.to_le_bytes());
+        }
+        fs::write(self.files.next().ok_or("missing request page")?, &self.data)?;
+        self.parts.clear();
+        self.data.clear();
+        Ok(())
+    }
+}
 
 /// Some imported tests still depend on their original shell. Keep these
 /// grants out of ordinary realms and keep the subject bytes unchanged.
@@ -375,7 +451,7 @@ fn files(root: &Path) -> Result<Vec<String>> {
 /// Harness entries run as separate global scripts in order. Module fixtures
 /// resolve relative to the program. Async success requires the completion signal.
 fn execute(
-    suite: &mut Ordered,
+    suite: &mut Plan,
     support: &Support,
     path: &str,
     source: &str,
@@ -513,7 +589,7 @@ fn execute(
             (mode, meta.expected.as_str())
         };
         parts.extend_from_slice(&context);
-        suite.submit_checked(
+        suite.add(
             mode,
             &parts,
             format!("{path}:{variant}"),
@@ -527,9 +603,22 @@ fn execute(
 
 /// Each required execution is an independent case. A negative must fail in
 /// the named phase with the named exception, never with a harness or VM error.
-#[test]
-fn run() -> Result<()> {
-    let license = env::var("LICENSE")?;
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let license = args.next().ok_or("missing license")?;
+    let dir = args.next().ok_or("missing inventory output")?;
+    let count = args
+        .next()
+        .ok_or("missing case count")?
+        .to_str()
+        .ok_or("invalid count")?
+        .parse::<usize>()?;
+    let page = args
+        .next()
+        .ok_or("missing page size")?
+        .to_str()
+        .ok_or("invalid size")?
+        .parse::<usize>()?;
     let root = Path::new(&license).parent().ok_or("missing suite root")?;
     let mut harness = Files::new();
     for name in files(&root.join("harness"))? {
@@ -566,12 +655,20 @@ fn run() -> Result<()> {
     {
         return Err("fixture inventory differs from pinned Test262".into());
     }
-    let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
+    fs::create_dir_all(&dir)?;
     let support = Support::probe(
         fs::File::create(Path::new(&dir).join("support.tsv"))?,
         fs::File::create(Path::new(&dir).join("languages.tsv"))?,
     )?;
-    let mut suite = Ordered::sharded(16)?;
+    let mut suite = Plan {
+        grades: BufWriter::new(File::create(Path::new(&dir).join("cases.tsv"))?),
+        count: 0,
+        page,
+        offsets: Vec::new(),
+        data: Vec::new(),
+        parts: BTreeMap::new(),
+        files: args,
+    };
     let mut probes = Probe::inventory()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
@@ -590,5 +687,10 @@ fn run() -> Result<()> {
     if !probes.is_empty() {
         return Err("unknown rejection probe".into());
     }
-    suite.finish()
+    suite.flush()?;
+    suite.grades.flush()?;
+    if suite.count != count || suite.files.next().is_some() {
+        return Err("case count differs from BUILD.bazel".into());
+    }
+    Ok(())
 }

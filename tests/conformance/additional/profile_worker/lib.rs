@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jillclimb_request_limits::{MAX_BYTES, TIMEOUT};
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 const FIRST: &str = "JILLCLIMB_PROFILE_FIRST";
 const READY: [u8; 8] = *b"PROFILE1";
@@ -27,7 +27,7 @@ const COMPLETE: [u8; 8] = *b"COMPLETE";
 /// One external worker per Bazel shard. Verify every reply before publishing
 /// the group. The next request after an interruption starts a fresh process.
 pub struct Supervisor {
-    limits: Workers,
+    limits: WorkerLimits,
     timeout: Duration,
     process: Option<Process>,
 }
@@ -36,7 +36,7 @@ impl Supervisor {
     pub const TIMEOUT: Duration = TIMEOUT.saturating_add(Duration::from_secs(60));
 
     pub fn new(timeout: Duration) -> io::Result<Self> {
-        let limits = Workers::new(1)?;
+        let limits = WorkerLimits::new()?;
         Ok(Self {
             limits,
             timeout,
@@ -139,7 +139,7 @@ struct Process {
 }
 
 impl Process {
-    fn start(limits: Workers, first: usize, timeout: Duration) -> io::Result<Self> {
+    fn start(limits: WorkerLimits, first: usize, timeout: Duration) -> io::Result<Self> {
         let key = env::var("JILLCLIMB_TEST_PROGRAM").map_err(io::Error::other)?;
         let path = env::var_os(&key).ok_or_else(|| invalid("missing declared worker"))?;
         let program = env::current_dir()?.join(path);

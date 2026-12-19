@@ -1,6 +1,6 @@
 """Declared strict results for builds, using the same executables as bazel test."""
 
-load(":resources.bzl", "upstream_resources")
+load(":resources.bzl", "shard_resources")
 
 def _opt_impl(_settings, _attr):
     return {"//command_line_option:compilation_mode": "opt"}
@@ -29,7 +29,7 @@ def _suite_results_impl(ctx):
             outputs = [out],
             mnemonic = "ConformanceShard",
             progress_message = "Checking %s (shard %d/%d)" % (suite.label.name, index + 1, ctx.attr.shards),
-            resource_set = upstream_resources(ctx.attr.lanes).resource_set,
+            resource_set = shard_resources,
         )
     return [DefaultInfo(files = depset(outputs))]
 
@@ -39,7 +39,6 @@ suite_results = rule(
     attrs = {
         "suite": attr.label(mandatory = True, providers = [RunEnvironmentInfo]),
         "shards": attr.int(mandatory = True),
-        "lanes": attr.int(mandatory = True),
         "count_files": attr.string_list(),
         "_run": attr.label(default = "//tests/conformance:run_shard.sh", allow_single_file = True, executable = True, cfg = "exec"),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),

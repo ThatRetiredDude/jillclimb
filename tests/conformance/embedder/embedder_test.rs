@@ -5,7 +5,7 @@ use std::env;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 fn embedder() -> Command {
     Command::new(
@@ -1873,7 +1873,7 @@ fn global_request_ordinals() {
 /// language errors. Guest output cannot impersonate a protocol response.
 #[test]
 fn supervised_receipts() {
-    let limits = Workers::new(1).unwrap();
+    let limits = WorkerLimits::new().unwrap();
     let mut child = limits
         .command(embedder().get_program())
         .args(["--conformance-worker", "3", "4", "2"])
@@ -1906,7 +1906,7 @@ fn supervised_receipts() {
 /// resource failure even if the script tries to catch it and throw `TypeError`.
 #[test]
 fn supervised_storage_refusal() {
-    let limits = Workers::new(1).unwrap();
+    let limits = WorkerLimits::new().unwrap();
     assert!(limits.bytes() <= 256 * 1024 * 1024);
     let length = limits.bytes().checked_add(1).unwrap();
     let source = format!(

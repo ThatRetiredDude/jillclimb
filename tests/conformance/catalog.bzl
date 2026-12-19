@@ -46,7 +46,7 @@ _profile = rule(
     },
 )
 
-def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = [], lanes = 1, staging = 0, merged_corrections = {}):
+def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = [], staging = 0, merged_corrections = {}):
     """Register a case inventory or mandatory, independently counted replays."""
     if bool(count) == bool(count_files) or not title:
         fail("expected a title and either a case count or assertion counts")
@@ -77,7 +77,6 @@ def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = []
         suite = ":" + name,
         shards = shards,
         count_files = count_files,
-        lanes = lanes,
         tags = ["manual"],
         testonly = True,
         visibility = ["//tests/conformance/report:__pkg__"],

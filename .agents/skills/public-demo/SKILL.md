@@ -8,7 +8,7 @@ commands must pass before publication.
 
 ```sh
 mise run web-with-conformance
-bazel test //bin/web:site_with_conformance_test
+bazel test --config=conformance //bin/web:site_with_conformance_test
 ```
 
 The test checks the packaged files against the native report. A complete report

@@ -1,27 +1,25 @@
 //! Ordered suite accounting. Only case verdicts are eligible for XFAIL.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
 use std::time::SystemTime;
 
-use jillclimb_case_worker::Worker;
+use jillclimb_case_worker::{Worker, valid_reply};
 use jillclimb_disputed_matches::DisputedMatches;
 use jillclimb_exceptions::{Exceptions, finish_grade};
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 pub use jillclimb_disputed_matches::Dispute;
-
-const WORKERS: usize = 4;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Suite {
-    workers: Vec<Worker>,
+    worker: Option<Worker>,
     shard: Option<Shard>,
     report: BufWriter<File>,
     baseline: Baseline,
@@ -45,28 +43,18 @@ pub struct Suite {
 impl Suite {
     /// Start the binary from the test's declared Bazel runfiles.
     pub fn start() -> Result<Self> {
-        Self::workers(1, None, &[])
+        Self::open(None, &[])
     }
 
-    fn workers(wanted: usize, shard: Option<Shard>, disputes: &[Dispute]) -> Result<Self> {
-        let limits = Workers::new(wanted)?;
-        let count = limits.count();
+    fn open(shard: Option<Shard>, disputes: &[Dispute]) -> Result<Self> {
         let disputed = DisputedMatches::new(disputes)?;
         let baseline = Baseline::parse(&fs::read_to_string(env::var("BASELINE")?)?)?;
         let exceptions = Exceptions::load()?;
         let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
         let mut report = BufWriter::new(File::create(Path::new(&dir).join("results.tsv"))?);
         writeln!(report, "case\tverdict\tobservation")?;
-        let mut workers = Vec::with_capacity(count);
-        for lane in 0..count {
-            let (first, stride) = match shard {
-                Some(shard) => (1 + shard.index + shard.total * lane, shard.total * count),
-                None => (1 + lane, count),
-            };
-            workers.push(Worker::start(first, stride, Worker::TIMEOUT, limits)?);
-        }
         Ok(Self {
-            workers,
+            worker: None,
             shard,
             report,
             baseline,
@@ -91,15 +79,33 @@ impl Suite {
     /// A payload begins with the mode and decimal part lengths separated by
     /// spaces, then LF and the concatenated bytes. Expectations stay in the grader.
     pub fn request(&mut self, mode: &str, parts: &[&[u8]]) -> Result<String> {
-        self.workers[0].send(mode, parts)?;
-        self.receive(0, mode)
+        // A grading-only action reads checked observations without launching
+        // a second interpreter. Live requests always go through the supervisor.
+        let worker = match &mut self.worker {
+            Some(worker) => worker,
+            None => {
+                let (first, stride) = match self.shard {
+                    Some(shard) => (1 + shard.index, shard.total),
+                    None => (1, 1),
+                };
+                self.worker.insert(Worker::start(
+                    first,
+                    stride,
+                    Worker::TIMEOUT,
+                    WorkerLimits::new()?,
+                )?)
+            }
+        };
+        worker.send(mode, parts)?;
+        let reply = worker.receive()?;
+        self.observe(mode, &reply);
+        Ok(reply)
     }
 
-    fn receive(&mut self, lane: usize, mode: &str) -> Result<String> {
-        let reply = self.workers[lane].receive()?;
+    fn observe(&mut self, mode: &str, reply: &str) {
         // Keep the per-case verdict for diagnostics, but a later worker
         // cannot make a crashed or resource-starved run publishable.
-        let interrupted = matches!(reply.as_str(), "crash" | "host-resource");
+        let interrupted = matches!(reply, "crash" | "host-resource");
         self.interrupted |= interrupted;
         self.requests = if self.requests == Requests::TimedOut || reply == "timeout" {
             Requests::TimedOut
@@ -114,7 +120,6 @@ impl Suite {
         // The plain greeting has no language semantics, including for negatives.
         self.unsupported |=
             reply == "unsupported" || (reply == "hello world" && mode != "greeting");
-        Ok(reply)
     }
 
     /// Record one case, including all requests needed to judge it.
@@ -192,7 +197,7 @@ impl Suite {
     /// Require a clean shutdown, complete inventory and exact baseline match.
     pub fn finish(mut self) -> Result<()> {
         self.report.flush()?;
-        for worker in self.workers {
+        if let Some(worker) = self.worker {
             worker.finish()?;
         }
         if self.requests != Requests::None {
@@ -308,12 +313,10 @@ enum Requests {
     TimedOut,
 }
 
-/// Each Test262 or Promises/A+ case expects a single request and an exact reply.
-/// Keep one request outstanding per interpreter. Only the oldest may
-/// enter the report, irrespective of when the other workers finish.
+/// The shard reuses one interpreter process. The grader keeps the case IDs
+/// and expectations; the worker acknowledges only request ordinals.
 pub struct Ordered {
     suite: Suite,
-    pending: VecDeque<Pending>,
     submitted: usize,
     unsupported_matches: Option<BufWriter<File>>,
     rejected: usize,
@@ -321,22 +324,22 @@ pub struct Ordered {
 
 impl Ordered {
     pub fn start() -> Result<Self> {
-        Self::workers(None, &[])
+        Self::open(None, &[], false)
     }
 
     /// Fail closed if Bazel omits or alters the fixed shard configuration.
-    /// Every action audits all IDs. Global ordinals select the action and lane.
+    /// Every action audits all IDs. Ordinals select the action.
     pub fn sharded(total: u8) -> Result<Self> {
         Self::sharded_with_disputes(total, &[])
     }
 
     /// Disputes apply at any phase, after runtime prerequisites are checked.
     pub fn sharded_with_disputes(total: u8, disputes: &[Dispute]) -> Result<Self> {
-        Self::workers(Some(Shard::required(usize::from(total))?), disputes)
+        Self::open(Some(Shard::required(usize::from(total))?), disputes, true)
     }
 
-    fn workers(shard: Option<Shard>, disputes: &[Dispute]) -> Result<Self> {
-        let unsupported_matches = if shard.is_some() {
+    fn open(shard: Option<Shard>, disputes: &[Dispute], check_prerequisites: bool) -> Result<Self> {
+        let unsupported_matches = if check_prerequisites {
             let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
             let path = Path::new(&dir).join("unsupported_matches.tsv");
             let mut report = BufWriter::new(File::create(path)?);
@@ -346,8 +349,7 @@ impl Ordered {
             None
         };
         Ok(Self {
-            suite: Suite::workers(WORKERS, shard, disputes)?,
-            pending: VecDeque::new(),
+            suite: Suite::open(shard, disputes)?,
             submitted: 0,
             unsupported_matches,
             rejected: 0,
@@ -356,7 +358,7 @@ impl Ordered {
 
     pub fn submit(
         &mut self,
-        mode: &'static str,
+        mode: &str,
         parts: &[&[u8]],
         id: String,
         expected: &str,
@@ -368,7 +370,7 @@ impl Ordered {
     /// request reaches the interpreter without either field.
     pub fn submit_checked(
         &mut self,
-        mode: &'static str,
+        mode: &str,
         parts: &[&[u8]],
         id: String,
         expected: &str,
@@ -391,32 +393,66 @@ impl Ordered {
             self.suite.expect(&id)?;
             return Ok(());
         }
-        let lane = if self.pending.len() == self.suite.workers.len() {
-            self.record_first()?
-        } else {
-            self.pending.len()
-        };
-        self.suite.workers[lane].send(mode, parts)?;
-        self.pending.push_back(Pending {
-            lane,
-            mode,
-            id,
-            expected: expected.to_owned(),
-            missing: missing.map(str::to_owned),
-        });
-        Ok(())
-    }
-
-    fn record_first(&mut self) -> Result<usize> {
-        let case = self.pending.pop_front().ok_or("no pending request")?;
         let result = self
             .suite
-            .receive(case.lane, case.mode)
-            .map_err(|error| format!("{}: {error}", case.id))?;
-        let mut passed = result == case.expected;
+            .request(mode, parts)
+            .map_err(|error| format!("{id}: {error}"))?;
+        self.judge(&id, expected, missing, &result)
+    }
+
+    /// A cached reply has exactly the same grading rules as a live one. Never
+    /// zip and silently truncate a missing case or accept a second observation.
+    pub fn grade(cases: impl BufRead, observations: impl BufRead) -> Result<()> {
+        let mut run = Self::open(None, &[], true)?;
+        let mut rows = observations.lines();
+        for (ordinal, line) in cases.lines().enumerate() {
+            let line = line?;
+            let fields = line.split('\t').collect::<Vec<_>>();
+            let &[number, id, mode, expected, missing, kind] = fields.as_slice() else {
+                return Err("malformed case inventory".into());
+            };
+            let row = rows.next().ok_or("missing case result")??;
+            let (key, reply) = row.split_once('\t').ok_or("malformed case result")?;
+            if number != ordinal.to_string()
+                || key != number
+                || !valid_reply(reply)
+                || mode.is_empty()
+                || expected.is_empty()
+            {
+                return Err(format!("invalid observation for {id}").into());
+            }
+            match kind {
+                "required" => {}
+                "proposal" => {
+                    run.suite.proposals.ids.insert(id.to_owned());
+                }
+                _ => return Err("unknown case requirement".into()),
+            }
+            run.suite.observe(mode, reply);
+            run.judge(
+                id,
+                expected,
+                (!missing.is_empty()).then_some(missing),
+                reply,
+            )?;
+        }
+        if rows.next().is_some() {
+            return Err("unexpected case result".into());
+        }
+        run.finish()
+    }
+
+    fn judge(
+        &mut self,
+        id: &str,
+        expected: &str,
+        missing: Option<&str>,
+        result: &str,
+    ) -> Result<()> {
+        let mut passed = result == expected;
         if passed
             && (result == "ok" || result.starts_with("ok ") || result.starts_with("throw "))
-            && let Some(missing) = &case.missing
+            && let Some(missing) = missing
         {
             // Retain both the raw runtime reply and its reason for zero
             // credit. Syntax and link errors precede runtime prerequisites.
@@ -424,7 +460,7 @@ impl Ordered {
                 .unsupported_matches
                 .as_mut()
                 .ok_or("missing unsupported-match ledger")?;
-            writeln!(report, "{}\t{result}\t{missing}", case.id)?;
+            writeln!(report, "{id}\t{result}\t{missing}")?;
             self.rejected += 1;
             // Only a normal completion with the exact independent veto
             // can match a reviewed prerequisite exception. A throw may
@@ -432,21 +468,16 @@ impl Ordered {
             if result == "ok" {
                 self.suite.unsupported_count += 1;
                 let observation = format!("ok missing {missing}");
-                self.suite.record(&case.id, false, &observation)?;
-                return Ok(case.lane);
+                return self.suite.record(id, false, &observation);
             }
             self.suite.unsupported = true;
             passed = false;
         }
-        self.suite.eligible &= case.missing.is_none();
-        self.suite.record(&case.id, passed, &result)?;
-        Ok(case.lane)
+        self.suite.eligible &= missing.is_none();
+        self.suite.record(id, passed, result)
     }
 
-    pub fn finish(mut self) -> Result<()> {
-        while !self.pending.is_empty() {
-            self.record_first()?;
-        }
+    pub fn finish(self) -> Result<()> {
         if let Some(mut report) = self.unsupported_matches {
             report.flush()?;
             println!("unsupported matches={}", self.rejected);
@@ -477,14 +508,6 @@ impl Shard {
             .set_modified(SystemTime::now())?;
         Ok(Self { index, total })
     }
-}
-
-struct Pending {
-    lane: usize,
-    mode: &'static str,
-    id: String,
-    expected: String,
-    missing: Option<String>,
 }
 
 struct Baseline {

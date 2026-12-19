@@ -11,12 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jillclimb_request_limits::{MAX_BYTES, ordinal};
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Worker {
-    limits: Workers,
+    limits: WorkerLimits,
     first: u64,
     stride: u64,
     completed: u64,
@@ -31,7 +31,12 @@ impl Worker {
     pub const TIMEOUT: Duration =
         jillclimb_request_limits::TIMEOUT.saturating_add(Duration::from_secs(60));
 
-    pub fn start(first: usize, stride: usize, timeout: Duration, limits: Workers) -> Result<Self> {
+    pub fn start(
+        first: usize,
+        stride: usize,
+        timeout: Duration,
+        limits: WorkerLimits,
+    ) -> Result<Self> {
         let first = u64::try_from(first)?;
         let stride = u64::try_from(stride)?;
         ordinal(first, stride, 0).ok_or("invalid request lane")?;
@@ -183,7 +188,7 @@ struct Process {
 }
 
 impl Process {
-    fn start(first: u64, stride: u64, completed: u64, limits: Workers) -> Result<Self> {
+    fn start(first: u64, stride: u64, completed: u64, limits: WorkerLimits) -> Result<Self> {
         // Use the declared executable on every launch, including when a
         // coverage launcher registers each interpreter child independently.
         let mut command = limits.command(env::current_dir()?.join(env::var("EMBEDDER")?));
@@ -337,7 +342,7 @@ fn validate(mut reply: String) -> Result<String> {
     Ok(reply)
 }
 
-fn valid_reply(reply: &str) -> bool {
+pub fn valid_reply(reply: &str) -> bool {
     if matches!(
         reply,
         "hello world"

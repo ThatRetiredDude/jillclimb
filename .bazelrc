@@ -18,8 +18,14 @@ build --nosandbox_default_allow_network
 build --modify_execution_info=.*=-requires-network
 build --nosandbox_enable_loopback_device
 
+# Keep the supervisor warm, not the guest realm. All other actions still
+# default to sandboxed. Hermetic builds require the native Linux sandbox.
+build --strategy=Test262Case=worker,sandboxed
+build --worker_sandboxing
+
 # Require namespaces and separate these outputs from the portable build.
 build:hermetic --spawn_strategy=linux-sandbox
+build:hermetic --strategy=Test262Case=linux-sandbox
 build:hermetic --experimental_use_hermetic_linux_sandbox
 build:hermetic --extra_execution_platforms=@sandbox//:linux
 build:hermetic --platform_suffix=hermetic
@@ -37,9 +43,14 @@ build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sa
 build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 test --test_env=USER=sandbox
 test --test_output=errors
-# The conformance runners also run as build actions. Measure the cgroup
-# outside the sandbox, where its controllers may be hidden.
-build --workspace_status_command="/bin/bash build/upstream_memory.sh"
+# Stamp the report and its packaging check, not the individual shards.
+build --workspace_status_command="/bin/bash build/workspace_status.sh"
+
+# Reserve one worker by default for reports. This is scheduler admission,
+# not an OOM guard: leave room for Bazel and the OS, even on small hosts.
+# Use --config=conformance --local_resources=memory=8192 for two workers.
+build:conformance --local_resources=memory=4096
+test:strict --config=conformance
 # Reserve eternal for upstream inventories. A shard may run many long
 # requests with independent wall deadlines. Keep the other three defaults.
 test --test_timeout=-1,-1,-1,172800

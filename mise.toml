@@ -11,7 +11,7 @@ run = "bazel build //bin/web:site"
 [tasks.web-with-conformance]
 description = "Build the demo with strict results in bazel-bin/bin/web/site_with_conformance"
 dir = "{{config_root}}"
-run = "bazel build //bin/web:site_with_conformance"
+run = "bazel build --config=conformance //bin/web:site_with_conformance"
 
 [tasks.web-test]
 description = "Test the packaged REPL in Chrome Headless Shell"

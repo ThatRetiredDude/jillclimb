@@ -2,7 +2,7 @@
 
 use std::{env, fs, io, process};
 
-use jillclimb_worker_limits::Workers;
+use jillclimb_worker_limits::WorkerLimits;
 
 fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
@@ -18,11 +18,10 @@ fn main() -> io::Result<()> {
             println!("{}", process::id());
         }
         Some("plan") => {
-            let workers = Workers::new(4)?;
-            println!("{} {}", workers.count(), workers.bytes());
+            println!("{}", WorkerLimits::new()?.bytes());
         }
         Some("invalid") => {
-            Workers::new(4).unwrap_err();
+            WorkerLimits::new().unwrap_err();
         }
         _ => panic!("missing probe mode"),
     }

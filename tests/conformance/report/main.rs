@@ -7,6 +7,7 @@ use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Arg, ArgAction};
@@ -126,7 +127,12 @@ fn main() -> Result<ExitCode> {
         ])
         .arg(&events);
     if args.get_flag("fresh") {
-        command.arg("--nocache_test_results");
+        // --nocache_test_results only reruns the grader. Give preparation
+        // and every case action a new key too, even on consecutive fresh runs.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        command
+            .arg("--nocache_test_results")
+            .arg(format!("--define=TEST262_RUN={now}-{}", std::process::id()));
     }
     let status = command
         .args([

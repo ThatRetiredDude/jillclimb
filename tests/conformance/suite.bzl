@@ -3,7 +3,7 @@
 load("//build:rust.bzl", "host_test")
 load(":catalog.bzl", "describe")
 load(":exceptions.bzl", "correction_ids", "exception_table")
-load(":resources.bzl", "upstream_resources")
+load(":resources.bzl", "SHARD_TAGS")
 
 def _baseline_impl(ctx):
     file = ctx.actions.declare_file(ctx.label.name + ".txt")
@@ -15,11 +15,13 @@ _baseline = rule(
     attrs = {"cases": attr.string_list(mandatory = True)},
 )
 
-def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0, merged_corrections = {}):
+def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0, merged_corrections = {}, embedder = "//tests/conformance/embedder"):
     """Run every case, checking the complete ID inventory even in strict mode."""
     baseline = name + "_baseline"
     _baseline(name = baseline, cases = known_failures)
-    files = dict(paths, EMBEDDER = "//tests/conformance/embedder", BASELINE = ":" + baseline)
+    files = dict(paths, BASELINE = ":" + baseline)
+    if embedder:
+        files["EMBEDDER"] = embedder
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     env = {key: "$(rootpath %s)" % label for key, label in files.items()}
     env.update(SUITE = name, CASE_COUNT = str(count), CASE_DIGEST = digest)
@@ -31,14 +33,8 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
         env["SUITE_MODE"] = mode
     if proposal_inventory != None:
         env["PROPOSAL_INVENTORY"] = "%d:%s" % proposal_inventory
-    tags = ["cpu:4"] if shards else []
     if upstream:
-        lanes = 4 if shards else 1
-        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes, staging = staging_count, merged_corrections = merged_corrections)
-        resources = upstream_resources(lanes)
-        data = data + resources.data
-        env.update(resources.env)
-        tags.extend(resources.tags)
+        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, staging = staging_count, merged_corrections = merged_corrections)
     host_test(
         name = name,
         src = src,
@@ -50,7 +46,7 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
         size = "large" if count > 100000 else "medium",
         # Only upstream actions run large inventories of supervised requests.
         timeout = "eternal" if upstream else None,
-        tags = tags,
+        tags = SHARD_TAGS if upstream else [],
         # Ordered::sharded verifies this count and audits every ID on each shard.
         shard_count = shards,
     )

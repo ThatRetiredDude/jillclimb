@@ -6,8 +6,6 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use jillclimb_harness::{Dispute, Ordered, Requirement};
 
@@ -29,7 +27,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(completed) = args.next() {
         ordinal += completed.parse::<usize>()? * stride;
     }
-    let marker = Path::new(&env::var("TEST_TMPDIR")?).join("second-replied");
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut frame = [0; 32];
@@ -61,15 +58,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 return Ok(());
             }
-            b"ordered" if stride != 1 && ordinal == 1 => {
-                let start = Instant::now();
-                while !marker.try_exists()? {
-                    if start.elapsed() > Duration::from_secs(5) {
-                        return Err("second reply blocked by first".into());
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
             b"stalled" | b"late" | b"late-invalid" | b"late-error" => {
                 if !input.fill_buf()?.is_empty() {
                     return Err("replayed stalled request".into());
@@ -89,7 +77,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !input.fill_buf()?.is_empty() {
                     return Err("unexpected request after malformed reply".into());
                 }
-                fs::write(marker.with_file_name("malformed-eof"), [])?;
+                fs::write(
+                    Path::new(&env::var("TEST_TMPDIR")?).join("malformed-eof"),
+                    [],
+                )?;
                 return Ok(());
             }
             _ => {}
@@ -110,7 +101,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         output.flush()?;
         match mode {
-            b"ordered" if stride != 1 && ordinal == 2 => fs::write(&marker, [])?,
             b"extra" => writeln!(output, "ok")?,
             b"nonzero" => return Err("intentional nonzero exit".into()),
             _ => {}

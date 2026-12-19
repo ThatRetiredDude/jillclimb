@@ -11,14 +11,10 @@ host_test(
     name = "worker_limits_test",
     size = "small",
     src = "test.rs",
-    data = [
-        ":probe",
-        "//build:upstream_memory.sh",
-    ],
+    data = [":probe"],
     env = {
         "JILLCLIMB_TEST_PROGRAM": "WORKER_PROBE",
         "WORKER_PROBE": "$(rootpath :probe)",
-        "WORKER_STATUS_SCRIPT": "$(rootpath //build:upstream_memory.sh)",
     },
     deps = ["//tests/conformance/worker_limits"],
 )

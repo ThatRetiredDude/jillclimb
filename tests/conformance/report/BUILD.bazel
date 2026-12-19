@@ -21,6 +21,18 @@ conformance_report(
 )
 
 host_binary(
+    name = "case_runner",
+    testonly = True,
+    src = "case_runner.rs",
+    visibility = ["//tests/conformance:__pkg__"],
+    deps = [
+        "//tests/conformance/harness/case_worker",
+        "//tests/conformance/worker_limits",
+        "@crates//serde_json",
+    ],
+)
+
+host_binary(
     name = "aggregate",
     testonly = True,
     src = "aggregate.rs",

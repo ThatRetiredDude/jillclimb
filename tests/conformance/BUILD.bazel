@@ -1,8 +1,9 @@
+load("//build:rust.bzl", "host_binary")
 load(":catalog.bzl", "PRIMARY")
 load(":exceptions.bzl", "exception")
 load(":known_failures.bzl", "KNOWN_FAILURES")
-load(":resources.bzl", "upstream_capacity")
 load(":suite.bzl", "suite")
+load(":test262.bzl", "case_plan", "case_results")
 
 exports_files(
     ["run_shard.sh"],
@@ -13,12 +14,6 @@ alias(
     name = "report",
     testonly = True,
     actual = "//tests/conformance/report:generate",
-)
-
-upstream_capacity(
-    name = "capacity",
-    testonly = True,
-    visibility = ["//tests/conformance:__subpackages__"],
 )
 
 suite(
@@ -122,27 +117,60 @@ suite(
     title = "Unicode segmentation",
 )
 
-suite(
-    name = "test262",
+_TEST262_COUNT = 103415
+
+_TEST262_INVENTORY = "8fa2c42469ecaf58"
+
+host_binary(
+    name = "prepare_test262",
+    testonly = True,
     src = "test262.rs",
     compile_data = ["vendor/test262/rejection_probes.tsv"] + glob(["shell/*.js"]) + glob([
         "test262_cases/*.js",
         "test262_cases/*.js.in",
     ]),
-    count = 103415,
-    data = ["@test262_data//:suite"],
-    digest = "8fa2c42469ecaf58",
+    deps = [
+        "//tests/conformance/harness",
+        "//tests/conformance/support",
+    ],
+)
+
+case_plan(
+    name = "test262_plan",
+    testonly = True,
+    corpus = "@test262_data//:suite",
+    count = _TEST262_COUNT,
+    license_file = "@test262_data//:LICENSE",
+    prepare = ":prepare_test262",
+    tags = ["manual"],
+)
+
+case_results(
+    name = "test262_observations",
+    testonly = True,
+    inventory = _TEST262_INVENTORY,
+    plan = ":test262_plan",
+    tags = ["manual"],
+)
+
+suite(
+    name = "test262",
+    src = "test262_grade.rs",
+    count = _TEST262_COUNT,
+    digest = _TEST262_INVENTORY,
+    embedder = None,
     exceptions = "test262_exceptions.tsv",
     known_failures = KNOWN_FAILURES["test262"],
     merged_corrections = {
         "annexB/language/function-code/block-decl-func-skip-arguments.js:sloppy": "1ad4043dde692c50c4fe9da7501784ff1526f403",
     },
-    paths = {"LICENSE": "@test262_data//:LICENSE"},
+    paths = {
+        "CASE_PLAN": ":test262_plan",
+        "CASE_RESULTS": ":test262_observations",
+    },
     proposal_inventory = (1481, "93892a421e5c7ee0"),
-    shards = 16,
     staging_count = 2790,
     title = "Test262",
-    deps = ["//tests/conformance/support"],
 )
 
 test_suite(

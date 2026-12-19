@@ -25,12 +25,10 @@ host_test(
     ]),
     data = [
         ":embedder",
-        "//tests/conformance:capacity",
         "//tests/conformance/host:behavior.js",
     ],
     env = {
         "EMBEDDER": "$(rootpath :embedder)",
-        "JILLCLIMB_WORKER_CAPACITY": "$(rootpath //tests/conformance:capacity)",
         "JILLCLIMB_WORKER_MEMORY_MIB": "256",
     },
     visibility = ["//conformance/embedder:__pkg__"],

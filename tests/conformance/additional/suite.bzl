@@ -3,7 +3,7 @@
 load("//build:rust.bzl", "host_test")
 load("//tests/conformance:catalog.bzl", "describe")
 load("//tests/conformance:exceptions.bzl", "correction_ids", "exception_table")
-load("//tests/conformance:resources.bzl", "upstream_resources")
+load("//tests/conformance:resources.bzl", "SHARD_TAGS")
 
 def _case_list_impl(ctx):
     for entry in ctx.attr.entries:
@@ -68,7 +68,6 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
     files = {"BASELINE": baseline, "UPSTREAM": repo + "manifest.tsv"}
     files["IMPLEMENTATION_DETAILS"] = ":" + name + "_implementation_details"
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
-    resources = upstream_resources(1)
     env = {
         "CASE_COUNT": str(count),
         "CASE_DIGEST": digest,
@@ -77,7 +76,6 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
         "JILLCLIMB_TEST_PROGRAM": "PROFILE_WORKER",
         "PROFILE_WORKER": native.package_name() + "/" + name,
     }
-    env.update(resources.env)
     if merged_corrections:
         env["MERGED_CORRECTIONS"] = correction_ids(merged_corrections)
     for key in paths:
@@ -95,16 +93,16 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
     host_test(
         name = name,
         src = src,
-        data = data + files.values() + [repo + "files"] + resources.data,
+        data = data + files.values() + [repo + "files"],
         compile_data = compile_data,
         deps = deps + ["//tests/conformance/additional/observations", "//tests/conformance/additional/subject"],
         env = dict(env, ADDITIONAL_STRICT = "0"),
-        tags = resources.tags,
+        tags = SHARD_TAGS,
         **common
     )
     _strict_test(
         name = name + "_strict",
         normal = ":" + name,
-        tags = resources.tags + ["manual"],
+        tags = SHARD_TAGS + ["manual"],
         **common
     )
