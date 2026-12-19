@@ -69,6 +69,11 @@ continue until the next suspension point. Hosts enforce wall-clock deadlines
 separately. Save and restore must preserve spent fuel without charging the guest
 for snapshot processing.
 
+During guest execution, the interpreter meters its work on guest data even when
+a host extension requests it. For example, property lookup and key enumeration
+use the active fuel budget. The host must separately bound the work its callback
+does with the results.
+
 A performance issue is out of scope unless it creates a plausible denial of
 service or violates an explicit resource bound. Quantify algorithmic
 amplification, including work before the next suspension and work during save or
