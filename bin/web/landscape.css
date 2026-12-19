@@ -1,0 +1,162 @@
+/* Sky and water sit behind two cut-paper silhouettes. Coordinates follow
+   the frame; only the sun stays circular as the postcard changes shape. */
+:where(.landscape[data-region]) {
+  position: relative;
+  overflow: hidden;
+}
+.landscape[data-region]::before,
+.landscape[data-region]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.landscape[data-region="Alpine"] {
+  --sky: #67b9c6;
+  --haze: #fed695;
+  --sun: 30% 34%;
+  --lake: #217788;
+  --snow: #fff9e3;
+  background:
+    radial-gradient(ellipse 10% 1% at 39% 79%, #fff8c5bf 90%, transparent),
+    radial-gradient(ellipse 6% .8% at 46% 85%, #fff8c599 90%, transparent),
+    linear-gradient(transparent 70%, #abe2dc 70.2%, var(--lake) 92%),
+    conic-gradient(from 118deg at 35% 42%, #619dae 118deg, transparent 118.4deg),
+    conic-gradient(from 126deg at 13% 30%, #90bac2 108deg, transparent 108.4deg),
+    radial-gradient(circle closest-side at var(--sun), #fff6c7 49%, transparent 50%),
+    var(--stars, none), linear-gradient(var(--sky), var(--haze) 56%);
+}
+.landscape[data-region="Alpine"]::before {
+  clip-path: polygon(0 64%, 12% 58%, 19% 61%, 30% 51%, 35% 53%, 44% 33%, 48% 37%,
+    56% 21%, 58% 22%, 63% 12%, 72% 33%, 75% 32%, 81% 46%, 91% 28%, 100% 49%,
+    100% 74%, 76% 72%, 65% 69%, 44% 71%, 29% 67%, 0 72%);
+  background:
+    conic-gradient(from 119deg at 63% 12%, #0b344e77 51deg, transparent 51.3deg),
+    conic-gradient(from 298deg at 58% 45%, var(--snow) 80deg, transparent 80.4deg),
+    conic-gradient(from 288deg at 70% 39%, var(--snow) 70deg, transparent 70.4deg),
+    conic-gradient(from 303deg at 88% 44%, var(--snow) 97deg, transparent 97.4deg),
+    linear-gradient(155deg, #8ed7db 40%, #307e8e 40.2% 57%, #165975 57.2%);
+}
+.landscape[data-region="Alpine"]::after {
+  background: linear-gradient(#174c57 60%, #092f3b);
+  clip-path: polygon(0 61%, 4% 66%, 2% 61%, 5% 61%, 3% 55%, 7% 38%, 11% 55%,
+    9% 55%, 13% 64%, 10% 64%, 15% 75%, 18% 69%, 16% 69%, 20% 55%, 24% 69%,
+    22% 69%, 27% 81%, 40% 94%, 53% 101%, 61% 101%, 75% 87%, 79% 76%, 78% 76%,
+    81% 67%, 84% 76%, 83% 76%, 86% 79%, 92% 64%, 89% 64%, 94% 46%, 99% 64%,
+    97% 64%, 100% 70%, 100% 100%, 0 100%);
+}
+.landscape[data-region="Alpine"][data-stop="0"] {
+  --sky: #ef9082; --haze: #ffe59c; --sun: 43% 26%; --lake: #46758c;
+}
+.landscape[data-region="Alpine"][data-stop="1"] {
+  --sky: #388cbd; --haze: #defcf8; --sun: 77% 23%; --lake: #159c9e;
+}
+.landscape[data-region="Alpine"][data-stop="2"] {
+  --sky: #18264d; --haze: #8b90bb; --sun: 80% 17%; --lake: #22345b; --snow: #b9dcf8;
+  --stars: radial-gradient(circle at 20% 12%, white .6px, transparent 1px) 0 0 / 21% 26%,
+    radial-gradient(circle at 52% 70%, #fffa .8px, transparent 1.3px) 0 0 / 36% 23%;
+}
+
+.landscape[data-region="Islands"] {
+  --sky: #51bccc;
+  --haze: #fff3b3;
+  --sun: 61% 30%;
+  --sea: #078dac;
+  --surf: #73e5ce;
+  background:
+    radial-gradient(ellipse 45% 14% at 93% 104%, #ffe5a1 89%, #fffacc 90% 94%, transparent 95%),
+    radial-gradient(ellipse 15% 1.2% at 18% 76%, #eaffef99 90%, transparent),
+    radial-gradient(ellipse 7% 1% at 63% 84%, #eaffefaa 90%, transparent),
+    radial-gradient(ellipse 5% 1% at 43% 91%, #eaffefaa 90%, transparent),
+    linear-gradient(transparent 59%, var(--sea) 59.2%, var(--surf) 94%),
+    radial-gradient(ellipse 23% 15% at 24% 61%, #61b2b0 99%, transparent),
+    radial-gradient(ellipse 30% 19% at 78% 69%, #61b2b0 99%, transparent),
+    radial-gradient(ellipse 17% 1.7% at 39% 23%, #fff9dfc9 91%, transparent),
+    radial-gradient(ellipse 12% 1.2% at 68% 37%, #fff9dfc9 91%, transparent),
+    radial-gradient(circle closest-side at var(--sun), #fff6c2 58%, transparent 59%),
+    linear-gradient(var(--sky), var(--haze) 57%);
+}
+.landscape[data-region="Islands"]::before {
+  clip-path: polygon(0 22%, 8% 18%, 12% 21%, 13% 33%, 17% 37%, 19% 56%, 24% 64%,
+    28% 61%, 29% 44%, 32% 39%, 35% 40%, 37% 48%, 38% 58%, 41% 63%, 67% 63%,
+    70% 54%, 72% 38%, 74% 36%, 78% 37%, 80% 51%, 84% 58%, 89% 30%, 93% 26%,
+    96% 27%, 100% 18%, 100% 72%, 79% 68%, 67% 65%, 67% 63%, 41% 63%, 41% 65%,
+    29% 66%, 20% 70%, 0 72%);
+  background:
+    conic-gradient(from 157deg at 8% 18%, #71c285 27deg, transparent 27.3deg),
+    conic-gradient(from 156deg at 32% 39%, #51ae84 32deg, transparent 32.3deg),
+    conic-gradient(from 176deg at 78% 35%, #51ae84 32deg, transparent 32.3deg),
+    conic-gradient(from 183deg at 96% 24%, #71c285 27deg, transparent 27.3deg),
+    linear-gradient(#348b6e 31%, #15585a 62%, #123a4d 70%);
+}
+.landscape[data-region="Islands"]::after {
+  inset: auto auto 20% 45%;
+  width: 15%;
+  max-height: 30%;
+  aspect-ratio: 1.12;
+  clip-path: polygon(0 81%, 44% 81%, 44% 76%, 10% 76%, 44% 19%, 44% 0, 48% 0,
+    85% 76%, 48% 76%, 48% 81%, 100% 81%, 85% 96%, 20% 96%);
+  background:
+    linear-gradient(transparent 81%, #153d50 81%),
+    linear-gradient(90deg, #fc633d 44%, #153d50 44% 48%, #fff9e5 48%);
+}
+.landscape[data-region="Islands"][data-stop="0"] {
+  --sky: #f28e86; --haze: #ffdb95; --sun: 48% 40%;
+}
+.landscape[data-region="Islands"][data-stop="1"] {
+  --sky: #57c4b5; --haze: #f7f5b1; --sun: 64% 28%; --sea: #007f85; --surf: #80ebbb;
+}
+.landscape[data-region="Islands"][data-stop="2"] {
+  --sky: #f07659; --haze: #ffd782; --sun: 55% 46%; --sea: #5c6086; --surf: #f4b685;
+}
+.landscape[data-region="Islands"][data-stop="0"]::after { left: 52%; bottom: 14%; }
+.landscape[data-region="Islands"][data-stop="2"]::after { left: 59%; bottom: 10%; }
+
+.landscape[data-region="Desert"] {
+  --sky: #e74578;
+  --haze: #ffaf6d;
+  --sun: 53% 41%;
+  --rock: #b53958;
+  background:
+    radial-gradient(ellipse 78% 23% at 105% 108%, #983554 99%, transparent),
+    linear-gradient(transparent 73%, #ff9261 73.2%, #ed5e59),
+    conic-gradient(from 122deg at 48% 62%, #df555d 126deg, transparent 126.3deg),
+    radial-gradient(ellipse 20% 1.1% at 58% 44%, #ff966f 95%, transparent),
+    radial-gradient(ellipse 13% 1% at 43% 50%, #ffa074 95%, transparent),
+    radial-gradient(circle closest-side at var(--sun), #ffe692 58%, transparent 59%),
+    linear-gradient(var(--sky), var(--haze) 68%);
+}
+.landscape[data-region="Desert"]::before {
+  clip-path: polygon(0 32%, 12% 32%, 14% 39%, 18% 40%, 19% 51%, 23% 57%, 27% 57%,
+    29% 45%, 34% 45%, 35% 59%, 38% 61%, 41% 68%, 56% 73%, 63% 63%, 66% 61%,
+    67% 49%, 71% 49%, 73% 61%, 80% 52%, 81% 25%, 94% 25%, 95% 35%, 100% 36%,
+    100% 82%, 75% 77%, 56% 73%, 37% 76%, 24% 81%, 0 83%);
+  background:
+    conic-gradient(from 167deg at 12% 32%, #772d50 32deg, transparent 32.5deg),
+    conic-gradient(from 177deg at 34% 45%, #772d50 19deg, transparent 19.5deg),
+    conic-gradient(from 164deg at 87% 25%, #772d50 17deg, transparent 17.5deg),
+    linear-gradient(transparent 42%, #ffae6080 42% 45%, transparent 45% 58%, #ffae6044 58% 63%, transparent 63%),
+    linear-gradient(#f76548 26%, var(--rock) 57%, #6f3051 83%);
+}
+.landscape[data-region="Desert"]::after {
+  background: #41233f;
+  clip-path: polygon(0 70%, 10% 77%, 14% 78%, 14% 64%, 10% 64%, 9% 61%, 9% 50%,
+    11% 50%, 11% 59%, 14% 59%, 14% 40%, 15% 38%, 16.5% 40%, 16.5% 68%,
+    19% 68%, 19% 55%, 21% 55%, 21% 70%, 20% 72%, 16.5% 72%, 16.5% 79%,
+    35% 89%, 43% 90%, 67% 101%, 84% 94%, 100% 91%, 100% 100%, 0 100%);
+}
+.landscape[data-region="Desert"][data-stop="0"] {
+  --sky: #b33b7c; --haze: #ff9573; --sun: 47% 51%; --rock: #a6325b;
+}
+.landscape[data-region="Desert"][data-stop="1"] {
+  --sky: #ff7958; --haze: #ffd795; --sun: 62% 29%; --rock: #c95235;
+}
+.landscape[data-region="Desert"][data-stop="2"] {
+  --sky: #533065; --haze: #ef6790; --sun: 59% 44%; --rock: #8b2d69;
+}
+
+.landscape[data-region][data-stop="1"]::before,
+.landscape:is([data-region="Alpine"], [data-region="Desert"])[data-stop="2"]::after {
+  transform: scaleX(-1);
+}

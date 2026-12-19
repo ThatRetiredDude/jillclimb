@@ -1,4 +1,4 @@
-//! A bounded script realm with rewindable checkpoints stored in the browser.
+//! A metered script realm with rewindable checkpoints stored in the browser.
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
@@ -10,8 +10,9 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     Atom, BigInt, BigIntId, Budget, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
-    ExtensionId, GlobalBinding, Host, HostBinding, HostCall, HostResult, ObjectId, ObjectPreview,
-    OrdinaryProperty, OwnValue, Policy, Realm, Resource, SnapshotWriter, StringId, Value, compile,
+    ExtensionId, GlobalBinding, Host, HostBinding, HostCall, HostResult, Limit, ObjectId,
+    ObjectPreview, OrdinaryProperty, OwnValue, Policy, Realm, Resource, SnapshotWriter, StringId,
+    Value, compile,
 };
 use jillclimb_local_storage::implement_storage;
 use jillclimb_snapshot_codec::{Encoding, Input, Output};
@@ -30,11 +31,22 @@ const MAX_BINDINGS: usize = 48;
 const MAX_FIELDS: usize = 12;
 const MAX_PREVIEW: usize = 120;
 const MAX_BINDING_KEY: usize = 512;
+const MAX_VIEW: usize = 64 * 1024;
+const VIEW_BINDING: &str = "__jillclimbView";
+const FAILURE_BINDING: &str = "__jillclimbFailure";
 const LOG: ExtensionId = ExtensionId::new(1);
 const LEGACY_MAGIC: &[u8; 8] = b"JILLWEB1";
 const MAGIC: &[u8; 8] = b"JILLWEB2";
 const HEADER: usize =
     MAGIC.len() + size_of::<u64>() + size_of::<usize>() * (1 + Resource::ALL.len());
+// The charts measure the entire branch. Stop terminates its worker rather
+// than making later clicks fail because earlier turns used the budget.
+const POLICY: Policy = {
+    let mut policy = Policy::bounded();
+    policy.set(Resource::Fuel, Limit::Unlimited);
+    policy.set(Resource::MemoryBytes, Limit::Unlimited);
+    policy
+};
 
 pub struct Repl {
     realm: Realm<'static, Browser>,
@@ -43,7 +55,7 @@ pub struct Repl {
 
 impl Repl {
     pub fn new() -> Result<Self, String> {
-        let realm = Realm::new(&Browser, &Policy::bounded());
+        let realm = Realm::new(&Browser, &POLICY);
         let console = drive(realm.install(None, "console", HostBinding::Object))?;
         let binding = HostBinding::Function {
             arity: 1,
@@ -53,7 +65,9 @@ impl Repl {
             .persist()
             .map_err(message)?;
         drop(console);
-        Ok(Self { realm, log })
+        let repl = Self { realm, log };
+        repl.install_window(false)?;
+        Ok(repl)
     }
 
     /// Restore only trusted checkpoints. Any script on this origin can
@@ -70,8 +84,7 @@ impl Repl {
             _ => return Err("invalid or incompatible browser checkpoint".into()),
         };
         let extent = usize::from_le_bytes(take(&mut bytes)?);
-        let policy = Policy::bounded();
-        let mut budget = Budget::new(&policy);
+        let mut budget = Budget::new(&POLICY);
         for &resource in Resource::ALL {
             let used = usize::from_le_bytes(take(&mut bytes)?);
             budget.spend(&Browser, resource, used).map_err(message)?;
@@ -79,7 +92,7 @@ impl Repl {
         let checkpoint =
             Checkpoint::from_trusted_parts(&Browser, &budget, extent).map_err(message)?;
         let mut input = Input::new(Encoding::Varint, bytes);
-        let realm = drive(Realm::restore(&Browser, &policy, &checkpoint, &mut input))?;
+        let realm = drive(Realm::restore(&Browser, &POLICY, &checkpoint, &mut input))?;
         // The guest may have deleted console.log but retained its function
         // in a promise reaction. Rebind that identity, never a property lookup.
         let method = match log {
@@ -115,11 +128,16 @@ impl Repl {
         if source.len() > MAX_SOURCE {
             return Err("script exceeds 64 KiB".into());
         }
+        // Older checkpoints have no window. Install it on the first new
+        // turn, never on seek, and leave an existing user binding alone.
+        if self.window_binding(VIEW_BINDING)?.is_none() {
+            self.install_window(true)?;
+        }
         let options = CompileOptions::default();
         let mut log = String::new();
         let mut completion = None;
         let mut diagnostic = None;
-        match drive(compile(&Browser, source, options, &Policy::bounded())) {
+        match drive(compile(&Browser, source, options, &POLICY)) {
             Err(error) => diagnostic = Some(bounded_text(error)),
             Ok(program) => {
                 CONSOLE.with_borrow_mut(String::clear);
@@ -147,6 +165,9 @@ impl Repl {
                     Ok::<_, ExecutionError<io::Error>>(())
                 })?;
             }
+        }
+        if let Some(Value::String(id)) = self.window_binding(FAILURE_BINDING)? {
+            return Err(self.realm.with_string(id, string).map_err(message)?);
         }
         // Rejections belong to the selected realm, including after rewind.
         let unhandled = self.realm.has_unhandled_rejection().map_err(message)?;
@@ -188,6 +209,57 @@ impl Repl {
         Ok((fuel, memory))
     }
 
+    /// The window isn't subject to the inspector's binding or text limits.
+    /// Read only data slots: restoring a view must never call a component.
+    pub fn view(&self) -> Result<String, String> {
+        let Some(Value::String(id)) = self.window_binding(VIEW_BINDING)? else {
+            return Ok("null".into());
+        };
+        self.realm
+            .with_string(id, |units| {
+                if units.len() > MAX_VIEW {
+                    return "null".into();
+                }
+                String::from_utf16_lossy(units)
+            })
+            .map_err(message)
+    }
+
+    fn install_window(&self, legacy: bool) -> Result<(), String> {
+        let program = drive(compile(
+            &Browser,
+            include_str!("window.bundle.js"),
+            CompileOptions::default(),
+            &POLICY,
+        ))?;
+        drive(async {
+            match self.realm.install_adapter(&program).await {
+                // A previous session may have shadowed React's dependencies
+                // (e.g. Symbol). Keep the console usable in that realm.
+                Err(ExecutionError::Exception(_)) if legacy => Ok(()),
+                result => result,
+            }
+        })
+    }
+
+    fn window_binding(&self, key: &str) -> Result<Option<Value>, String> {
+        let mut found = None;
+        self.realm
+            .inspect_bindings(|name, _, value| {
+                if name == b"ui".map(u16::from) || name == b"React".map(u16::from) {
+                    found = Some(Value::Undefined);
+                    return ControlFlow::Break(());
+                }
+                if name.iter().copied().eq(key.encode_utf16()) {
+                    found = Some(value.unwrap_or(Value::Undefined));
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })
+            .map_err(message)?;
+        Ok(found)
+    }
+
     /// Preview global bindings and one level of properties without running
     /// guest code. Each visitor holds the realm lease, so defer all other
     /// reads until after it returns.
@@ -196,6 +268,12 @@ impl Repl {
         let mut truncated = false;
         self.realm
             .inspect_bindings(|name, binding, value| {
+                if binding == GlobalBinding::Mutable
+                    && (name.iter().copied().eq(VIEW_BINDING.encode_utf16())
+                        || name.iter().copied().eq(FAILURE_BINDING.encode_utf16()))
+                {
+                    return ControlFlow::Continue(());
+                }
                 if bindings.len() == MAX_BINDINGS {
                     truncated = true;
                     return ControlFlow::Break(());
@@ -399,15 +477,14 @@ fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
     Ok(*word)
 }
 
-// All storage and logging are immediate. Only a request for more fuel or
-// memory parks the interpreter, and this host grants no extra credit.
+// This worker has synchronous storage and logging and never needs more credit.
 fn drive<T, E>(task: impl Future<Output = Result<T, E>>) -> Result<T, String>
 where
     E: Display,
 {
     match pin!(task).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result.map_err(message),
-        Poll::Pending => Err("guest fuel or memory limit reached".into()),
+        Poll::Pending => Err("unexpected suspension in the browser worker".into()),
     }
 }
 

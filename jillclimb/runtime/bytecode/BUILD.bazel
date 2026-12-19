@@ -1,9 +1,15 @@
 load("//build:rust.bzl", "interpreter_library")
 
+filegroup(
+    name = "legacy_wasm_adapter",
+    srcs = ["wasm_adapter_v9.raw.js"],
+    package_metadata = ["//:license"],
+)
+
 interpreter_library(
     name = "bytecode",
     src = "lib.rs",
-    compile_data = ["wasm_adapter_v9.raw.js"],
+    compile_data = [":legacy_wasm_adapter"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",

@@ -63,6 +63,16 @@ runtime tables. The data files are not vendored. Their notices are in:
   build/generators/ucd/CLDR_LICENSE
   jillclimb/runtime/builtins/time_zone/LICENSE
 
+The browser demo downloads React 19.2.6, react-reconciler 0.33.0 and
+scheduler 0.27.0 (MIT), and Meriyah 7.4.5 (ISC) at build time. The
+archives are pinned in bin/web/pins.MODULE.bazel. The published site
+includes their licenses in NOTICES.txt.
+
+The browser tests use Playwright Core 1.66.0 (Apache License 2.0).
+Its pinned archive includes LICENSE, NOTICE and ThirdPartyNotices.txt.
+The test-only Node.js and Chrome Headless Shell archives include LICENSE
+and LICENSE.headless_shell, respectively.
+
 ECMAScript specifications
 -------------------------
 

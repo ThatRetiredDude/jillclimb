@@ -1,11 +1,14 @@
+load("@rules_license//rules:license.bzl", "license")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//build:rust.bzl", "host_library", "host_shared_library", "host_test")
 load("//build/web:licenses.bzl", "browser_site")
 load("//build/web:web.bzl", "browser_bundle")
+load("//tests/oracles:engines.bzl", "ENGINES")
 
 host_library(
     name = "web",
     src = "host.rs",
+    compile_data = [":window"],
     deps = [
         "//bin/local_storage",
         "//bin/snapshot_codec",
@@ -24,6 +27,7 @@ host_test(
         "//bin/snapshot_codec",
         "//jillclimb",
         "//tests/suites/compatibility/fixture_text",
+        "@crates//serde_json",
     ],
 )
 
@@ -44,14 +48,82 @@ host_shared_library(
     ],
 )
 
-# Each asset group and data generator needs its own license metadata.
-# Use //:license only for first-party files.
+license(
+    name = "react_license",
+    package_name = "React",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@react//:LICENSE",
+)
+
+license(
+    name = "reconciler_license",
+    package_name = "react-reconciler",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@react_reconciler//:LICENSE",
+)
+
+license(
+    name = "scheduler_license",
+    package_name = "scheduler",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@scheduler//:LICENSE",
+)
+
+license(
+    name = "meriyah_license",
+    package_name = "Meriyah",
+    license_kind = "@rules_license//licenses/spdx:ISC",
+    license_text = "@meriyah//:LICENSE.md",
+)
+
+# Inline each CommonJS entry point in its own lexical scope. No loader,
+# string compilation or network access is available to the guest.
+genrule(
+    name = "window",
+    srcs = [
+        "elements.js",
+        "window.js",
+        "@react//:cjs/react.production.js",
+        "@react_reconciler//:cjs/react-reconciler.production.js",
+        "@scheduler//:cjs/scheduler.production.js",
+    ],
+    outs = ["window.bundle.js"],
+    cmd = """
+sed -e '/@elements/r $(location elements.js)' \\
+    -e '/@react-core/r $(location @react//:cjs/react.production.js)' \\
+    -e '/@scheduler/r $(location @scheduler//:cjs/scheduler.production.js)' \\
+    -e '/@reconciler/r $(location @react_reconciler//:cjs/react-reconciler.production.js)' \\
+    $(location window.js) | sed 's/^export //' > $@
+""",
+    package_metadata = [
+        ":react_license",
+        ":reconciler_license",
+        ":scheduler_license",
+        "//:license",
+    ],
+)
+
+filegroup(
+    name = "parser",
+    srcs = ["@meriyah//:dist/meriyah.min.mjs"],
+    package_metadata = [":meriyah_license"],
+)
+
 filegroup(
     name = "ui",
     srcs = [
+        "atlas.css",
+        "atlas.js",
+        "checkpoint.js",
+        "dom.js",
+        "elements.js",
         "index.html",
+        "jsx.js",
+        "landscape.css",
         "style.css",
+        "trail.js",
         "ui.js",
+        "window.css",
         "worker.js",
     ],
     package_metadata = ["//:license"],
@@ -65,7 +137,10 @@ filegroup(
 
 browser_bundle(
     name = "bundle",
-    srcs = [":ui"],
+    srcs = [
+        ":parser",
+        ":ui",
+    ],
     engine = ":engine",
     package_metadata = ["//:license"],
     tags = ["manual"],
@@ -93,6 +168,28 @@ filegroup(
     tags = ["manual"],
 )
 
+alias(
+    name = "node",
+    actual = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": "@node_darwin_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": "@node_darwin_x64//:bin/node",
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": "@node_linux_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ENGINES["NODE"],
+    }),
+    tags = ["manual"],
+)
+
+alias(
+    name = "chrome",
+    actual = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": "@chrome_mac_arm64//:browser",
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": "@chrome_mac_x64//:browser",
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": "@chrome_linux_arm64//:browser",
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": "@chrome_linux64//:browser",
+    }),
+    tags = ["manual"],
+)
+
 # Keep the cross-build opt-in like the engine itself.
 sh_test(
     name = "site_test",
@@ -101,10 +198,40 @@ sh_test(
     args = [
         "$(rootpath :site)",
         "$(rootpath :no_results)",
+        "$(rootpath :node)",
+        "$(rootpath react_test.mjs)",
     ],
     data = [
+        "react_test.mjs",
         ":no_results",
+        ":node",
         ":site",
+    ],
+    tags = ["manual"],
+)
+
+# The test serves the site on loopback inside the sandbox (mise run web-test).
+sh_test(
+    name = "browser_test",
+    size = "medium",
+    srcs = ["browser_test.sh"],
+    args = [
+        "$(rootpath :node)",
+        "$(rootpath browser_test.mjs)",
+        "$(rootpath :site)",
+        "$(rootpath @playwright_core//:index.mjs)",
+        "$(rootpath :chrome)",
+    ],
+    data = [
+        "browser_steps.mjs",
+        "browser_test.mjs",
+        "gestures_test.mjs",
+        "timeline_test.mjs",
+        ":chrome",
+        ":node",
+        ":site",
+        "@playwright_core//:driver",
+        "@playwright_core//:index.mjs",
     ],
     tags = ["manual"],
 )

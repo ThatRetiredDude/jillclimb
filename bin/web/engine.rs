@@ -30,6 +30,10 @@ impl Session {
         Ok(self.0.variables()?.to_string())
     }
 
+    pub fn view(&self) -> Result<String, String> {
+        self.0.view()
+    }
+
     pub fn fuel(&self) -> Result<usize, String> {
         Ok(self.0.stats()?.0)
     }

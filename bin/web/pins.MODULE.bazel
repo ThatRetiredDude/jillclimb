@@ -1,0 +1,115 @@
+# The renderer and its scheduler run as guest code. Use the production
+# entry points directly, without a package manager or runtime imports.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "react",
+    build_file_content = 'exports_files(["cjs/react.production.js", "LICENSE"])',
+    sha256 = "3869e1f44439eadc02e9570135b594715702374a0d8a30c7771b853698422283",
+    strip_prefix = "package",
+    url = "https://registry.npmjs.org/react/-/react-19.2.6.tgz",
+)
+
+http_archive(
+    name = "react_reconciler",
+    build_file_content = 'exports_files(["cjs/react-reconciler.production.js", "LICENSE"])',
+    sha256 = "3caa5cf493fac2ddce4ce1a9df4d2b38f5223a49055c8fb672988c39a0875602",
+    strip_prefix = "package",
+    url = "https://registry.npmjs.org/react-reconciler/-/react-reconciler-0.33.0.tgz",
+)
+
+http_archive(
+    name = "scheduler",
+    build_file_content = 'exports_files(["cjs/scheduler.production.js", "LICENSE"])',
+    sha256 = "ab26ce35ce4032f04b78cfc5bbb4cfe13358e9fe7a5433a8aa6315c3debc5095",
+    strip_prefix = "package",
+    url = "https://registry.npmjs.org/scheduler/-/scheduler-0.27.0.tgz",
+)
+
+http_archive(
+    name = "meriyah",
+    build_file_content = 'exports_files(["dist/meriyah.min.mjs", "LICENSE.md"])',
+    sha256 = "2e09c47a50af10bd65cc0421593ca0fbd94c89c9dadcc13344c230d58e5e50ae",
+    strip_prefix = "package",
+    url = "https://registry.npmjs.org/meriyah/-/meriyah-7.4.5.tgz",
+)
+
+# Test driver only. The browser and its profile never enter the site bundle.
+http_archive(
+    name = "playwright_core",
+    build_file_content = """
+exports_files(["index.mjs"])
+filegroup(name = "driver", srcs = glob(["**"]), visibility = ["//visibility:public"])
+""",
+    sha256 = "48c71e982a7bfa578df2dd534f26aab915d19e85ea7aa931ea550da25ef30890",
+    strip_prefix = "package",
+    url = "https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.0.tgz",
+)
+
+# Match the headless shell revision in playwright-core/browsers.json.
+chrome_build = """
+filegroup(
+    name = "browser",
+    srcs = ["chrome-headless-shell"],
+    data = glob(["**"], exclude = ["BUILD.bazel", "chrome-headless-shell"]),
+    visibility = ["//visibility:public"],
+)
+"""
+
+http_archive(
+    name = "chrome_mac_arm64",
+    build_file_content = chrome_build,
+    sha256 = "b3d3f679305164de15141ae6d47ee77684aeaf27df18385e0e511601e38ca3da",
+    strip_prefix = "chrome-headless-shell-mac-arm64",
+    url = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.19/mac-arm64/chrome-headless-shell-mac-arm64.zip",
+)
+
+http_archive(
+    name = "chrome_mac_x64",
+    build_file_content = chrome_build,
+    sha256 = "629f2a6151218b408261348f195c113d604ef6483b8f0d687b725c8f998b14fb",
+    strip_prefix = "chrome-headless-shell-mac-x64",
+    url = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.19/mac-x64/chrome-headless-shell-mac-x64.zip",
+)
+
+http_archive(
+    name = "chrome_linux_arm64",
+    build_file_content = chrome_build,
+    sha256 = "ed459b696ed0f854e19facbd7f231b2282f1d707fe0c48d153e8ba4e872c846b",
+    strip_prefix = "chrome-headless-shell-linux-arm64",
+    url = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.19/linux-arm64/chrome-headless-shell-linux-arm64.zip",
+)
+
+http_archive(
+    name = "chrome_linux64",
+    build_file_content = chrome_build,
+    sha256 = "0809928b7d89fff5fbb0f135afd93b950be8d4260631eda83f9ab7bda23e5e2b",
+    strip_prefix = "chrome-headless-shell-linux64",
+    url = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.19/linux64/chrome-headless-shell-linux64.zip",
+)
+
+# Linux x86-64 already has the Node oracle in tests/oracles/engines.MODULE.bazel.
+
+http_archive(
+    name = "node_darwin_arm64",
+    build_file_content = 'exports_files(["bin/node"])',
+    sha256 = "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6",
+    strip_prefix = "node-v24.23.0-darwin-arm64",
+    url = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz",
+)
+
+http_archive(
+    name = "node_darwin_x64",
+    build_file_content = 'exports_files(["bin/node"])',
+    sha256 = "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666",
+    strip_prefix = "node-v24.23.0-darwin-x64",
+    url = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-x64.tar.gz",
+)
+
+http_archive(
+    name = "node_linux_arm64",
+    build_file_content = 'exports_files(["bin/node"])',
+    sha256 = "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd",
+    strip_prefix = "node-v24.23.0-linux-arm64",
+    url = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.gz",
+)

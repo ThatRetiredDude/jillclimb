@@ -3,8 +3,11 @@
 set -eu
 # Serve the selected summary verbatim, never a stale report from another build.
 cmp "$2" "$1/conformance.json"
+if [ "$#" -eq 4 ]; then
+    "$3" "$4" "$1"
+fi
 cd "$1"
-for file in engine.js engine_bg.wasm ui.js worker.js style.css NOTICES.txt; do
+for file in engine.js engine_bg.wasm ui.js dom.js elements.js window.css trail.js worker.js checkpoint.js jsx.js meriyah.min.mjs style.css NOTICES.txt atlas.js atlas.css landscape.css; do
     test -s "$file"
 done
 
@@ -17,8 +20,18 @@ grep -Fq "href=\"./conformance.json?v=$version\" download" index.html
 grep -Fq "id=\"licenses\" href=\"./NOTICES.txt?v=$version\"" index.html
 grep -Fq "href=\"./NOTICES.txt?v=$version\" download" index.html
 grep -Fq "worker.js?v=$version\"" ui.js
+grep -Fq "dom.js?v=$version\"" ui.js
+grep -Fq "window.css?v=$version\"" ui.js
+grep -Fq "atlas.js?v=$version\"" ui.js
+grep -Fq "atlas.css?v=$version\"" ui.js
+grep -Fq "landscape.css?v=$version\"" ui.js
+grep -Fq "trail.js?v=$version\"" dom.js
+grep -Fq "elements.js?v=$version\"" dom.js
 grep -Fq "engine.js?v=$version\"" worker.js
 grep -Fq "engine_bg.wasm?v=$version\"" worker.js
+grep -Fq "jsx.js?v=$version\"" worker.js
+grep -Fq "checkpoint.js?v=$version\"" worker.js
+grep -Fq "meriyah.min.mjs?v=$version\"" jsx.js
 
 # Both builds include the comparison, even without a conformance report.
 grep -Fq 'href="#compare"' index.html
@@ -39,3 +52,7 @@ done
 # The dialog lists the project first and includes the source-built standard library.
 test "$(sed -n '/^  /{p;q;}' NOTICES.txt)" = '  jillclimb — Apache-2.0'
 grep -Fxq '  Rust standard library — MIT' NOTICES.txt
+grep -Fxq '  React — MIT' NOTICES.txt
+grep -Fxq '  react-reconciler — MIT' NOTICES.txt
+grep -Fxq '  scheduler — MIT' NOTICES.txt
+grep -Fxq '  Meriyah — ISC' NOTICES.txt

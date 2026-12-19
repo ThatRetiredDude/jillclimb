@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="img-src 'none'; media-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>jillclimb · Time-travel JavaScript console</title>
-  <meta name="description" content="Run JavaScript in jillclimb, inspect variables at any checkpoint and rewind to change how a promise resolves.">
+  <meta name="description" content="Run JavaScript in jillclimb, build an interactive window and rewind both the UI and the code behind it.">
   <link rel="stylesheet" href="./style.css?v=BUILD">
   <script type="module" src="./ui.js?v=BUILD"></script>
 </head>
@@ -38,9 +39,53 @@
   </header>
 
   <main>
+    <section id="window" aria-labelledby="window-toggle">
+      <div class="window-bar">
+        <h2>
+          <button id="window-toggle" aria-controls="stage" aria-expanded="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>
+            Main window
+            <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </h2>
+        <div class="transport" role="group" aria-label="Checkpoint controls">
+          <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
+            <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+          </button>
+          <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
+            <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+          </button>
+          <button id="branch-toggle" disabled popovertarget="timeline" aria-controls="timeline" aria-expanded="false"
+                  title="Explore branches and checkpoints">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/>
+              <path d="M6 8v8m12-8c0 7-12 2-12 8"/>
+            </svg>
+            Branches
+            <span id="path">Main</span>
+            <span class="checkpoint"><strong id="position">–</strong> / <span id="total">–</span></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+        <button id="demo-toggle" aria-haspopup="dialog" aria-controls="demos" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+          Demos
+        </button>
+        <button id="blank" hidden title="Return to the empty checkpoint without deleting any work">Start blank</button>
+        <button id="window-help" aria-haspopup="dialog" aria-label="Window API"><span>Window</span> API</button>
+      </div>
+      <div id="stage" tabindex="-1" aria-live="polite"></div>
+      <div id="split" role="separator" tabindex="0" aria-label="Main window height"
+           aria-controls="window" aria-valuenow="60" aria-valuemin="20" aria-valuemax="80"
+           title="Drag or use ↑ and ↓ to resize · Double-click to reset"></div>
+    </section>
     <section id="console" aria-label="Console">
       <div class="bar">
         <h2><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>Console</h2>
+        <button id="edit-jsx" hidden title="Load the latest JSX on this branch into the editor">Edit JSX</button>
         <button id="shortcuts" title="Keyboard shortcuts">
           <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/></svg>
           Shortcuts
@@ -53,7 +98,7 @@
         <form>
           <svg viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></svg>
           <textarea id="input" rows="1" disabled aria-label="JavaScript input"
-                    placeholder="Enter JavaScript…" spellcheck="false" autocapitalize="off"
+                    placeholder="Enter JavaScript or JSX…" spellcheck="false" autocapitalize="off"
                     autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
           <button id="run" disabled>
             <svg viewBox="0 0 20 20"><path d="M5 3v14l12-7Z"/></svg>
@@ -66,6 +111,9 @@
     </section>
 
     <aside id="inspector" aria-label="Inspector">
+      <div id="inspector-split" role="separator" tabindex="0" aria-label="Variables width"
+           aria-orientation="vertical" aria-controls="inspector" aria-valuenow="275" aria-valuemin="240"
+           title="Drag or use ← and → to resize · Double-click to reset"></div>
       <div class="bar">
         <h2><svg viewBox="0 0 24 24"><path d="M9 3H8q-3 0-3 3v3q0 3-3 3 3 0 3 3v3q0 3 3 3h1m6-18h1q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3h-1"/></svg>Variables <span id="count"></span></h2>
         <span class="scope" title="Hover over a highlighted name to see its value at the previous checkpoint">Global scope</span>
@@ -85,19 +133,8 @@
     </aside>
   </main>
 
-  <nav aria-label="Timeline">
-    <div class="transport">
-      <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
-        <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
-      </button>
-      <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
-        <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
-      </button>
-    </div>
-    <label for="scrub">
-      <span id="path">Checkpoint</span>
-      <span><strong id="position">–</strong> / <span id="total">–</span></span>
-    </label>
+  <nav id="timeline" aria-label="Timeline" popover>
+    <div id="tip"><strong></strong><code></code></div>
     <div class="timeline">
       <div id="tree">
         <div id="rail">
@@ -109,7 +146,6 @@
         <div id="branches" role="group" aria-label="Branches"></div>
       </div>
       <div id="ticks" aria-hidden="true"></div>
-      <div id="tip" hidden></div>
     </div>
   </nav>
 
@@ -130,6 +166,81 @@
       <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
     </dl>
     <form method="dialog"><button autofocus>Close</button></form>
+  </dialog>
+
+  <dialog id="demos" aria-labelledby="demo-title">
+    <form method="dialog">
+      <h2 id="demo-title">Open a demo</h2>
+      <button>Close</button>
+    </form>
+    <button value="climb" autofocus>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 20 8 9l3 5 5-9 6 15ZM16 5V2h5l-1 1.5L21 5Z"/></svg>
+      <span><strong>Climb</strong>Watch altitude change in Variables.</span>
+      <small></small>
+    </button>
+    <button value="atlas">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Zm6-3v15m6-12v15"/></svg>
+      <span><strong>Atlas</strong>Explore a fictional map, drop pins and write notes.</span>
+      <small></small>
+    </button>
+    <button value="postcard">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><circle cx="16" cy="9" r="2"/><path d="m2 16 6-6 6 6 3-3 5 5"/></svg>
+      <span><strong>Postcard</strong>Change the colors of a seaside sunset.</span>
+      <small></small>
+    </button>
+    <p>Run starts a new demo. Resume restores its latest checkpoint. Your draft stays in the editor.</p>
+  </dialog>
+
+  <dialog id="window-api" aria-labelledby="api-title">
+    <h2 id="api-title">Main window API</h2>
+    <p>Use HTML tags and React style objects in the console. End with a JSX expression
+      to draw it, or call <code>ui.render(&lt;Postcard /&gt;)</code>. Clear with <code>ui.render(null)</code>.</p>
+    <p>Try the postcard: choose Lagoon, rewind one step, then choose Dusk.
+      Open <strong>Branches</strong> to switch between them, or <strong>Edit JSX</strong> to change the design.</p>
+    <form method="dialog">
+      <button autofocus>Close</button>
+      <button id="try-postcard" type="button" disabled>Run postcard</button>
+    </form>
+    <pre><code id="postcard">function Postcard() {
+  const skies = {
+    Dawn: ["#ffc182", "#ef785f", "#883b52"],
+    Lagoon: ["#91e2de", "#20979a", "#144f61"],
+    Dusk: ["#ec9fa7", "#825999", "#312d58"]
+  };
+  const [place, set] = React.useState("Dawn");
+  const [sky, hills, land] = skies[place];
+  return &lt;section style={{
+    minHeight: "100%", padding: "5cqw", borderRadius: 12,
+    display: "grid", alignContent: "center", gap: 20,
+    background: `radial-gradient(ellipse 65% 60% at 94% 103%, ${land} 99%, transparent),
+      radial-gradient(ellipse 80% 63% at 6% 115%, ${hills} 99%, transparent),
+      radial-gradient(circle at 76% 35%, #fff6ca 9%, transparent 9.2%), ${sky}`
+  }}&gt;
+    &lt;h1 style={{font: "bold 15cqh Georgia", margin: 0,
+      color: "#25243b"}}&gt;{place}&lt;/h1&gt;
+    &lt;div style={{display: "flex", gap: 8}}&gt;
+      {Object.keys(skies).map(name =&gt;
+        &lt;button key={name} onClick={() =&gt; set(name)}
+          aria-pressed={place === name} style={{
+            border: "none", borderRadius: 24,
+            background: place === name ? "#25243b" : "#fff6",
+            color: place === name ? "white" : "#25243b"
+          }}&gt;{name}&lt;/button&gt;)}
+    &lt;/div&gt;
+  &lt;/section&gt;;
+}
+&lt;Postcard /&gt;</code></pre>
+    <p>Clicks run nested <code>onClick</code> handlers from the inside out in one checkpoint.
+      Use <code>event.stopPropagation()</code> to stop there. Capture handlers aren’t supported.</p>
+    <p>Inputs, text areas and selects save edits on change, even without a handler.
+      Text commits when you leave the field. If you supply <code>value</code> or
+      <code>checked</code>, update it in <code>onChange</code> from <code>event.target.value</code>
+      or <code>event.target.checked</code>. Use one handler per control.
+      <code>defaultValue</code> and <code>defaultChecked</code> aren’t supported.</p>
+    <p>jillclimb saves the rendered elements, hooks and handlers. Rewinding doesn’t rerun
+      components or effects. The guest has no browser DOM, raw HTML or external resources.</p>
+    <p>The starter also uses <code>&lt;row&gt;</code>, <code>&lt;column&gt;</code>,
+      <code>&lt;title&gt;</code> and <code>&lt;trail value={40} /&gt;</code>.</p>
   </dialog>
 
   <dialog class="report" id="engines" aria-labelledby="engines-title">
@@ -338,10 +449,10 @@
       <p><strong>Versions.</strong> The jillclimb commit identifies the checkout used to build this demo.
         The other versions are references for the dated review. The WebKit commit identifies the
         JavaScriptCore source we inspected, not the exact Safari build.</p>
-      <p><strong>In this REPL.</strong> Run <code>release(2)</code> for 42, rewind to 03 and run
-        <code>release(60)</code> for 100. The checkpoint restores the pending promise without replaying setup.
-        A code cache skips compilation, not execution.
-        This host stops at the budget limit and doesn’t enable guest Wasm.</p>
+      <p><strong>In this REPL.</strong> Click Climb, rewind one step and click Descend.
+        The checkpoint restores the component and its state without replaying setup.
+        The demo tracks guest fuel and memory without capping either. Use Stop to interrupt a run.
+        Storage limits still apply. This host doesn’t enable guest Wasm.</p>
     </section>
     <section class="report-scroll" id="compare-embedding" aria-labelledby="embedding-view" tabindex="0" hidden>
       <p><strong>jillclimb</strong> starts without a clock, randomness, string compilation or dynamic imports.
@@ -486,14 +597,26 @@
   </dialog>
 
   <template id="example">
-    <code>let release;
-const gate = new Promise(r =&gt; release = r);</code>
-    <code>async function work() {
-  console.log("Waiting for release…");
-  return 40 + await gate;
-}</code>
-    <code>const result = work();
-void result.then(console.log);</code>
+    <code>// Blank workspace</code>
+    <code>var altitude = 40;
+function Climb() {
+  const [height, set] = React.useState(altitude);
+  function move(by) {
+    altitude = Math.max(0, Math.min(100, altitude + by));
+    set(altitude);
+  }
+  return &lt;row&gt;
+    &lt;trail value={height} /&gt;
+    &lt;column&gt;
+      &lt;title&gt;{height === 100 ? "Summit" : "Altitude"} · {height}%&lt;/title&gt;
+      &lt;row&gt;
+        &lt;button disabled={height === 100} onClick={() =&gt; move(10)}&gt;Climb +10&lt;/button&gt;
+        &lt;button disabled={!height} onClick={() =&gt; move(-10)}&gt;Descend −10&lt;/button&gt;
+      &lt;/row&gt;
+    &lt;/column&gt;
+  &lt;/row&gt;;
+}
+ui.render(&lt;Climb /&gt;);</code>
   </template>
 </body>
 </html>

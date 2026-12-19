@@ -1,2 +1,2 @@
 n = 0;
-new ArrayBuffer(100000000);
+const b = new ArrayBuffer(68 * 1024 * 1024);

@@ -6,6 +6,7 @@ use jillclimb::{SnapshotReader, SnapshotWriter};
 use jillclimb_fixture_text::Input;
 use jillclimb_snapshot_codec::{Encoding, Output};
 use jillclimb_web::{MAX_SOURCE, Repl};
+use serde_json::{Value as Json, from_str};
 
 /// Rebuild the original browser envelope without assuming today's resource list.
 fn starter_checkpoint() -> Vec<u8> {
@@ -262,17 +263,31 @@ fn rejection_status() {
     );
 }
 
-/// A request for more guest credit ends the turn instead of hanging. The
-/// previous checkpoint is still usable and excludes the interrupted writes.
+/// Releasing a large buffer frees memory but not the work of filling it.
+/// The checkpoint must admit the accumulated fuel on restore too.
 #[test]
-fn recover_after_quota() {
+fn metering_without_quotas() {
     let repl = Repl::new().unwrap();
     repl.run(include_str!("cases/save_answer.js")).unwrap();
     let saved = repl.save().unwrap();
-    let fault = repl
-        .run(include_str!("cases/exhaust_storage.js"))
-        .unwrap_err();
-    assert!(fault.contains("limit"), "{fault}");
+    let result = repl.run(include_str!("cases/exhaust_storage.js")).unwrap();
+    assert!(result["diagnostic"].is_null(), "{result}");
+    let (fuel, bytes) = repl.stats().unwrap();
+    assert!(fuel > 10_000_000 && bytes > 64 * 1024 * 1024);
+    repl.run(include_str!("cases/release_storage.js")).unwrap();
+    let after = repl.stats().unwrap();
+    assert!(after.0 > fuel && after.1 < bytes);
+    let restored = Repl::restore(&repl.save().unwrap()).unwrap();
+    let collected = repl.stats().unwrap();
+    assert_eq!(collected.0, after.0);
+    assert!(collected.1 <= after.1);
+    assert_eq!(restored.stats().unwrap(), collected);
+    assert_eq!(
+        restored
+            .run(include_str!("cases/buffer_length.js"))
+            .unwrap()["completion"],
+        "0"
+    );
     let recovered = Repl::restore(&saved).unwrap();
     assert_eq!(
         recovered.run(include_str!("cases/read_answer.js")).unwrap()["completion"],
@@ -445,4 +460,70 @@ fn inspect_limits() {
         repl.run(include_str!("cases/inspect_omitted.js")).unwrap()["completion"],
         "369"
     );
+}
+
+/// Reading a window never redraws it. Restored buttons close over their own
+/// checkpoint's state, even after the original component has been removed.
+#[test]
+fn window_across_branches() {
+    let main = Repl::new().unwrap();
+    let setup = main.run(include_str!("cases/window_counter.js")).unwrap();
+    assert!(setup["diagnostic"].is_null(), "{setup}");
+    let saved = main.save().unwrap();
+    let before = main.stats().unwrap();
+    let display = main.view().unwrap();
+    let tree: Json = from_str(&display).unwrap();
+    assert_eq!(tree["children"][0]["text"], "40");
+    assert_eq!(tree["children"][1]["onClick"], 0);
+    assert_eq!(main.stats().unwrap(), before);
+    assert_eq!(main.save().unwrap(), saved);
+
+    let click = include_str!("cases/window_click.js");
+    main.run(click).unwrap();
+    let tip = main.save().unwrap();
+    main.run(include_str!("cases/window_clear.js")).unwrap();
+    assert_eq!(main.view().unwrap(), "null");
+
+    let fork = Repl::restore(&saved).unwrap();
+    assert_eq!(fork.view().unwrap(), display);
+    assert_eq!(fork.stats().unwrap(), before);
+    assert_eq!(
+        fork.run(include_str!("cases/window_renders.js")).unwrap()["completion"],
+        "2"
+    );
+    fork.run(include_str!("cases/window_double.js")).unwrap();
+    fork.run(click).unwrap();
+    let tree: Json = from_str(&fork.view().unwrap()).unwrap();
+    assert_eq!(tree["children"][0]["text"], "48");
+
+    let forward = Repl::restore(&tip).unwrap();
+    let tree: Json = from_str(&forward.view().unwrap()).unwrap();
+    assert_eq!(tree["children"][0]["text"], "44");
+    forward.run(click).unwrap();
+    assert_eq!(forward.view().unwrap(), fork.view().unwrap());
+}
+
+/// Jobs may draw after the script returns. A rejected render must not
+/// replace the last good tree or its callbacks.
+#[test]
+fn window_after_jobs_and_errors() {
+    let repl = Repl::new().unwrap();
+    repl.run(include_str!("cases/window_promise.js")).unwrap();
+    let button = repl.view().unwrap();
+    let saved = repl.save().unwrap();
+    for source in [
+        include_str!("cases/window_long_text.js"),
+        include_str!("cases/window_many_nodes.js"),
+        include_str!("cases/window_invalid_handler.js"),
+        include_str!("cases/window_throw_render.js"),
+        include_str!("cases/window_throw_effect.js"),
+    ] {
+        let attempt = Repl::restore(&saved).unwrap();
+        let error = attempt.run(source).unwrap_err();
+        assert!(error.contains("window render failed"), "{source}: {error}");
+    }
+    let branch = Repl::restore(&saved).unwrap();
+    assert_eq!(branch.view().unwrap(), button);
+    branch.run(include_str!("cases/window_click.js")).unwrap();
+    assert_eq!(branch.view().unwrap(), r#""<b>done</b>""#);
 }

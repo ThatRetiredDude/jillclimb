@@ -1,0 +1,59 @@
+* { box-sizing: border-box; }
+:host > div { height: 100%; display: flow-root; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:disabled { opacity: .45; cursor: default; }
+input, select, textarea { font: inherit; }
+[hidden] { display: none !important; }
+.error { color: var(--error); }
+:is([part=column], [part=row]) { display: flex; gap: 10px; align-items: center; }
+[part=column] { flex-direction: column; align-items: start; }
+[part=row] { flex-wrap: wrap; }
+:host > div > [part=row] { gap: clamp(14px, 2vw, 32px); }
+:host > div > :is([part=row], [part=column]) { min-height: 100%; justify-content: center; }
+:host > div > [part=column] { align-items: center; }
+[part=title] { margin: 0; font: 600 clamp(20px, 2.2vw, 36px)/1.2 Georgia, serif; letter-spacing: -.04em; }
+button {
+  cursor: pointer;
+  font: 550 13px system-ui, sans-serif;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 7px 14px;
+}
+[part=row] > button:first-child { color: white; background: var(--button); border-color: transparent; }
+button:enabled:hover { filter: brightness(.94); }
+[part=row] > button:enabled:hover { color: white; background: #a4330e; border-color: transparent; }
+progress { accent-color: var(--accent); max-width: 100%; }
+svg {
+  /* Fit the SVG's viewBox in the space left by the divider. */
+  --ratio: calc(380 / 140);
+  display: block;
+  flex: 1 1 32%;
+  min-width: 0;
+  width: 100%;
+  height: auto;
+  max-width: min(100%, 100cqh * var(--ratio));
+  stroke: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  border-radius: 9px;
+}
+.empty { display: grid; place-items: center; height: 100%; margin: 0; text-align: center; }
+@container (aspect-ratio < 12 / 5) and (height > 230px) {
+  :host > div > [part=row]:has(> svg) { flex-direction: column; }
+  :host > div > [part=row] > svg { flex: none; max-width: min(100%, (100cqh - 100px) * var(--ratio)); }
+  svg + [part=column] { align-items: center; }
+}
+@media (width < 520px) {
+  button { padding-inline: 8px; font-size: 12px; }
+  [part=column] [part=row] { gap: 6px; }
+}
+@media (height < 580px) {
+  [part=column] { gap: 4px; }
+  [part=title] { font-size: 18px; }
+  button { min-height: 32px; padding-block: 4px; }
+}

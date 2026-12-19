@@ -1,14 +1,41 @@
+import { atlas } from "./atlas.js?v=BUILD";
+import { windowVersion } from "./checkpoint.js?v=BUILD";
+import { drawWindow } from "./dom.js?v=BUILD";
+
 const get = id => document.getElementById(id);
 const sources = [...get("example").content.querySelectorAll("code")].map(code =>
   code.textContent
 );
+const demos = {
+  climb: sources[1],
+  atlas,
+  postcard: get("postcard").textContent,
+};
 const log = get("log");
+const stage = get("stage");
+// Keep guest IDs, selectors, and form labels separate from the REPL.
+const shadow = stage.attachShadow({ mode: "open" });
+for (const href of [
+  "./window.css?v=BUILD",
+  "./landscape.css?v=BUILD",
+  "./atlas.css?v=BUILD",
+]) {
+  const sheet = document.createElement("link");
+  sheet.rel = "stylesheet";
+  sheet.href = href;
+  shadow.append(sheet);
+}
+const mount = document.createElement("div");
+shadow.append(mount);
+const branchToggle = get("branch-toggle");
+const timeline = get("timeline");
 const scrub = get("scrub");
 const rail = get("rail");
 const branches = get("branches");
 const ticks = get("ticks");
 const tip = get("tip");
 const input = get("input");
+const edit = get("edit-jsx");
 const run = get("run");
 const dialog = get("confirm").closest("dialog");
 const number = n => String(n + 1).padStart(2, "0");
@@ -26,12 +53,14 @@ let turns = [];
 let index = 0;
 let warning;
 let revision;
-// An untouched editor can show a checkpoint's suggestion. An empty edit
-// must stay empty, even after seeking away from that checkpoint and back.
-let draft;
 let recallDraft = "";
 let recalled = 0;
 let seekControl;
+let windowTurn;
+let afterEdit;
+const repeats = [];
+const textField =
+  "textarea, input:not([type]), input[type=text], input[type=search], input[type=number]";
 
 function element(tag, name, text) {
   const node = document.createElement(tag);
@@ -40,11 +69,273 @@ function element(tag, name, text) {
   return node;
 }
 
+function showWindow(i) {
+  // The slider previews a checkpoint before restoring its callbacks.
+  mount.inert = i !== index;
+  try {
+    const view = drawWindow(turns[i].view ?? "null", (source, target) => {
+      if (i === index && mount.contains(target)) runWindow(source, target);
+    });
+    mount.replaceChildren(
+      view
+        ?? element(
+          "span",
+          "empty",
+          "Try <h1>Hello</h1> in the console or open Window API for an example.",
+        ),
+    );
+  } catch {
+    mount.replaceChildren(
+      element("span", "error", "cannot display this window · check Window API"),
+    );
+  }
+}
+
+function runWindow(source, target, fresh = false) {
+  const control = target.closest("button, [data-window-action]") ?? target;
+  if (pending) {
+    if (
+      pending === "run" && control === windowTurn
+      && control.matches("button[data-window-instance]")
+    ) repeats.push(target);
+    return;
+  }
+  windowTurn = control;
+  if (control.matches(textField) && source.startsWith("ui.click(")) {
+    // Clicking to move the caret can also run an ancestor's handler. Keep
+    // the draft until blur unless the handler replaces the field or value.
+    const { value, defaultValue, selectionStart, selectionEnd } = control;
+    afterEdit = () => {
+      const next = mounted(control);
+      if (!next || next.type !== control.type) return;
+      next.focus({ preventScroll: true });
+      if (next.defaultValue !== defaultValue) return;
+      if (value !== defaultValue) {
+        next.value = value;
+        // Programmatic edits don't trigger a native change on blur.
+        next.onblur = () => {
+          if (!pending && next.value !== next.defaultValue)
+            next.dispatchEvent(new Event("change"));
+        };
+      }
+      if (selectionStart !== null)
+        next.setSelectionRange(selectionStart, selectionEnd);
+    };
+  }
+  // A textarea's textContent is its previous value, not the field name.
+  const label = control.ariaLabel || (control.onchange
+    ? control.labels?.[0]?.innerText || control.placeholder || control.localName
+    : control.textContent);
+  const action = mount.contains(control)
+    ? label.replace(/\s+/g, " ").trim().slice(0, 100)
+    : undefined;
+  send({ type: "run", source, action, fresh });
+}
+
+// A commit can move a keyed control or replace it with an identical one.
+// Never resolve a new renderer's controls by action index or button text.
+function mounted(control) {
+  if (control.isConnected) return control;
+  const { windowInstance, windowAction } = control.dataset;
+  if (windowInstance)
+    return mount.querySelector(`[data-window-instance="${windowInstance}"]`);
+  if (windowAction !== undefined) {
+    const old = mount.querySelector(`[data-window-action="${windowAction}"]`);
+    if (old?.isEqualNode(control)) return old;
+  }
+}
+
+// A press on a child must still reach that child, not just its button.
+// Resolve the target after the redraw so we use the current handler.
+function activate(control, target) {
+  const next = mounted(target);
+  if (!control.contains(next)) return;
+  if (next instanceof HTMLElement) next.click();
+  else next.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+}
+
+// Blur normally commits on mousedown. That can replace the target before
+// mouseup, or turn the Run submitter into Stop during the very same click.
+function finishEdit(event) {
+  const field = shadow.activeElement;
+  if (
+    pending || event.button !== 0 || !field?.onchange
+    || !field.matches(textField)
+    || field.value === field.defaultValue
+  ) return;
+  const target = event.composedPath()[0];
+  let control = target.closest("button, label, [data-window-action]");
+  if (control?.localName === "label") control = control.control ?? control;
+  if (!control || control === field || control.matches(":disabled")) return;
+  event.preventDefault();
+  if (event.type === "click") {
+    event.stopPropagation();
+    // The console is rebuilt too. Its checkpoint still belongs to the
+    // original path if this edit forks a new one.
+    if (log.contains(control)) {
+      const path = branch;
+      const turn = turns[Number(control.textContent) - 1];
+      afterEdit = () => select(turn, path);
+    } else {
+      const hit = target.closest("[data-window-instance]");
+      afterEdit = () => {
+        const next = mounted(control);
+        if (!next?.getClientRects().length || next.matches(":disabled")) return;
+        next.focus({ preventScroll: true });
+        activate(next, control.contains(hit) ? hit : control);
+      };
+    }
+    field.dispatchEvent(new Event("change"));
+  }
+}
+document.addEventListener("mousedown", finishEdit, true);
+document.addEventListener("click", finishEdit, true);
+mount.addEventListener("focusout", ({ target, relatedTarget }) => {
+  // Tab's destination is in the tree about to be replaced.
+  if (
+    target === windowTurn && target.matches(textField)
+    && mount.contains(relatedTarget) && !afterEdit
+  )
+    afterEdit = () => mounted(relatedTarget)?.focus();
+});
+
+get("window-toggle").onclick = event => {
+  stage.hidden = !stage.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!stage.hidden));
+};
+get("blank").onclick = () => {
+  // Start from the common root. Running the first edit forks the timeline.
+  if (stage.hidden) get("window-toggle").click();
+  showView("console");
+  seek(0);
+  input.focus({ preventScroll: true });
+};
+
+function splitter(handle, name) {
+  const workspace = handle.closest("main");
+  const width = handle.ariaOrientation === "vertical";
+  const initial = handle.ariaValueNow;
+  const key = "jillclimb." + name;
+  const property = "--" + name;
+  const arrows = width
+    ? { ArrowLeft: 24, ArrowRight: -24 }
+    : { ArrowUp: -5, ArrowDown: 5 };
+  let preferred;
+  try {
+    const saved = Number(localStorage.getItem(key));
+    if (saved > 0) preferred = saved;
+  } catch {}
+
+  function resize(size) {
+    if (Number.isFinite(size)) {
+      const value = Math.min(
+        Number(handle.ariaValueMax),
+        Math.max(Number(handle.ariaValueMin), Math.round(size)),
+      );
+      handle.ariaValueNow = String(value);
+      workspace.style.setProperty(property, value + (width ? "px" : "%"));
+    } else {
+      workspace.style.removeProperty(property);
+      handle.ariaValueNow = width
+        ? String(handle.parentElement.offsetWidth)
+        : initial;
+    }
+  }
+  function save() {
+    preferred = parseFloat(workspace.style.getPropertyValue(property));
+    try {
+      if (preferred) localStorage.setItem(key, String(preferred));
+      else localStorage.removeItem(key);
+    } catch {}
+  }
+  if (width) {
+    // Preserve the preferred width across narrow viewports, but leave
+    // enough room for the console toolbar and editor on this screen.
+    new ResizeObserver(() => {
+      if (!handle.offsetWidth) return;
+      handle.ariaValueMax = String(workspace.clientWidth - 340);
+      resize(preferred);
+    }).observe(workspace);
+  } else resize(preferred);
+
+  handle.onpointerdown = event => {
+    if (event.button === 0) handle.setPointerCapture(event.pointerId);
+  };
+  handle.onpointermove = event => {
+    if (!handle.hasPointerCapture(event.pointerId)) return;
+    const rect = workspace.getBoundingClientRect();
+    resize(
+      width
+        ? rect.right - event.clientX
+        : 100 * (event.clientY - rect.top) / rect.height,
+    );
+  };
+  handle.onlostpointercapture = save;
+  handle.ondblclick = () => {
+    resize();
+    save();
+  };
+  handle.onkeydown = event => {
+    const step = arrows[event.key];
+    if (!step) return;
+    event.preventDefault();
+    resize(Number(handle.ariaValueNow) + step);
+    save();
+  };
+}
+splitter(get("split"), "window-height");
+splitter(get("inspector-split"), "inspector-width");
+
+function lastJSX(turn) {
+  while (turn && !turn.jsx) turn = nodes[turn.parent];
+  return turn;
+}
+
+// Keep clicks and form edits after the demo. Prefer this branch's version,
+// then the most recently updated branch that still runs the same JSX.
+function demoTip(source) {
+  let latest;
+  for (const tip of tips) {
+    if (lastJSX(tip)?.source !== source) continue;
+    if (tip.branch === branch) return tip;
+    if (!latest || tip.id > latest.id) latest = tip;
+  }
+  return latest;
+}
+
+get("demo-toggle").onclick = () => {
+  const chooser = get("demos");
+  for (const button of chooser.querySelectorAll("button[value]")) {
+    const source = demos[button.value];
+    const tip = demoTip(source);
+    button.querySelector("small").textContent = tip
+      ? `Resume\n${branchName(tip.branch)} · ${number(tip.depth)}`
+      : "Run";
+    button.onclick = () => {
+      chooser.close();
+      if (stage.hidden) get("window-toggle").click();
+      showView("console");
+      stage.scrollTop = 0;
+      if (tip) select(tip, tip.branch);
+      else runWindow(source, button, turns[0].source === sources[0]);
+    };
+  }
+  chooser.showModal();
+};
+
+get("window-help").onclick = () => get("window-api").showModal();
+get("try-postcard").onclick = event => {
+  get("window-api").close();
+  if (stage.hidden) get("window-toggle").click();
+  runWindow(demos.postcard, event.currentTarget);
+};
+
 const tokens = new RegExp(
   [
     /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))/,
     /(?<string>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/,
     /(?<keyword>\b(?:let|const|var|function|async|await|return|new|void|throw|if|else|for|while|of|in|class|this|try|catch|typeof)\b|=>)/,
+    /(?<tag><\/?[a-zA-Z_$][\w$.-]*(?=[\s/>]))/,
     /(?<number>\b(?:\d+(?:\.\d+)?n?|true|false|null|undefined)\b)/,
     /(?<function>\b[\w$]+(?=\())/,
   ].map(pattern => pattern.source).join("|"),
@@ -72,13 +363,19 @@ function highlight(source) {
   return code;
 }
 
+function turnLabel(turn) {
+  if (!turn.action) return turn.source.split("\n", 1)[0];
+  return (turn.source.startsWith("ui.change(") ? "Change" : "Click") + " “"
+    + turn.action + "”";
+}
+
 function buildHistory() {
   turns = [];
   for (let node = tips[branch]; node; node = nodes[node.parent])
     turns.push(node);
   turns.reverse();
   scrub.max = turns.length - 1;
-  get("path").textContent = tips.length > 1 ? branchName(branch) : "Checkpoint";
+  get("path").textContent = branchName(branch);
   get("total").textContent = number(turns.length - 1);
   scrub.style.width = `calc(${progress(turns.length - 1)} + 20px)`;
   for (const node of nodes) {
@@ -99,14 +396,17 @@ function buildHistory() {
     label.ariaPressed = String(+label.dataset.branch === branch);
 
   log.replaceChildren();
-  turns.forEach(({ source, output }, i) => {
+  turns.forEach(({ source, output, action }, i) => {
     const turn = element("article");
     const button = element("button", "", number(i));
     button.title = `Restore checkpoint ${number(i)}`;
     turn.onclick = event => {
       if (event.target === button || window.getSelection().isCollapsed) seek(i);
     };
-    turn.append(button, highlight(source));
+    const code = highlight(source);
+    if (action)
+      code.append(element("span", "comment", "  // " + turnLabel(turns[i])));
+    turn.append(button, code);
     if (typeof output === "string") {
       // Earlier checkpoints saved one string and did not record its outcome.
       if (output) turn.append(element("pre", "", output));
@@ -169,11 +469,13 @@ function buildTree(history) {
       const leaf = tips[node.branch];
       const label = element("button", "", branchName(node.branch));
       label.dataset.branch = node.branch;
-      label.append(element("code", "", leaf.source.split("\n", 1)[0]));
+      label.append(element("code", "", leaf.action || turnLabel(leaf)));
       label.title = `Go to ${branchName(node.branch)} · ${
         number(leaf.depth)
-      }  ${leaf.source}`;
-      label.onclick = () => select(leaf, leaf.branch);
+      }  ${leaf.action ? turnLabel(leaf) : leaf.source}`;
+      label.onclick = () => chooseBranch(leaf);
+      label.onfocus = label.onpointerenter = () => showTip(leaf, leaf.branch);
+      label.onblur = label.onpointerleave = showCurrentTip;
       branches.append(label);
       if (leaf.depth < maxDepth) {
         line(`M${leaf.depth} ${rows[node.branch] + .5} H${maxDepth}`).classList
@@ -183,7 +485,7 @@ function buildTree(history) {
     for (let i = node.children.length - 1; i >= 0; i--)
       stack.push(node.children[i]);
   }
-  rail.closest("nav").classList.toggle("forked", tips.length > 1);
+  timeline.classList.toggle("forked", tips.length > 1);
   edges.setAttribute("viewBox", `0 0 ${Math.max(1, maxDepth)} ${tips.length}`);
   for (const node of nodes) {
     const x = node.depth;
@@ -203,9 +505,9 @@ function buildTree(history) {
     point.tabIndex = -1;
     for (const target of [point, node.edge]) {
       if (!target) continue;
-      target.onclick = () => select(node, node.branch);
+      target.onclick = () => chooseBranch(node);
       target.onpointermove = () => showTip(node, node.branch);
-      target.onpointerleave = () => tip.hidden = true;
+      target.onpointerleave = showCurrentTip;
     }
     points.append(point);
     node.point = point;
@@ -214,6 +516,7 @@ function buildTree(history) {
 }
 
 function labelTicks() {
+  if (!timeline.matches(":popover-open")) return;
   const spacing = rail.clientWidth / Math.max(1, maxDepth);
   const stride = Math.ceil((maxDepth >= 99 ? 42 : 34) / spacing);
   rail.style.setProperty("--hit", Math.min(34, spacing) + "px");
@@ -224,6 +527,44 @@ function labelTicks() {
   });
 }
 new ResizeObserver(labelTicks).observe(rail);
+
+function positionTimeline() {
+  const { left, bottom } = branchToggle.getBoundingClientRect();
+  timeline.style.setProperty("--left", left + window.scrollX + "px");
+  timeline.style.top = bottom + window.scrollY + "px";
+}
+window.addEventListener("resize", () => {
+  if (timeline.matches(":popover-open")) positionTimeline();
+});
+timeline.onbeforetoggle = event => {
+  const opening = event.newState === "open";
+  branchToggle.setAttribute("aria-expanded", String(opening));
+  if (opening) positionTimeline();
+  else if (!pending && scrub.valueAsNumber !== index) preview(index);
+};
+timeline.ontoggle = () => {
+  if (!timeline.matches(":popover-open")) return;
+  labelTicks();
+  showCurrentTip();
+  turns[index].point.scrollIntoView({ block: "nearest" });
+  (scrub.disabled ? branchToggle : scrub).focus({ preventScroll: true });
+};
+timeline.addEventListener("focusout", ({ relatedTarget }) => {
+  if (
+    relatedTarget && relatedTarget !== branchToggle
+    && !timeline.contains(relatedTarget)
+    && timeline.matches(":popover-open")
+  ) timeline.hidePopover();
+});
+
+// Choosing a branch dismisses the menu. Scrubbing keeps it open so the
+// slider can step through consecutive checkpoints.
+function chooseBranch(node) {
+  if (pending) return;
+  timeline.hidePopover();
+  branchToggle.focus({ preventScroll: true });
+  select(node, node.branch);
+}
 
 function hint(text, alert = false) {
   get("hint").textContent = text;
@@ -404,10 +745,11 @@ function showMetric(id, i) {
 // the real VM only when the reader releases the slider.
 function preview(i, revealOutput = false) {
   scrub.value = i;
-  scrub.setAttribute(
-    "aria-valuetext",
-    `${branchName(branch)}, checkpoint ${i + 1} of ${turns.length}`,
-  );
+  const current = `${branchName(branch)}, checkpoint ${
+    i + 1
+  } of ${turns.length}`;
+  scrub.setAttribute("aria-valuetext", current);
+  branchToggle.ariaLabel = "Branches: " + current;
   get("position").textContent = number(i);
   ticks.querySelector(".current")?.classList.remove("current");
   ticks.children[i].classList.add("current");
@@ -419,39 +761,49 @@ function preview(i, revealOutput = false) {
     turns[n].point.classList.toggle("played", n <= i);
     turns[n].point.classList.toggle("current", n === i);
   }
+  showWindow(i);
   showVariables(i);
   showMetric("fuel", i);
   showMetric("memory", i);
-  // The first version of the demo did not name work()'s result.
-  const demo = sources.every((source, n) =>
-    turns[n]?.source === source
-    || (n === 2 && turns[n]?.source === "void work().then(console.log);")
-  );
-  const waiting = demo && i === sources.length - 1;
+  const blank = turns[0].source === sources[0];
+  get("blank").hidden = !blank || i === 0;
   const future = i < turns.length - 1;
-  const suggestion = turns[i + 1]?.source === "release(2)"
-    ? "release(60)"
-    : "release(2)";
-  input.value = draft ?? (waiting ? suggestion : "");
   recalled = index + 1;
   get("rejections").hidden = turns[i].output?.unhandled !== true;
   if (warning) {
     hint(warning, true);
+  } else if (blank && i === 0) {
+    hint(
+      "Run your own code here to start a new branch. The example stays on Main.",
+    );
+  } else if (
+    blank && turns[i].windowVersion !== windowVersion && lastJSX(turns[i])
+  ) {
+    hint(
+      "For updated interactions, choose Edit JSX → Start blank → Run. This branch stays intact.",
+    );
   } else if (future) {
     hint(
       `Run here to fork from ${number(i)}. ${branchName(branch)} won’t change.`,
     );
-  } else if (waiting) {
-    hint("Run, then rewind to 03 and try release(60).");
+  } else if (turns[i].source === demos.climb) {
+    hint(
+      "Climb, rewind one step, then descend to create a branch. Press ↑ in the editor to edit the example.",
+    );
+  } else if (lastJSX(turns[i])?.source === atlas) {
+    hint(
+      "Atlas arrows revisit places. Checkpoint arrows rewind everything, including pins and notes.",
+    );
   } else if (tips.length > 1 && turns[i].branch !== turns[i - 1]?.branch) {
-    hint("Select a branch name to jump to its latest checkpoint.");
-  } else if (demo && i === sources.length) {
-    hint("Drag back to 03 to resolve the promise again.");
+    hint("In Branches, select a name to jump to its latest checkpoint.");
   } else {
     hint("Enter to run · Shift+Enter for a new line");
   }
   const article = log.children[i];
-  if (revealOutput) {
+  if (turns[i].jsx && !article.querySelector("pre")) {
+    // Start at the component definition, not its closing tags.
+    article.scrollIntoView({ block: "start" });
+  } else if (revealOutput) {
     // The log may fill several screens. Show the outcome instead of just
     // bringing the first part of the new cell into view.
     const output = article.lastElementChild;
@@ -465,7 +817,10 @@ function preview(i, revealOutput = false) {
       block: pending === "init" && future ? "center" : "nearest",
     });
   }
-  turns[i].point.scrollIntoView({ block: "nearest" });
+  if (timeline.matches(":popover-open")) {
+    showCurrentTip();
+    turns[i].point.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function controls() {
@@ -481,8 +836,24 @@ function controls() {
   get("status").classList.toggle("saved", !busy && turns.length && !warning);
   get("status").title = warning || "";
   get("reset").disabled = busy;
-  get("back").disabled = busy || !index;
+  get("blank").disabled = busy;
+  get("demo-toggle").disabled = busy || !turns.length;
+  get("try-postcard").disabled = busy || !turns.length;
+  edit.hidden = !lastJSX(turns[index]);
+  edit.disabled = busy || !!input.value;
+  // Keep just the pressed button live. Multiple presses can arrive before
+  // its first checkpoint is saved. The next preview replaces this tree.
+  const repeatable = running
+    && windowTurn?.matches("button[data-window-instance]");
+  stage.inert = busy && !repeatable;
+  if (repeatable) {
+    for (let node = windowTurn; node !== mount; node = node.parentElement)
+      for (const sibling of node.parentElement.children)
+        if (sibling !== node) sibling.inert = true;
+  }
+  get("back").disabled = busy || !turns.length || !index;
   get("next").disabled = busy || index >= turns.length - 1;
+  branchToggle.disabled = !turns.length;
   for (const button of branches.children) button.disabled = busy;
   scrub.disabled = busy || turns.length < 2;
   input.disabled = !turns.length;
@@ -507,12 +878,14 @@ function receive(message) {
     const historyChanged = revision !== message.revision;
     ({ branch, warning, revision } = message);
     if (pending !== "seek") {
-      if (pending !== "stop") draft = undefined;
+      if (pending === "reset" || (pending === "run" && !windowTurn))
+        input.value = "";
       if (pending === "run") nodes.push(message.turn);
       buildTree(message.turns ?? nodes);
     } else {
       // Restoring a legacy checkpoint may have filled in a missing preview.
       nodes[message.index].variables = message.turn.variables;
+      nodes[message.index].view = message.turn.view;
     }
     if (pending !== "seek" || switched) buildHistory();
     index = nodes[message.index].depth;
@@ -526,7 +899,7 @@ function receive(message) {
           : "Stopped. Restored the saved checkpoint.",
       );
     }
-    if (pending === "run" || pending === "stop")
+    if (!windowTurn && (pending === "run" || pending === "stop"))
       input.focus({ preventScroll: true });
   } else {
     if (pending === "init" || pending === "stop") turns = [];
@@ -537,13 +910,17 @@ function receive(message) {
       log.textContent = message.message;
       get("rejections").hidden = true;
       get("variables").replaceChildren();
+      mount.replaceChildren();
+      get("blank").hidden = true;
       get("count").textContent = "";
       get("edges").replaceChildren();
       get("points").replaceChildren();
       branches.replaceChildren();
       ticks.replaceChildren();
-      rail.closest("nav").classList.remove("forked");
-      get("path").textContent = "Checkpoint";
+      if (timeline.matches(":popover-open")) timeline.hidePopover();
+      timeline.classList.remove("forked");
+      branchToggle.removeAttribute("aria-label");
+      get("path").textContent = "Main";
       get("position").textContent = get("total").textContent = "–";
       for (const metric of document.querySelectorAll(".metrics > div")) {
         metric.querySelector("strong").textContent = "–";
@@ -552,18 +929,59 @@ function receive(message) {
       hint("reset to retry with a fresh session");
     }
   }
+  const committed = pending === "run" && message.type === "state"
+    && !message.turn.output.diagnostic;
+  const follow = committed && afterEdit;
+  const repeat = committed && repeats.length && mounted(windowTurn);
+  // Don't turn a double click into an activation of a changed or
+  // remounted button, or let queued clicks survive Stop or a failed turn.
+  if (
+    !repeat || !repeat.isEqualNode(windowTurn)
+    || !repeat.getClientRects().length
+    || repeat.matches(":disabled")
+  ) repeats.length = 0;
+  afterEdit = null;
   pending = null;
   controls();
+  if (windowTurn) {
+    // A text change on blur must let focus leave the editor.
+    if (
+      !follow && !timeline.matches(":popover-open")
+      && (!windowTurn.matches(textField)
+        || message.turn?.source.startsWith("ui.click("))
+    ) {
+      const control =
+        windowTurn.matches("[data-window-action], [data-window-instance]")
+          ? mounted(windowTurn)
+          : stage;
+      (control ?? stage).focus({ preventScroll: true });
+    }
+    windowTurn = null;
+  }
   if (document.activeElement === document.body)
     seekControl?.focus({ preventScroll: true });
+  // Opening Branches can commit a field edit on blur, disabling the slider
+  // until the worker replies.
+  if (
+    timeline.matches(":popover-open") && document.activeElement === branchToggle
+  )
+    scrub.focus({ preventScroll: true });
   seekControl = null;
+  if (follow) follow();
+  else if (repeats.length) {
+    activate(repeat, repeats.shift());
+    if (!pending) repeats.length = 0;
+  }
 }
 
 function start(type, cursor) {
   worker?.terminate();
   worker = new Worker("./worker.js?v=BUILD", { type: "module" });
-  worker.onmessage = event => receive(event.data);
+  worker.onmessage = event => {
+    if (event.target === worker) receive(event.data);
+  };
   worker.onerror = event => {
+    if (event.target !== worker) return;
     turns = [];
     receive({
       type: "error",
@@ -578,7 +996,6 @@ function seek(i) {
 }
 function select(node, path) {
   if (pending || !node || (path === branch && node === turns[index])) return;
-  tip.hidden = true;
   // Disabling controls during a restore would otherwise break arrow-key scrubbing.
   seekControl = document.activeElement;
   if (path === branch) preview(node.depth);
@@ -617,12 +1034,22 @@ input.form.onsubmit = event => {
       });
     } else start("stop", { index: turns[index].id, branch, revision });
   } else if (!pending && input.value.trim()) {
-    draft = input.value;
-    send({ type: "run", source: draft });
+    send({ type: "run", source: input.value });
   }
 };
+// Reopen the component source, not the ui.click calls that followed it.
+edit.onclick = () => {
+  if (pending || input.value) return;
+  recalled = lastJSX(turns[index]).depth;
+  recallDraft = "";
+  input.value = turns[recalled].source;
+  input.setSelectionRange(0, 0);
+  input.scrollTop = 0;
+  input.focus({ preventScroll: true });
+  edit.disabled = true;
+};
 input.oninput = () => {
-  draft = input.value;
+  edit.disabled = !!input.value;
   recalled = index + 1;
 };
 input.onkeydown = event => {
@@ -649,6 +1076,9 @@ input.onkeydown = event => {
     event.preventDefault();
     recalled = Math.max(0, Math.min(index + 1, recalled + (older ? -1 : 1)));
     input.value = recalled > index ? recallDraft : turns[recalled].source;
+    edit.disabled = !!input.value;
+    if (recalled <= index && input.value.includes("\n"))
+      input.setSelectionRange(0, 0);
   }
 };
 
@@ -658,7 +1088,9 @@ function showView(id) {
     button.ariaPressed = String(button.getAttribute("aria-controls") === id);
   }
   if (id === "console")
-    log.children[index]?.scrollIntoView({ block: "nearest" });
+    log.children[index]?.scrollIntoView({
+      block: turns[index]?.jsx ? "start" : "nearest",
+    });
 }
 for (const button of get("views").children) {
   button.onclick = () => showView(button.getAttribute("aria-controls"));
@@ -1013,15 +1445,12 @@ reportDialog(
 );
 
 function showTip(node, path) {
-  const name = tips.length > 1 ? branchName(path) + " · " : "";
-  tip.textContent = name + number(node.depth) + "  "
-    + node.source.split("\n", 1)[0];
-  tip.hidden = false;
-  const half = tip.offsetWidth / 2;
-  const center = rail.offsetLeft + node.point.offsetLeft;
-  tip.style.left =
-    Math.min(tip.parentElement.clientWidth - half, Math.max(half, center))
-    + "px";
+  tip.firstElementChild.textContent = branchName(path) + " · "
+    + number(node.depth);
+  tip.lastElementChild.textContent = turnLabel(node);
+}
+function showCurrentTip() {
+  if (turns.length) showTip(turns[scrub.valueAsNumber], branch);
 }
 scrub.onpointermove = event => {
   if (scrub.disabled || event.buttons) return;
@@ -1029,7 +1458,7 @@ scrub.onpointermove = event => {
   const i = Math.round((event.clientX - rect.left) / rect.width * maxDepth);
   showTip(turns[Math.max(0, Math.min(i, turns.length - 1))], branch);
 };
-scrub.onpointerleave = scrub.onpointerdown = () => tip.hidden = true;
+scrub.onpointerleave = scrub.onpointerdown = showCurrentTip;
 
 function theme(dark) {
   document.documentElement.classList.toggle("dark", dark);
