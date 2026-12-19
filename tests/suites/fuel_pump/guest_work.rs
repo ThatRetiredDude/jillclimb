@@ -140,6 +140,129 @@ fn refilled<T>(host: &Metered, operation: impl Future<Output = T>) -> (T, usize)
     }
 }
 
+/// Numeric keys use the same ordered set as their formatted spelling.
+/// Doubling the property list must not reformat every preceding pair.
+#[test]
+fn numeric_replacer_growth() {
+    let host = Metered::default();
+    let policy = Policy::default();
+    let compile = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
+    let code = compile(include_str!("guest_work_cases/numeric_replacer.js"));
+    let [small, large] = [192, 384].map(|n| {
+        let setup = compile(&format!(
+            include_str!("guest_work_cases/numeric_replacer.js.in"),
+            n = n
+        ));
+        let realm = Realm::new(&host, &policy);
+        run(realm.execute(&setup)).unwrap();
+        host.checks.store(0, Relaxed);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+        host.checks.load(Relaxed)
+    });
+    assert!(large <= 3 * small, "small: {small}, large: {large}");
+}
+
+/// A getter may intern a previously inline key during a nested call.
+/// Aliases have one position, while NUL and lone surrogates stay distinct.
+#[test]
+fn numeric_replacer_aliases() {
+    resume(
+        include_str!("guest_work_cases/replacer_alias_setup.js"),
+        include_str!("guest_work_cases/replacer_alias_check.js"),
+    );
+}
+
+/// Repeated numeric text must neither require an uninterrupted sizing
+/// pass nor repeat a guest coercion when constructing the result.
+#[test]
+fn numeric_character_arguments() {
+    resume(
+        include_str!("guest_work_cases/character_setup.js"),
+        include_str!("guest_work_cases/character_check.js"),
+    );
+}
+
+/// A shared operand consumes only one scan in a constructor. Reading
+/// every spelling separately would exceed the whole default grant.
+#[test]
+fn shared_character_arguments() {
+    let host = Metered::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let code = run(compile(
+        &host,
+        include_str!("guest_work_cases/character_shared.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+/// Repeated ordinary descriptors do not multiply deep prototype walks.
+#[test]
+fn bulk_descriptors() {
+    resume(
+        include_str!("guest_work_cases/bulk_descriptors_setup.js"),
+        include_str!("guest_work_cases/bulk_descriptors_check.js"),
+    );
+}
+
+/// Bulk writes to a deep ordinary target honor fuel waits.
+#[test]
+fn bulk_assign() {
+    resume(
+        include_str!("guest_work_cases/bulk_assign_setup.js"),
+        include_str!("guest_work_cases/bulk_assign_check.js"),
+    );
+}
+
+/// Closing duplicate zip inputs with no return method honors fuel waits.
+#[test]
+fn bulk_zip_close() {
+    resume(
+        include_str!("guest_work_cases/bulk_zip_close_setup.js"),
+        include_str!("guest_work_cases/bulk_zip_close_check.js"),
+    );
+}
+
+/// A view enumerates stored names once, after its virtual indices.
+#[test]
+fn bulk_typed_keys() {
+    resume(
+        include_str!("guest_work_cases/bulk_typed_keys_setup.js"),
+        include_str!("guest_work_cases/bulk_typed_keys_check.js"),
+    );
+}
+
+/// Only a run with no guest effects may reuse an earlier lookup.
+#[test]
+fn bulk_effects_invalidate_earlier_lookups() {
+    resume(
+        include_str!("guest_work_cases/bulk_effects_setup.js"),
+        include_str!("guest_work_cases/bulk_effects_check.js"),
+    );
+}
+
+/// Shadowed string indices cannot force reservations for unreachable writes.
+#[test]
+fn bulk_shadowed_moves() {
+    const MAX_BYTES: usize = 4 << 20;
+    let host = Metered::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let program = run(compile(
+        &host,
+        include_str!("guest_work_cases/bulk_shadowed_moves.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    let bytes = realm.used(Resource::MemoryBytes).unwrap();
+    assert!(bytes <= MAX_BYTES, "retained {bytes} bytes");
+}
+
 /// Repeated strings must park during both quoting passes without repeating
 /// the property read or losing a surrogate pair or escape at a boundary.
 #[test]
@@ -737,5 +860,93 @@ fn automatic_collection_admits_scans() {
     assert_eq!(
         limited.used(Resource::Fuel).unwrap(),
         reference.used(Resource::Fuel).unwrap()
+    );
+}
+
+/// Stable ordering of a mixed mark run must park during normalization.
+#[test]
+fn text_work_normalization() {
+    resume(
+        include_str!("guest_work_cases/text_normalization_setup.js"),
+        include_str!("guest_work_cases/text_normalization_check.js"),
+    );
+}
+
+/// An incomplete Tibetan contraction must not repeatedly scan blocked marks.
+#[test]
+fn text_work_collation() {
+    resume(
+        include_str!("guest_work_cases/text_collation_setup.js"),
+        include_str!("guest_work_cases/text_collation_check.js"),
+    );
+}
+
+/// The two six-unit words have the same full polynomial digest. Every
+/// fixed-width spelling stays distinct even within one collision bucket.
+fn colliding_parts() -> Vec<String> {
+    (0..256)
+        .map(|i| {
+            (0..8)
+                .map(|bit| {
+                    if i & (1 << bit) == 0 {
+                        "VWMYmR"
+                    } else {
+                        "mzXZDc"
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn colliding_captures(operation: &str) {
+    let parts = colliding_parts();
+    let setup = format!(
+        include_str!("guest_work_cases/colliding_captures.js.in"),
+        parts.join("")
+    );
+    resume(&setup, operation);
+}
+
+/// Publishing native captures must park within a bucket of equal digests.
+#[test]
+fn text_work_exec() {
+    colliding_captures(include_str!("guest_work_cases/colliding_exec.js"));
+}
+
+/// The species splitter must park while constructing its match and array.
+#[test]
+fn text_work_split() {
+    colliding_captures(include_str!("guest_work_cases/colliding_split.js"));
+}
+
+/// Both cooked and raw template parts must park during interning.
+#[test]
+fn text_work_tagged_template() {
+    let parts = colliding_parts().join("${0}");
+    resume(
+        &format!(
+            include_str!("guest_work_cases/colliding_template.js.in"),
+            parts
+        ),
+        include_str!("guest_work_cases/colliding_template_check.js"),
+    );
+}
+
+/// Publishing a custom split array parks without repeating callbacks.
+#[test]
+fn text_work_custom_split() {
+    resume(
+        include_str!("guest_work_cases/custom_split_setup.js"),
+        include_str!("guest_work_cases/custom_split_check.js"),
+    );
+}
+
+/// Publishing a custom match array parks without repeating callbacks.
+#[test]
+fn text_work_custom_match() {
+    resume(
+        include_str!("guest_work_cases/custom_match_setup.js"),
+        include_str!("guest_work_cases/custom_match_check.js"),
     );
 }

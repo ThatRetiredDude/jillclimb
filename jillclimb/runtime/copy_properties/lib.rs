@@ -43,7 +43,7 @@ struct Cursor {
 impl Cursor {
     /// The initial list includes non-enumerable keys. Guest code can delete
     /// or redefine each property before we reach it.
-    fn next<H>(
+    async fn next<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -52,7 +52,7 @@ impl Cursor {
     where
         H: HeapHost,
     {
-        while let Some(key) = self.keys.next(host, budget, heap)? {
+        while let Some(key) = self.keys.next_funded(host, budget, heap).await? {
             if self.intercept {
                 return Ok(Next::Inspect(key));
             }
@@ -188,22 +188,17 @@ impl Cursor {
         H: HeapHost,
     {
         let target = Value::Object(self.target);
+        let mut writes = WritePath::new(self.write, heap, self.target)?;
         let done = loop {
             let (receiver, key, phase, action) = match input {
                 Input::Throw(reason) => break BuiltinStep::Throw(reason),
                 Input::Access(Phase::Read(key), CallStep::Complete(BuiltinStep::Return(value))) => {
-                    let action = match self.write {
-                        Write::Define => Action::Define(value),
-                        Write::Set => Action::Set {
-                            value,
-                            strict: true,
-                        },
-                    };
+                    let action = pin!(writes.action(host, budget, heap, key, value)).await?;
                     (target, key, Phase::Write, action)
                 }
                 Input::Next
                 | Input::Access(Phase::Write, CallStep::Complete(BuiltinStep::Return(_))) => {
-                    match self.next(host, budget, heap)? {
+                    match self.next(host, budget, heap).await? {
                         Next::Read(key) => {
                             input = Input::Enumerable(key);
                             continue;
@@ -243,6 +238,80 @@ impl Cursor {
             input = Input::Access(phase, step);
         };
         Ok(CallStep::Complete(done))
+    }
+}
+
+/// A native copy step can only mutate the receiving object. Its empty
+/// ordinary ancestors stay empty until the next guest effect. Rebuild
+/// the path on each entry and always check the receiver for shadowing.
+enum WritePath {
+    Define,
+    Set,
+    Inspect { receiver: ObjectId, first: ObjectId },
+    Inherited { receiver: ObjectId, base: ObjectId },
+}
+
+impl WritePath {
+    fn new<H>(write: Write, heap: &Heap<H>, receiver: ObjectId) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match write {
+            Write::Define => Ok(Self::Define),
+            Write::Set => {
+                if matches!(heap.kind(receiver)?, ObjectKind::Ordinary)
+                    && let Some(first) = heap.prototype(receiver)?
+                    && heap.empty_parent(first)?.is_some()
+                {
+                    Ok(Self::Inspect { receiver, first })
+                } else {
+                    Ok(Self::Set)
+                }
+            }
+        }
+    }
+
+    async fn action<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        key: PropertyKey,
+        value: Value,
+    ) -> Result<Action, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let set = Action::Set {
+            value,
+            strict: true,
+        };
+        let base = match *self {
+            Self::Define => return Ok(Action::Define(value)),
+            Self::Set => return Ok(set),
+            Self::Inspect { receiver, .. } | Self::Inherited { receiver, .. }
+                if heap.own(host, budget, receiver, key)?.is_some() =>
+            {
+                return Ok(set);
+            }
+            Self::Inspect { receiver, first } => {
+                let mut base = first;
+                let mut remaining = heap.slot_count()?;
+                while let Some(parent) = heap.empty_parent(base)? {
+                    budget.charge_fuel(host, 1).await?;
+                    remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+                    base = parent;
+                }
+                *self = Self::Inherited { receiver, base };
+                base
+            }
+            Self::Inherited { base, .. } => base,
+        };
+        Ok(Action::SetFrom {
+            base,
+            value,
+            strict: true,
+        })
     }
 }
 

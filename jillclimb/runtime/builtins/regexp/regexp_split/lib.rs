@@ -86,7 +86,7 @@ impl Split<'_> {
             }
             if size == 0 {
                 if found.is_none() {
-                    list.push(host, guard, heap, Some(0..0))?;
+                    pin!(list.push(host, guard, heap, Some(0..0))).await?;
                 }
                 return Ok(());
             }
@@ -96,12 +96,12 @@ impl Split<'_> {
                     return Err(Fault::InvalidState);
                 }
                 if span.end != last {
-                    list.push(host, guard, heap, Some(last..search))?;
+                    pin!(list.push(host, guard, heap, Some(last..search))).await?;
                     if list.length() == self.limit {
                         return Ok(());
                     }
                     for number in 1..=self.pattern.captures() {
-                        list.push(host, guard, heap, found.capture(number))?;
+                        pin!(list.push(host, guard, heap, found.capture(number))).await?;
                         if list.length() == self.limit {
                             return Ok(());
                         }
@@ -113,7 +113,7 @@ impl Split<'_> {
             }
             search = advance(list.subject(heap)?, search, full_unicode).ok_or(Fault::Overflow)?;
         }
-        list.push(host, guard, heap, Some(last..size))
+        pin!(list.push(host, guard, heap, Some(last..size))).await
     }
 }
 

@@ -3949,26 +3949,27 @@ fn template_publication() {
         let mut batch = heap.batch();
         let object = batch.create_object(&host, &mut budget, kind, None).unwrap();
         assert_eq!(
-            batch.commit_template(&host, &mut budget, site, object),
+            finish(batch.commit_template(&host, &mut budget, site, object)),
             Err(Fault::InvalidState)
         );
         assert_eq!(heap.kind(object), Err(Fault::InvalidState));
-        assert_eq!(heap.template(&host, &mut budget, site), Ok(None));
+        assert_eq!(finish(heap.template(&host, &mut budget, site)), Ok(None));
         let mut batch = heap.batch();
         let array = batch.create_object(&host, &mut budget, kind, None).unwrap();
         batch.prevent_extensions(&host, &mut budget, array).unwrap();
-        batch
-            .commit_template(&host, &mut budget, site, array)
-            .unwrap();
+        finish(batch.commit_template(&host, &mut budget, site, array)).unwrap();
         let mut batch = heap.batch();
         let other = batch.create_object(&host, &mut budget, kind, None).unwrap();
         batch.prevent_extensions(&host, &mut budget, other).unwrap();
         assert_eq!(
-            batch.commit_template(&host, &mut budget, site, other),
+            finish(batch.commit_template(&host, &mut budget, site, other)),
             Err(Fault::InvalidState)
         );
         assert_eq!(heap.kind(other), Err(Fault::InvalidState));
-        assert_eq!(heap.template(&host, &mut budget, site), Ok(Some(array)));
+        assert_eq!(
+            finish(heap.template(&host, &mut budget, site)),
+            Ok(Some(array))
+        );
         let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
         let (mut input, mut staging) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -3978,22 +3979,22 @@ fn template_publication() {
         ));
         assert_eq!(staging.used(Resource::MemoryBytes), 0);
         assert_eq!(
-            heap.template(
+            finish(heap.template(
                 &host,
                 &mut budget,
                 jillclimb_heap::TemplateSite { program: 4, ..site }
-            ),
+            )),
             Ok(None)
         );
         let mut restricted = policy;
         restricted.set(Resource::Fuel, Limit::Finite(0));
         assert_eq!(
-            heap.template(&host, &mut Budget::new(&restricted), site),
+            finish(heap.template(&host, &mut Budget::new(&restricted), site)),
             Err(Fault::Exhausted(Resource::Fuel))
         );
         host.cancelled.store(true, Relaxed);
         assert_eq!(
-            heap.template(&host, &mut budget, site),
+            finish(heap.template(&host, &mut budget, site)),
             Err(Fault::Cancelled)
         );
     }
@@ -7197,5 +7198,261 @@ fn compact_reads_check_identity_and_each_host_view() {
             heap.object_at(id.index()),
             Ok(Some(ObjectKind::Ordinary))
         ));
+    }
+}
+
+/// Full digest collisions cost bounded walks, including after a failed batch
+/// reuses an earlier split slot and after restoring the exact same keys.
+#[test]
+fn collision_index_branch_reuse() {
+    const COUNT: usize = 256;
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, COUNT, 16 * COUNT)).unwrap();
+    let spelling = |i: usize| {
+        (0..8)
+            .flat_map(|bit| {
+                if i & (1 << bit) == 0 {
+                    [41727, 16531]
+                } else {
+                    [0, 0xd800]
+                }
+            })
+            .collect::<Vec<u16>>()
+    };
+    let first = heap.intern(&host, &mut budget, &spelling(0)).unwrap();
+    // Keep splits in the committed heap when the temporary branches roll back.
+    for i in 1..8 {
+        heap.intern(&host, &mut budget, &spelling(i)).unwrap();
+    }
+    {
+        let mut batch = heap.batch();
+        for i in 8..COUNT {
+            batch.intern(&host, &mut budget, &spelling(i)).unwrap();
+        }
+    }
+    assert_eq!(heap.find(&host, &mut budget, &spelling(0)), Ok(Some(first)));
+    let before = budget.used(Resource::Fuel);
+    for i in (8..COUNT).rev() {
+        assert_eq!(heap.find(&host, &mut budget, &spelling(i)), Ok(None));
+        heap.intern(&host, &mut budget, &spelling(i)).unwrap();
+    }
+    let fuel = budget.used(Resource::Fuel) - before;
+    assert!(fuel < 256 * COUNT, "used {fuel} fuel");
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for i in 0..COUNT {
+        let wanted = heap
+            .find(&host, &mut budget, &spelling(i))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored.find(&host, &mut resumed, &spelling(i)),
+            Ok(Some(wanted))
+        );
+    }
+    assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
+}
+
+/// Colliding shared views beyond the physical allowance must retain
+/// their exact identities and lookup cost without copying their ranges.
+#[test]
+fn shared_collision_index() {
+    const COUNT: usize = 16;
+    const WIDTH: usize = 512;
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let mut text = [41727, 16531].repeat(COUNT);
+    text.extend([0, 0xd800]);
+    text.extend([41727, 16531].repeat(WIDTH / 2));
+    finish(heap.reserve(&host, &mut budget, COUNT + 1, text.len())).unwrap();
+    let source = heap.intern(&host, &mut budget, &text).unwrap();
+    let spans = (0..COUNT).map(|i| 2 * i..2 * i + WIDTH);
+    let mut views = Vec::new();
+    for span in spans.clone() {
+        views.push(finish(heap.intern_slice(&host, &mut budget, source, span)).unwrap());
+    }
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for (span, id) in spans.zip(views) {
+        assert_eq!(
+            heap.find(&host, &mut budget, &text[span.clone()]),
+            Ok(Some(id))
+        );
+        assert_eq!(
+            restored.find(&host, &mut resumed, &text[span]),
+            Ok(Some(id))
+        );
+    }
+    assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
+}
+
+/// Disjoint colliding views need only one bounded comparison. Distance
+/// between the ranges must not force a rank table over unrelated text.
+#[test]
+fn distant_colliding_views_restore_within_quota() {
+    const WIDTH: usize = 258;
+    const STRIDE: usize = 4096;
+    let host = Provider::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::MemoryBytes, Limit::Finite(32 << 10));
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let mut text = vec![u16::from(b'z'); STRIDE + WIDTH];
+    text[WIDTH - 2..WIDTH].copy_from_slice(&[0xa2ff, 0x4093]);
+    text[STRIDE + WIDTH - 2..].copy_from_slice(&[0, 0xd800]);
+    finish(heap.reserve(&host, &mut budget, 3, text.len())).unwrap();
+    let source = heap.intern(&host, &mut budget, &text).unwrap();
+    let spans = [0..WIDTH, STRIDE..STRIDE + WIDTH];
+    let ids = spans
+        .clone()
+        .map(|span| finish(heap.intern_slice(&host, &mut budget, source, span)).unwrap());
+    assert_ne!(ids[0], ids[1]);
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for (span, id) in spans.into_iter().zip(ids) {
+        assert_eq!(
+            restored.find(&host, &mut resumed, &text[span]),
+            Ok(Some(id))
+        );
+    }
+}
+
+/// Exact ranks must detect duplicate spellings at different offsets
+/// even when every overlapping candidate fits in the radix bucket.
+#[test]
+fn overlapping_radix_views_reject_a_duplicate() {
+    const WIDTH: u32 = 1024;
+    let a = [0xa2ff, 0x4093];
+    let b = [0, 0xd800];
+    let period = [a, b, a].concat();
+    let end = WIDTH + u32::try_from(period.len()).unwrap();
+    let text: Vec<_> = period
+        .into_iter()
+        .cycle()
+        .take(usize::try_from(end).unwrap())
+        .collect();
+    let mut records = vec![Record::String { end }];
+    for start in [0, 2, 4] {
+        records.push(Record::StringView {
+            start,
+            end: start + WIDTH,
+        });
+    }
+    check_image(&records, &text, true);
+    // One period later the first spelling repeats.
+    records.push(Record::StringView {
+        start: end - WIDTH,
+        end,
+    });
+    check_image(&records, &text, false);
+}
+
+/// A moving marker gives each overlapping capture the same digest. In
+/// either order, interning costs at most a few visits per logical unit.
+#[test]
+fn overlapping_capture_spelling_work() {
+    for reverse in [false, true] {
+        for count in [192, 384] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&Policy::permissive());
+            let mut heap = Heap::new();
+            let filler = [0xa2ff, 0x4093];
+            let width = filler.len() * count;
+            let mut text = filler.repeat(count - 1);
+            text.extend([0, 0xd800]);
+            text.extend(filler.repeat(count - 1));
+            finish(heap.reserve(&host, &mut budget, count + 1, text.len())).unwrap();
+            let source = heap.intern(&host, &mut budget, &text).unwrap();
+            let mut captures = Vec::new();
+            let before = budget.used(Resource::Fuel);
+            for i in 0..count {
+                let start = filler.len() * if reverse { count - 1 - i } else { i };
+                let span = start..start + width;
+                let id =
+                    finish(heap.intern_slice(&host, &mut budget, source, span.clone())).unwrap();
+                assert_eq!(heap.string(id).unwrap(), &text[span.clone()]);
+                captures.push((span, id));
+            }
+            let fuel = budget.used(Resource::Fuel) - before;
+            assert!(
+                fuel <= 10 * width * count,
+                "{count} captures, reverse={reverse}, fuel={fuel}"
+            );
+            for (span, id) in captures {
+                assert_eq!(
+                    finish(heap.intern_slice(&host, &mut budget, source, span)),
+                    Ok(id)
+                );
+            }
+        }
+    }
+}
+
+/// Collection may drop the original source, the trie anchor and several
+/// intermediate splits. Rebuilt views must intern at the same price after
+/// restore, even when their physical order differs from insertion order.
+#[test]
+fn collect_colliding_views() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    const VIEWS: usize = 32;
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let pair = [0xa2ff, 0x4093];
+    let block = pair.repeat(255);
+    let width = block.len() + pair.len();
+    let units = [block.as_slice(), &[0, 0xd800], &block].concat();
+    finish(heap.reserve(&host, &mut budget, VIEWS + 1, units.len() + width)).unwrap();
+    let source = heap.intern(&host, &mut budget, &units).unwrap();
+    let mut kept = Vec::new();
+    for i in (0..VIEWS).rev() {
+        let start = (i + 1) * pair.len();
+        let range = start..start + width;
+        let id = finish(heap.intern_slice(&host, &mut budget, source, range.clone())).unwrap();
+        if i % 2 == 0 {
+            kept.push((id, range));
+        }
+    }
+    let mut scratch = [GcSlot::default(); VIEWS + 1];
+    let mut gc = Gc::new(&mut scratch, [VIEWS + 1, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    heap.gc_roots(&mut gc).unwrap();
+    for &(id, _) in &kept {
+        gc.string(id).unwrap();
+    }
+    while let Some((space, id)) = gc.pop().unwrap() {
+        assert!(space == Space::Heap);
+        heap.gc_visit(id, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    heap.gc_compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(
+        heap.slot_count().unwrap(),
+        u32::try_from(kept.len()).unwrap()
+    );
+
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for (old, range) in kept {
+        let id = gc.string(old).unwrap();
+        let text = &units[range];
+        assert_eq!(heap.string(id).unwrap(), text);
+        assert_eq!(heap.intern(&host, &mut budget, text), Ok(id));
+        assert_eq!(restored.intern(&host, &mut resumed, text), Ok(id));
+        assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
     }
 }

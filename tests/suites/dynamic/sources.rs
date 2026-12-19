@@ -487,3 +487,24 @@ fn arbitrary_source_units() {
         assert_eq!(run(restored.execute(&check)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// Static blocks and their arrows retain the direct eval restriction across restore.
+#[test]
+fn static_eval() {
+    let host = Services::default();
+    let policy = Policy::permissive();
+    let realm = Realm::new(&host, &policy);
+    let compile =
+        |text: &str| run(compile(&host, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = compile(include_str!("sources_cases/static_eval.js"));
+    let check = compile(include_str!("sources_cases/static_eval_check.js"));
+    run(realm.execute(&setup)).unwrap();
+    let live = run(realm.execute(&check)).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut out = Output::new(encoding);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+        let copy = run(restored.execute(&check)).unwrap();
+        assert_eq!((live, copy), (Value::Boolean(true), Value::Boolean(true)));
+    }
+}

@@ -52,8 +52,8 @@ try {
   log += e instanceof TypeError ? "t" : "x";
 }
 if (![a, b, c].every(value => Object.getPrototypeOf(value) === proto)) throw 1;
-// Failed tag conversion closes the iterator before prototype lookup.
-// A second throw from return() cannot replace the original exception.
+// Failed tag conversion skips prototype lookup and leaves the iterator
+// open, even when closing it would throw a second exception.
 const reason = {};
 let closed = false;
 function* parameters() {
@@ -72,6 +72,6 @@ try {
   g.Reflect.construct(w.Tag, [{ parameters: parameters() }], NT);
   throw 3;
 } catch (e) {
-  if (e !== reason || !closed) throw e;
+  if (e !== reason || closed) throw e;
 }
 log === "apopvpttat";

@@ -14,7 +14,7 @@ use jillclimb_intl_option::Kind;
 use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_intrinsic::{Builtin, CollatorMethod, Intrinsic, StringMethod};
 use jillclimb_language_tag::{Keyword, LanguageTag, is_well_formed_type};
-use jillclimb_policy::{Budget, Fault, Resource, Stop};
+use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_utf16::Writer;
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -373,16 +373,13 @@ impl<H: HeapHost> Context<'_, H> {
     ) -> Result<Value, Fault<H::Error>> {
         let left = Text::new(left)?.ok_or(Fault::InvalidState)?;
         let right = Text::new(right)?.ok_or(Fault::InvalidState)?;
-        let size = jillclimb_collation::capacity(
+        let size = pin!(jillclimb_collation::capacity_with(
             left.units(self.heap.strings()?)?,
             right.units(self.heap.strings()?)?,
-            || {
-                self.budget
-                    .spend(self.host, Resource::Fuel, 1)
-                    .map_err(Stop::fault)
-            },
-        )
-        .map_err(Fault::widen)?;
+            &mut jillclimb_locale_list::Fuel::new(self.host, self.budget),
+        ))
+        .await?;
+
         if size == 0 {
             return Ok(Value::Number(0.0));
         }
@@ -396,18 +393,15 @@ impl<H: HeapHost> Context<'_, H> {
         if output.len() != size {
             return Err(Fault::Capacity);
         }
-        let order = jillclimb_collation::compare(
+        let order = pin!(jillclimb_collation::compare_with(
             options.settings,
             left.units(self.heap.strings()?)?,
             right.units(self.heap.strings()?)?,
             output,
-            || {
-                guard
-                    .spend(self.host, Resource::Fuel, 1)
-                    .map_err(Stop::fault)
-            },
-        )
-        .map_err(Fault::widen)?;
+            &mut jillclimb_locale_list::Fuel::new(self.host, &mut guard),
+        ))
+        .await?;
+
         drop(scratch);
         guard.check(self.host)?;
         Ok(Value::Number(match order {

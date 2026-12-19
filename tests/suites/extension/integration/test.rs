@@ -1136,13 +1136,18 @@ fn nested_scripts_use_guest_frames() {
             host.allow_scripts.store(true, Relaxed);
             let realm = Realm::new(&host, &policy);
             run(realm.install(None, "script", SCRIPT)).unwrap();
-            assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
+            // Pin in place so the executor does not copy an execution future
+            // onto the same small stack as the guest dispatch loop.
+            assert_eq!(
+                run(pin!(realm.execute(&code))).unwrap(),
+                Value::Number(42.0)
+            );
             assert_eq!(host.requests.load(Relaxed), 129);
             policy.set(Resource::Frames, Limit::Finite(128));
             let bounded = Realm::new(&host, &policy);
             run(bounded.install(None, "script", SCRIPT)).unwrap();
             assert!(matches!(
-                run(bounded.execute(&code)),
+                run(pin!(bounded.execute(&code))),
                 Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
             ));
         })

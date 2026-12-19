@@ -92,37 +92,6 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         Ok(false)
     }
 
-    fn string_number(&mut self, digits: &mut Decimal, words: &mut [u64; 16]) -> Result<Parsed, E> {
-        self.trim()?;
-        if self.current.is_none() {
-            return Ok(Parsed::Decimal(0.0));
-        }
-        // Nondecimal prefixes are exclusively unsigned.
-        let parsed = if self.byte() == Some(b'0') {
-            self.advance()?;
-            let radix = self
-                .byte()
-                .and_then(|byte| LiteralRadix::prefix(char::from(byte)));
-            if let Some(radix) = radix {
-                self.advance()?;
-                self.integer(radix.base(), words)?.map(Parsed::Integer)
-            } else {
-                self.decimal(DecimalMode::AfterZero, digits)?
-                    .map(Parsed::Decimal)
-            }
-        } else {
-            self.string_decimal(DecimalMode::Whole, digits)?
-                .map(Parsed::Decimal)
-        };
-        if let Some(number) = parsed {
-            self.trim()?;
-            if self.current.is_none() {
-                return Ok(number);
-            }
-        }
-        Ok(Parsed::Decimal(f64::NAN))
-    }
-
     fn string_decimal(
         &mut self,
         mode: DecimalMode,
@@ -144,7 +113,6 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
     }
 
     fn decimal(&mut self, mode: DecimalMode, digits: &mut Decimal) -> Result<Option<f64>, E> {
-        digits.any_digit = matches!(mode, DecimalMode::AfterZero);
         while self.byte().is_some_and(|byte| digits.accept(byte)) {
             self.advance()?;
         }
@@ -152,31 +120,198 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
     }
 
     fn integer(&mut self, radix: u8, words: &mut [u64; 16]) -> Result<Option<f64>, E> {
-        let mut any_digit = false;
-        let mut overflow = false;
+        let mut integer = Integer::new(radix);
         while let Some(byte) = self.byte() {
-            let digit = match byte.to_ascii_lowercase() {
-                b'0'..=b'9' => byte.saturating_sub(b'0'),
-                letter @ b'a'..=b'z' => letter.saturating_sub(b'a').saturating_add(10),
-                _ => break,
-            };
-            if digit >= radix {
+            if !integer.accept(byte, words) {
                 break;
-            }
-            any_digit = true;
-            if !overflow {
-                overflow = multiply_add(words, u64::from(radix), u64::from(digit)).is_none();
             }
             self.advance()?;
         }
-        if !any_digit {
-            return Ok(None);
+        Ok(integer.magnitude(words))
+    }
+}
+
+struct Integer {
+    radix: u8,
+    any_digit: bool,
+    overflow: bool,
+}
+
+impl Integer {
+    const fn new(radix: u8) -> Self {
+        Self {
+            radix,
+            any_digit: false,
+            overflow: false,
         }
-        Ok(Some(if overflow {
-            f64::INFINITY
+    }
+
+    fn accept(&mut self, byte: u8, words: &mut [u64; 16]) -> bool {
+        let digit = match byte.to_ascii_lowercase() {
+            b'0'..=b'9' => byte.saturating_sub(b'0'),
+            letter @ b'a'..=b'z' => letter.saturating_sub(b'a').saturating_add(10),
+            _ => return false,
+        };
+        if digit >= self.radix {
+            return false;
+        }
+        self.any_digit = true;
+        if !self.overflow {
+            self.overflow = multiply_add(words, u64::from(self.radix), u64::from(digit)).is_none();
+        }
+        true
+    }
+
+    fn magnitude(&self, words: &[u64; 16]) -> Option<f64> {
+        if !self.any_digit {
+            None
+        } else if self.overflow {
+            Some(f64::INFINITY)
         } else {
-            Magnitude::from_words(words).integer().0
-        }))
+            Some(Magnitude::from_words(words).integer().0)
+        }
+    }
+}
+
+/// ECMA-262 `StringNumericLiteral`. Only the decimal prefix and integer
+/// magnitude needed for rounding survive a fuel wait.
+pub struct StringNumber {
+    phase: NumberPhase,
+    digits: Decimal,
+    words: [u64; 16],
+    negative: bool,
+}
+
+enum NumberPhase {
+    Leading,
+    Signed,
+    Zero,
+    Decimal,
+    Integer(Integer),
+    Infinity(&'static [u8]),
+    Trailing(Parsed),
+}
+
+impl StringNumber {
+    pub const fn start() -> Self {
+        Self {
+            phase: NumberPhase::Leading,
+            digits: Decimal::new(),
+            words: [0; 16],
+            negative: false,
+        }
+    }
+
+    /// Returns false on a syntax error. The result then stays NaN.
+    pub fn push(&mut self, unit: u16) -> bool {
+        if self.accept(unit) {
+            return true;
+        }
+        self.phase = NumberPhase::Trailing(Parsed::Decimal(f64::NAN));
+        false
+    }
+
+    pub fn finish(mut self) -> f64 {
+        self.end().number()
+    }
+
+    fn read<E>(
+        &mut self,
+        input: &[u16],
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Parsed, E> {
+        for &unit in input {
+            charge()?;
+            if !self.push(unit) {
+                break;
+            }
+        }
+        Ok(self.end())
+    }
+
+    fn accept(&mut self, unit: u16) -> bool {
+        if let Ok(byte) = u8::try_from(unit) {
+            match &mut self.phase {
+                NumberPhase::Leading if matches!(byte, b'+' | b'-') => {
+                    self.negative = byte == b'-';
+                    self.phase = NumberPhase::Signed;
+                    return true;
+                }
+                NumberPhase::Leading if byte == b'0' => {
+                    self.phase = NumberPhase::Zero;
+                    self.digits.any_digit = true;
+                    return true;
+                }
+                NumberPhase::Leading | NumberPhase::Signed if byte == b'I' => {
+                    self.phase = NumberPhase::Infinity(b"nfinity");
+                    return true;
+                }
+                NumberPhase::Leading
+                | NumberPhase::Signed
+                | NumberPhase::Zero
+                | NumberPhase::Decimal => {
+                    // A radix prefix must follow a single unsigned zero.
+                    if matches!(self.phase, NumberPhase::Zero)
+                        && let Some(radix) = LiteralRadix::prefix(char::from(byte))
+                    {
+                        self.phase = NumberPhase::Integer(Integer::new(radix.base()));
+                        return true;
+                    }
+                    if self.digits.accept(byte) {
+                        self.phase = NumberPhase::Decimal;
+                        return true;
+                    }
+                }
+                NumberPhase::Integer(integer) => {
+                    if integer.accept(byte, &mut self.words) {
+                        return true;
+                    }
+                }
+                NumberPhase::Infinity(rest) => {
+                    if let Some((&expected, tail)) = rest.split_first()
+                        && byte == expected
+                    {
+                        *rest = tail;
+                        return true;
+                    }
+                }
+                NumberPhase::Trailing(_) => {}
+            }
+        }
+        if !char::from_u32(u32::from(unit))
+            .is_some_and(|c| is_white_space(c) || is_line_terminator(c))
+        {
+            return false;
+        }
+        if !matches!(self.phase, NumberPhase::Leading | NumberPhase::Trailing(_)) {
+            let parsed = self.end();
+            if parsed.number().is_nan() {
+                return false;
+            }
+            self.phase = NumberPhase::Trailing(parsed);
+        }
+        true
+    }
+
+    fn end(&mut self) -> Parsed {
+        let magnitude = match &self.phase {
+            NumberPhase::Leading | NumberPhase::Zero => 0.0,
+            NumberPhase::Integer(integer) => {
+                return Parsed::Integer(integer.magnitude(&self.words).unwrap_or(f64::NAN));
+            }
+            NumberPhase::Decimal => self
+                .digits
+                .magnitude(DecimalMode::Whole)
+                .unwrap_or(f64::NAN),
+            NumberPhase::Infinity([]) => f64::INFINITY,
+            NumberPhase::Infinity(_) | NumberPhase::Signed => f64::NAN,
+            NumberPhase::Trailing(number) => return *number,
+        };
+        Parsed::Decimal(if self.negative && !magnitude.is_nan() {
+            -magnitude
+        } else {
+            magnitude
+        })
     }
 }
 
@@ -234,7 +369,6 @@ impl Parsed {
 #[derive(Clone, Copy)]
 enum DecimalMode {
     Whole,
-    AfterZero,
     Prefix,
 }
 
@@ -520,10 +654,7 @@ where
 
 /// ECMA-262 `StringToNumber`. Nondecimal prefixes are exclusively unsigned.
 pub fn string_to_number<E>(input: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<f64, E> {
-    let mut cursor = Cursor::new(input, false, charge)?;
-    Ok(cursor
-        .string_number(&mut Decimal::new(), &mut [0; 16])?
-        .number())
+    Ok(StringNumber::start().read(input, charge)?.number())
 }
 
 /// ECMA-402 `ToIntlMathematicalValue` for a string. Write up to 768
@@ -534,11 +665,9 @@ pub fn intl<'a, E>(
     output: &'a mut [u8],
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<Intl<'a>>, E> {
-    let mut cursor = Cursor::new(input, false, charge)?;
-    let mut digits = Decimal::new();
-    let mut words = [0; 16];
-    let parsed = cursor.string_number(&mut digits, &mut words)?;
-    Ok(parsed.intl(&mut digits, &mut words, output))
+    let mut token = StringNumber::start();
+    let parsed = token.read(input, charge)?;
+    Ok(parsed.intl(&mut token.digits, &mut token.words, output))
 }
 
 /// ECMA-262 `parseFloat` after `ToString`. Accept the longest decimal prefix.

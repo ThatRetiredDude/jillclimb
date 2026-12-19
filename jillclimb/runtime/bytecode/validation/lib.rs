@@ -202,7 +202,7 @@ impl Verifier<'_> {
                         body.strict
                             && body.name.is_none()
                             && body.length == 0
-                            && matches!(body.kind, FunctionKind::Method | FunctionKind::Initializer)
+                            && body.is_class_initializer()
                     })
             }
             Instruction::DefinePrivateMethod {

@@ -6,11 +6,17 @@ use core::array;
 use core::fmt;
 use core::str::Chars;
 
+use jillclimb_language_tag::{Work, synchronous};
 use jillclimb_utf16::CodePoint;
 
 // Records contain a little-endian code point and its class, two composition
 // operands and their result, or a code point and two spans into SEQUENCES.
 const CLASSES: &[[u8; 5]] = include_bytes!("classes.bin").as_chunks::<5>().0;
+// Compress sparse UCD class numbers into a dense ascending range. This
+// keeps the histogram small enough to retain across a fuel suspension.
+const CLASS_BITS: [u64; 4] = [class_mask(0), class_mask(1), class_mask(2), class_mask(3)];
+/// Upper bound for the distinct nonzero classes in the pinned UCD.
+pub const CLASS_COUNT: usize = 64;
 const COMPOSITIONS: &[[[u8; 4]; 3]] = include_bytes!("compositions.bin")
     .as_chunks::<4>()
     .0
@@ -59,9 +65,9 @@ impl Form {
     pub fn length<E>(
         self,
         input: &[u16],
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        self.run(input, None, step)
+        synchronous(self.run(input, None, &mut step)).unwrap_or(Err(Error::Capacity))
     }
 
     /// Write into an unpublished host buffer. Discard partial writes on error.
@@ -69,18 +75,19 @@ impl Form {
         self,
         input: &[u16],
         output: &mut [u16],
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        self.run(input, Some(output), step)
+        synchronous(self.run(input, Some(output), &mut step)).unwrap_or(Err(Error::Capacity))
     }
 
-    fn run<E>(
+    /// Size or render a normalized spelling, parking between visits.
+    pub async fn run<E>(
         self,
         input: &[u16],
         output: Option<&mut [u16]>,
-        mut step: impl FnMut() -> Result<(), E>,
+        step: &mut impl Work<Error = E>,
     ) -> Result<usize, Error<E>> {
-        step().map_err(Error::Step)?;
+        step.step().await.map_err(Error::Step)?;
         let mut writer = Writer {
             output,
             length: 0,
@@ -95,34 +102,84 @@ impl Form {
             })
             .map(|point| (point, combining_class(point)))
             .peekable();
+        let mut classes = [MarkClass::default(); CLASS_COUNT];
         while let Some(&(point, class)) = points.peek() {
             if class == 0 {
                 points.next();
-                step().map_err(Error::Step)?;
+                step.step().await.map_err(Error::Step)?;
                 writer.push(point, 0)?;
                 continue;
             }
-            // Emit each nonzero class in input order. Replaying the run once
-            // per distinct class costs at most 255 passes, independent of run
-            // length, and needs no scratch buffer even for adversarial runs.
+            // Count widths by canonical class. Reserve each class a span
+            // in canonical order, then scatter into those spans in source
+            // order. A long mixed run needs no per-mark scratch.
             let marks = points.clone().take_while(|&(_, class)| class != 0);
-            let mut first = u8::MAX;
-            while let Some(&(_, class)) = points.peek()
+            let mut active = 0u64;
+            while let Some(&(point, class)) = points.peek()
                 && class != 0
             {
                 points.next();
-                step().map_err(Error::Step)?;
-                first = first.min(class);
+                step.step().await.map_err(Error::Step)?;
+                let index = class_index(class);
+                let state = classes.get_mut(index).ok_or(Error::Overflow)?;
+                let bit = 1u64
+                    .checked_shl(u32::try_from(index).map_err(|_| Error::Overflow)?)
+                    .ok_or(Error::Overflow)?;
+                if active & bit == 0 {
+                    *state = MarkClass {
+                        first: point,
+                        ..MarkClass::default()
+                    };
+                    active |= bit;
+                }
+                let width = CodePoint::new(point).ok_or(Error::Overflow)?.width();
+                state.offset = state.offset.checked_add(width).ok_or(Error::Overflow)?;
             }
-            let mut next = Some(first);
-            while let Some(current) = next.take() {
-                for (point, class) in marks.clone() {
-                    step().map_err(Error::Step)?;
-                    if class == current {
-                        writer.push(point, class)?;
-                    } else if class > current && next.is_none_or(|minimum| class < minimum) {
-                        next = Some(class);
+            while active != 0 {
+                step.step().await.map_err(Error::Step)?;
+                let index =
+                    usize::try_from(active.trailing_zeros()).map_err(|_| Error::Overflow)?;
+                active &= active.wrapping_sub(1);
+                let state = classes.get_mut(index).ok_or(Error::Overflow)?;
+                let class = combining_class(state.first);
+                let mut retained = state.offset;
+                if writer.try_compose(state.first, class)? {
+                    let width = CodePoint::new(state.first).ok_or(Error::Overflow)?.width();
+                    retained = retained.checked_sub(width).ok_or(Error::Overflow)?;
+                    state.skip = 1;
+                    if retained != 0 {
+                        // The first retained mark blocks this entire class.
+                        // Only successful compositions cause a replay. Their
+                        // number is bounded by the decomposition of a single
+                        // Unicode scalar, regardless of the length of the run.
+                        let mut first = true;
+                        for (next, candidate) in marks.clone() {
+                            step.step().await.map_err(Error::Step)?;
+                            if candidate != class || core::mem::take(&mut first) {
+                                continue;
+                            }
+                            if !writer.try_compose(next, class)? {
+                                break;
+                            }
+                            let width = CodePoint::new(next).ok_or(Error::Overflow)?.width();
+                            retained = retained.checked_sub(width).ok_or(Error::Overflow)?;
+                            state.skip = state.skip.checked_add(1).ok_or(Error::Overflow)?;
+                        }
                     }
+                }
+                state.offset = writer.length;
+                writer.length = writer.length.checked_add(retained).ok_or(Error::Overflow)?;
+                if retained != 0 {
+                    writer.previous_class = class;
+                }
+            }
+            for (point, class) in marks {
+                step.step().await.map_err(Error::Step)?;
+                let state = classes.get_mut(class_index(class)).ok_or(Error::Overflow)?;
+                if state.skip == 0 {
+                    state.offset = writer.put(state.offset, point)?;
+                } else {
+                    state.skip = state.skip.checked_sub(1).ok_or(Error::Overflow)?;
                 }
             }
         }
@@ -183,6 +240,13 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct MarkClass {
+    offset: usize,
+    first: u32,
+    skip: u32,
+}
+
 struct Writer<'a> {
     output: Option<&'a mut [u16]>,
     length: usize,
@@ -192,17 +256,24 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    fn try_compose<E>(&mut self, point: u32, class: u8) -> Result<bool, Error<E>> {
+        // D115-D117: only retained characters can block composition.
+        if let Some((index, starter)) = self.starter
+            && (self.previous_class == 0 || self.previous_class < class)
+            && let Some(composite) = compose(starter, point)
+        {
+            // The generator verifies that composition preserves the
+            // starter's UTF-16 width. Hangul starters always occupy one unit.
+            self.put(index, composite)?;
+            self.starter = Some((index, composite));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn push<E>(&mut self, point: u32, class: u8) -> Result<(), Error<E>> {
         if self.compose {
-            // D115-D117: only retained characters can block composition.
-            if let Some((index, starter)) = self.starter
-                && (self.previous_class == 0 || self.previous_class < class)
-                && let Some(composite) = compose(starter, point)
-            {
-                // The generator verifies that composition preserves the
-                // starter's UTF-16 width. Hangul starters always occupy one unit.
-                self.put(index, composite)?;
-                self.starter = Some((index, composite));
+            if self.try_compose(point, class)? {
                 return Ok(());
             }
             if class == 0 {
@@ -244,6 +315,32 @@ impl Iterator for Expansion {
             Self::Hangul(jamo) => jamo.next().filter(|&point| point != T_BASE),
         }
     }
+}
+
+const fn class_mask(group: u8) -> u64 {
+    let mut mask = 0;
+    let mut rest = CLASSES;
+    while let [[.., class], tail @ ..] = rest {
+        if *class >> 6 == group {
+            mask |= 1u64.wrapping_shl(u32::from_le_bytes([*class, 0, 0, 0]));
+        }
+        rest = tail;
+    }
+    mask
+}
+
+fn class_index(class: u8) -> usize {
+    let group = usize::from(class >> 6);
+    let below = 1u64.wrapping_shl(u32::from(class)).wrapping_sub(1);
+    let mut rank = 0u32;
+    for (i, mask) in CLASS_BITS.into_iter().enumerate() {
+        if i == group {
+            rank = rank.saturating_add((mask & below).count_ones());
+            break;
+        }
+        rank = rank.saturating_add(mask.count_ones());
+    }
+    usize::try_from(rank).unwrap_or(CLASS_COUNT)
 }
 
 /// Canonical combining class, also needed for UTS #10 discontiguous matches.

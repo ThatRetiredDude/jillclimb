@@ -438,6 +438,16 @@ pub struct Function {
     pub source_end: u32,
 }
 
+impl Function {
+    /// A synthetic static block uses the method prologue with no source
+    /// text. Written methods retain their nonempty source span. Both kinds
+    /// of class initializer prohibit arguments in direct eval.
+    pub fn is_class_initializer(self) -> bool {
+        self.kind == FunctionKind::Initializer
+            || self.kind == FunctionKind::Method && self.source_start == self.source_end
+    }
+}
+
 impl Encoding for Function {
     fn encode(self, slot: &mut [u8]) -> Option<()> {
         let [kind, flags, payload @ ..]: &mut [u8; FUNCTION_BYTES] = slot.try_into().ok()?;

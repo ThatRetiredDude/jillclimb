@@ -279,9 +279,16 @@ bytecode/image_snapshot::check_source 84c4154e0a4240be
 bytecode::new@2
 bytecode::link
 bytecode::totals
-bytecode::read_snapshot 2b5ec90ae0416374
-  37 43:0 47 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
-  39 | Propagation of verification failure, not a verified program.
+bytecode::read_snapshot
+bytecode::read_saved 4e85a0dcdf49588e
+  41 47:0 51 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
+  43 | Propagation of verification failure, not a verified program.
+bytecode::migrate_adapter a8ad9ad2149e75ca
+  11 16 | The matches! success arm rejects earlier installers with the private loops and unknown handler positions.
+bytecode::migrate_sequence_handlers 22896455b68c78e4
+  17:0 18:0 19:0 20:0 21 21:0 26 | Incompatible compilation options, encoding, layout or constant pool reject the saved installer.
+  40:1 45 47:1 49 53:0 54:0 54:3 55:0 61:0 63 | A different property key or throw handler at either historical site fails migration.
+  66:2 67 | Both original and migrated operations restore. Any other instruction rejects the image.
 bytecode::migrate_classes@1
 bytecode::migrate_classes@2 579b8fac2b29930a
   18:0 19 | An empty or overlapping function region fails the migration before verification.
@@ -322,6 +329,8 @@ bytecode/pattern_verify::check c98a6d526e905eb9
   12 15 20 25 29 34 36 | Pattern parse, verification storage/view or polling failed. This propagates a failure, not a verified image.
   24:0 33:0 34:0 34:1 | Literal parse failure, interrupted scratch operation or bad host view. No image is published.
 
+bytecode/records::is_class_initializer 0a1e87b4456191be
+  2:1 | During restore only the StaticInitializer instruction checks this classification. A body other than a field initializer or synthetic static block rejects the program.
 bytecode/records::upgrade_from_v21 daa9289a1a80fc3b
   2:0 4 10 | A pre-v22 ObjectCheck cannot carry a later selector. The old instruction means Object only.
 
@@ -436,13 +445,15 @@ heap::constructor_target 8448ad966eaea64f
 heap::prepare_joint_item d5787c22e028b54f
   5:1 6 13:0 14:0 17:0 18:2 20:0 21:0 22:2 23:0 25 35:2 35:4 36 | Zip and concat captures must predate their owner. Padding, done state, method callability and keys must match its mode.
   51:0 53 | A keyed zip captures each own key once. A repeated key rejects the record.
-heap::index_ranges 97d76d2505168ed3
-  45:1 53 | Rebuilding the string index returns no index only for a duplicate interned spelling.
-  51 | Propagation of a failed string index rebuild.
-heap::check_spellings 110be6e718f53c2e
+heap::link_string dd10e108a7b03c22
+  5:1 6 | A string split must have a string slot for its parent.
+heap::index_ranges b30895f844522780
+  41:1 50 | Rebuilding the string index returns no index only for a duplicate interned spelling.
+  48 | Propagation of a failed string index rebuild.
+heap::check_spellings 8ef53461ab5cd385
   13:1 14 16:1 17 31:0 32 | The host must provide exactly six units per indexed string. A partial or unused scratch key rejects the restore.
-  62:0 63 101:0 102 | Two empty strings, or two equal-length ranges with identical endpoint ranks, would be duplicate interned spellings.
-  95 | Error return from the fallible rank sort.
+  62:0 63 99:0 100 | Two empty strings, or two equal-length ranges with identical endpoint ranks, would be duplicate interned spellings.
+  93 | Error return from the fallible rank sort.
 heap::check_segment_iterators 8fa270b229f4136a
   27 | Propagation of a failed iterator validation.
 heap::read@1 9fcf1fed23f03947
@@ -471,7 +482,7 @@ heap::stage@1 4c87e490f0e6f7d6
   39 40 42 | The read_slots error mapper only runs when the staged heap fails validation or the host interrupts it.
   44 | Error return from staging the slot table.
 heap::read_units
-heap::read_slots f7cf2584cb93f5b9
+heap::read_slots fbc331126fcc27ac
   15 28:0 28:2 29 56:0 57 106:2 107 158:0 159:0 164 248:0 249 | Invalid slot owner, forward object reference, out-of-order global or template link, or string extent mismatching the saved header.
   88:0 89 98:0 99 106:0 157:0 | Only the standalone heap reader omits the external code links. A realm always supplies them.
   65:1 66 | A bound receiver must immediately follow a bound function. The slot sequence already checked this owner.
@@ -491,14 +502,15 @@ heap::push_restored
 heap::read_string ff0cbe2c17b395d7
   14:0 14:2 15 28:0 29 | String storage grows monotonically within the saved buffer. Single units have permanent IDs and no heap slot.
   19:1 20 22:0 22:2 22:4 23 | An append extends the latest pending nonempty prefix at the current boundary by at least one unit.
-heap::check_slots d6c609c8cd87c003
+heap::check_slots 643cdff13b7b9199
   30:0 31 34:0 38 43:0 44 | The RegExp head and tail must be adjacent, with the correct realm constructor and valid capture spans.
   64:2 65 70:2 71 | The for-in visited list must follow pending keys and exist for an active object.
-  104 | A published slot cannot be empty or pending.
+  105 | A published slot cannot be empty or pending.
 heap::read_parameter 0d6a7066658c1af5
   7:1 8 10:0 11:0 12:0 13:0 15 19:0 19:2 20 22:0 23 27:1 36 38:0 39 | Mapped cells form consecutive groups with the same scope and a distinct indexed argument property per cell. Attached cells must match the writable property value.
-heap::check_namespace_owner 1f3c893d6e439a29
-  13:0 13:2 13:4 14 27:0 29 | A namespace is unique per program with sorted exports, canonical shape and adjacent toStringTag.
+heap::check_namespace_owners
+heap::note da1f885dc6c17ca1
+  8:0 8:2 8:4 9 | Namespace objects are non-extensible, belong to the primary realm and have a null prototype. Any other shape rejects the image.
 heap::read_namespace 7fbc631f0b7f589a
   10:1 11 21:0 22 | A namespace is unique per program with sorted exports, canonical shape and adjacent toStringTag.
 heap::check_namespace_tag 4c726d202aa6486c
@@ -515,11 +527,12 @@ heap::check_brand_group f8a7ad4b80299fe5
 heap::read_for_in_key 9d2af23d42ed39d0
   11:1 12 37:1 38 | A saved cursor must own its key list and the pending tail must point to another key.
   29 | Propagation of a failed uniqueness check. Duplicate names reject the cursor.
-heap::insert acc33ec315fcc41c
-  41:1 45 | A non-private claim can link only to a for-in key, template or registered symbol.
+heap::insert
+heap::insert_at eaec36a135dbaf7a
+  41:1 46 | A non-private claim can link only to a for-in key, namespace owner, template or registered symbol.
   31:1 32:1 37 | Only a matching private definition may stamp its own class, and only once.
-  47:0 48 | For-in keys, template sites and registered symbols must be unique in their respective indexes.
-  63 | After 96 edges all key bits agree, so equality must already have resolved the insertion.
+  48:0 49 | For-in keys, namespace owners, template sites and registered symbols must be unique in their respective indexes.
+  64 | After 96 edges all key bits agree, so equality must already have resolved the insertion.
   36 | A successful self-stamp returns inside the conditional. Falling through rejects a duplicate private name.
 heap::check_templates ab4fd845b1eac5cb
   14:1 21 23:0 23:2 24 28:1 33 36:1 38 40:0 40:2 41 45:0 46:0 47:0 48:0 49:0 50:0 51:0 52:0 53:0 55 65 67:1 70 83:0 83:2 84 | Template arrays and descriptor flags are fixed, frozen, ordered and checked against their code site.
@@ -638,8 +651,13 @@ heap_sequence::read de1f4e9f0736b4cc
 intrinsic::from_id 866c2e5329ff0197
   3 | Unknown built-in ID.
 
-builtins/string_index::rebuild@1 0405cc6cb500d3e5
-  22:2 23 | A full hash and length match still requires comparing the spelling. Equal strings must share one interned slot.
+builtins/string_index::link 06d4f7f50afa9801
+  1:1 8 | Only a trie split with an earlier trie parent has a forward edge to publish. Any other pairing fails validation.
+builtins/string_index::new
+builtins/string_index::needs_ranks@1
+builtins/string_index::reserve_comparison
+builtins/string_index::rebuild 107ef9109e159d40
+  19:1 20 | A full hash and length match still requires comparing the spelling. Equal strings must share one interned slot.
 builtins/string_index::extend
 builtins/string_index::suffix
 builtins/string_index::fingerprint
@@ -791,10 +809,10 @@ programs::check_unique f6d704ce4989556e
   38 | Each child encoded in the temporary serial fixes one more key bit. After 128 edges the key must match or a link must be vacant.
 programs::check_meta
 programs::check_loads
-programs::read_snapshot fef39ea624424c7e
-  14:0 15 123:0 124 | The decoded module count must equal the trusted ledger and cannot exceed the program count.
+programs::read_snapshot fab52a41f5453f74
+  14:0 15 136:0 137 | The decoded module count must equal the trusted ledger and cannot exceed the program count.
   19:0 20:2 21:4 23 | Programs must fit the table. Empty tables have no spare slots. Before v36, a table with spare slots was always more than half full.
-  59 91:0 92 99 107 | Origins, completions and load tags must be known. Shared modules require source origin.
+  59 104:0 105 112 120 | Origins, completions and load tags must be known. Shared modules require source origin.
   34 | A truncated program table fails the minimum size check.
   58:1 | Earlier writers had no adapter origin.
 programs::reject_untagged_bridge 4a00239fcde4f0ae
@@ -983,7 +1001,7 @@ shared builtins/json value number digits raw_with require string synchronous | P
 shared builtins/language_tag parse_with synchronous take_if language_id variants@2 script@2 region@2 variant unicode_field | Parse locale subtags and Unicode fields for Intl constructors.
 shared builtins/number format_into | Format numeric property keys using the regular number-to-string conversion.
 shared builtins/number_locale name lookup | Match canonical number locale spellings to the locale table.
-shared builtins/number_parse accept magnitude advance trim negative string_number string_decimal decimal@1 | Parse numeric strings for ordinary conversion and numeric index lookup.
+shared builtins/number_parse push@1 read accept@2 end accept@3 | Consume numeric text for primitive conversion and integer-indexed property lookup.
 shared builtins/number_style new valid_increment check | Validate precision, rounding and digit options during number formatter construction.
 shared builtins/number_unit parse@1 parse@2 | Parse currency codes and sanctioned measurement units for number formatting.
 shared builtins/promise_elements previous | Follow a combinator's element chain when settling a live promise.
@@ -994,7 +1012,8 @@ shared builtins/regexp/regexp_properties parse | Look up Unicode property escape
 shared builtins/regexp/regexp_text add encoded advance count_unit modifiers modifier_list quantifier escape set_character name_step surrogate_pair | Scan RegExp source, including escaped characters and surrogate pairs.
 shared builtins/segment next_segment parse read joins@1 advance@1 class@1 joins@2 advance@2 class@2 joins@3 advance@3 extensible connects property | Execute Unicode segmentation; the saved cursor reader reuses these ordinary boundary scans.
 shared builtins/segment_locale lookup | Resolve a Segmenter locale against supported language data.
-shared builtins/string_index search walk inherit equal | Search the heap's string interning index and compare shared prefixes.
+shared builtins/string_index insert inherit search distinguish side radix trie immediate | Find and publish UTF-16 spellings during execution and restore. The decoder also uses ranks when overlapping ranges exhaust the comparison allowance.
+shared heap append_slot | Publish reserved entries during execution. Restore inserts strings through index_ranges.
 shared builtins/temporal new@1 new@2 | Check date and time ranges in Temporal value constructors.
 shared builtins/typed_array new@1 | Check a buffer's initial and maximum lengths when creating its shape.
 shared builtins/typed_index classify | Classify property keys as integer indices for typed array access.

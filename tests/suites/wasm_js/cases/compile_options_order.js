@@ -56,5 +56,5 @@ const duplicate = WebAssembly.validate(bytes, {
     };
   },
 });
-log === "bstringrens" && !duplicate
+log === "bstringens" && !duplicate
   && WebAssembly.validate(bytes, { builtins: [null, undefined, "__proto__"] });

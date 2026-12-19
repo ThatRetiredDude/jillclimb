@@ -130,12 +130,14 @@ impl Cursor {
                 }
                 save_history = false;
             };
-            let captures =
-                Captures::primitive(host, &mut live, heap, self.input, pattern, matched)?;
+            let captures = pin!(Captures::primitive(
+                host, &mut live, heap, self.input, pattern, matched
+            ))
+            .await?;
             let offset = self.advance(input, &captures, pattern.captures())?;
             pin!(heap.reserve(host, &mut live, captures.slots(), captures.units())).await?;
             let mut batch = heap.batch();
-            captures.arguments(host, &mut live, &mut batch, args)?;
+            pin!(captures.arguments(host, &mut live, &mut batch, args)).await?;
             let (Some(&matched), Some(&[position, input @ Value::String(_), ..])) =
                 (args.first(), args.get(offset..))
             else {

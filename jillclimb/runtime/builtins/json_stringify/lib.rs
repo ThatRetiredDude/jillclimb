@@ -309,7 +309,7 @@ where
         for record in self.parts {
             out.step().await?;
             match record.entry() {
-                Entry::Key(_) => {}
+                Entry::Key(_) | Entry::Listed(..) => {}
                 Entry::Part(part) => pin!(part.write(self.gap, strings, &mut out)).await?,
                 Entry::Empty | Entry::Parsed(_) | Entry::Visit(_) | Entry::Walk(_) => {
                     return Err(Fault::InvalidState);

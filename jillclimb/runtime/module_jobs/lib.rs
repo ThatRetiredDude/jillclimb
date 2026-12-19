@@ -114,10 +114,16 @@ where
     }
     let matched = pin!(static_request(host, budget, &request)).await?;
     let expected = if let Some(row) = matched {
-        let code = modules
-            .edge(host, budget, CodeId(import.referrer), row)?
-            .ok_or(Fault::Unsupported)?;
-        Some(programs.shared(code)?.ok_or(Fault::Unsupported)?.identity)
+        // A private graph can drop its edges or retain a dependency
+        // without a stable identity. No future grant can prove reuse
+        // in either case. Reject the promise so later jobs can run.
+        let Some(code) = modules.edge(host, budget, CodeId(import.referrer), row)? else {
+            return Ok(Dispatch::Reject(ErrorKind::Type));
+        };
+        let Some(shared) = programs.shared(code)? else {
+            return Ok(Dispatch::Reject(ErrorKind::Type));
+        };
+        Some(shared.identity)
     } else {
         None
     };

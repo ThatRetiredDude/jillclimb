@@ -14,7 +14,7 @@ use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
 use jillclimb_key_scope::KeyScope;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_property::Kind;
+use jillclimb_property::{Kind, Partial};
 use jillclimb_proxy_trap::reflect;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -70,6 +70,13 @@ struct Plan {
     keys: Keys,
     source: ObjectId,
     target: Target,
+}
+
+/// A complete conversion without a getter or trap. Never put this in
+/// a continuation: guest code can change any of the descriptor fields.
+struct DataFields {
+    object: ObjectId,
+    update: Partial,
 }
 
 impl Plan {
@@ -156,11 +163,12 @@ impl Plan {
     where
         H: HeapHost,
     {
+        let mut previous: Option<DataFields> = None;
         loop {
             let read = if let Some(read) = resumed.take() {
                 read
             } else {
-                let Some(key) = self.keys.next(host, budget, heap)? else {
+                let Some(key) = self.keys.next_funded(host, budget, heap).await? else {
                     break;
                 };
                 if requires_dispatch(heap.kind(self.source)?) {
@@ -187,7 +195,20 @@ impl Plan {
                         get: Some(callee), ..
                     } => return Ok(Some(self.getter(callee, self.source, Phase::Attributes))),
                 };
-                attributes(host, budget, heap, value)?
+                let Value::Object(object) = value else {
+                    return Ok(Some(TYPE_ERROR));
+                };
+                if let Some(fields) = &previous
+                    && fields.object == object
+                {
+                    Read::Complete(fields.update)
+                } else {
+                    let read = jillclimb_descriptor_read::read(host, budget, heap, object)?;
+                    if let Read::Complete(update) = read {
+                        previous = Some(DataFields { object, update });
+                    }
+                    read
+                }
             };
             match read {
                 Read::Complete(update) => self.keys.stage(host, budget, heap, update)?,
@@ -239,7 +260,7 @@ impl Plan {
             // would add observable internal-method calls.
             return Ok(None);
         }
-        while let Some(key) = self.keys.next(host, budget, heap)? {
+        while let Some(key) = self.keys.next_funded(host, budget, heap).await? {
             if self.keys.staged(heap)?.is_none() {
                 continue;
             }
@@ -256,7 +277,7 @@ impl Plan {
             Target::Create(prototype) => {
                 let mut batch = heap.batch();
                 let id = batch.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
-                if !self.define_reserved(host, budget, &mut batch, id)? {
+                if !pin!(self.define_reserved(host, budget, &mut batch, id)).await? {
                     return Err(Fault::InvalidState);
                 }
                 budget.check(host)?;
@@ -269,7 +290,7 @@ impl Plan {
                 if matches!(heap.kind(id)?, ObjectKind::Array { .. }) {
                     return Ok(None);
                 }
-                if !self.define_reserved(host, budget, heap, id)? {
+                if !pin!(self.define_reserved(host, budget, heap, id)).await? {
                     return Ok(Some(Error(ErrorKind::Type)));
                 }
                 id
@@ -280,7 +301,7 @@ impl Plan {
 
     /// An existing target keeps earlier writes if a later property
     /// rejects a descriptor. A new target stays inside its batch.
-    fn define_reserved<H>(
+    async fn define_reserved<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -290,7 +311,7 @@ impl Plan {
     where
         H: HeapHost,
     {
-        while let Some(key) = self.keys.next(host, budget, heap)? {
+        while let Some(key) = self.keys.next_funded(host, budget, heap).await? {
             if let Some(update) = self.keys.staged(heap)?
                 && !heap.define(host, budget, object, key, update)?
             {
@@ -324,7 +345,7 @@ impl Plan {
                 ))
                 .await?
             } else {
-                let Some(key) = self.keys.next(host, budget, heap)? else {
+                let Some(key) = self.keys.next_funded(host, budget, heap).await? else {
                     return Ok(Complete(Return(Value::Object(id))));
                 };
                 let Some(update) = self.keys.staged(heap)? else {

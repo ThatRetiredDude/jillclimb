@@ -393,6 +393,59 @@ impl<'h, H: Runtime> Realm<'h, H> {
         ))
     }
 
+    /// Reconnect native methods in an authenticated restored realm before
+    /// running guest code. A keyed grant must already authorize this service.
+    /// An unkeyed grant becomes callable by all its aliases.
+    ///
+    /// Script adapters used the same host function kind as native services.
+    /// Only a live native method pointing to this exact grant proves that
+    /// the restored heap contains the native binding and its context.
+    pub fn trusted_rebind_extension(
+        &self,
+        id: HandleId,
+        service: ExtensionId,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let mut lease = WriteLease::new(&self.state, self).ok_or(ExecutionError::Busy)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        // Preserve the host's persistent claim even when authorization fails.
+        let handle = ObjectHandle(self.roots.claim(id, true).map_err(Fault::widen)?);
+        let object = self.local_object(&handle).map_err(Fault::widen)?;
+        handle.persist().map_err(Fault::widen)?;
+        let kind = heap.kind(object)?;
+        let needs_grant = matches!(kind, ObjectKind::HostFunction(None));
+        if let ObjectKind::KeyedHostFunction {
+            service: allowed, ..
+        } = kind
+        {
+            if allowed != Some(service) {
+                return Err(Fault::MissingCapability(Capability::Extension).into());
+            }
+        } else if !needs_grant {
+            return Err(Fault::InvalidState.into());
+        }
+        for index in 0..heap.slot_count()? {
+            state.budget.check(self.host)?;
+            if let Some(ObjectKind::HostMethod { binding, .. }) = heap.object_at(index)?
+                && binding == object
+            {
+                if needs_grant {
+                    jillclimb_extension::bind(
+                        self.host,
+                        state.budget.host_setup().budget(),
+                        heap,
+                        object,
+                        Some(service),
+                    )?;
+                    changes.mark();
+                    changes.publish(self.host, &mut state.budget)?;
+                }
+                return Ok(());
+            }
+        }
+        Err(Fault::InvalidState.into())
+    }
+
     /// Upgrade a slot authenticated alongside a pre-v36 checkpoint.
     /// Call immediately after restore. The first compaction invalidates
     /// all legacy slots, and current checkpoints accept only handle IDs.

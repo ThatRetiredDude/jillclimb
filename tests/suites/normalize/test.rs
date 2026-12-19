@@ -192,3 +192,26 @@ fn adversarial_ordering() {
         [vec![0x327; 4096], vec![0x323; 4096], vec![0x301; 4096]].concat()
     );
 }
+
+/// Sorting a run must not replay every point for each distinct class.
+#[test]
+fn mixed_run_visits() {
+    let input = [0x0315, 0x0300, 0x0323, 0x0327, 0x0334, 0x0345].repeat(512);
+    for form in [Form::Nfc, Form::Nfd] {
+        let mut visits = 0;
+        let mut output = vec![0; input.len()];
+        form.write(&input, &mut output, || {
+            visits += 1;
+            Ok::<(), Infallible>(())
+        })
+        .unwrap();
+        assert!(visits <= 4 * input.len(), "visited {visits} points");
+        assert_eq!(
+            output,
+            [0x0334, 0x0327, 0x0323, 0x0300, 0x0315, 0x0345]
+                .into_iter()
+                .flat_map(|mark| std::iter::repeat_n(mark, 512))
+                .collect::<Vec<_>>()
+        );
+    }
+}

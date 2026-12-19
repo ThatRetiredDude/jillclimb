@@ -6,10 +6,10 @@ use core::pin::pin;
 use jillclimb_array_copy::{Mode, Range};
 use jillclimb_array_write::Action;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -326,38 +326,19 @@ where
     if text && (args.is_empty() || matches!(method, Method::Pop | Method::Shift)) {
         return Ok(TYPE_ERROR);
     }
-    let old = length.get();
-    let writes = match method {
-        Method::Pop => 0,
-        Method::Shift => inherited_moves(host, budget, heap, source, old.saturating_sub(1))?,
-        Method::Push | Method::Unshift => {
-            if old.checked_add(args.len()).and_then(Length::new).is_none() {
-                return Ok(TYPE_ERROR);
-            }
-            if method == Method::Push || args.is_empty() || old == 0 {
-                args.len()
-            } else if text {
-                // Only moves beyond the immutable indices can succeed.
-                // Their inherited setters may see all preceding writes.
-                old.min(args.len())
-            } else {
-                inherited_moves(host, budget, heap, source, old)?
-                    .checked_add(args.len())
-                    .ok_or(Fault::Overflow)?
-            }
-        }
-    };
-    // One box, one key and descriptor per write, and room for
-    // length or the key of a pending intercepted read. A decimal
-    // index up to 2^53 - 1 takes at most 16 UTF-16 code units.
-    let names = writes.checked_add(1).ok_or(Fault::Overflow)?;
-    let slots = names
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(1))
-        .ok_or(Fault::Overflow)?;
-    let units = names.checked_mul(16).ok_or(Fault::Overflow)?;
-    pin!(heap.reserve(host, budget, slots, units)).await?;
-    let mut batch = heap.batch();
+    if matches!(method, Method::Push | Method::Unshift)
+        && length
+            .get()
+            .checked_add(args.len())
+            .and_then(Length::new)
+            .is_none()
+    {
+        return Ok(TYPE_ERROR);
+    }
+    // Array writes reserve their own key and slot. A private receiver can
+    // roll back its prefix even if those writes grow the backing storage.
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let mut batch = heap.prefix_batch()?;
     let object = jillclimb_to_object::to_object_in(host, budget, &mut batch, source)?
         .ok_or(Fault::InvalidState)?;
     let edit = Edit::new(object, method, length, args.len()).ok_or(Fault::InvalidState)?;
@@ -367,44 +348,4 @@ where
         batch.commit();
     }
     Ok(step)
-}
-
-/// On a new non-String box only inherited properties can supply the
-/// elements being moved. Both directions read each source before it
-/// is overwritten. Missing sources require no new property storage.
-fn inherited_moves<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    source: Value,
-    limit: usize,
-) -> Result<usize, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if limit == 0 {
-        return Ok(0);
-    }
-    let mut next = jillclimb_to_object::wrapper_prototype(host, budget, heap, source)?;
-    let mut remaining = heap.slot_count()?;
-    let mut count = 0_usize;
-    while let Some(id) = next {
-        budget.charge(host, Resource::Fuel, 1)?;
-        remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
-        // Intercepted reads exit the batch before their result is written.
-        if matches!(
-            heap.kind(id)?,
-            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-        ) {
-            break;
-        }
-        count = count
-            .checked_add(heap.own_key_count(host, budget, id)?)
-            .ok_or(Fault::Overflow)?;
-        if count >= limit {
-            return Ok(limit);
-        }
-        next = heap.prototype(id)?;
-    }
-    Ok(count)
 }

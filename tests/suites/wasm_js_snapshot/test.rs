@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use jillclimb::{CompileOptions, Realm, Value, compile};
-use jillclimb_extension_wasm::{Bridge, Checkpoint, SnapshotError};
+use jillclimb_extension_wasm::{Bridge, Checkpoint, RestoreCatalog, SnapshotError};
 use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_wasm_host::{Reader, Saved, Stream, wat};
@@ -87,16 +87,16 @@ fn failed_imports_leave_nested_callbacks_intact() {
     assert_eq!(keys, [keys[0], keys[0] + 1, keys[0] + 2]);
 
     let fresh = Wasm::default();
+    let mut catalog = RestoreCatalog::new(&fresh);
     let host = Javascript::new(&fresh, policy.clone(), limits);
     let bridge = run(Bridge::restore(
-        &fresh,
+        &mut catalog,
         policy.clone(),
         limits,
         &saved,
         &mut Reader(&stream.0),
     ))
     .unwrap();
-    *host.bridge.lock().unwrap() = Some(bridge);
     let resumed = run(Realm::restore(
         &host,
         &policy,
@@ -104,7 +104,7 @@ fn failed_imports_leave_nested_callbacks_intact() {
         &mut output.input(),
     ))
     .unwrap();
-    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge.trusted_rebind(&resumed, SERVICE).unwrap());
     let read = include_str!("cases/failed_imports_leave_nested_callbacks_intact.js");
     let check = run(compile(&Local, read, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&check)).unwrap();
@@ -134,16 +134,16 @@ fn paired_restore() {
     let (saved, stream) = capture(&js);
 
     let fresh = Wasm::default();
+    let mut catalog = RestoreCatalog::new(&fresh);
     let host = Javascript::new(&fresh, policy.clone(), limits);
     let bridge = run(Bridge::restore(
-        &fresh,
+        &mut catalog,
         policy.clone(),
         limits,
         &saved,
         &mut Reader(&stream.0),
     ))
     .unwrap();
-    *host.bridge.lock().unwrap() = Some(bridge);
     let resumed = run(Realm::restore_with_functions(
         &host,
         &policy,
@@ -152,7 +152,18 @@ fn paired_restore() {
         |candidate| Ok((candidate == key).then_some(SERVICE)),
     ))
     .unwrap();
-    assert!(saved.trusted_rebind(&realm, SERVICE).is_err());
+    let mut rejected = RestoreCatalog::new(&fresh);
+    let wrong = run(Bridge::restore(
+        &mut rejected,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    assert!(wrong.trusted_rebind(&realm, SERVICE).is_err());
+    drop(rejected);
+    *host.bridge.lock().unwrap() = Some(bridge.trusted_rebind(&resumed, SERVICE).unwrap());
     let (copy, _) = capture(&host);
     assert_eq!(saved.store, copy.store);
     let read = include_str!("cases/paired_restore.js");
@@ -174,7 +185,7 @@ fn invalid_pair() {
     let (saved, stream) = capture(&js);
     let check = |header: &Checkpoint, records: &[Saved]| {
         run(Bridge::restore(
-            &wasm,
+            &mut RestoreCatalog::new(&wasm),
             policy.clone(),
             limits,
             header,
@@ -183,7 +194,7 @@ fn invalid_pair() {
         .err()
     };
     let mut bad = saved.clone();
-    for version in [saved.version - 1, saved.version + 1] {
+    for version in [8, 9, saved.version + 1] {
         bad.version = version;
         assert_eq!(check(&bad, &stream.0), Some(SnapshotError::Version));
     }
@@ -234,7 +245,7 @@ fn invalid_pair() {
         limit.set(resource, Limit::Finite(0));
         assert_eq!(
             run(Bridge::restore(
-                &wasm,
+                &mut RestoreCatalog::new(&wasm),
                 limit,
                 limits,
                 &saved,
@@ -326,7 +337,7 @@ fn receiving_host_controls_admission() {
         let fresh = Wasm::with_limits(bounds);
         assert_eq!(
             run(Bridge::restore(
-                &fresh,
+                &mut RestoreCatalog::new(&fresh),
                 policy.clone(),
                 limits,
                 &saved,
@@ -412,16 +423,16 @@ fn memory_mirror_ownership() {
     let js_saved = realm.snapshot(&mut output).unwrap();
     let (saved, stream) = capture(&js);
     let fresh = Wasm::default();
+    let mut catalog = RestoreCatalog::new(&fresh);
     let host = Javascript::new(&fresh, policy.clone(), limits);
     let bridge = run(Bridge::restore(
-        &fresh,
+        &mut catalog,
         policy.clone(),
         limits,
         &saved,
         &mut Reader(&stream.0),
     ))
     .unwrap();
-    *host.bridge.lock().unwrap() = Some(bridge);
     let resumed = run(Realm::restore(
         &host,
         &policy,
@@ -429,7 +440,7 @@ fn memory_mirror_ownership() {
         &mut output.input(),
     ))
     .unwrap();
-    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge.trusted_rebind(&resumed, SERVICE).unwrap());
 
     let check = include_str!("cases/memory_mirror_ownership.js");
     let check = run(compile(&Local, check, CompileOptions::default(), &policy)).unwrap();
@@ -465,16 +476,16 @@ fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>, &Javas
     let js_saved = realm.snapshot(&mut output).unwrap();
     let (saved, stream) = capture(&js);
     let fresh = Wasm::default();
+    let mut catalog = RestoreCatalog::new(&fresh);
     let host = Javascript::new(&fresh, policy.clone(), limits).with_imports();
     let bridge = run(Bridge::restore(
-        &fresh,
+        &mut catalog,
         policy.clone(),
         limits,
         &saved,
         &mut Reader(&stream.0),
     ))
     .unwrap();
-    *host.bridge.lock().unwrap() = Some(bridge);
     let resumed = run(Realm::restore(
         &host,
         &policy,
@@ -482,7 +493,7 @@ fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>, &Javas
         &mut output.input(),
     ))
     .unwrap();
-    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge.trusted_rebind(&resumed, SERVICE).unwrap());
 
     test(&realm, &js);
     test(&resumed, &host);
@@ -597,3 +608,236 @@ fn namespace_jobs() {
         },
     );
 }
+
+/// A failed restore must not consume slots from the receiving module catalog.
+#[test]
+fn restore_failure_preserves_capacity() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let (small, first) = capture(&js);
+    let bytes = wat(include_str!("cases/receiving_host_controls_admission.wat"));
+    let setup = format!(
+        include_str!("cases/receiving_host_controls_admission.js.in"),
+        bytes = bytes
+    );
+    script(&realm, &setup);
+    let (large, all) = capture(&js);
+    assert!(small.modules < large.modules);
+    let mut fresh = Wasm::default();
+    fresh.max_modules = Some(small.modules);
+    let mut catalog = RestoreCatalog::new(&fresh);
+    for late in [false, true] {
+        let result = if late {
+            let mut codec = jillclimb_wasm_host::Bounded {
+                codec: Reader(&first.0),
+                remaining: small.bytes - 1,
+            };
+            run(Bridge::restore(
+                &mut catalog,
+                policy.clone(),
+                limits,
+                &small,
+                &mut codec,
+            ))
+            .err()
+        } else {
+            run(Bridge::restore(
+                &mut catalog,
+                policy.clone(),
+                limits,
+                &large,
+                &mut Reader(&all.0),
+            ))
+            .err()
+        };
+        let error = if late {
+            Error::Host(willclimb::HostError::Denied)
+        } else {
+            Error::Limit(Resource::Modules)
+        };
+        assert_eq!(result, Some(SnapshotError::Runtime(error)));
+        run(Bridge::restore(
+            &mut catalog,
+            policy.clone(),
+            limits,
+            &small,
+            &mut Reader(&first.0),
+        ))
+        .unwrap();
+    }
+}
+
+/// Cancellation at the end of the store stream returns admission credit.
+#[test]
+fn cancelled_restore_returns_lease() {
+    use std::sync::atomic::Ordering;
+    use willclimb::{Record, SnapshotReader};
+
+    struct Cancel<'a> {
+        host: &'a Wasm,
+        reader: Reader<'a>,
+    }
+    impl SnapshotReader for Cancel<'_> {
+        fn read(&mut self) -> Result<Option<Record<'_>>, SnapshotError> {
+            if self.reader.0.len() == 1 {
+                self.host.local.cancelled.store(true, Ordering::SeqCst);
+            }
+            self.reader.read()
+        }
+    }
+
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let _realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let (saved, stream) = capture(&js);
+    let mut fresh = Wasm::default();
+    fresh.max_modules = Some(saved.modules);
+    let mut first = RestoreCatalog::new(&fresh);
+    let mut other = RestoreCatalog::new(&fresh);
+    let mut reader = Cancel {
+        host: &fresh,
+        reader: Reader(&stream.0),
+    };
+    assert_eq!(
+        run(Bridge::restore(
+            &mut first,
+            policy.clone(),
+            limits,
+            &saved,
+            &mut reader
+        ))
+        .err(),
+        Some(SnapshotError::Runtime(Error::Cancelled)),
+    );
+    fresh.local.cancelled.store(false, Ordering::SeqCst);
+    let active = run(Bridge::restore(
+        &mut other,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    assert_eq!(
+        run(Bridge::restore(
+            &mut first,
+            policy.clone(),
+            limits,
+            &saved,
+            &mut Reader(&stream.0)
+        ))
+        .err(),
+        Some(SnapshotError::Runtime(Error::Limit(Resource::Modules))),
+    );
+    // Abandoning the pair after a failure of the JS half also returns the slots.
+    drop(active);
+    drop(other);
+    run(Bridge::restore(
+        &mut first,
+        policy,
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+}
+
+/// Native methods in one realm cannot justify a grant to a script binding.
+#[test]
+fn rejects_script_binding() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let script_binding = run(realm.install(
+        None,
+        "__willclimb",
+        jillclimb::HostBinding::Function {
+            arity: 1,
+            service: SERVICE,
+        },
+    ))
+    .unwrap()
+    .persist()
+    .unwrap();
+    let mut output = Output::new(Encoding::Fixed);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (mut saved, stream) = capture(&js);
+    saved.binding = script_binding;
+    let fresh = Wasm::default();
+    let mut catalog = RestoreCatalog::new(&fresh);
+    let pending = run(Bridge::restore(
+        &mut catalog,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    let host = Javascript::new(&fresh, policy.clone(), limits);
+    let resumed = run(Realm::restore(
+        &host,
+        &policy,
+        &js_saved,
+        &mut output.input(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        pending.trusted_rebind(&resumed, SERVICE),
+        Err(jillclimb::ExecutionError::Fault(
+            jillclimb::Fault::InvalidState
+        ))
+    ));
+}
+
+/// Manual reconnection cannot override a denied key or a grant to another service.
+#[test]
+fn rebind_respects_denied_key() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let key = jillclimb::HostFunctionKey(123);
+    let realm = run(jillclimb_extension_wasm::realm_with_key(
+        &js, &policy, SERVICE, key,
+    ))
+    .unwrap();
+    let mut output = Output::new(Encoding::Varint);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (saved, stream) = capture(&js);
+    let fresh = Wasm::default();
+    for grant in [None, Some(jillclimb_wasm_js_host::ASSET)] {
+        let mut catalog = RestoreCatalog::new(&fresh);
+        let pending = run(Bridge::restore(
+            &mut catalog,
+            policy.clone(),
+            limits,
+            &saved,
+            &mut Reader(&stream.0),
+        ))
+        .unwrap();
+        let host = Javascript::new(&fresh, policy.clone(), limits);
+        let resumed = run(Realm::restore_with_functions(
+            &host,
+            &policy,
+            &js_saved,
+            &mut output.input(),
+            |_| Ok(grant),
+        ))
+        .unwrap();
+        assert!(matches!(
+            pending.trusted_rebind(&resumed, SERVICE),
+            Err(jillclimb::ExecutionError::Fault(
+                jillclimb::Fault::MissingCapability(jillclimb::Capability::Extension)
+            ))
+        ));
+    }
+}
+
+include!("historical.rs");

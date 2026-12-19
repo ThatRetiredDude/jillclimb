@@ -11,6 +11,7 @@ host_test(
         "private-26.textproto",
         "shared-26.textproto",
     ],
+    data = ["//jillclimb/runtime/bytecode:wasm_adapter_v9.raw.js"],
     # Include the embedding futures and the complete poll and drop chains.
     env = {"RUST_MIN_STACK": "131072"},
     visibility = ["//build/coverage:__pkg__"],

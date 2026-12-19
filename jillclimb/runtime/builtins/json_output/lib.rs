@@ -106,6 +106,66 @@ impl Gap {
     }
 }
 
+/// A getter can intern an earlier numeric spelling. Use the spelling
+/// itself whenever a name could alias an inline primitive. Other names
+/// already have unique heap identities, even for unpaired surrogates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ListedName(Identity);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    Stored(StringId),
+    Inline([u8; Text::INLINE_UNITS]),
+}
+
+impl ListedName {
+    pub fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        value: Value,
+    ) -> Result<Option<(Key, Self)>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Some(text) = Text::new(value)? else {
+            return Ok(None);
+        };
+        let key = Key::converted(host, budget, heap, value, &text)?;
+        let units = text.units(heap.strings()?)?;
+        let mut bytes = [0; Text::INLINE_UNITS];
+        if units.len() <= bytes.len() && units.iter().all(|&u| u != 0 && u <= u16::from(u8::MAX)) {
+            // Zero padding is unambiguous because no primitive spelling
+            // contains NUL. This includes -0, NaN and wrapper conversions.
+            for (byte, &unit) in bytes.iter_mut().zip(units) {
+                *byte = u8::try_from(unit).map_err(|_| Fault::InvalidState)?;
+            }
+            return Ok(Some((key, Self(Identity::Inline(bytes)))));
+        }
+        let Key::Name(id) = key else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Some((key, Self(Identity::Stored(id)))))
+    }
+
+    /// Distinct identities differ within a fixed number of edges.
+    /// Read the low bits of all digits first for similar decimal keys.
+    pub fn edge(self, depth: usize) -> Option<usize> {
+        let Some(bit) = depth.checked_sub(1) else {
+            return Some(usize::from(matches!(self.0, Identity::Stored(_))));
+        };
+        let right = match self.0 {
+            Identity::Stored(id) => id.index().checked_shr(u32::try_from(bit).ok()?)? & 1 != 0,
+            Identity::Inline(bytes) => {
+                let byte = bytes.get(bit.checked_rem(bytes.len())?)?;
+                let shift = u32::try_from(bit.checked_div(bytes.len())?).ok()?;
+                byte.checked_shr(shift)? & 1 != 0
+            }
+        };
+        Some(usize::from(right))
+    }
+}
+
 /// A converted replacer entry can name a virtual property without an
 /// interned name. Keep its spelling private until guest code needs it.
 #[derive(Clone, Copy)]
@@ -124,18 +184,31 @@ impl Key {
     where
         H: HeapHost,
     {
-        if let Value::String(id) = value {
-            return Ok(Some(Self::Name(id)));
-        }
         let Some(text) = Text::new(value)? else {
             return Ok(None);
         };
-        Ok(Some(
+        Ok(Some(Self::converted(host, budget, heap, value, &text)?))
+    }
+
+    fn converted<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        value: Value,
+        text: &Text,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Value::String(id) = value {
+            return Ok(Self::Name(id));
+        }
+        Ok(
             match heap.find(host, budget, text.units(heap.strings()?)?)? {
                 Some(id) => Self::Name(id),
                 None => Self::Inline(value),
             },
-        ))
+        )
     }
 
     pub const fn primitive(self) -> Value {
@@ -143,23 +216,6 @@ impl Key {
             Self::Name(id) => Value::String(id),
             Self::Inline(value) => value,
         }
-    }
-
-    /// A later getter or conversion can intern an earlier inline spelling.
-    pub fn same<H>(self, other: Self, heap: &Heap<H>) -> Result<bool, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        if let (Self::Name(a), Self::Name(b)) = (self, other) {
-            return Ok(a == b);
-        }
-        if self.primitive().same_value_zero(other.primitive()) {
-            return Ok(true);
-        }
-        let left = Text::new(self.primitive())?.ok_or(Fault::InvalidState)?;
-        let right = Text::new(other.primitive())?.ok_or(Fault::InvalidState)?;
-        let strings = heap.strings()?;
-        Ok(left.units(strings)? == right.units(strings)?)
     }
 
     async fn quote<H>(

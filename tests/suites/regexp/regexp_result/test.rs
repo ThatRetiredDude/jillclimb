@@ -316,24 +316,21 @@ fn substring_lists() {
     let mut size = List::measure(f.input);
     let ranges = [Some(0..2), None, Some(0..1), Some(1..1), Some(1..2)];
     assert!(matches!(
-        size.push(&Local, &mut f.budget, &mut f.heap, Some(0..3)),
+        ready(size.push(&Local, &mut f.budget, &mut f.heap, Some(0..3))),
         Err(Fault::InvalidState)
     ));
     for range in ranges.iter().cloned() {
-        size.push(&Local, &mut f.budget, &mut f.heap, range)
-            .unwrap();
+        ready(size.push(&Local, &mut f.budget, &mut f.heap, range)).unwrap();
     }
     ready(size.reserve(&Local, &mut f.budget, &mut f.heap)).unwrap();
     let mut batch = f.heap.batch();
     let (mut writer, id) = size.write(&Local, &mut f.budget, &mut batch).unwrap();
     for range in ranges {
-        writer
-            .push(&Local, &mut f.budget, &mut batch, range)
-            .unwrap();
+        ready(writer.push(&Local, &mut f.budget, &mut batch, range)).unwrap();
     }
     assert_eq!(writer.length(), size.length());
     assert!(matches!(
-        writer.push(&Local, &mut f.budget, &mut batch, None),
+        ready(writer.push(&Local, &mut f.budget, &mut batch, None)),
         Err(Fault::InvalidState)
     ));
     batch.commit();
@@ -367,14 +364,14 @@ fn replacement_arguments() {
             let Outcome::Matched(found) = matcher.run(&mut frames, step).unwrap() else {
                 panic!()
             };
-            let caps = jillclimb_regexp_result::Captures::measure(
+            let caps = ready(jillclimb_regexp_result::Captures::measure(
                 &Local,
                 &mut f.budget,
                 &f.heap,
                 f.input,
                 pattern,
                 found,
-            )
+            ))
             .unwrap();
             assert_eq!(caps.argument_count(), Some(count));
             ready(
@@ -385,7 +382,7 @@ fn replacement_arguments() {
             let mut registers = vec![Value::Null; capacity];
             let start = f.heap.slot_count().unwrap();
             let mut batch = f.heap.batch();
-            let written = caps.arguments(&Local, &mut f.budget, &mut batch, &mut registers);
+            let written = ready(caps.arguments(&Local, &mut f.budget, &mut batch, &mut registers));
             if capacity < count {
                 assert!(matches!(written, Err(Fault::Capacity)));
                 assert_eq!(batch.slot_count().unwrap(), start);
@@ -442,16 +439,13 @@ fn guest_captures() {
     ];
     let mut size = List::measure(f.input);
     for item in items {
-        size.append(&Local, &mut f.budget, &mut f.heap, item)
-            .unwrap();
+        ready(size.append(&Local, &mut f.budget, &mut f.heap, item)).unwrap();
     }
     ready(size.reserve(&Local, &mut f.budget, &mut f.heap)).unwrap();
     let mut batch = f.heap.batch();
     let (mut writer, id) = size.write(&Local, &mut f.budget, &mut batch).unwrap();
     for item in items {
-        writer
-            .append(&Local, &mut f.budget, &mut batch, item)
-            .unwrap();
+        ready(writer.append(&Local, &mut f.budget, &mut batch, item)).unwrap();
     }
     assert_eq!(writer.length(), size.length());
     batch.commit();
@@ -515,14 +509,14 @@ fn primitive_publication() {
         else {
             panic!()
         };
-        let cap = Captures::primitive(
+        let cap = ready(Captures::primitive(
             &Local,
             &mut f.budget,
             &f.heap,
             Value::Boolean(true),
             pattern,
             found,
-        )
+        ))
         .unwrap();
         ready(
             f.heap
@@ -532,8 +526,7 @@ fn primitive_publication() {
         let mut batch = f.heap.batch();
         let mut regs = [Value::Undefined; 5];
         assert_eq!(
-            cap.arguments(&Local, &mut f.budget, &mut batch, &mut regs)
-                .unwrap(),
+            ready(cap.arguments(&Local, &mut f.budget, &mut batch, &mut regs)).unwrap(),
             5
         );
         let Value::String(id) = regs[3] else { panic!() };

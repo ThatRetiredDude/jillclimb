@@ -22,7 +22,7 @@ use jillclimb_segment::Segments;
 use jillclimb_snapshot::{
     Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Traversal, Writer,
 };
-use jillclimb_string_index::{Digest, Index, Placement, Probe};
+use jillclimb_string_index::{Digest, Index, Placement, Probe, Roots as StringRoots};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{
     ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
@@ -91,7 +91,7 @@ pub struct Heap<H: HeapHost> {
     units: Storage<H::StringUnits>,
     work: Work<H::HeapSlots>,
     cursor: Cursor,
-    floor: Option<usize>,
+    floor: Option<Floor>,
 }
 
 impl<H: HeapHost> Heap<H> {
@@ -162,6 +162,7 @@ impl<H: HeapHost> Heap<H> {
                 parameters: 0,
                 units: 0,
                 last_string: None,
+                roots: StringRoots::EMPTY,
                 last_template: None,
                 last_field: None,
             },
@@ -256,7 +257,7 @@ impl<H: HeapHost> Heap<H> {
         if slots.next == 0 && units.next == 0 {
             return Ok(None);
         }
-        if self.floor.is_some() {
+        if matches!(self.floor, Some(Floor::Reserved(_))) || self.cursor.replacements != 0 {
             return Err(Fault::InvalidState);
         }
         let old_bytes = byte_size(slots.old, units.old)?;
@@ -364,12 +365,28 @@ impl<H: HeapHost> Heap<H> {
     /// Only new objects can be mutated until commit or rollback.
     pub const fn batch(&mut self) -> Batch<'_, H> {
         let cursor = self.cursor;
-        let floor = self.floor.replace(cursor.slots);
+        let floor = self.floor.replace(Floor::Reserved(cursor.slots));
         Batch {
             heap: self,
             cursor,
             floor,
         }
+    }
+
+    /// An isolated edit may grow the heap as it discovers new writes.
+    /// All live slots must be in the prefix that replacement copies.
+    /// A nested reserved batch still forbids growth until it finishes.
+    pub const fn prefix_batch(&mut self) -> Result<Batch<'_, H>, Fault<H::Error>> {
+        if self.floor.is_some() || self.cursor.replacements != 0 {
+            return Err(Fault::InvalidState);
+        }
+        let cursor = self.cursor;
+        self.floor = Some(Floor::Prefix(cursor.slots));
+        Ok(Batch {
+            heap: self,
+            cursor,
+            floor: None,
+        })
     }
 
     fn slots<E>(&self) -> Result<&[HeapSlot], Fault<E>> {
@@ -390,12 +407,20 @@ impl<H: HeapHost> Heap<H> {
         Ok(slot.0)
     }
 
-    fn writable(&self, index: usize) -> Result<(), Fault<H::Error>> {
+    const fn writable(&self, index: usize) -> Result<(), Fault<H::Error>> {
         self.writable_from(index, self.floor)
     }
 
-    fn writable_from(&self, index: usize, floor: Option<usize>) -> Result<(), Fault<H::Error>> {
-        if index < floor.unwrap_or(0) || index >= self.cursor.slots {
+    const fn writable_from(
+        &self,
+        index: usize,
+        floor: Option<Floor>,
+    ) -> Result<(), Fault<H::Error>> {
+        let start = match floor {
+            Some(Floor::Reserved(start) | Floor::Prefix(start)) => start,
+            None => 0,
+        };
+        if index < start || index >= self.cursor.slots {
             return Err(Fault::InvalidState);
         }
         Ok(())
@@ -437,12 +462,28 @@ impl<H: HeapHost> Heap<H> {
         let index = self.cursor.slots;
         let id = encode(index)?;
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
-        let slot = self
-            .available_slots()?
-            .get_mut(index)
-            .ok_or(Fault::Capacity)?;
+        let watermark = self.cursor.units;
+        let mut roots = self.cursor.roots;
+        let slots = self.available_slots()?;
+        let (old, tail) = slots.split_at_mut_checked(index).ok_or(Fault::Capacity)?;
+        let slot = tail.first_mut().ok_or(Fault::Capacity)?;
+        let mut entry = entry;
         budget.poll(host).map_err(Stop::fault)?;
+        if let Entry::String {
+            start, end, index, ..
+        } = &mut entry
+        {
+            let growth = offset(*end)?.saturating_sub(watermark);
+            roots.insert(
+                StringId::new(id),
+                index,
+                growth,
+                offset(end.checked_sub(*start).ok_or(Fault::InvalidState)?)?,
+            );
+            HeapSlot::link_string(old, index, StringId::new(id))?;
+        }
         slot.0 = entry;
+        self.cursor.roots = roots;
         self.cursor.slots = next;
         Ok(id)
     }
@@ -786,6 +827,7 @@ impl<H: HeapHost> Heap<H> {
             slots: self.slots()?,
             units: self.units()?,
             last: self.cursor.last_string,
+            roots: self.cursor.roots,
         })
     }
 
@@ -939,6 +981,7 @@ impl<H: HeapHost> Heap<H> {
             slots,
             units,
             last: self.cursor.last_string,
+            roots: self.cursor.roots,
         };
         Ok((strings, tail))
     }
@@ -1166,7 +1209,11 @@ impl<H: HeapHost> Heap<H> {
                 .ok_or(Fault::InvalidState);
         }
         budget.poll(cancel).map_err(Stop::fault)?;
-        let root = strings.last.filter(|_| len <= strings.units.len());
+        let root = if len <= strings.units.len() {
+            strings.roots
+        } else {
+            StringRoots::EMPTY
+        };
         let probe = Index::probe(
             text,
             root,
@@ -1182,7 +1229,7 @@ impl<H: HeapHost> Heap<H> {
         let (strings, tail) = self.string_space(cancel, budget, Suffix::Copy, len)?;
         let placement = spelling.stage(
             tail,
-            strings.last,
+            strings.roots,
             |id| strings.indexed(id),
             |n| budget.spend(cancel, Resource::Fuel, n).map_err(Stop::fault),
         )?;
@@ -1425,31 +1472,17 @@ impl<H: HeapHost> Heap<H> {
     }
 
     /// A template site is private to this realm and its retained code.
-    pub fn template(
+    pub async fn template(
         &self,
         host: &H,
         budget: &mut Budget,
         site: TemplateSite,
     ) -> Result<Option<ObjectId>, Fault<H::Error>> {
-        let object = self.find_template(site, self.realm(), || {
-            budget.charge(host, Resource::Fuel, 1)
-        })?;
         budget.check(host)?;
-        Ok(object)
-    }
-
-    fn find_template<E>(
-        &self,
-        site: TemplateSite,
-        realm: RealmId,
-        mut work: impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<ObjectId>, E>
-    where
-        E: From<Fault<H::Error>>,
-    {
+        let realm = self.realm();
         let mut next = self.cursor.last_template;
         while let Some(index) = next {
-            work()?;
+            budget.charge_fuel(host, 1).await?;
             let Entry::Template {
                 site: current,
                 value,
@@ -1457,10 +1490,10 @@ impl<H: HeapHost> Heap<H> {
                 ..
             } = self.slot(index)?
             else {
-                return Err(Fault::InvalidState.into());
+                return Err(Fault::InvalidState);
             };
             if value.index() >= index || previous.is_some_and(|p| p >= index) {
-                return Err(Fault::InvalidState.into());
+                return Err(Fault::InvalidState);
             }
             if current == site && self.realm_of(value)? == realm {
                 return Ok(Some(value));
@@ -2423,6 +2456,17 @@ impl<H: HeapHost> Heap<H> {
         Ok(object.prototype)
     }
 
+    /// An empty ordinary object cannot intercept an assignment to any
+    /// key. Stop at exotic objects, including those with virtual keys.
+    pub fn empty_parent(&self, id: ObjectId) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let object = self.object(id)?;
+        if matches!(object.kind, ObjectKind::Ordinary) && object.last.is_none() {
+            Ok(object.prototype)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn extensible(&self, id: ObjectId) -> Result<bool, Fault<H::Error>> {
         let object = self.object(id)?;
         object.require_ordinary_methods()?;
@@ -2713,28 +2757,41 @@ impl<H: HeapHost> Heap<H> {
 
     /// Supply a fresh backing shape. Typed integer indices precede
     /// ordinary names and symbols and have no own length property.
-    pub fn typed_keys(
+    pub async fn typed_keys(
         &self,
         host: &H,
         budget: &mut Budget,
         id: ObjectId,
         shape: jillclimb_typed_array::Buffer,
-    ) -> Result<(OwnKeys, usize), Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+    ) -> Result<(usize, ViewKeys), Fault<H::Error>> {
+        budget.charge_fuel(host, 1).await?;
         let object = self.object(id)?;
         let ObjectKind::TypedArray { view, .. } = object.kind else {
             return Err(Fault::InvalidState);
         };
-        let keys = OwnKeys {
+        let units = encode(view.length(shape))?;
+        let stored = StoredViewKeys {
             id,
-            exports: None,
-            head: object.last,
-            after: None,
-            virtual_length: false,
-            unit: 0,
-            units: encode(view.length(shape))?,
+            next: object.last,
         };
-        Ok((keys, self.key_count(host, budget, keys)?))
+        let mut scan = stored;
+        let mut names_end = units;
+        let mut end = units;
+        while let Some(key) = pin!(scan.next(host, budget, self)).await? {
+            if matches!(key, PropertyKey::String(_)) {
+                names_end = names_end.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            end = end.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        Ok((
+            offset(end)?,
+            ViewKeys {
+                stored,
+                indices: 0..units,
+                names: units..names_end,
+                symbols: names_end..end,
+            },
+        ))
     }
 
     pub async fn own_key_count_funded(
@@ -3681,6 +3738,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Ranked(_)
                 | Entry::Indexed { .. }
+                | Entry::NamespaceOwner { .. }
                 | Entry::Visits(_)
                 | Entry::Unindexed(_)
                 | Entry::BoundReceiver { .. }
@@ -3719,6 +3777,7 @@ impl<H: HeapHost> Heap<H> {
         cursor.slots = 0;
         cursor.parameters = 0;
         cursor.last_string = None;
+        cursor.roots = StringRoots::EMPTY;
         cursor.last_template = None;
         cursor.last_field = None;
         if cursor.realm != RealmId::PRIMARY {
@@ -3775,6 +3834,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Ranked(_)
                 | Entry::Indexed { .. }
+                | Entry::NamespaceOwner { .. }
                 | Entry::Visits(_)
                 | Entry::Unindexed(_)
                 | Entry::Root(_)
@@ -3847,6 +3907,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Ranked(_)
                 | Entry::Indexed { .. }
+                | Entry::NamespaceOwner { .. }
                 | Entry::Visits(_)
                 | Entry::Unindexed(_) => {
                     return Err(Fault::InvalidState.into());
@@ -4074,11 +4135,11 @@ impl<H: HeapHost> Heap<H> {
         let mut private_names = Claims::default();
         let mut templates = Claims::default();
         let mut registrations = Claims::default();
-        let mut max_module = None;
+        let mut namespaces = NamespaceOwners::default();
         jillclimb_heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
                 Record::Export { owner, value } => {
-                    if max_module.is_none() || owner == 0 {
+                    if namespaces.last.is_none() || owner == 0 {
                         return Err(SnapshotError::Invalid);
                     }
                     Entry::Export { owner, value }
@@ -4272,7 +4333,7 @@ impl<H: HeapHost> Heap<H> {
                         last: None,
                         private: None,
                     };
-                    self.check_namespace_owner(input, &object, &mut max_module, &external)?;
+                    namespaces.note(&object, &external)?;
                     Entry::Object(object)
                 }
                 Record::Property {
@@ -4300,6 +4361,9 @@ impl<H: HeapHost> Heap<H> {
         })?;
         if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
+        }
+        if namespaces.reordered {
+            self.check_namespace_owners(input)?;
         }
         let collisions = self.index_ranges(input, first_view)?;
         self.check_slots(input, &external)?;
@@ -4490,15 +4554,10 @@ impl<H: HeapHost> Heap<H> {
             PendingString::hash_boundaries(slots, units, input, Some(covered))?;
             PendingString::hash_boundaries(slots, units, input, None)?;
         }
-        // Pay once for each radix level plus one scan of the physical
-        // store. Excessive collisions switch to deterministic range ranks.
-        let mut remaining = self
-            .cursor
-            .slots
-            .saturating_mul(16)
-            .saturating_add(self.cursor.units.div_ceil(256));
+        let mut watermark = 0;
+        let mut verification = jillclimb_string_index::Verification::new(self.cursor.units);
         let mut count = 0usize;
-        let mut prior = None;
+        let mut roots = StringRoots::EMPTY;
         for at in 0..self.slot_count()? {
             input.check()?;
             let Entry::Unindexed(PendingString {
@@ -4513,25 +4572,30 @@ impl<H: HeapHost> Heap<H> {
                 .units
                 .get(offset(start)?..offset(end)?)
                 .ok_or(SnapshotError::Invalid)?;
-            let Some(index) = hash.rebuild(
+            let growth = offset(end.saturating_sub(watermark))?;
+            let Some(mut index) = hash.rebuild(
                 text,
-                prior,
+                roots,
                 |id| strings.indexed(id),
-                &mut remaining,
+                growth,
+                &mut verification,
                 || input.check(),
             )?
             else {
                 return Err(SnapshotError::Invalid);
             };
+            watermark = watermark.max(end);
+            roots.insert(StringId::new(at), &mut index, growth, text.len());
+            HeapSlot::link_string(self.slots.write()?, &index, StringId::new(at))?;
             *self.slot_mut(offset(at)?)? = Entry::String {
                 start,
                 end,
                 index,
                 validated: Validation::default(),
             };
-            prior = Some(StringId::new(at));
         }
-        Ok((remaining == 0 && count > 1).then_some(count))
+        self.cursor.roots = roots;
+        Ok(verification.needs_ranks().then_some(count))
     }
 
     /// Only pathological collision chains need this scratch. Sorting by
@@ -4609,9 +4673,7 @@ impl<H: HeapHost> Heap<H> {
             *keys.get_mut(kept).ok_or(Fault::Capacity)? = [len, start, rank_word(end)];
             kept = kept.checked_add(1).ok_or(Fault::Overflow)?;
         }
-        if kept == 0 {
-            return Ok(());
-        }
+        // Rebuild asks for ranks only for an equal-length, equal-hash pair.
         let keys = keys.get_mut(..kept).ok_or(Fault::Capacity)?;
         let units = self
             .units()?
@@ -4797,6 +4859,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Ranked(_)
                 | Entry::Indexed { .. }
+                | Entry::NamespaceOwner { .. }
                 | Entry::Visits(_)
                 | Entry::Unindexed(_) => {
                     return Err(SnapshotError::Invalid);
@@ -4886,38 +4949,60 @@ impl<H: HeapHost> Heap<H> {
         Ok(Entry::Parameter(cell, None))
     }
 
-    /// Each namespace belongs to one retained module. Only reordered
-    /// identities need a metered scan of the already validated prefix.
-    fn check_namespace_owner<R>(
-        &self,
+    /// A namespace has a fixed realm, prototype and extensibility. Its
+    /// unpublished slot has room for the exact ownership proof alongside
+    /// its variable fields. No extra storage is needed at the memory limit.
+    fn check_namespace_owners<R>(
+        &mut self,
         input: &mut Decoder<'_, H, R>,
-        object: &Object,
-        max_module: &mut Option<u32>,
-        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        let ObjectKind::ModuleNamespace { program, .. } = object.kind else {
-            return Ok(());
-        };
-        if object.realm != RealmId::PRIMARY || object.extensible || object.prototype.is_some() {
-            return Err(SnapshotError::Invalid);
-        }
-        external(object.kind)?;
-        if max_module.is_none_or(|id| program > id) {
-            *max_module = Some(program);
-            return Ok(());
-        }
-        for slot in self.slots()? {
+        let mut owners = Claims::default();
+        for index in 0..self.cursor.slots {
             input.check()?;
-            if let Entry::Object(Object {
-                kind: ObjectKind::ModuleNamespace { program: id, .. },
+            let Entry::Object(Object {
+                kind: ObjectKind::ModuleNamespace { program, exports },
+                last,
+                private,
                 ..
-            }) = slot.0
-                && program == id
+            }) = self.slot(encode(index)?)?
+            else {
+                continue;
+            };
+            let proof = owners.insert_at(self, input, encode(index)?, [program, 0, 0], None)?;
+            *self.slot_mut(index)? = Entry::NamespaceOwner {
+                proof,
+                exports,
+                last,
+                private,
+            };
+        }
+        for index in 0..self.cursor.slots {
+            input.check()?;
+            let entry = self.slot_mut(index)?;
+            if let Entry::NamespaceOwner {
+                proof:
+                    Proof {
+                        key: [program, _, _],
+                        ..
+                    },
+                exports,
+                last,
+                private,
+            } = *entry
             {
-                return Err(SnapshotError::Invalid);
+                *entry = Entry::Object(Object {
+                    realm: RealmId::PRIMARY,
+                    kind: ObjectKind::ModuleNamespace { program, exports },
+                    prototype: None,
+                    state: ObjectState::Unchecked,
+                    restore_link: RealmId::PRIMARY.index(),
+                    extensible: false,
+                    last,
+                    private,
+                });
             }
         }
         Ok(())
@@ -6636,6 +6721,20 @@ impl Keys {
         Ok(())
     }
 
+    /// Settle the previous property's work before advancing the cursor.
+    pub async fn next_funded<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.enter(host).await?;
+        self.next(host, budget, heap)
+    }
+
     /// The caller must re-read the descriptor after every guest effect.
     pub fn next<H>(
         &mut self,
@@ -6882,6 +6981,78 @@ impl Keys {
     }
 }
 
+/// Integer-indexed objects cannot store array indices as ordinary
+/// properties. Their other strings and symbols appear in creation order.
+/// Walk the newest-first chain once and fill each disjoint range backwards.
+pub struct ViewKeys {
+    stored: StoredViewKeys,
+    indices: Range<u32>,
+    names: Range<u32>,
+    symbols: Range<u32>,
+}
+
+impl ViewKeys {
+    /// No guest code may run between sizing and filling the private array.
+    pub async fn next<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Option<(u32, PropertyKey)>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Some(i) = self.indices.next() {
+            budget.charge_fuel(host, 1).await?;
+            let name = heap.intern_index(host, budget, i)?;
+            return Ok(Some((i, PropertyKey::String(name))));
+        }
+        let Some(key) = pin!(self.stored.next(host, budget, heap)).await? else {
+            return if self.names.is_empty() && self.symbols.is_empty() {
+                Ok(None)
+            } else {
+                Err(Fault::InvalidState)
+            };
+        };
+        let index = match key {
+            PropertyKey::String(_) => self.names.next_back(),
+            PropertyKey::Symbol(_) => self.symbols.next_back(),
+        }
+        .ok_or(Fault::InvalidState)?;
+        Ok(Some((index, key)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StoredViewKeys {
+    id: ObjectId,
+    next: Option<u32>,
+}
+
+impl StoredViewKeys {
+    async fn next<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        while let Some(index) = self.next {
+            budget.charge_fuel(host, 1).await?;
+            let Entry::Property(property) = heap.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            self.next = property.previous_for(self.id, index)?;
+            if property.descriptor.is_some() {
+                return Ok(Some(property.key));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Cursor over own keys in ECMAScript order. The cursor contains no
 /// borrowed data or hidden storage and only applies to its original heap.
 #[derive(Clone, Copy)]
@@ -7116,6 +7287,7 @@ pub struct Strings<'a> {
     slots: &'a [HeapSlot],
     units: &'a [u16],
     last: Option<StringId>,
+    roots: StringRoots,
 }
 
 impl<'a> Strings<'a> {
@@ -7174,10 +7346,8 @@ impl<'a> Strings<'a> {
                 return Err(Fault::InvalidState);
             }
             Some(jillclimb_string_unit::id(unit))
-        } else if let Some(last) = self.last
-            && text.len() <= self.units.len()
-        {
-            Index::find_iter(&text, last, |id| self.indexed(id), work)?
+        } else if self.last.is_some() && text.len() <= self.units.len() {
+            Index::find_iter(&text, self.roots, |id| self.indexed(id), work)?
         } else {
             None
         };
@@ -7284,7 +7454,7 @@ impl<'a> Strings<'a> {
         if let [unit] = text {
             return Ok(Placement::Existing(jillclimb_string_unit::id(*unit)));
         }
-        pin!(Index::search_funded(host, budget, text, self.last, |id| {
+        pin!(Index::search_funded(host, budget, text, self.roots, |id| {
             self.indexed(id)
         }))
         .await
@@ -7332,7 +7502,7 @@ impl<'a> Strings<'a> {
         Index::search(
             prefix.map(|p| (p.index, p.units)),
             units,
-            self.last,
+            self.roots,
             |id| self.indexed(id),
             work,
         )
@@ -7370,11 +7540,19 @@ enum Suffix {
     Append(StringId),
 }
 
+/// The write boundary also determines whether relocation preserves every
+/// unpublished slot. Reserved transactions can hold scratch at the far end.
+#[derive(Clone, Copy)]
+enum Floor {
+    Reserved(usize),
+    Prefix(usize),
+}
+
 #[must_use]
 pub struct Batch<'a, H: HeapHost> {
     heap: &'a mut Heap<H>,
     cursor: Cursor,
-    floor: Option<usize>,
+    floor: Option<Floor>,
 }
 
 impl<'a, H: HeapHost> Batch<'a, H> {
@@ -7591,7 +7769,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok(move || {
             object.kind = kind;
             *rollback = end;
-            *floor = Some(end.slots);
+            *floor = Some(Floor::Reserved(end.slots));
         })
     }
 
@@ -7912,7 +8090,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
     }
 
     /// The first evaluation publishes the frozen arrays and their site together.
-    pub fn commit_template(
+    pub async fn commit_template(
         self,
         host: &H,
         budget: &mut Budget,
@@ -7922,13 +8100,31 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         budget.charge(host, Resource::Fuel, 1)?;
         self.heap.writable(offset(value.index())?)?;
         if self.heap.realm_of(value)? != self.heap.realm()
-            || self.heap.template(host, budget, site)?.is_some()
-            || !matches!(self.heap.kind(value)?, ObjectKind::Array { .. })
-            || !self
-                .heap
-                .test_integrity(host, budget, value, Integrity::Frozen)?
+            || pin!(self.heap.template(host, budget, site))
+                .await?
+                .is_some()
+            || !matches!(
+                self.heap.kind(value)?,
+                ObjectKind::Array {
+                    writable: false,
+                    ..
+                }
+            )
         {
             return Err(Fault::InvalidState);
+        }
+        budget.charge_fuel(host, 1).await?;
+        let object = self.heap.object(value)?;
+        object.check_ordinary_elements()?;
+        if object.extensible {
+            return Err(Fault::InvalidState);
+        }
+        let mut next = object.last;
+        while let Some(index) = next {
+            budget.charge_fuel(host, 1).await?;
+            if !self.heap.check_integrity(value, index, true, &mut next)? {
+                return Err(Fault::InvalidState);
+            }
         }
         let entry = Entry::Template {
             site,
@@ -8109,6 +8305,21 @@ enum Declaration {
 }
 
 impl HeapSlot {
+    /// Forward hints never confer visibility. A rolled-back split has
+    /// no corresponding back edge in the published heap.
+    fn link_string<E>(slots: &mut [Self], child: &Index, id: StringId) -> Result<(), Fault<E>> {
+        if let Some(parent) = child.parent() {
+            let slot = slots
+                .get_mut(offset(parent.index())?)
+                .ok_or(Fault::Capacity)?;
+            let Entry::String { index, .. } = &mut slot.0 else {
+                return Err(Fault::InvalidState);
+            };
+            index.link(child, id)?;
+        }
+        Ok(())
+    }
+
     fn global_change<'a, E>(
         &self,
         slots: &'a mut [Self],
@@ -8154,6 +8365,7 @@ struct Cursor {
     parameters: u32,
     units: usize,
     last_string: Option<StringId>,
+    roots: StringRoots,
     last_template: Option<u32>,
     last_field: Option<u32>,
 }
@@ -8452,6 +8664,34 @@ struct PrivateProof {
     stamped: bool,
 }
 
+/// Increasing program IDs prove uniqueness without building an index.
+#[derive(Default)]
+struct NamespaceOwners {
+    last: Option<u32>,
+    reordered: bool,
+}
+
+impl NamespaceOwners {
+    fn note<E, R>(
+        &mut self,
+        object: &Object,
+        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<E, R>>,
+    ) -> Result<(), SnapshotError<E, R>> {
+        let ObjectKind::ModuleNamespace { program, .. } = object.kind else {
+            return Ok(());
+        };
+        if object.realm != RealmId::PRIMARY || object.extensible || object.prototype.is_some() {
+            return Err(SnapshotError::Invalid);
+        }
+        external(object.kind)?;
+        self.reordered |= self
+            .last
+            .replace(program)
+            .is_some_and(|last| last >= program);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Claims {
     root: Option<u32>,
@@ -8469,7 +8709,21 @@ impl Claims {
         H: HeapHost,
         R: Reader,
     {
-        let id = encode(heap.cursor.slots)?;
+        self.insert_at(heap, input, encode(heap.cursor.slots)?, key, stamp)
+    }
+
+    fn insert_at<H, R>(
+        &mut self,
+        heap: &mut Heap<H>,
+        input: &mut Decoder<'_, H, R>,
+        id: u32,
+        key: [u32; 3],
+        stamp: Option<NonZeroU32>,
+    ) -> Result<Proof, SnapshotError<H::Error, R::Error>>
+    where
+        H: HeapHost,
+        R: Reader,
+    {
         let proof = Proof {
             key,
             ..Proof::default()
@@ -8500,6 +8754,7 @@ impl Claims {
                 &mut node.children
             } else {
                 let (Entry::ForInKey(_, node)
+                | Entry::NamespaceOwner { proof: node, .. }
                 | Entry::Template { proof: node, .. }
                 | Entry::RegisteredSymbol(_, node)) = entry
                 else {
@@ -8530,6 +8785,12 @@ enum Entry {
     #[default]
     Empty,
     // Only permitted in temporary storage, never in the serialized heap.
+    NamespaceOwner {
+        proof: Proof,
+        exports: Option<u32>,
+        last: Option<u32>,
+        private: Option<NonZeroU32>,
+    },
     Visits(Visits),
     Pending(PropertyKey, Option<Partial>),
     Ranked((Rank, PropertyKey)),
@@ -8601,6 +8862,7 @@ impl Entry {
             Self::Empty
             | Self::Pending(..)
             | Self::Indexed { .. }
+            | Self::NamespaceOwner { .. }
             | Self::Visits(_)
             | Self::Ranked(_)
             | Self::Unindexed(_) => {
@@ -9121,15 +9383,28 @@ impl<H: HeapHost> Heap<H> {
         let mut next = object.last;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Property(property) = self.slot(index)? else {
-                return Err(Fault::InvalidState);
-            };
-            next = property.previous_for(id, index)?;
-            if let Some(d) = property.descriptor
-                && (d.configurable || frozen && matches!(d.kind, Kind::Data { writable: true, .. }))
-            {
+            if !self.check_integrity(id, index, frozen, &mut next)? {
                 return Ok(false);
             }
+        }
+        Ok(true)
+    }
+
+    fn check_integrity(
+        &self,
+        id: ObjectId,
+        index: u32,
+        frozen: bool,
+        next: &mut Option<u32>,
+    ) -> Result<bool, Fault<H::Error>> {
+        let Entry::Property(property) = self.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        *next = property.previous_for(id, index)?;
+        if let Some(d) = property.descriptor
+            && (d.configurable || frozen && matches!(d.kind, Kind::Data { writable: true, .. }))
+        {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -9359,6 +9634,7 @@ impl Property {
             slots,
             units,
             last: None,
+            roots: StringRoots::EMPTY,
         };
         Ok(array_index(strings.get(id).ok_or(Fault::InvalidState)?))
     }
@@ -9450,14 +9726,30 @@ fn compact_strings(
             *start = frontier;
             *end = frontier;
         }
+        // Use the same growth in allocation order as a restored heap,
+        // even when an earlier view extends beyond this one.
+        let growth = offset(end.saturating_sub(frontier))?;
         frontier = frontier.max(*end);
+        let text = units
+            .get(offset(*start)?..offset(*end)?)
+            .ok_or(Fault::Capacity)?;
         let strings = Strings {
             slots: prefix,
             units,
             last: cursor.last_string,
+            roots: cursor.roots,
         };
-        *index = index.rebuild(strings.last, |id| strings.indexed(id), || gc.check())?;
-        cursor.last_string = Some(StringId::new(encode(i)?));
+        let id = StringId::new(encode(i)?);
+        *index = index.relocate(
+            text,
+            cursor.roots,
+            |id| strings.indexed(id),
+            growth,
+            || gc.check(),
+        )?;
+        cursor.roots.insert(id, index, growth, text.len());
+        HeapSlot::link_string(prefix, index, id)?;
+        cursor.last_string = Some(id);
     }
     Ok(())
 }

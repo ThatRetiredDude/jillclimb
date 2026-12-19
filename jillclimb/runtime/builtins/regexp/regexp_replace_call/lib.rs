@@ -1,6 +1,7 @@
 //! Resumable execution of `RegExp.prototype[Symbol.replace]`.
 #![no_std]
 
+use core::ops::ControlFlow;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
@@ -247,25 +248,34 @@ where
         return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
     }
     match resume.0 {
-        After::Native(next) => {
-            let step = pin!(jillclimb_regexp_replace_native::resume(
-                host, budget, heap, registers, next, result
+        After::Native(next) => pin!(jillclimb_regexp_replace_native::resume(
+            host, budget, heap, registers, next, result
+        ))
+        .await
+        .map(|step| step.map_resume(|next| Resume(After::Native(next)))),
+        After::Results(next) => pin!(jillclimb_regexp_replace_results::resume(
+            host, budget, heap, registers, next, result
+        ))
+        .await
+        .map(|step| step.map_resume(|next| Resume(After::Results(next)))),
+        After::Collect(mut current, pending) => {
+            // Finish the pending step before driving any more guest coercions.
+            // Keeping both futures live would overlap their native stacks.
+            let action = match pin!(resume_collection(
+                host,
+                budget,
+                heap,
+                registers,
+                &mut current,
+                pending,
+                value
             ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(After::Native(next))))
-        }
-        After::Results(next) => {
-            let step = pin!(jillclimb_regexp_replace_results::resume(
-                host, budget, heap, registers, next, result
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(After::Results(next))))
-        }
-        After::Collect(current, pending) => {
-            pin!(resume_collection(
-                host, budget, heap, registers, current, pending, value
-            ))
-            .await
+            .await?
+            {
+                ControlFlow::Break(step) => return Ok(step),
+                ControlFlow::Continue(action) => action,
+            };
+            pin!(drive(host, budget, heap, current, action)).await
         }
     }
 }
@@ -275,10 +285,10 @@ async fn resume_collection<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     registers: &mut [Value],
-    mut current: Replace,
+    current: &mut Replace,
     pending: Pending,
     value: Value,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+) -> Result<ControlFlow<WorkStep<Resume>, Action>, Fault<H::Error>>
 where
     H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
@@ -299,7 +309,7 @@ where
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(current.waiting(field, step));
+                return Ok(ControlFlow::Break(current.waiting(field, step)));
             };
             current.receive(host, budget, heap, field, value)?
         }
@@ -313,12 +323,12 @@ where
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(current.pending(step));
+                return Ok(ControlFlow::Break(current.pending(step)));
             };
             current.executed(host, budget, heap, value)?
         }
     };
-    pin!(drive(host, budget, heap, current, action)).await
+    Ok(ControlFlow::Continue(action))
 }
 
 async fn drive<H>(

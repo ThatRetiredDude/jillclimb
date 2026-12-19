@@ -40,3 +40,11 @@ fn data_attributes_have_no_value() {
         "E0026",
     );
 }
+
+/// An array builder cannot overlap the output ranges or replay a cursor.
+#[test]
+fn view_keys_have_one_owner() {
+    let client = "pub fn fill(keys: jillclimb_heap::ViewKeys) { drop(keys); }";
+    check(client, "drop(keys);", "drop(keys); drop(keys);", "E0382");
+    check(client, "drop(keys);", "let _ = keys.names;", "E0616");
+}

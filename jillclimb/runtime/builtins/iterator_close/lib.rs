@@ -5,7 +5,7 @@
 use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_iterator_record::Closing;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -15,56 +15,85 @@ pub struct Resume {
 }
 
 impl Resume {
-    pub fn resume<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        result: Result<Value, Value>,
-        at: impl Fn(u32) -> Result<Option<ObjectId>, Fault<H::Error>>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let step = self.closing.resume(host, budget, heap, result)?;
-        match step {
-            CallStep::Complete(completion) => {
-                begin(host, budget, heap, self.remaining, completion, at)
-            }
-            CallStep::Call { .. } | CallStep::Forward { .. } => {
-                Ok(step.map_resume(|closing| Self { closing, ..self }))
-            }
+    pub const fn resume(self, result: Result<Value, Value>) -> CloseAll {
+        CloseAll {
+            remaining: self.remaining,
+            state: State::Returned(self.closing, result),
         }
     }
 }
 
-/// The caller retains the input list. Finished inputs have no object
-/// and are skipped. Identical objects in distinct live records each close.
-pub fn begin<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    count: u32,
-    mut completion: BuiltinStep,
-    at: impl Fn(u32) -> Result<Option<ObjectId>, Fault<H::Error>>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.check(host)?;
-    for remaining in (0..count).rev() {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let Some(object) = at(remaining)? else {
-            continue;
-        };
-        let step = Closing::begin(host, budget, heap, object, completion)?;
-        match step {
-            CallStep::Complete(outcome) => completion = outcome,
-            CallStep::Call { .. } | CallStep::Forward { .. } => {
-                return Ok(step.map_resume(|closing| Resume { remaining, closing }));
-            }
+/// Only an outstanding method lookup or call can resume a close. Each
+/// native run borrows the input list and the heap until the next guest call.
+#[must_use]
+pub struct CloseAll {
+    remaining: u32,
+    state: State,
+}
+
+enum State {
+    Start(BuiltinStep),
+    Returned(Closing, Result<Value, Value>),
+}
+
+impl CloseAll {
+    pub const fn new(count: u32, completion: BuiltinStep) -> Self {
+        Self {
+            remaining: count,
+            state: State::Start(completion),
         }
     }
-    budget.check(host)?;
-    Ok(CallStep::Complete(completion))
+
+    pub async fn run<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        at: impl Fn(u32) -> Result<Option<ObjectId>, Fault<H::Error>>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let mut completion = match self.state {
+            State::Start(value) => value,
+            State::Returned(closing, result) => {
+                let step = closing.resume(host, budget, heap, result)?;
+                match step {
+                    CallStep::Complete(value) => value,
+                    CallStep::Call { .. } | CallStep::Forward { .. } => {
+                        return Ok(step.map_resume(|closing| Resume {
+                            remaining: self.remaining,
+                            closing,
+                        }));
+                    }
+                }
+            }
+        };
+        // A completed lookup that made no guest call is idempotent on
+        // the borrowed heap. Never retain this fact across a getter, trap
+        // or return method. Identical live records still call it separately.
+        let mut completed = None;
+        for remaining in (0..self.remaining).rev() {
+            budget.charge_fuel(host, 1).await?;
+            let Some(object) = at(remaining)? else {
+                continue;
+            };
+            if completed == Some(object) {
+                continue;
+            }
+            let step = Closing::begin(host, budget, heap, object, completion)?;
+            match step {
+                CallStep::Complete(outcome) => {
+                    completed = Some(object);
+                    completion = outcome;
+                }
+                CallStep::Call { .. } | CallStep::Forward { .. } => {
+                    return Ok(step.map_resume(|closing| Resume { remaining, closing }));
+                }
+            }
+        }
+        budget.check(host)?;
+        Ok(CallStep::Complete(completion))
+    }
 }

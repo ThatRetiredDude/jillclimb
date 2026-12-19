@@ -260,8 +260,7 @@ where
 {
     let meta = program.function(initializer)?;
     if !program.function(class)?.kind.is_class()
-        || !(meta.kind == FunctionKind::Initializer
-            || (!instance && meta.kind == FunctionKind::Method))
+        || !(meta.kind == FunctionKind::Initializer || (!instance && meta.is_class_initializer()))
     {
         return None;
     }

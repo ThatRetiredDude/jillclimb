@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "paired_realms",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = glob(["*.varint"]),
+    visibility = [
+        "//tests/suites/compatibility:__pkg__",
+        "//tests/suites/wasm_js_snapshot:__pkg__",
+    ],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

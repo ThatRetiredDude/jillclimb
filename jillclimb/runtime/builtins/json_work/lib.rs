@@ -13,7 +13,7 @@ use jillclimb_bigint_store::View;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_heap_storage::Storage;
 use jillclimb_json::{Record, Slot};
-use jillclimb_json_output::{Part, Walk};
+use jillclimb_json_output::{ListedName, Part, Walk};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -419,6 +419,7 @@ pub enum Entry {
     Empty,
     Parsed(Record<Original>),
     Key(Key),
+    Listed(Key, ListedName, [Option<NonZeroUsize>; 2]),
     Part(Part),
     Visit(Visit),
     Walk(Walk),

@@ -12,6 +12,7 @@ use jillclimb_coerce::{Text as Spelling, to_number, to_number_in};
 use jillclimb_heap::{Generate, Heap, HeapHost, ObjectKind, Strings, UnitWriter};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::{Length, array_length};
+use jillclimb_number_parse::StringNumber;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_strings::{Search, Text, Trim};
 use jillclimb_to_object::get_prototype_from_constructor;
@@ -136,10 +137,10 @@ impl<H: HeapHost> Context<'_, H> {
             return self.string_value(call.receiver).map(Input::Ready);
         }
         if method == StringMethod::FromCharCode {
-            return self.codes(call.args, Codes::Units).map(Input::Ready);
+            return Ok(Input::Codes(Codes::Units));
         }
         if method == StringMethod::FromCodePoint {
-            return self.codes(call.args, Codes::Points).map(Input::Ready);
+            return Ok(Input::Codes(Codes::Points));
         }
         if method == StringMethod::Next {
             return self.next(call.receiver).map(Input::Ready);
@@ -201,15 +202,16 @@ impl<H: HeapHost> Context<'_, H> {
         }))
     }
 
-    fn codes(&mut self, args: &[Value], codes: Codes) -> Result<Action, Fault<H::Error>> {
+    async fn codes(&mut self, args: &[Value], codes: Codes) -> Result<Action, Fault<H::Error>> {
+        let mut numbers = CodeNumbers::new(self.heap.strings()?);
         let mut length = 0_usize;
         for &arg in args {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             // Both passes below must be free of observable conversions.
             if matches!(arg, Value::Object(_)) {
                 return Err(Fault::Unsupported);
             }
-            let Some(number) = to_number(self.host, self.budget, self.heap, arg)? else {
+            let Some(number) = pin!(numbers.convert(self.host, self.budget, arg)).await? else {
                 return Ok(TYPE);
             };
             let Some(point) = codes.point(number) else {
@@ -595,6 +597,7 @@ struct Pair {
 
 enum Input {
     Ready(Action),
+    Codes(Codes),
     Convert(Value),
     Symbol(SymbolId),
 }
@@ -692,6 +695,51 @@ impl Codes {
             Self::Points => array_length(number)?,
         };
         CodePoint::new(value)
+    }
+}
+
+/// The last immutable string conversion within one operand pass. Guest
+/// coercions still run separately and each argument pays for its own visit.
+pub struct CodeNumbers<'a> {
+    strings: Strings<'a>,
+    previous: Option<(StringId, f64)>,
+}
+
+impl<'a> CodeNumbers<'a> {
+    pub const fn new(strings: Strings<'a>) -> Self {
+        Self {
+            strings,
+            previous: None,
+        }
+    }
+
+    pub async fn convert<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        arg: Value,
+    ) -> Result<Option<f64>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let Value::String(id) = arg else {
+            return to_number_in(host, budget, self.strings, arg);
+        };
+        if let Some((previous, value)) = self.previous
+            && previous == id
+        {
+            return Ok(Some(value));
+        }
+        let mut number = StringNumber::start();
+        for &unit in self.strings.get(id).ok_or(Fault::InvalidState)? {
+            budget.charge_fuel(host, 1).await?;
+            if !number.push(unit) {
+                break;
+            }
+        }
+        let value = number.finish();
+        self.previous = Some((id, value));
+        Ok(Some(value))
     }
 }
 
@@ -820,9 +868,10 @@ impl<H: Host> Writer<'_, '_, H> {
         codes: Codes,
         args: &[Value],
     ) -> Result<(), Fault<H::Error>> {
+        let mut numbers = CodeNumbers::new(strings);
         let mut pair = [0; 2];
         for &arg in args {
-            let Some(value) = to_number_in(self.host, self.budget, strings, arg)? else {
+            let Some(value) = pin!(numbers.convert(self.host, self.budget, arg)).await? else {
                 return Err(Fault::InvalidState);
             };
             let Some(point) = codes.point(value) else {
@@ -970,6 +1019,7 @@ where
 
     let action = match ctx.start(method, call)? {
         Input::Ready(action) => action,
+        Input::Codes(codes) => pin!(ctx.codes(call.args, codes)).await?,
         Input::Symbol(id) => {
             let id = pin!(jillclimb_symbol_builtin::descriptive_string(
                 host, ctx.budget, ctx.heap, id

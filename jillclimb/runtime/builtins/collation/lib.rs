@@ -3,9 +3,11 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::pin::pin;
 
 use jillclimb_collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
-use jillclimb_normalize::{Form, combining_class};
+use jillclimb_language_tag::{Work, synchronous};
+use jillclimb_normalize::{CLASS_COUNT, Form, combining_class};
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_utf16::CodePoint;
 use jillclimb_wide_primary::{HAN, Wide};
@@ -68,15 +70,15 @@ impl Ducet {
         let mut guard = budget.reserve(host, Resource::MemoryBytes, size_of_val(scratch))?;
         // A synchronous scan cannot produce a host error. Widen once,
         // after all per-unit and final cancellation checks have returned.
-        Profile::Ducet(self)
-            .compare(left, right, scratch, || {
-                guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
-            })
-            .and_then(|order| {
-                guard.poll(host).map_err(Stop::fault)?;
-                Ok(order)
-            })
-            .map_err(Fault::widen)
+        synchronous(Profile::Ducet(self).compare(left, right, scratch, &mut || {
+            guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
+        }))
+        .unwrap_or(Err(Fault::InvalidState))
+        .and_then(|order| {
+            guard.poll(host).map_err(Stop::fault)?;
+            Ok(order)
+        })
+        .map_err(Fault::widen)
     }
 }
 
@@ -86,16 +88,20 @@ enum Profile {
 }
 
 impl Profile {
-    fn compare<E>(
+    async fn compare<E>(
         self,
         left: &[u16],
         right: &[u16],
         scratch: &mut [u16],
-        mut step: impl FnMut() -> Result<(), Fault<E>>,
+        step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<Ordering, Fault<E>> {
-        let used = Form::Nfd.write(left, scratch, &mut step).map_err(fault)?;
+        let used = pin!(Form::Nfd.run(left, Some(scratch), step))
+            .await
+            .map_err(fault)?;
         let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
-        let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
+        let used = pin!(Form::Nfd.run(right, Some(b), step))
+            .await
+            .map_err(fault)?;
         let (settings, variable_mask, fallback) = match self {
             Self::Cldr(settings) => (
                 settings,
@@ -108,7 +114,7 @@ impl Profile {
                 }
                 // S3.10 uses the original NFD sequence. Save the tie
                 // breaker before bringing discontiguous contractions together.
-                let fallback = identical(a, b, &mut step)?;
+                let fallback = pin!(identical(a, b, step)).await?;
                 let mask = match mode {
                     Ducet::NonIgnorable => 0,
                     Ducet::Shifted => 8,
@@ -121,8 +127,6 @@ impl Profile {
             Self::Cldr(settings) => Tables::new(settings.order),
             Self::Ducet(_) => Tables::ROOT,
         };
-        contract(a, tables, &mut step)?;
-        contract(b, tables, &mut step)?;
         let levels: &[Level] = match settings.sensitivity {
             Sensitivity::Base => &[Level::Primary],
             Sensitivity::Accent => &[Level::Primary, Level::Secondary],
@@ -139,8 +143,8 @@ impl Profile {
             let mut a = Weights::new(a, variable_mask);
             let mut b = Weights::new(b, variable_mask);
             loop {
-                let x = a.next(settings, tables, level, &mut step)?;
-                let y = b.next(settings, tables, level, &mut step)?;
+                let x = pin!(a.next(settings, tables, level, step)).await?;
+                let y = pin!(b.next(settings, tables, level, step)).await?;
                 match x.cmp(&y) {
                     Ordering::Equal if x.is_none() => break,
                     Ordering::Equal => {}
@@ -228,8 +232,162 @@ impl Tables {
     }
 }
 
+/// UTS #10 S2.1 operates on NFD. Each nonzero class occupies one
+/// contiguous run, and only its first remaining point is unblocked.
+/// Keep those runs as slices instead of rotating matched points across
+/// all the skipped marks. The ordinary contiguous path needs no scan.
+struct Input<'a> {
+    tail: &'a [u16],
+    marks: [&'a [u16]; CLASS_COUNT],
+    count: usize,
+}
+
+impl<'a> Input<'a> {
+    const fn new(tail: &'a [u16]) -> Self {
+        Self {
+            tail,
+            marks: [&[]; CLASS_COUNT],
+            count: 0,
+        }
+    }
+
+    fn spans(&self) -> impl Iterator<Item = &'a [u16]> {
+        self.marks
+            .iter()
+            .copied()
+            .take(self.count)
+            .chain([self.tail])
+    }
+
+    fn first(&self) -> Option<CodePoint> {
+        self.spans().find_map(|span| CodePoint::at(span, 0))
+    }
+
+    fn consume<E>(&mut self, mut width: usize) -> Result<(), Fault<E>> {
+        for span in self
+            .marks
+            .iter_mut()
+            .take(self.count)
+            .chain([&mut self.tail])
+        {
+            let used = width.min(span.len());
+            *span = span.get(used..).ok_or(Fault::InvalidState)?;
+            width = width.checked_sub(used).ok_or(Fault::Overflow)?;
+            if width == 0 {
+                break;
+            }
+        }
+        if width != 0 {
+            return Err(Fault::InvalidState);
+        }
+        if self
+            .marks
+            .iter()
+            .take(self.count)
+            .all(|span| span.is_empty())
+        {
+            self.count = 0;
+        }
+        Ok(())
+    }
+
+    /// An unmapped prefix consumes nothing until a descendant matches.
+    /// Lookahead is bounded by the depth of the generated trie.
+    fn contiguous<E>(
+        &self,
+        mut node: Node,
+        step: &mut impl Work<Error = Fault<E>>,
+    ) -> Result<Option<(Node, usize)>, Fault<E>> {
+        let mut width = 0usize;
+        for mut span in self.spans() {
+            while let Some(point) = CodePoint::at(span, 0) {
+                step.tick()?;
+                let Some(child) = Node::get(node.id, point) else {
+                    return Ok(None);
+                };
+                width = width.checked_add(point.width()).ok_or(Fault::Overflow)?;
+                if child.id != child.end {
+                    return Ok(Some((child, width)));
+                }
+                if !child.extends {
+                    return Ok(None);
+                }
+                node = child;
+                span = span.get(point.width()..).ok_or(Fault::InvalidState)?;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn index_marks<E>(
+        &mut self,
+        step: &mut impl Work<Error = Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        while let Some(first) = CodePoint::at(self.tail, 0) {
+            let class = combining_class(first.value());
+            if class == 0 {
+                break;
+            }
+            let mut end = 0usize;
+            while let Some(point) = CodePoint::at(self.tail, end) {
+                step.step().await?;
+                if combining_class(point.value()) != class {
+                    break;
+                }
+                end = end.checked_add(point.width()).ok_or(Fault::Overflow)?;
+            }
+            let (group, tail) = self.tail.split_at_checked(end).ok_or(Fault::InvalidState)?;
+            *self.marks.get_mut(self.count).ok_or(Fault::Capacity)? = group;
+            self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+            self.tail = tail;
+        }
+        Ok(())
+    }
+
+    async fn contract<E>(
+        &mut self,
+        mut node: Node,
+        step: &mut impl Work<Error = Fault<E>>,
+    ) -> Result<Node, Fault<E>> {
+        while node.extends {
+            if let Some((child, width)) = self.contiguous(node, step)? {
+                self.consume(width)?;
+                node = child;
+                continue;
+            }
+            if self.count == 0 {
+                pin!(self.index_marks(step)).await?;
+            }
+            let mut groups = self
+                .marks
+                .iter_mut()
+                .take(self.count)
+                .filter(|group| !group.is_empty());
+            // The failed contiguous match blocks its entire class.
+            groups.next();
+            for group in groups {
+                while let Some(point) = CodePoint::at(group, 0) {
+                    step.step().await?;
+                    let Some(child) =
+                        Node::get(node.id, point).filter(|child| child.id != child.end)
+                    else {
+                        break;
+                    };
+                    *group = group.get(point.width()..).ok_or(Fault::InvalidState)?;
+                    node = child;
+                    if !node.extends {
+                        return Ok(node);
+                    }
+                }
+            }
+            break;
+        }
+        Ok(node)
+    }
+}
+
 struct Weights<'a> {
-    units: &'a [u16],
+    input: Input<'a>,
     pending: Pending<'a>,
     previous: Option<u16>,
     variable_mask: u8,
@@ -239,7 +397,7 @@ struct Weights<'a> {
 impl<'a> Weights<'a> {
     const fn new(units: &'a [u16], variable_mask: u8) -> Self {
         Self {
-            units,
+            input: Input::new(units),
             pending: Pending::Elements(&[], 0),
             previous: None,
             variable_mask,
@@ -247,12 +405,12 @@ impl<'a> Weights<'a> {
         }
     }
 
-    fn next<E>(
+    async fn next<E>(
         &mut self,
         settings: Settings,
         tables: Tables,
         level: Level,
-        step: &mut impl FnMut() -> Result<(), Fault<E>>,
+        step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
         let reorder = if level == Level::Primary {
             tables.scripts
@@ -260,7 +418,7 @@ impl<'a> Weights<'a> {
             None
         };
         loop {
-            step()?;
+            step.step().await?;
             match self.pending {
                 Pending::Elements([first, rest @ ..], after) => {
                     self.pending = Pending::Elements(rest, after);
@@ -306,16 +464,18 @@ impl<'a> Weights<'a> {
                 }
                 Pending::Elements([], _) => {}
             }
-            let Some(point) = CodePoint::at(self.units, 0) else {
+            let Some(point) = self.input.first() else {
                 return Ok(None);
             };
             let previous = self.previous.take();
             let node = tables.first(point);
             if settings.numeric && node.is_some_and(|node| node.digit < 10) {
                 self.shifted = false;
-                return self.number(settings.case_first, level, step).map(Some);
+                return pin!(self.number(settings.case_first, level, step))
+                    .await
+                    .map(Some);
             }
-            self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
+            self.input.consume(point.width())?;
             let Some(mut node) = node else {
                 if tables.local == Some(Tailoring::KOREAN)
                     && let Some(expansion) = Pending::hanja(point)
@@ -354,13 +514,12 @@ impl<'a> Weights<'a> {
                 // contains these starters, as checked by the builder.
                 self.previous = Some(node.id);
                 if previous == self.previous {
-                    step()?;
+                    step.step().await?;
                     node = Node::get(node.id, point).ok_or(Fault::InvalidState)?;
                 }
             }
-            while let Some((next, end)) = node.extend(self.units, 0, step)? {
-                node = next;
-                self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
+            if node.extends {
+                node = pin!(self.input.contract(node, step)).await?;
             }
             let elements = ELEMENTS
                 .get(usize::from(node.id)..usize::from(node.end))
@@ -369,17 +528,17 @@ impl<'a> Weights<'a> {
         }
     }
 
-    fn number<E>(
+    async fn number<E>(
         &mut self,
         case: CaseFirst,
         level: Level,
-        step: &mut impl FnMut() -> Result<(), Fault<E>>,
+        step: &mut impl Work<Error = Fault<E>>,
     ) -> Result<Weight, Fault<E>> {
         let mut start = 0;
         let mut end = 0usize;
         let mut length = 0usize;
-        while let Some(point) = CodePoint::at(self.units, end) {
-            step()?;
+        while let Some(point) = CodePoint::at(self.input.tail, end) {
+            step.step().await?;
             let Some(digit) = Node::digit(point) else {
                 break;
             };
@@ -390,8 +549,8 @@ impl<'a> Weights<'a> {
                 length = length.checked_add(1).ok_or(Fault::Overflow)?;
             }
         }
-        let digits = self.units.get(start..end).ok_or(Fault::InvalidState)?;
-        self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
+        let digits = self.input.tail.get(start..end).ok_or(Fault::InvalidState)?;
+        self.input.tail = self.input.tail.get(end..).ok_or(Fault::InvalidState)?;
         if level == Level::Primary {
             self.pending = Pending::Digits(digits);
             // Numeric runs sort immediately before decimal digit primaries.
@@ -519,31 +678,6 @@ struct Node {
 }
 
 impl Node {
-    /// An incomplete prefix consumes nothing until a mapped descendant
-    /// matches. This keeps the last complete match on a truncated sequence.
-    fn extend<E>(
-        mut self,
-        units: &[u16],
-        mut at: usize,
-        step: &mut impl FnMut() -> Result<(), Fault<E>>,
-    ) -> Result<Option<(Self, usize)>, Fault<E>> {
-        while self.extends {
-            let Some(point) = CodePoint::at(units, at) else {
-                break;
-            };
-            step()?;
-            let Some(next) = Self::get(self.id, point) else {
-                break;
-            };
-            at = at.checked_add(point.width()).ok_or(Fault::Overflow)?;
-            if next.id != next.end {
-                return Ok(Some((next, at)));
-            }
-            self = next;
-        }
-        Ok(None)
-    }
-
     fn get(parent: u16, point: CodePoint) -> Option<Self> {
         let index = NODES
             .binary_search_by_key(&(parent, point.value()), |&[a, b, c, d, e, f, ..]| {
@@ -572,8 +706,19 @@ pub fn capacity<E>(
     right: &[u16],
     mut step: impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<usize, Fault<E>> {
-    let a = Form::Nfd.length(left, &mut step).map_err(fault)?;
-    let b = Form::Nfd.length(right, step).map_err(fault)?;
+    synchronous(capacity_with(left, right, &mut step)).unwrap_or(Err(Fault::InvalidState))
+}
+
+/// Measure normalized input with a suspending work meter.
+pub async fn capacity_with<E>(
+    left: &[u16],
+    right: &[u16],
+    step: &mut impl Work<Error = Fault<E>>,
+) -> Result<usize, Fault<E>> {
+    let a = pin!(Form::Nfd.run(left, None, step)).await.map_err(fault)?;
+    let b = pin!(Form::Nfd.run(right, None, step))
+        .await
+        .map_err(fault)?;
     a.checked_add(b).ok_or(Fault::Overflow)
 }
 
@@ -584,22 +729,34 @@ pub fn compare<E>(
     left: &[u16],
     right: &[u16],
     scratch: &mut [u16],
-    step: impl FnMut() -> Result<(), Fault<E>>,
+    mut step: impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<Ordering, Fault<E>> {
-    Profile::Cldr(settings).compare(left, right, scratch, step)
+    synchronous(compare_with(settings, left, right, scratch, &mut step))
+        .unwrap_or(Err(Fault::InvalidState))
+}
+
+/// Normalize and consume weights with a suspending work meter.
+pub async fn compare_with<E>(
+    settings: Settings,
+    left: &[u16],
+    right: &[u16],
+    scratch: &mut [u16],
+    step: &mut impl Work<Error = Fault<E>>,
+) -> Result<Ordering, Fault<E>> {
+    pin!(Profile::Cldr(settings).compare(left, right, scratch, step)).await
 }
 
 /// UTS #10 S3.10 and §10.1.5. Compare code points, giving the sort
 /// key separator U+FFFE a unique weight below even U+0000.
-fn identical<E>(
+async fn identical<E>(
     left: &[u16],
     right: &[u16],
-    step: &mut impl FnMut() -> Result<(), Fault<E>>,
+    step: &mut impl Work<Error = Fault<E>>,
 ) -> Result<Ordering, Fault<E>> {
     let weight = |point: CodePoint| (point.value() != 0xfffe, point.value());
     let mut at = 0;
     loop {
-        step()?;
+        step.step().await?;
         let a = CodePoint::at(left, at);
         let b = CodePoint::at(right, at);
         if a != b {
@@ -610,60 +767,6 @@ fn identical<E>(
         };
         at = at.checked_add(point.width()).ok_or(Fault::Overflow)?;
     }
-}
-
-/// UTS #10 S2.1. Bring each discontiguous contraction together in the
-/// normalized copy, leaving intervening marks in order. Subsequent levels
-/// only need to look for contiguous matches.
-fn contract<E>(
-    mut units: &mut [u16],
-    tables: Tables,
-    step: &mut impl FnMut() -> Result<(), Fault<E>>,
-) -> Result<(), Fault<E>> {
-    while let Some(first) = CodePoint::at(units, 0) {
-        step()?;
-        let mut end = first.width();
-        let mut cursor = end;
-        let mut blocked = 0;
-        let mut node = tables.first(first);
-        while let Some(parent) = node.filter(|node| node.extends) {
-            let Some(point) = CodePoint::at(units, cursor) else {
-                break;
-            };
-            step()?;
-            let class = combining_class(point.value());
-            if (cursor == end || class > blocked)
-                && let Some((child, after)) = parent.extend(units, cursor, step)?
-                // Incomplete context prefixes must match contiguously.
-                && (cursor == end || after.checked_sub(cursor) == Some(point.width()))
-            {
-                let width = after.checked_sub(cursor).ok_or(Fault::InvalidState)?;
-                if cursor > end {
-                    // Move the match before the metered, skipped points.
-                    // Reverse each part and then the whole span to preserve
-                    // their internal order, including surrogate pairs.
-                    let span = units.get_mut(end..after).ok_or(Fault::InvalidState)?;
-                    let skipped = cursor.checked_sub(end).ok_or(Fault::InvalidState)?;
-                    let (marks, matched) = span
-                        .split_at_mut_checked(skipped)
-                        .ok_or(Fault::InvalidState)?;
-                    marks.reverse();
-                    matched.reverse();
-                    span.reverse();
-                }
-                node = Some(child);
-                end = end.checked_add(width).ok_or(Fault::Overflow)?;
-                cursor = after;
-            } else if class == 0 {
-                break;
-            } else {
-                blocked = class;
-                cursor = cursor.checked_add(point.width()).ok_or(Fault::Overflow)?;
-            }
-        }
-        units = units.get_mut(end..).ok_or(Fault::InvalidState)?;
-    }
-    Ok(())
 }
 
 fn ideograph(order: Option<Tailoring>, point: CodePoint) -> Option<Wide> {

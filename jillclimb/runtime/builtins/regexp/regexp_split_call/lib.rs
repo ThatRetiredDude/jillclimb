@@ -387,11 +387,11 @@ impl Scan {
     {
         let prefix = registers.get(..self.slots()?).ok_or(Fault::Capacity)?;
         let (entries, _) = prefix.as_chunks::<2>();
-        fill(host, budget, heap, &mut size, entries)?;
+        pin!(fill(host, budget, heap, &mut size, entries)).await?;
         pin!(size.reserve(host, budget, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, array) = size.write(host, budget, &mut batch)?;
-        fill(host, budget, &mut batch, &mut writer, entries)?;
+        pin!(fill(host, budget, &mut batch, &mut writer, entries)).await?;
         if writer.length() != self.count {
             return Err(Fault::InvalidState);
         }
@@ -494,7 +494,7 @@ fn integer<E>(value: Value) -> Result<usize, Fault<E>> {
     Err(Fault::InvalidState)
 }
 
-fn fill<H>(
+async fn fill<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -513,7 +513,7 @@ where
                 end: integer(second)?,
             }
         };
-        list.append(host, budget, heap, element)?;
+        pin!(list.append(host, budget, heap, element)).await?;
     }
     Ok(())
 }

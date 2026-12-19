@@ -77,10 +77,7 @@ impl Resume {
                 }
                 cx.callback(visit, value, result)
             }
-            Next::Close(close, next) => {
-                let step = next.resume(host, cx.budget, cx.heap, result, |n| Ok(close.at(n)))?;
-                cx.closed(close, step)
-            }
+            Next::Close(close, next) => Ok(Work::Close(close, next.resume(result))),
         }?;
         pin!(cx.finish(work)).await
     }
@@ -126,12 +123,27 @@ struct Close {
 }
 
 impl Close {
+    const fn invalid(outer: ObjectId, error: BuiltinStep) -> Work {
+        Self {
+            helper: None,
+            outer,
+            inner: None,
+        }
+        .start(error)
+    }
+
+    const fn start(self, result: BuiltinStep) -> Work {
+        let count = if self.inner.is_some() { 2 } else { 1 };
+        Work::Close(self, jillclimb_iterator_close::CloseAll::new(count, result))
+    }
+
     const fn at(self, n: u32) -> Option<ObjectId> {
         if n == 0 { Some(self.outer) } else { self.inner }
     }
 }
 
 enum Work {
+    Close(Close, jillclimb_iterator_close::CloseAll),
     Step(CallStep<Next>),
     Create(Cursor),
     Yield(Visit, Value),
@@ -178,7 +190,7 @@ where
             CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)) => {
                 Diagnostic::Type("cannot convert iterator limit to a number")
             }
-            CallStep::Complete(error) => return self.invalid(iterator, error),
+            CallStep::Complete(error) => return Ok(Close::invalid(iterator, error)),
             CallStep::Call { .. } | CallStep::Forward { .. } => {
                 return Ok(Work::Step(
                     step.map_resume(|r| Next::Limit(iterator, op, r)),
@@ -186,18 +198,10 @@ where
             }
         };
         let id = pin!(issue.create(self.host, self.budget, self.heap)).await?;
-        self.invalid(iterator, BuiltinStep::Throw(Value::Object(id)))
-    }
-
-    fn invalid(&mut self, outer: ObjectId, error: BuiltinStep) -> Result<Work, Fault<H::Error>> {
-        self.close(
-            Close {
-                helper: None,
-                outer,
-                inner: None,
-            },
-            error,
-        )
+        Ok(Close::invalid(
+            iterator,
+            BuiltinStep::Throw(Value::Object(id)),
+        ))
     }
 
     fn open(
@@ -244,7 +248,7 @@ where
             if let Operation::Inner { iterator, .. } = cursor.operation {
                 close.inner = Some(iterator);
             }
-            return self.close(close, UNDEFINED);
+            return Ok(close.start(UNDEFINED));
         }
         self.read(visit)
     }
@@ -252,7 +256,7 @@ where
     fn read(&mut self, visit: Visit) -> Result<Work, Fault<H::Error>> {
         let cursor = visit.cursor;
         if cursor.operation == Operation::Take && cursor.count == 0.0 {
-            return self.close(visit.outer(), UNDEFINED);
+            return Ok(visit.outer().start(UNDEFINED));
         }
         let record = if let Operation::Inner { iterator, next, .. } = cursor.operation {
             Record::captured(iterator, Some(next))
@@ -279,7 +283,7 @@ where
     ) -> Result<Work, Fault<H::Error>> {
         if let CallStep::Complete(error) = step {
             if matches!(visit.cursor.operation, Operation::Inner { .. }) {
-                return self.close(visit.outer(), error);
+                return Ok(visit.outer().start(error));
             }
             self.set(visit.helper, State::Completed)?;
             return Ok(Work::Step(CallStep::Complete(error)));
@@ -329,7 +333,7 @@ where
     ) -> Result<Work, Fault<H::Error>> {
         let mapped = match result {
             Ok(v) => v,
-            Err(reason) => return self.close(visit.outer(), BuiltinStep::Throw(reason)),
+            Err(reason) => return Ok(visit.outer().start(BuiltinStep::Throw(reason))),
         };
         // Store the index of the next callback, including across inner
         // yields. Binary64 addition stops advancing at 2^53.
@@ -359,7 +363,7 @@ where
                     return Err(Fault::InvalidState);
                 };
                 let Some(next) = record.next_method() else {
-                    return self.close(visit.outer(), TYPE_ERROR);
+                    return Ok(visit.outer().start(TYPE_ERROR));
                 };
                 visit.cursor.operation = Operation::Inner {
                     mapper,
@@ -368,7 +372,7 @@ where
                 };
                 self.read(visit)
             }
-            Progress::Step(CallStep::Complete(error)) => self.close(visit.outer(), error),
+            Progress::Step(CallStep::Complete(error)) => Ok(visit.outer().start(error)),
             Progress::Step(step) => Ok(Work::Step(
                 step.map_resume(|r| Next::Record(Read::OpenInner(visit), r)),
             )),
@@ -376,37 +380,29 @@ where
         }
     }
 
-    fn close(&mut self, close: Close, result: BuiltinStep) -> Result<Work, Fault<H::Error>> {
-        let count = if close.inner.is_some() { 2 } else { 1 };
-        let step = jillclimb_iterator_close::begin(
-            self.host,
-            self.budget,
-            self.heap,
-            count,
-            result,
-            |n| Ok(close.at(n)),
-        )?;
-        self.closed(close, step)
-    }
-
-    fn closed(
-        &mut self,
-        close: Close,
-        step: CallStep<jillclimb_iterator_close::Resume>,
-    ) -> Result<Work, Fault<H::Error>> {
-        if let Some(helper) = close.helper
-            && let CallStep::Complete(outcome) = step
-        {
-            if matches!(outcome, BuiltinStep::Return(_)) {
-                return Ok(Work::Done(helper));
-            }
-            self.set(helper, State::Completed)?;
-        }
-        Ok(Work::Step(step.map_resume(|r| Next::Close(close, r))))
-    }
-
     async fn finish(&mut self, work: Work) -> Result<Step, Fault<H::Error>> {
         let (helper, state, value, done) = match work {
+            Work::Close(close, pending) => {
+                let step =
+                    pin!(pending.run(self.host, self.budget, self.heap, |n| Ok(close.at(n))))
+                        .await?;
+                match (close.helper, step) {
+                    (Some(helper), CallStep::Complete(BuiltinStep::Return(_))) => {
+                        (helper, State::Completed, Value::Undefined, true)
+                    }
+                    (helper, step) => {
+                        if let Some(id) = helper
+                            && matches!(step, CallStep::Complete(_))
+                        {
+                            self.set(id, State::Completed)?;
+                        }
+                        return Ok(step.map_resume(|r| Resume {
+                            next: Next::Close(close, r),
+                            realms: self.realms,
+                        }));
+                    }
+                }
+            }
             Work::Step(step) => {
                 return Ok(step.map_resume(|next| Resume {
                     next,
@@ -502,9 +498,10 @@ where
         };
         let argument = pin!(role.read(host, cx.budget, cx.heap, call.arg(0))).await?;
         match argument {
-            Callback::Rejected(error) => {
-                cx.invalid(iterator, BuiltinStep::Throw(Value::Object(error)))
-            }
+            Callback::Rejected(error) => Ok(Close::invalid(
+                iterator,
+                BuiltinStep::Throw(Value::Object(error)),
+            )),
             Callback::Callable(callback) => {
                 let op = if method == IteratorMethod::Map {
                     Operation::Map(callback)

@@ -195,8 +195,8 @@ fn interface_prototype() {
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
-/// Dictionary conversion closes the iterator on abrupt coercion and checks
-/// for duplicate names after normalization, using the original intrinsics.
+/// Dictionary conversion propagates abrupt coercion without closing the
+/// iterator and checks normalized names using the original intrinsics.
 #[test]
 fn compile_options_order() {
     let policy = conformance_policy();
@@ -991,4 +991,15 @@ fn custom_section_identity() {
         construct_in_realms(include_str!("cases/custom_section_identity.js")),
         Value::Boolean(true)
     );
+}
+
+/// Failed sequence conversion stops without exposing the iterator to a return hook.
+#[test]
+fn conversion_failure_keeps_iterator_private() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let check = program(include_str!("cases/conversion_failure.js"));
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
 }

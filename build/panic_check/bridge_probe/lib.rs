@@ -7,7 +7,9 @@ use core::future::Future;
 use core::num::NonZeroUsize;
 
 use jillclimb as js;
-use jillclimb_extension_wasm::{Bridge, Checkpoint, Modules, realm};
+use jillclimb_extension_wasm::{
+    Bridge, Checkpoint, Modules, RestoreCatalog, RestoreModules, realm,
+};
 use jillclimb_panic_check::{Callbacks, Driver, expose, observe};
 use jillclimb_wasm_probe::{Buffer, Callbacks as WasmCallbacks, Codec};
 use willclimb as wasm;
@@ -17,6 +19,7 @@ type Module = wasm::Module<Registry>;
 /// The bridge needs stable references to modules compiled by guest code.
 pub struct Registry {
     host: WasmCallbacks,
+    reserve: fn(usize) -> Result<(), wasm::Error>,
     retain: fn(Module) -> Result<&'static Module, wasm::Error>,
 }
 
@@ -64,6 +67,14 @@ impl wasm::Host for Registry {
 impl Modules for Registry {
     fn retain(&self, module: Module) -> Result<&Module, wasm::Error> {
         (self.retain)(module)
+    }
+}
+
+impl RestoreModules for Registry {
+    type Lease<'a> = ();
+
+    fn reserve_modules(&self, count: usize) -> Result<(), wasm::Error> {
+        (self.reserve)(count)
     }
 }
 
@@ -117,15 +128,18 @@ pub fn bridge_snapshot_root(
     restored: &js::Realm<'_, Callbacks>,
 ) {
     observe(bridge.snapshot(codec));
-    expose(
-        drive,
-        Bridge::restore(
-            inputs.wasm,
+    expose(drive, async {
+        let mut catalog = RestoreCatalog::new(inputs.wasm);
+        if let Ok(pending) = core::pin::pin!(Bridge::restore(
+            &mut catalog,
             inputs.policy.clone(),
             inputs.limits,
             saved,
             codec,
-        ),
-    );
-    observe(saved.trusted_rebind(restored, inputs.service));
+        ))
+        .await
+        {
+            observe(pending.trusted_rebind(restored, inputs.service));
+        }
+    });
 }

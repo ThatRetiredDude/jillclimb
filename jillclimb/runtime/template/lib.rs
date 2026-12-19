@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_bytecode::{Constant, ConstantId, Instruction, Program, Target, Text};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, TemplateSite};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_property::Partial;
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
@@ -71,7 +71,11 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
         Ok(())
     }
 
-    fn capacity<H>(&self, host: &H, budget: &mut Budget) -> Result<(usize, usize), Fault<H::Error>>
+    async fn capacity<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(usize, usize), Fault<H::Error>>
     where
         H: Host,
     {
@@ -79,7 +83,7 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
         let mut slots = 5usize;
         let mut units = "raw".len();
         for index in 0..self.count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let (cooked, raw) = self.pair(index)?;
             slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
             for text in cooked.into_iter().chain([raw]) {
@@ -99,7 +103,7 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
         Ok((slots, units))
     }
 
-    fn publish<H>(
+    async fn publish<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -118,12 +122,16 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
         let cooked = batch.create_object(host, budget, kind, prototype)?;
         let raw = batch.create_object(host, budget, kind, prototype)?;
         for index in 0..self.count {
+            budget.enter(host).await?;
             let key = PropertyKey::String(batch.intern_index(host, budget, index)?);
             let (value, source) = self.pair(index)?;
             for (object, text) in [(cooked, value), (raw, Some(source))] {
                 let value = if let Some(text) = text {
                     let units = self.program.text(text).ok_or(Fault::InvalidState)?;
-                    Value::String(batch.intern_iter(host, budget, units)?)
+                    Value::String(
+                        pin!(batch.generate_string_funded(host, budget, units.len(), Part(units)))
+                            .await?,
+                    )
                 } else {
                     Value::Undefined
                 };
@@ -149,8 +157,30 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
         // All own properties, including length, are non-writable and non-configurable.
         batch.prevent_extensions(host, budget, raw)?;
         batch.prevent_extensions(host, budget, cooked)?;
-        batch.commit_template(host, budget, site, cooked)?;
+        pin!(batch.commit_template(host, budget, site, cooked)).await?;
         Ok(cooked)
+    }
+}
+
+struct Part<I>(I);
+
+impl<H, I> jillclimb_heap::Generate<H> for Part<I>
+where
+    H: Host,
+    I: Iterator<Item = u16> + Send,
+{
+    async fn generate(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        _: jillclimb_heap::Strings<'_>,
+        output: &mut jillclimb_heap::UnitWriter<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        for unit in self.0 {
+            budget.charge_fuel(host, 1).await?;
+            output.push(unit).map_err(Fault::widen)?;
+        }
+        Ok(())
     }
 }
 
@@ -174,12 +204,12 @@ where
         program: id.0,
         target: target.0,
     };
-    if let Some(object) = heap.template(host, budget, site)? {
+    if let Some(object) = pin!(heap.template(host, budget, site)).await? {
         return Ok(object);
     }
-    let (slots, units) = parts.capacity(host, budget)?;
+    let (slots, units) = pin!(parts.capacity(host, budget)).await?;
     pin!(heap.reserve(host, budget, slots, units)).await?;
-    parts.publish(host, budget, heap, site)
+    pin!(parts.publish(host, budget, heap, site)).await
 }
 
 /// Check every staged site and its exact UTF-16 contents against retained code.

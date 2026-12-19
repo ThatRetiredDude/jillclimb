@@ -26,5 +26,8 @@ interpreter_library(
         "//jillclimb:__subpackages__",
         "//tests/suites/normalize:__pkg__",
     ],
-    deps = ["//jillclimb/runtime/utf16"],
+    deps = [
+        "//jillclimb/runtime/builtins/language_tag",
+        "//jillclimb/runtime/utf16",
+    ],
 )

@@ -45,7 +45,12 @@ impl Resume {
         }
         let (mut build, mut action) = match self.entry(host, budget, heap, call, rows, result)? {
             Entry::Build(build, action) => (build, action),
-            Entry::Close(step) => return Ok(WorkStep::Run(step)),
+            Entry::Close(outer, close) => {
+                let step = pin!(close.run(host, budget, heap, |i| closing(rows, outer, i))).await?;
+                return Ok(WorkStep::Run(
+                    step.map_resume(|r| Self(Pending::Close(outer, r))),
+                ));
+            }
         };
         // Finish synchronous bookkeeping before deeper property reads or
         // storage requests. This bounds the live native stack during polling.
@@ -138,10 +143,7 @@ impl Resume {
                 (build, build.checked(phase, progress))
             }
             Pending::Close(outer, next) => {
-                let step = next.resume(host, budget, heap, result, |i| closing(rows, outer, i))?;
-                return Ok(Entry::Close(
-                    step.map_resume(|r| Self(Pending::Close(outer, r))),
-                ));
+                return Ok(Entry::Close(outer, next.resume(result)));
             }
         };
         Ok(Entry::Build(build, action))
@@ -150,7 +152,7 @@ impl Resume {
 
 enum Entry {
     Build(Build, Action),
-    Close(CallStep<Resume>),
+    Close(Option<ObjectId>, jillclimb_iterator_close::CloseAll),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -269,9 +271,7 @@ impl Build {
                     return Ok(Request::Finish(Finish::Reject(issue, outer)));
                 }
                 Action::Fail(error, outer) => {
-                    return self
-                        .fail(host, budget, heap, rows, error, outer)
-                        .map(Request::Step);
+                    return Ok(Request::Finish(Finish::Fail(error, outer)));
                 }
             }?;
         }
@@ -292,7 +292,10 @@ impl Build {
             Finish::Reject(reason, outer) => {
                 let error = pin!(reason.create(host, budget, heap)).await?;
                 let throw = BuiltinStep::Throw(Value::Object(error));
-                self.fail(host, budget, heap, rows, throw, outer)
+                pin!(self.fail(host, budget, heap, rows, throw, outer)).await
+            }
+            Finish::Fail(error, outer) => {
+                pin!(self.fail(host, budget, heap, rows, error, outer)).await
             }
             Finish::Publish => {
                 let slots = size(self.count)?.checked_add(1).ok_or(Fault::Overflow)?;
@@ -326,7 +329,7 @@ impl Build {
         }
     }
 
-    fn fail<H>(
+    async fn fail<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -345,9 +348,8 @@ impl Build {
             .count
             .checked_add(u32::from(outer.is_some()))
             .ok_or(Fault::Overflow)?;
-        let step = jillclimb_iterator_close::begin(host, budget, heap, count, error, |i| {
-            closing(rows, outer, i)
-        })?;
+        let close = jillclimb_iterator_close::CloseAll::new(count, error);
+        let step = pin!(close.run(host, budget, heap, |i| closing(rows, outer, i))).await?;
         Ok(WorkStep::Run(
             step.map_resume(|r| Resume(Pending::Close(outer, r))),
         ))
@@ -670,6 +672,7 @@ enum Request {
 }
 
 enum Finish {
+    Fail(BuiltinStep, Option<ObjectId>),
     Publish,
     Reject(Rejection, Option<ObjectId>),
 }

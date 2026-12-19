@@ -35,6 +35,10 @@ pub use jillclimb_utf16::{SourceEncoding, SourceText};
 pub use jillclimb_validation::accepts_private_method;
 pub use jillclimb_verification_storage::{VerificationAccess, VerificationHost};
 
+// Paired bridge writers 8 and 9 used this exact installer. Its closures
+// can still run after JS-only restore without a bridge grant.
+const LEGACY_WASM_ADAPTER: &[u8] = include_bytes!("wasm_adapter_v9.raw.js");
+
 /// Services needed to verify a complete, borrowed image.
 pub trait CodeVerifier:
     VerificationAccess + PatternAccess<PatternError = Self::VerificationError>
@@ -53,6 +57,14 @@ pub trait CodeHost: ImageAccess + CodeVerifier<VerificationError = Self::CodeErr
 impl<H> CodeHost for H where
     H: ImageAccess + CodeVerifier<VerificationError = <H as ImageAccess>::CodeError>
 {
+}
+
+/// Only the authenticated realm program table can identify host adapters.
+/// Source and cache identity alone never confer this role.
+#[derive(Clone, Copy)]
+pub enum SnapshotOrigin {
+    Guest,
+    HostAdapter,
 }
 
 /// An immutable, structurally verified program. Only the verifier can create one.
@@ -99,10 +111,25 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     /// Upgrade a saved code image, checking its size and every instruction.
     /// The embedder authenticates the image and its compilation identity.
-    pub async fn read_snapshot<'a, H, R>(
+    pub fn read_snapshot<'a, H, R>(
         host: &H,
         budget: &'a mut Budget,
         decoder: &mut Decoder<'_, H, R>,
+    ) -> impl Future<Output = Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>>
+    where
+        H: Host + CodeHost<BytecodeBuffer = B, CodeError = <H as Host>::Error>,
+        B: AsMut<[u8]>,
+        R: Reader,
+    {
+        Self::read_saved(host, budget, decoder, SnapshotOrigin::Guest)
+    }
+
+    /// Restore a retained program with provenance from the authenticated realm.
+    pub async fn read_saved<'a, H, R>(
+        host: &H,
+        budget: &'a mut Budget,
+        decoder: &mut Decoder<'_, H, R>,
+        origin: SnapshotOrigin,
     ) -> Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>
     where
         H: Host + CodeHost<BytecodeBuffer = B, CodeError = <H as Host>::Error>,
@@ -120,6 +147,9 @@ impl<B: AsRef<[u8]>> Program<B> {
         header.read_payload(host, &mut memory, decoder, payload)?;
         if header.upgrade.legacy_classes() {
             migrate_classes(host, &mut memory, &header.image, payload).map_err(Fault::widen)?;
+        }
+        if matches!(origin, SnapshotOrigin::HostAdapter) {
+            migrate_adapter(&header, payload).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         }
         let mut verification = header.verifier(host, &memory)?;
         let mut legacy = HistoricalWork::new(header.upgrade.legacy_costs().then_some(header.work));
@@ -1058,6 +1088,112 @@ where
         part.copy_from_slice(original);
     }
     budget.poll(host).map_err(Stop::fault)
+}
+
+/// Two earlier tagged installers have the same bootstrap and unsafe
+/// loops but different source and potentially different handler sites.
+/// Refuse them even in a newer writer's re-save. Only the exact source
+/// below is eligible for rewriting. Every earlier installer was shorter.
+fn migrate_adapter(header: &Header, payload: &mut [u8]) -> Option<()> {
+    // Through the deletion of the private binding in the frozen source.
+    const BOOTSTRAP_BYTES: usize = 248;
+    let source = payload.get(..header.image.source)?;
+    if source == LEGACY_WASM_ADAPTER {
+        return migrate_sequence_handlers(header, payload);
+    }
+    let prefix = LEGACY_WASM_ADAPTER.get(..BOOTSTRAP_BYTES)?;
+    if source.starts_with(prefix) {
+        let bounded = source.get(..LEGACY_WASM_ADAPTER.len()).unwrap_or(source);
+        for line in bounded.split(|&byte| byte == b'\n') {
+            if matches!(
+                line.trim_ascii(),
+                b"for (const item of object(names)) {"
+                    | b"for (const value of object(object(descriptor).parameters)) {"
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Web IDL propagates sequence conversion errors without retrieving
+/// the iterator's return method. In the old adapter's two throw handlers
+/// load undefined at the lookup, so the existing nullish branch propagates
+/// the original exception. This preserves every ordinal and the verifier's
+/// reachable instruction count. Accept the migrated form on the next restore.
+fn migrate_sequence_handlers(header: &Header, payload: &mut [u8]) -> Option<()> {
+    const OPTIONS_LOOKUP: Target = Target(2535);
+    const TAG_LOOKUP: Target = Target(9045);
+    const CALLEE: Register = Register(5);
+    const ITERATOR: Register = Register(1);
+    const UNDEFINED: ConstantId = ConstantId(0);
+    const LAYOUT: Layout = Layout {
+        registers: 2,
+        constants: 4890,
+        instructions: 9512,
+    };
+    const SECTIONS: Sections = Sections {
+        text_units: 26001,
+        functions: 100,
+        module_entries: 0,
+    };
+    let image = &header.image;
+    if header.options != CompileOptions::default()
+        || image.encoding != SourceEncoding::Utf8
+        || image.layout != LAYOUT
+        || image.sections != SECTIONS
+        || !matches!(
+            Constant::decode(payload.get(image.constant(UNDEFINED)?)?)?,
+            Constant::Undefined
+        )
+    {
+        return None;
+    }
+
+    let absent = Instruction::LoadConstant {
+        dst: CALLEE,
+        constant: UNDEFINED,
+    };
+    let lookup = Instruction::GetProperty {
+        dst: CALLEE,
+        object: ITERATOR,
+        key: CALLEE,
+    };
+    for site in [OPTIONS_LOOKUP, TAG_LOOKUP] {
+        let read = |pc| Instruction::decode(payload.get(image.instruction(Target(pc))?)?);
+        let Instruction::LoadConstant {
+            dst: CALLEE,
+            constant,
+        } = read(site.0.checked_sub(1)?)?
+        else {
+            return None;
+        };
+        let Constant::String(text) = Constant::decode(payload.get(image.constant(constant)?)?)?
+        else {
+            return None;
+        };
+        let key = EncodedUnits::from_le_bytes(payload.get(image.text(text)?)?)?;
+        let throw = Target(site.0.checked_add(4)?);
+        if !key.units().eq("return".encode_utf16())
+            || !matches!(read(site.0.checked_sub(2)?)?, Instruction::Handler { dst: CALLEE, target, .. } if target == throw)
+            || read(site.0.checked_add(1)?)?
+                != (Instruction::Branch {
+                    test: CALLEE,
+                    target: throw,
+                    when: Condition::Nullish,
+                })
+            || read(throw.0)? != (Instruction::Throw { src: Register(0) })
+        {
+            return None;
+        }
+        let op = read(site.0)?;
+        if op != absent && op != lookup {
+            return None;
+        }
+        absent.encode(payload.get_mut(image.instruction(site)?)?)?;
+    }
+    Some(())
 }
 
 /// Historical Class bodies contain either an explicit constructor, which

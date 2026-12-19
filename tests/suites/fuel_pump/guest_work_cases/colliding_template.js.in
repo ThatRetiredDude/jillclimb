@@ -1,0 +1,2 @@
+function site() {{ return tag`{}`; }}
+function tag(s) {{ return s; }}

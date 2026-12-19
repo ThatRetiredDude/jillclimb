@@ -7,7 +7,7 @@ use jillclimb_heap::{ClassField, Heap, ObjectKind, Render, Strings};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Partial;
-use jillclimb_string_index::{Index, Placement, Probe};
+use jillclimb_string_index::{Index, Placement, Probe, Roots};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{PropertyKey, StringId, Value};
 
@@ -104,12 +104,16 @@ fn staged_spelling_rechecks_the_current_index() {
 
     let id = StringId::new(0);
     let work = |_| Ok::<_, Fault<std::convert::Infallible>>(());
-    let Placement::Vacant(index) = Index::search(None, &a, None, |_| None, work).unwrap() else {
+    assert_eq!(size_of::<Index>(), 64);
+    let mut roots = Roots::EMPTY;
+    let Placement::Vacant(mut index) = Index::search(None, &a, roots, |_| None, work).unwrap()
+    else {
         panic!("empty index");
     };
+    roots.insert(id, &mut index, a.len(), a.len());
     let miss = || {
         let Probe::Copy(spelling) =
-            Index::probe(text, Some(id), |_| Some((&index, &a)), work).unwrap()
+            Index::probe(text, roots, |_| Some((&index, &a)), work).unwrap()
         else {
             panic!("collision reported as a match");
         };
@@ -117,12 +121,12 @@ fn staged_spelling_rechecks_the_current_index() {
     };
     let mut short = [0x1234];
     assert!(matches!(
-        miss().stage(&mut short, None, |_| None, work),
+        miss().stage(&mut short, Roots::EMPTY, |_| None, work),
         Err(Fault::Capacity)
     ));
     assert_eq!(short, [0x1234]);
     let mut dest = vec![0; b.len()];
-    let result = miss().stage(&mut dest, Some(id), |_| Some((&index, &b)), work);
+    let result = miss().stage(&mut dest, roots, |_| Some((&index, &b)), work);
     assert!(matches!(result, Ok(Placement::Existing(key)) if key == id));
     assert_eq!(dest, b);
 }

@@ -81,7 +81,7 @@ def _snapshots_impl(ctx):
     binaries = [t[DefaultInfo].files_to_run.executable for t in [corpus, ctx.attr.modules, ctx.attr.web]]
     historical = [
         _profile(ctx, "migrate", corpus, ["--exact"] + _MIGRATIONS),
-        _profile(ctx, "modules", ctx.attr.modules, ["--exact", "migrate_shared_import_graph"]),
+        _profile(ctx, "modules", ctx.attr.modules, ["--exact", "migrate_shared_import_graph", "restored_adapter_sequence"]),
         _profile(ctx, "web", ctx.attr.web, ["--exact", "upgrade_starter_checkpoint"]),
     ]
     valid = _profile(ctx, "restore", corpus, ["--exact", "restore_only"])

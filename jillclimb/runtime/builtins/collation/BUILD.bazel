@@ -69,6 +69,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/builtins/collation/wide_primary",
         "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/language_tag",
         "//jillclimb/runtime/builtins/normalize",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/utf16",

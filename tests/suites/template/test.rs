@@ -218,7 +218,7 @@ fn fuel_rollback() {
                 target,
             ));
             let mut inspection = Budget::new(&Policy::default());
-            let published = heap.template(&Local, &mut inspection, site).unwrap();
+            let published = run(heap.template(&Local, &mut inspection, site)).unwrap();
             if limit == total {
                 assert_eq!(published, Some(result.unwrap()));
             } else {

@@ -5,7 +5,7 @@ use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ObjectMethod};
-use jillclimb_iterator_close::begin;
+use jillclimb_iterator_close::CloseAll;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, Value};
@@ -52,15 +52,8 @@ fn reverse_close() {
             _ => panic!("past end"),
         })
     };
-    let mut step = begin(
-        &Local,
-        &mut budget,
-        &heap,
-        4,
-        BuiltinStep::Return(Value::Undefined),
-        at,
-    )
-    .unwrap();
+    let close = CloseAll::new(4, BuiltinStep::Return(Value::Undefined));
+    let mut step = ready(close.run(&Local, &mut budget, &heap, at)).unwrap();
     for expected in [last, first, first] {
         let CallStep::Call {
             callee,
@@ -74,9 +67,12 @@ fn reverse_close() {
         assert_eq!(callee, method);
         assert_eq!(receiver, Value::Object(expected));
         assert!(args.as_ref().is_empty());
-        step = resume
-            .resume(&Local, &mut budget, &heap, Err(receiver), at)
-            .unwrap();
+        step = ready(
+            resume
+                .resume(Err(receiver))
+                .run(&Local, &mut budget, &heap, at),
+        )
+        .unwrap();
     }
     let CallStep::Complete(result) = step else {
         panic!("{step:?}")
@@ -92,16 +88,10 @@ fn charge_skips() {
     policy.set(Resource::Fuel, Limit::Finite(1));
     let mut budget = Budget::new(&policy);
     let heap = Heap::new();
-    let result = begin(
-        &Local,
-        &mut budget,
-        &heap,
-        2,
-        BuiltinStep::Throw(Value::Null),
-        |index| {
-            assert_eq!(index, 1);
-            Ok(None)
-        },
-    );
+    let close = CloseAll::new(2, BuiltinStep::Throw(Value::Null));
+    let result = ready(close.run(&Local, &mut budget, &heap, |index| {
+        assert_eq!(index, 1);
+        Ok(None)
+    }));
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
 }

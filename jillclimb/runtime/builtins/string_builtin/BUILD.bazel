@@ -10,6 +10,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/builtins/iterator_result",
+        "//jillclimb/runtime/builtins/number_parse",
         "//jillclimb/runtime/builtins/string_case",
         "//jillclimb/runtime/builtins/string_replace",
         "//jillclimb/runtime/builtins/string_split",

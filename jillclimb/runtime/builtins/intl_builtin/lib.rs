@@ -8,13 +8,13 @@ use core::pin::pin;
 use jillclimb_calendar::Calendar;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
-use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, Render, Strings};
 use jillclimb_inputs::{Method, Step};
 use jillclimb_intl_record::{Size, record};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_normalize::{Error, Form};
-use jillclimb_policy::{Budget, Fault, Resource, Stop};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_segment::{Locale, Segment, Segments};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -23,6 +23,30 @@ pub use jillclimb_inputs::Resume;
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
 const DEFAULT_GRANULARITY: &str = "grapheme";
+
+struct Normalized<'a> {
+    input: &'a Text,
+    form: Form,
+}
+
+impl<H: Host> Render<H> for Normalized<'_> {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut work = jillclimb_locale_list::Fuel::new(host, budget);
+        pin!(self.form.run(self.input.units(strings)?, output, &mut work))
+            .await
+            .map_err(|error| match error {
+                Error::Overflow => Fault::Overflow,
+                Error::Capacity => Fault::Capacity,
+                Error::Step(stop) => stop,
+            })
+    }
+}
 
 struct Context<'a, H>
 where
@@ -466,7 +490,6 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    let source = input.units(heap.strings()?)?;
     let form = if let Some(arg) = form {
         budget.charge_fuel(host, 1).await?;
         let Some(name) = Text::new(arg)? else {
@@ -479,31 +502,26 @@ where
     } else {
         Form::Nfc
     };
-    let length = match form.length(source, || budget.spend(host, Resource::Fuel, 1)) {
-        Ok(length) => length,
-        Err(error) => return Err(normalization_fault(&error)),
-    };
-    pin!(heap.reserve(host, budget, 1, length)).await?;
-    let result = heap.create_string(host, budget, length, |strings, output, budget| {
-        let source = input.units(strings)?;
-        let used = match form.write(source, output, || budget.spend(host, Resource::Fuel, 1)) {
-            Ok(used) => used,
-            Err(error) => return Err(normalization_fault(&error)),
-        };
-        if used != length {
-            return Err(Fault::InvalidState);
+    let length = pin!(
+        Normalized {
+            form,
+            input: &input
         }
-        Ok(used)
-    })?;
+        .render(host, budget, heap.strings()?, None)
+    )
+    .await?;
+    pin!(heap.reserve(host, budget, 1, length)).await?;
+    let result = pin!(heap.create_string_async(
+        host,
+        budget,
+        length,
+        Normalized {
+            form,
+            input: &input
+        }
+    ))
+    .await?;
     Ok(BuiltinStep::Return(Value::String(result)))
-}
-
-const fn normalization_fault<E>(error: &Error<Stop>) -> Fault<E> {
-    match error {
-        Error::Overflow => Fault::Overflow,
-        Error::Capacity => Fault::Capacity,
-        Error::Step(stop) => stop.fault(),
-    }
 }
 
 /// Single-step adapter for callers without a guest callback stack.

@@ -5,13 +5,13 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use jillclimb_coerce::{Text, to_number};
+use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::StringMethod;
 use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
-use jillclimb_string_builtin::Codes;
+use jillclimb_string_builtin::{CodeNumbers, Codes};
 use jillclimb_value::Value;
 
 const TYPE: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
@@ -98,6 +98,12 @@ impl Parts {
         Step::Run(step.map_resume(|pending| Resume(Pending::Text(self, pending))))
     }
 
+    fn save<E>(&mut self, registers: &mut [Value], value: Value) -> Result<(), Fault<E>> {
+        *registers.get_mut(self.next).ok_or(Fault::Capacity)? = value;
+        self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
     async fn collect<H>(
         mut self,
         host: &H,
@@ -113,22 +119,15 @@ impl Parts {
         if registers.len() != self.count {
             return Err(Fault::Capacity);
         }
-        while self.next < self.count {
-            budget.charge_fuel(host, 1).await?;
-            let mut value = if let Some(value) = received.take() {
-                value
-            } else {
-                let got = pin!(self.operand(host, budget, heap, call)).await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = got else {
-                    return Ok(Step::Run(
-                        got.map_resume(|()| Resume(Pending::Element(self))),
-                    ));
+        // Detect each abrupt conversion before reading the next operand.
+        if let Output::Codes(codes) = self.output {
+            let mut numbers = CodeNumbers::new(heap.strings()?);
+            while self.next < self.count {
+                budget.charge_fuel(host, 1).await?;
+                let mut value = match received.take() {
+                    Some(value) => value,
+                    None => *call.args.get(self.next).ok_or(Fault::InvalidState)?,
                 };
-                value
-            };
-            // Detect every abrupt conversion before reading the next
-            // operand. A primitive's spelling cannot change during a call.
-            if let Output::Codes(codes) = self.output {
                 if matches!(value, Value::Object(_)) {
                     let step = pin!(jillclimb_primitive::begin(
                         host,
@@ -141,16 +140,33 @@ impl Parts {
                     let CallStep::Complete(BuiltinStep::Return(number)) = step else {
                         return Ok(self.number(step));
                     };
+                    // Guest conversion can grow the heap. Retire the old
+                    // view and start a new pass over immutable operands.
+                    numbers = CodeNumbers::new(heap.strings()?);
                     value = number;
                 }
-                let Some(number) = to_number(host, budget, heap, value)? else {
+                let Some(number) = pin!(numbers.convert(host, budget, value)).await? else {
                     return Ok(TYPE);
                 };
                 if codes.point(number).is_none() {
                     return Ok(RANGE);
                 }
-                value = Value::Number(number);
-            } else {
+                self.save(registers, Value::Number(number))?;
+            }
+        } else {
+            while self.next < self.count {
+                budget.charge_fuel(host, 1).await?;
+                let mut value = if let Some(value) = received.take() {
+                    value
+                } else {
+                    let got = pin!(self.operand(host, budget, heap, call)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(value)) = got else {
+                        return Ok(Step::Run(
+                            got.map_resume(|()| Resume(Pending::Element(self))),
+                        ));
+                    };
+                    value
+                };
                 if matches!(value, Value::Object(_) | Value::BigInt(_)) {
                     let step =
                         pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?;
@@ -162,9 +178,8 @@ impl Parts {
                 if Text::new(value)?.is_none() {
                     return Ok(TYPE);
                 }
+                self.save(registers, value)?;
             }
-            *registers.get_mut(self.next).ok_or(Fault::Capacity)? = value;
-            self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         }
         pin!(self.output.finish(host, budget, heap, registers)).await
     }
@@ -193,7 +208,10 @@ impl Output {
     {
         for &arg in call.args {
             budget.charge_fuel(host, 1).await?;
+            // Keep completed numeric conversions in the existing register
+            // window. Sizing and emission then consume only numbers.
             if matches!(arg, Value::Object(_))
+                || (matches!(self, Self::Codes(_)) && matches!(arg, Value::String(_)))
                 || (matches!(self, Self::Concat(_)) && matches!(arg, Value::BigInt(_)))
             {
                 return Ok(Parts::prepare(self, call.args.len()));

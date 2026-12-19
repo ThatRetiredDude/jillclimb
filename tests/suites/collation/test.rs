@@ -1084,3 +1084,23 @@ fn retained_keyword_capacity() {
         assert!(output[written..].iter().all(|&u| u == 0xffff));
     }
 }
+
+/// Failed and successful Tibetan extensions must process a run in linear time.
+#[test]
+fn tibetan_run_visits() {
+    let n = 512;
+    for tail in [0, n] {
+        let input = [vec![0x0f71; n], vec![0x0f72; tail]].concat();
+        let mut visits = 0;
+        let mut output = vec![0; capacity::<()>(&input, &input, || Ok(())).unwrap()];
+        assert_eq!(
+            compare::<()>(Settings::default(), &input, &input, &mut output, || {
+                visits += 1;
+                Ok(())
+            })
+            .unwrap(),
+            Ordering::Equal
+        );
+        assert!(visits <= 64 * input.len(), "visited {visits} points");
+    }
+}

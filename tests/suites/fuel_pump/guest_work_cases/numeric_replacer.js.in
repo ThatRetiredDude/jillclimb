@@ -1,0 +1,2 @@
+const keys = [];
+for (let i = 1; i <= {n}; ++i) keys.push(i * 1e-320);

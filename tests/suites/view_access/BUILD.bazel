@@ -27,6 +27,7 @@ compile_fail_test(
     src = "clients.rs",
     deps = [
         "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/heap",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/view_access",
     ],

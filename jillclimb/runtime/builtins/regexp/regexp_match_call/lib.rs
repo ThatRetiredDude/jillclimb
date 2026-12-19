@@ -103,13 +103,13 @@ impl Scan {
         let prefix = registers.get(..self.count).ok_or(Fault::Capacity)?;
         let mut size = List::primitive(self.subject.input)?.ok_or(Fault::InvalidState)?;
         for &text in prefix {
-            size.append_text(host, budget, heap, text)?;
+            pin!(size.append_text(host, budget, heap, text)).await?;
         }
         pin!(size.reserve(host, budget, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, id) = size.write(host, budget, &mut batch)?;
         for &text in prefix {
-            writer.append_text(host, budget, &mut batch, text)?;
+            pin!(writer.append_text(host, budget, &mut batch, text)).await?;
         }
         if size.length() != writer.length() {
             return Err(Fault::InvalidState);

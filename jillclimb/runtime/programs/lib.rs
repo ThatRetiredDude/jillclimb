@@ -6,7 +6,9 @@ use core::future::Future;
 use core::mem;
 use core::pin::pin;
 
-use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Function, FunctionId, Goal, Program};
+use jillclimb_bytecode::{
+    CodeHost, Constant, ConstantId, Function, FunctionId, Goal, Program, SnapshotOrigin,
+};
 use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
@@ -714,7 +716,20 @@ impl<H: ProgramHost> Programs<H> {
                 Origin::ADAPTER if !decoder.legacy_jobs() => Origin::Adapter,
                 _ => return Err(SnapshotRecordError::Reference.into()),
             };
-            let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
+            let (code, guard) = match origin {
+                Origin::Adapter => {
+                    pin!(Program::read_saved(
+                        host,
+                        &mut memory,
+                        decoder,
+                        SnapshotOrigin::HostAdapter
+                    ))
+                    .await?
+                }
+                Origin::Source | Origin::Detached | Origin::Inherited(_) => {
+                    pin!(Program::read_snapshot(host, &mut memory, decoder)).await?
+                }
+            };
             let id = CodeId(u32::try_from(index).map_err(|_| SnapshotRecordError::Size)?);
             let goal = code.options().goal;
             origin

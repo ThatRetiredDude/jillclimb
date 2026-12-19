@@ -1,5 +1,6 @@
-//! Collect an iterable in the callback's associated realm. Tag parameter
-//! conversion runs between iterator steps and closes the iterator on error.
+//! Collect an iterable in the callback's associated realm. Web IDL sequence
+//! conversion (§ 3.2.21.1) converts each item before taking the next step.
+//! A failed conversion propagates without looking up `return` on the iterator.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -20,8 +21,6 @@ const ITEM: u32 = 5;
 const DONE: u32 = 6;
 const VALUE: u32 = 7;
 const MAPPED: u32 = 8;
-const CLOSE: u32 = 9;
-const CLOSED: u32 = 10;
 const THROW: u32 = 11;
 
 pub async fn dispatch<J>(call: &mut HostCall<'_, J>, ctx: ObjectId) -> Result<HostResult, Error>
@@ -64,16 +63,7 @@ where
         return Ok(HostResult::Throw(result.unwrap_or_else(|reason| reason)));
     }
     let state = object(resume.state)?;
-    // IteratorClose with an incoming throw always preserves that throw.
-    if resume.step == CLOSED || resume.step == CLOSE && result.is_err() {
-        return Ok(HostResult::Throw(call.own_data(state, "reason").await?));
-    }
     let value = match result {
-        Err(reason) if resume.step == MAPPED => {
-            call.put(state, "reason", reason).await?;
-            let iter = call.own_data(state, "iterator").await?;
-            return get(call, realm, iter, "return", CLOSE, state).await;
-        }
         Err(reason) => return Ok(HostResult::Throw(reason)),
         Ok(v) => v,
     };
@@ -137,13 +127,6 @@ where
             call.put(out, "length", Js::Number(f64::from(length)))
                 .await?;
             next(call, realm, state).await
-        }
-        CLOSE => {
-            if !call.is_callable(value)? {
-                return Ok(HostResult::Throw(call.own_data(state, "reason").await?));
-            }
-            let iter = call.own_data(state, "iterator").await?;
-            apply(call, realm, value, iter, CLOSED, state).await
         }
         _ => Err(OutputError),
     }

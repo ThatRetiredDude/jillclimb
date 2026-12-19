@@ -8,6 +8,7 @@ host_test(
         "cases/*.js",
         "cases/*.js.in",
         "cases/*.wat",
+        "historical.rs",
     ]),
     deps = [
         "//extensions/wasm",
@@ -16,6 +17,7 @@ host_test(
         "//tests/suites/snapshot_examples",
         "//tests/suites/wasm_host",
         "//tests/suites/wasm_js_host",
+        "//tests/suites/wasm_js_snapshot/paired_realms",
         "//willclimb",
     ],
 )
@@ -24,4 +26,13 @@ compile_fail_test(
     name = "mirror_clients",
     src = "clients.rs",
     deps = ["//willclimb"],
+)
+
+compile_fail_test(
+    name = "restore_clients",
+    src = "restore_clients.rs",
+    deps = [
+        "//extensions/wasm",
+        "//willclimb",
+    ],
 )

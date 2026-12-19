@@ -37,6 +37,7 @@ macro_rules! storage {
 // Smaller payloads hid an overflow when a restored import ran Array.push.
 const PAYLOAD: usize = 64 - size_of::<TryReserveError>();
 const DRAIN: jillclimb::ExtensionId = jillclimb::ExtensionId::new(0);
+const ADAPTER: jillclimb::ExtensionId = jillclimb::ExtensionId::new(1);
 const _: () = assert!(size_of::<Diagnostic>() == 64);
 
 #[derive(Debug)]
@@ -121,8 +122,19 @@ impl ExtensionHost for Services {
     async fn extension(
         &self,
         service: jillclimb::ExtensionId,
-        _: jillclimb::HostCall<'_, Self>,
+        call: jillclimb::HostCall<'_, Self>,
     ) -> Result<Option<jillclimb::HostResult>, Self::Error> {
+        if service == ADAPTER {
+            // Only installation uses this stub. JSTag has one externref.
+            const SIGNATURE: f64 = 16.0;
+            const EXTERN_REF: f64 = 111.0;
+            let status = match call.arguments() {
+                [Value::Number(SIGNATURE), _, _, _, Value::Number(0.0)] => EXTERN_REF,
+                [Value::Number(SIGNATURE), ..] => -1.0,
+                _ => 0.0,
+            };
+            return Ok(Some(jillclimb::HostResult::Return(Value::Number(status))));
+        }
         Ok((service == DRAIN).then_some(jillclimb::HostResult::RunPromiseJobs))
     }
 }
@@ -2982,6 +2994,172 @@ fn module_growth(goal: Goal, source: &str) {
     });
     // Exclude the cost of the intrinsics. Doubling the number of records
     // allows for index growth, but not a scan of each preceding program.
+    assert!(
+        2 * (large - base) <= 5 * (small - base),
+        "base: {base}, small: {small}, large: {large}"
+    );
+}
+
+fn install_bridge_stub(r: &Realm<'_, Services>) {
+    run(pin!(r.install(
+        None,
+        "__willclimb",
+        jillclimb::HostBinding::Function {
+            arity: 1,
+            service: ADAPTER
+        }
+    )))
+    .unwrap();
+}
+
+/// Saved host adapters must keep private iterators inaccessible after
+/// JS-only restore. Guest scripts with identical source retain `IteratorClose`.
+#[test]
+fn restored_adapter_sequence() {
+    let source =
+        std::fs::read_to_string("jillclimb/runtime/bytecode/wasm_adapter_v9.raw.js").unwrap();
+    let host = Services::new();
+    let policy = Policy::default();
+    let code = program(Goal::Script, &source);
+    for adapter in [false, true] {
+        let mut r = Realm::new(&host, &policy);
+        install_bridge_stub(&r);
+        if adapter {
+            run(pin!(r.install_adapter(&code))).unwrap();
+        } else {
+            run(pin!(r.execute(&code))).unwrap();
+        }
+        script(&r, include_str!("cases/legacy_adapter_setup.js"));
+        for _ in 0..2 {
+            let mut data = Output::new(Encoding::Fixed);
+            let saved = r.snapshot(&mut data).unwrap();
+            let fuel = r.used(Resource::Fuel).unwrap();
+            r = run(pin!(Realm::restore(
+                &host,
+                &policy,
+                &saved,
+                &mut data.input()
+            )))
+            .unwrap();
+            assert_eq!(r.used(Resource::Fuel).unwrap(), fuel);
+            assert_eq!(
+                script(&r, include_str!("cases/legacy_adapter_resume.js")),
+                Value::Number(if adapter { 0.0 } else { 2.0 })
+            );
+        }
+    }
+}
+
+/// Refuse a tagged obsolete installer if the source or compilation
+/// options cannot identify the two affected instruction sites exactly.
+#[test]
+fn unrecognized_legacy_adapter() {
+    let source =
+        std::fs::read_to_string("jillclimb/runtime/bytecode/wasm_adapter_v9.raw.js").unwrap();
+    let host = Services::new();
+    let policy = Policy::default();
+    for (text, strict) in [(source.trim_end(), false), (source.as_str(), true)] {
+        let code = run(pin!(compile(
+            &Local,
+            text,
+            CompileOptions {
+                goal: Goal::Script,
+                strict
+            },
+            &policy
+        )))
+        .unwrap();
+        let r = Realm::new(&host, &policy);
+        install_bridge_stub(&r);
+        run(pin!(r.install_adapter(&code))).unwrap();
+        let mut data = Output::new(Encoding::Fixed);
+        let saved = r.snapshot(&mut data).unwrap();
+        let restored = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut data.input()
+        )));
+        assert!(matches!(
+            restored,
+            Err(SnapshotError::Fault(Fault::Bytecode(
+                jillclimb::bytecode::BytecodeError::Encoding
+            )))
+        ));
+    }
+}
+
+/// Without a stable identity the repeated grant cannot be checked. Reject
+/// the import, including after restore, without blocking unrelated jobs.
+#[test]
+fn private_static_import_rejection_drains_jobs() {
+    let loader = Loader::default();
+    let host = Services::new();
+    let policy = Policy::default();
+    let registry = [
+        program(
+            Goal::Module,
+            include_str!("cases/private_static_dependency.js"),
+        ),
+        program(Goal::Module, include_str!("cases/private_static_import.js")),
+    ];
+    let realm = Realm::new(&host, &policy);
+    run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))).unwrap();
+    let mut image = Output::new(Encoding::Fixed);
+    let saved = realm.snapshot(&mut image).unwrap();
+    let restored = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &saved,
+        &mut image.input()
+    )))
+    .unwrap();
+    for r in [&realm, &restored] {
+        drain(r, &registry, &loader);
+        assert_eq!(
+            script(r, include_str!("cases/private_static_import_check.js")),
+            Value::Boolean(true)
+        );
+    }
+    assert_eq!(loader.calls.load(Relaxed), 0);
+}
+
+/// Namespace allocation order need not match module retention order.
+/// Restore must not search the preceding heap for every reversed pair.
+#[test]
+fn reversed_namespace_owners_scale() {
+    let loader = Loader::default();
+    let policy = Policy::default();
+    let leaf = include_str!("cases/private_static_dependency.js");
+    let registry = [
+        program(Goal::Module, leaf),
+        program(Goal::Module, leaf),
+        program(
+            Goal::Module,
+            include_str!("cases/reversed_namespace_owners.js"),
+        ),
+    ];
+    let [base, small, large] = [0, 128, 256].map(|pairs| {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        script(&realm, include_str!("cases/module_growth.js"));
+        for _ in 0..pairs {
+            run(pin!(realm.execute_module(ModuleKey(2), &registry, &loader))).unwrap();
+        }
+        let mut image = Output::new(Encoding::Fixed);
+        let saved = realm.snapshot(&mut image).unwrap();
+        host.checks.store(0, Relaxed);
+        let restored = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut image.input()
+        )))
+        .unwrap();
+        let checks = host.checks.load(Relaxed);
+        compare(&realm, &restored, Encoding::Fixed);
+        checks
+    });
     assert!(
         2 * (large - base) <= 5 * (small - base),
         "base: {base}, small: {small}, large: {large}"

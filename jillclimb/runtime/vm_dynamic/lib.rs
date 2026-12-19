@@ -315,7 +315,7 @@ impl EvalCaller {
         let meta = programs.function(CodeId(program), FunctionId(function))?;
         if meta.kind == FunctionKind::DerivedClass {
             Ok(EvalScope::DerivedConstructor)
-        } else if meta.kind == FunctionKind::Initializer {
+        } else if meta.is_class_initializer() {
             Ok(EvalScope::Initializer)
         } else if meta.kind.is_method() || meta.kind.is_base_class() {
             Ok(EvalScope::Method)

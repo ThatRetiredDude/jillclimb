@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "bytecode",
     src = "lib.rs",
+    compile_data = ["wasm_adapter_v9.raw.js"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
@@ -25,4 +26,9 @@ interpreter_library(
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/utf16",
     ],
+)
+
+exports_files(
+    ["wasm_adapter_v9.raw.js"],
+    visibility = ["//tests/suites/module_jobs:__pkg__"],
 )

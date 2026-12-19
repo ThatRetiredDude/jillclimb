@@ -91,6 +91,25 @@ fn fields(name: &str) -> (Checkpoint, Vec<Atom>) {
 fn current_writer() {
     record(|name, bytes| {
         let saved = load(name);
+        // Splitting crowded intern buckets changes the setup's execution
+        // cost. Restore still preserves the original charge. Pin both
+        // totals, the complete realm body and every other header field.
+        let fuel = match name {
+            "collisions/realm-37-25.textproto" => Some((181_450, 56_234)),
+            "ranked/realm-37-25.textproto" => Some((18_362_915, 1_031_331)),
+            _ => None,
+        };
+        if let Some((original, indexed)) = fuel {
+            let (before, body) = jillclimb_fixture_text::split(&saved);
+            let (after, actual) = jillclimb_fixture_text::split(bytes);
+            let original = format!("  fuel: {original}\n");
+            let indexed = format!("  fuel: {indexed}\n");
+            assert_eq!(before.matches(&original).count(), 1);
+            assert_eq!(after, before.replacen(&original, &indexed, 1));
+            assert!(actual == body, "{name} changed its logical stream");
+            jillclimb_fixture_text::verify(bytes);
+            return;
+        }
         if saved != bytes {
             let expected = str::from_utf8(&saved).unwrap();
             let actual = str::from_utf8(bytes).unwrap();
@@ -332,6 +351,24 @@ fn import_frozen_cache(
 /// snapshots or re-import of already upgraded images can contribute coverage.
 #[test]
 fn restore_only() {
+    // Exercise the private adapter upgrade on actual writer output. Do
+    // not grant a service, run guest code or save here.
+    for pair in [
+        jillclimb_paired_realms::PAIR_8,
+        jillclimb_paired_realms::PAIR_9,
+        jillclimb_paired_realms::PAIR_10,
+        jillclimb_paired_realms::RESAVED_9,
+    ] {
+        let (saved, mut input) = pair.open();
+        let realm = run(Realm::restore(
+            &Local,
+            &Policy::permissive(),
+            &saved,
+            &mut input,
+        ))
+        .unwrap();
+        assert_eq!(realm.used(Resource::Fuel).unwrap(), pair.fuel);
+    }
     for version in 18..=BYTECODE_VERSION {
         let mut stored = HashSet::new();
         for case in CASES {

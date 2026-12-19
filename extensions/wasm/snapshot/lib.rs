@@ -6,7 +6,7 @@
 use core::mem::size_of;
 use core::pin::pin;
 
-use jillclimb::{ExecutionError, ExtensionId, HandleId, Realm, Runtime};
+use jillclimb::HandleId;
 use willclimb::{
     self as wasm, Buffer, Error, Host, Limit, Limits, Module, ParseError, Policy, Record, Resource,
     SnapshotError, SnapshotReader, SnapshotWriter, Store, Value, module,
@@ -20,6 +20,36 @@ pub const SNAPSHOT_VERSION: u32 = 10;
 /// remain stable until the store is dropped. No I/O.
 pub trait Modules: Host + Sized {
     fn retain(&self, module: Module<Self>) -> Result<&Module<Self>, Error>;
+}
+
+/// Admit a complete restored catalog under the same host limits as live
+/// compilation. Dropping the lease returns its slots. Do not publish code
+/// or hold a lock across the lifetime of the lease.
+pub trait RestoreModules: Host + Sized {
+    type Lease<'a>: Send + Sync
+    where
+        Self: 'a;
+
+    fn reserve_modules(&self, count: usize) -> Result<Self::Lease<'_>, Error>;
+}
+
+/// Owns the immutable code borrowed by one restored bridge. Keep it with
+/// the paired JS state. Drop it if either restore fails or is cancelled,
+/// or reuse it for another attempt after dropping the previous bridge.
+pub struct RestoreCatalog<'h, H: RestoreModules> {
+    host: &'h H,
+    images: H::Buffer<Module<H>>,
+    lease: Option<H::Lease<'h>>,
+}
+
+impl<'h, H: RestoreModules> RestoreCatalog<'h, H> {
+    pub fn new(host: &'h H) -> Self {
+        Self {
+            host,
+            images: host.buffer(),
+            lease: None,
+        }
+    }
 }
 
 /// Authenticate this header, its record stream and the associated JS
@@ -36,23 +66,6 @@ pub struct Checkpoint {
     pub instances: usize,
     pub bytes: usize,
 }
-impl Checkpoint {
-    /// Grant this service only to the private function from the exact paired
-    /// JS snapshot. The caller must authenticate the pair before restoring.
-    pub fn trusted_rebind<J>(
-        &self,
-        realm: &Realm<'_, J>,
-        service: ExtensionId,
-    ) -> Result<(), ExecutionError<J::Error>>
-    where
-        J: Runtime,
-    {
-        let binding = realm.trusted_restored_object(self.binding)?;
-        realm.bind_function(&binding, Some(service))?;
-        binding.persist().map_err(jillclimb::Fault::widen)?;
-        Ok(())
-    }
-}
 
 struct Output<'a, W> {
     writer: &'a mut W,
@@ -68,7 +81,9 @@ impl<W: SnapshotWriter> SnapshotWriter for Output<'_, W> {
     }
 }
 
-pub struct Restored<'a, H: Modules> {
+pub struct Restored<'a, H: RestoreModules> {
+    pub host: &'a H,
+    pub inputs: H::Buffer<Value>,
     pub store: Store<'a, H>,
     pub modules: H::Buffer<&'a Module<H>>,
     pub limits: Limits,
@@ -116,15 +131,17 @@ where
 }
 
 pub async fn restore<'a, H>(
-    host: &'a H,
+    catalog: &'a mut RestoreCatalog<'_, H>,
     mut policy: Policy,
     mut limits: Limits,
     saved: &Checkpoint,
     reader: &mut impl SnapshotReader,
 ) -> Result<Restored<'a, H>, SnapshotError>
 where
-    H: Modules,
+    H: RestoreModules,
 {
+    let host = catalog.host;
+    *catalog = RestoreCatalog::new(host);
     if saved.version != SNAPSHOT_VERSION || saved.store.version != wasm::SNAPSHOT_VERSION {
         return Err(SnapshotError::Version);
     }
@@ -160,8 +177,18 @@ where
         .capacity
         .checked_mul(size_of::<Value>())
         .ok_or(Error::Overflow)?;
-    let mut modules = host.buffer();
-    modules.reserve(saved.modules).map_err(Error::from)?;
+    // Bound the whole image array before allocating any of its headers.
+    if saved
+        .modules
+        .checked_mul(size_of::<Module<H>>())
+        .and_then(|bytes| bytes.checked_add(retained))
+        .is_none_or(|bytes| bytes > saved.store.memory)
+    {
+        return Err(SnapshotError::Identity);
+    }
+    let lease = host.reserve_modules(saved.modules)?;
+    let mut images = host.buffer();
+    images.reserve(saved.modules).map_err(Error::from)?;
     let mut work = allowance(&policy, Resource::VerifyWork);
     for id in 0..saved.modules {
         let Record::Bytes(bytes) = next(host, reader, &mut prefix)? else {
@@ -188,9 +215,15 @@ where
         if retained > saved.store.memory {
             return Err(SnapshotError::Identity);
         }
-        modules
-            .push(host.retain(m.with_catalog_id(id))?)
-            .map_err(Error::from)?;
+        images.push(m.with_catalog_id(id)).map_err(Error::from)?;
+    }
+    let mut inputs = host.buffer();
+    inputs.reserve(saved.capacity).map_err(Error::from)?;
+    let mut modules = host.buffer();
+    modules.reserve(saved.modules).map_err(Error::from)?;
+    catalog.images = images;
+    for image in catalog.images.as_ref() {
+        modules.push(image).map_err(Error::from)?;
     }
     let mut ordered = host.buffer();
     ordered.reserve(saved.instances).map_err(Error::from)?;
@@ -219,7 +252,12 @@ where
     if retained != store.retained() {
         return Err(SnapshotError::Identity);
     }
+    // Commit only after every fallible step. A dropped future or failed
+    // store restore releases the local lease without publishing a module.
+    catalog.lease = Some(lease);
     Ok(Restored {
+        host,
+        inputs,
         store,
         modules,
         limits,
@@ -228,7 +266,7 @@ where
 
 pub fn module_size<H>(budget: Limits, remaining: Limits) -> Result<usize, Error>
 where
-    H: Modules,
+    H: Host,
 {
     budget
         .bytes

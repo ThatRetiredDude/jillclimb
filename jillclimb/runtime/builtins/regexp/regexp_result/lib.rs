@@ -8,13 +8,17 @@ use core::pin::pin;
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, Strings};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
 use jillclimb_regexp::{Pattern, Slot};
 use jillclimb_regexp_history::History;
 use jillclimb_regexp_match::Match;
 use jillclimb_utf16::CodePoint;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
+
+// Copy short spans as before. A longer stored capture needs one view
+// regardless of the number of sibling captures that overlap it.
+const SHORT_CAPTURE: usize = 8;
 
 /// Unpublished results borrow only the heap. Dropping this value discards the
 /// result and leaves the original `lastIndex` intact.
@@ -54,7 +58,7 @@ pub struct Captures<'p, 'w> {
 }
 
 impl<'p, 'w> Captures<'p, 'w> {
-    pub fn measure<H>(
+    pub async fn measure<H>(
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
@@ -65,12 +69,20 @@ impl<'p, 'w> Captures<'p, 'w> {
     where
         H: HeapHost,
     {
-        Self::primitive(host, budget, heap, Value::String(input), pattern, matched)
+        pin!(Self::primitive(
+            host,
+            budget,
+            heap,
+            Value::String(input),
+            pattern,
+            matched
+        ))
+        .await
     }
 
     /// Size an already converted subject. Its previously private spelling
     /// becomes observable only when the result or callback arguments commit.
-    pub fn primitive<H>(
+    pub async fn primitive<H>(
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
@@ -81,11 +93,11 @@ impl<'p, 'w> Captures<'p, 'w> {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
         let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
         let len = text.units(heap.strings()?)?.len();
-        let mut layout = Layout::measure(host, budget, len, pattern, &matched)?;
+        let mut layout = pin!(Layout::measure(host, budget, len, pattern, &matched)).await?;
         if !matches!(input, Value::String(_)) {
             layout.add(1, len)?;
         }
@@ -120,7 +132,7 @@ impl<'p, 'w> Captures<'p, 'w> {
     /// Stage callable replacement arguments in the caller's private work
     /// registers. Their contents are valid only after the batch commits.
     /// Neither a result array nor indices are observable to the replacer.
-    pub fn arguments<H>(
+    pub async fn arguments<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -144,8 +156,8 @@ impl<'p, 'w> Captures<'p, 'w> {
         };
         let groups = builder.groups(&self.layout)?;
         for i in 0..self.layout.length {
-            builder.budget.charge(host, Resource::Fuel, 1)?;
-            let (name, value) = builder.member(input, self.pattern, &self.matched, i)?;
+            builder.budget.charge_fuel(host, 1).await?;
+            let (name, value) = pin!(builder.member(input, self.pattern, &self.matched, i)).await?;
             builder.named(groups, name, value)?;
             *next.next().ok_or(Fault::Capacity)? = value;
         }
@@ -160,7 +172,7 @@ impl<'p, 'w> Captures<'p, 'w> {
 
     /// Write into pre-reserved, unpublished storage. The caller may stage
     /// an iterator result in the same transaction before releasing scratch.
-    pub fn write<H>(
+    pub async fn write<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -177,13 +189,14 @@ impl<'p, 'w> Captures<'p, 'w> {
             heap: batch,
             prototype,
         };
-        builder.build(
+        pin!(builder.build(
             input,
             self.pattern,
             &self.matched,
             &self.layout,
             self.whole.start,
-        )
+        ))
+        .await
     }
 }
 
@@ -287,7 +300,7 @@ impl List {
     }
 
     /// An absent range contributes an own array element with value undefined.
-    pub fn push<H>(
+    pub async fn push<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -304,12 +317,12 @@ impl List {
             },
             None => Element::Capture(Value::Undefined),
         };
-        self.append(host, budget, heap, element)
+        pin!(self.append(host, budget, heap, element)).await
     }
 
     /// A custom global matcher can return a primitive for its whole
     /// match. Stage its string spelling together with the result array.
-    pub fn append_text<H>(
+    pub async fn append_text<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -320,9 +333,9 @@ impl List {
         H: HeapHost,
     {
         if matches!(value, Value::String(_)) {
-            return self.append(host, budget, heap, Element::Capture(value));
+            return pin!(self.append(host, budget, heap, Element::Capture(value))).await;
         }
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(text) = Text::new(value)? else {
             return Err(Fault::InvalidState);
         };
@@ -333,12 +346,12 @@ impl List {
             }
             Phase::Write { .. } => Value::String(text.intern(host, budget, heap)?),
         };
-        self.append(host, budget, heap, Element::Capture(value))
+        pin!(self.append(host, budget, heap, Element::Capture(value))).await
     }
 
     /// Custom splitters may return arbitrary captures. Preserve their
     /// identity and type without coercing them or inspecting properties.
-    pub fn append<H>(
+    pub async fn append<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -348,7 +361,7 @@ impl List {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let i = self.length();
         let next = i.checked_add(1).ok_or(Fault::Overflow)?;
         match &mut self.phase {
@@ -382,7 +395,7 @@ impl List {
                 };
                 let value = match element {
                     Element::Substring { start, end } => {
-                        Value::String(builder.substring(self.input, start..end)?)
+                        Value::String(pin!(builder.substring(self.input, start..end)).await?)
                     }
                     Element::Capture(value) => value,
                 };
@@ -436,7 +449,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn measure<H>(
+    async fn measure<H>(
         host: &H,
         budget: &mut Budget,
         input_len: usize,
@@ -465,7 +478,7 @@ impl Layout {
             layout.add(3, 2)?;
         }
         for i in 0..length {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let range = matched.capture(i);
             if indices {
                 // One element on the indices array. Present captures add a
@@ -499,8 +512,11 @@ impl Layout {
             if range.start > range.end || range.end > input_len {
                 return Err(Fault::InvalidState);
             }
-            if !stored || range != (0..input_len) {
+            if !stored || (range != (0..input_len) && range.len() <= SHORT_CAPTURE) {
                 return self.add(3, key.checked_add(range.len()).ok_or(Fault::Overflow)?);
+            }
+            if range != (0..input_len) {
+                return self.add(3, key);
             }
         }
         self.add(2, key)
@@ -625,15 +641,18 @@ where
         Ok(pair)
     }
 
-    fn substring(
+    async fn substring(
         &mut self,
         input: Subject,
         range: Range<usize>,
     ) -> Result<StringId, Fault<H::Error>> {
-        if let Subject::Stored(id) = input
-            && range == (0..self.heap.string(id)?.len())
-        {
-            return Ok(id);
+        if let Subject::Stored(id) = input {
+            if range == (0..self.heap.string(id)?.len()) {
+                return Ok(id);
+            }
+            if range.len() > SHORT_CAPTURE {
+                return pin!(self.heap.intern_slice(self.host, self.budget, id, range)).await;
+            }
         }
         let host = self.host;
         self.heap
@@ -647,32 +666,24 @@ where
             })
     }
 
-    fn name(&mut self, letters: &[Slot]) -> Result<StringId, Fault<H::Error>> {
-        let host = self.host;
-        self.heap.create_string(
-            host,
-            self.budget,
-            name_capacity(letters)?,
-            |_, output, budget| {
-                let mut rest = output.iter_mut();
-                let mut buffer = [0; 2];
-                for letter in letters {
-                    budget.charge(host, Resource::Fuel, 1)?;
-                    let cp = letter
-                        .letter()
-                        .and_then(CodePoint::new)
-                        .ok_or(Fault::InvalidState)?;
-                    for &unit in cp.encode(&mut buffer) {
-                        *rest.next().ok_or(Fault::Capacity)? = unit;
-                    }
-                }
-                let unused = rest.len();
-                output.len().checked_sub(unused).ok_or(Fault::InvalidState)
-            },
+    async fn name(&mut self, letters: &[Slot]) -> Result<StringId, Fault<H::Error>> {
+        let mut len = 0usize;
+        for letter in letters {
+            self.budget.charge_fuel(self.host, 2).await?;
+            let point = letter
+                .letter()
+                .and_then(CodePoint::new)
+                .ok_or(Fault::InvalidState)?;
+            len = len.checked_add(point.width()).ok_or(Fault::Overflow)?;
+        }
+        pin!(
+            self.heap
+                .generate_string_funded(self.host, self.budget, len, Name(letters))
         )
+        .await
     }
 
-    fn member(
+    async fn member(
         &mut self,
         input: StringId,
         pattern: Pattern<'_>,
@@ -680,19 +691,19 @@ where
         i: u32,
     ) -> Result<(Option<StringId>, Value), Fault<H::Error>> {
         let name = if let Some(id) = pattern.name(i) {
-            Some(self.name(pattern.letters(id).ok_or(Fault::InvalidState)?)?)
+            Some(pin!(self.name(pattern.letters(id).ok_or(Fault::InvalidState)?)).await?)
         } else {
             None
         };
         let value = if let Some(range) = matched.capture(i) {
-            Value::String(self.substring(Subject::Stored(input), range)?)
+            Value::String(pin!(self.substring(Subject::Stored(input), range)).await?)
         } else {
             Value::Undefined
         };
         Ok((name, value))
     }
 
-    fn build(
+    async fn build(
         &mut self,
         input: StringId,
         pattern: Pattern<'_>,
@@ -723,8 +734,9 @@ where
             None
         };
         for i in 0..layout.length {
+            self.budget.enter(self.host).await?;
             let index = self.heap.intern_index(self.host, self.budget, i)?;
-            let (name, value) = self.member(input, pattern, matched, i)?;
+            let (name, value) = pin!(self.member(input, pattern, matched, i)).await?;
             self.capture(result, index, name, value)?;
             if let Some((record, keys)) = indices {
                 // Each numbered pair is distinct. Its corresponding named
@@ -738,6 +750,34 @@ where
             }
         }
         Ok(result.array)
+    }
+}
+
+struct Name<'a>(&'a [Slot]);
+
+impl<H> jillclimb_heap::Generate<H> for Name<'_>
+where
+    H: HeapHost,
+{
+    async fn generate(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        _: Strings<'_>,
+        output: &mut jillclimb_heap::UnitWriter<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut buffer = [0; 2];
+        for letter in self.0 {
+            budget.charge_fuel(host, 1).await?;
+            let point = letter
+                .letter()
+                .and_then(CodePoint::new)
+                .ok_or(Fault::InvalidState)?;
+            for &unit in point.encode(&mut buffer) {
+                output.push(unit).map_err(Fault::widen)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -788,7 +828,10 @@ pub async fn prepare_primitive<'h, H>(
 where
     H: HeapHost,
 {
-    let captured = Captures::primitive(host, budget, heap, input, pattern, matched)?;
+    let captured = pin!(Captures::primitive(
+        host, budget, heap, input, pattern, matched
+    ))
+    .await?;
     let update = if let Some((id, key)) = update {
         Some((id, key, number(captured.range().end)?))
     } else {
@@ -796,7 +839,7 @@ where
     };
     pin!(heap.reserve(host, budget, captured.slots(), captured.units())).await?;
     let mut batch = heap.batch();
-    let result = captured.write(host, budget, &mut batch)?;
+    let result = pin!(captured.write(host, budget, &mut batch)).await?;
     Ok(Pending {
         batch,
         result,

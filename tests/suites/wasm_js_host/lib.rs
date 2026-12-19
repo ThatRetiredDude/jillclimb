@@ -4,13 +4,14 @@
 use std::collections::TryReserveError;
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jillclimb::{
     Clock, ClockHost, Entropy, EntropyHost, ExtensionHost, ExtensionId, Host, HostCall, HostResult,
     Value,
 };
-use jillclimb_extension_wasm::{Bridge, Modules};
+use jillclimb_extension_wasm::{Bridge, Modules, RestoreModules};
 use jillclimb_host::{SplitMix64, TickClock, storage};
 use jillclimb_wasm_host::{Local, Slots};
 use willclimb::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
@@ -37,7 +38,9 @@ const EMPTY: jillclimb::RealmSetup = jillclimb::RealmSetup::new(None, &[]);
 pub struct Wasm {
     pub local: Local,
     pub max_callbacks: Option<usize>,
+    pub max_modules: Option<usize>,
     limits: Option<wasm::EmbeddingLimits>,
+    occupied: AtomicUsize,
     modules: ModuleSlot,
 }
 
@@ -62,6 +65,17 @@ impl Wasm {
             limits: Some(limits),
             ..Self::default()
         }
+    }
+
+    fn admit(&self, count: usize) -> Result<(), wasm::Error> {
+        self.occupied
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(count)
+                    .filter(|&total| self.max_modules.is_none_or(|max| total <= max))
+            })
+            .map(|_| ())
+            .map_err(|_| wasm::Error::Limit(wasm::Resource::Modules))
     }
 }
 
@@ -101,6 +115,8 @@ impl Modules for Wasm {
     fn retain(&self, module: Module<Self>) -> Result<&Module<Self>, wasm::Error> {
         let mut slot = &self.modules;
         let mut value = module;
+        // Live compilation owns these slots until the host is dropped.
+        self.admit(1)?;
         loop {
             match slot.value.set(value) {
                 Ok(()) => return slot.value.get().ok_or(wasm::Error::InvalidState),
@@ -108,6 +124,26 @@ impl Modules for Wasm {
             }
             slot = slot.next.get_or_init(Box::default);
         }
+    }
+}
+
+impl RestoreModules for Wasm {
+    type Lease<'a> = CatalogLease<'a>;
+
+    fn reserve_modules(&self, count: usize) -> Result<Self::Lease<'_>, wasm::Error> {
+        self.admit(count)?;
+        Ok(CatalogLease { host: self, count })
+    }
+}
+
+pub struct CatalogLease<'a> {
+    host: &'a Wasm,
+    count: usize,
+}
+
+impl Drop for CatalogLease<'_> {
+    fn drop(&mut self) {
+        self.host.occupied.fetch_sub(self.count, Ordering::Relaxed);
     }
 }
 

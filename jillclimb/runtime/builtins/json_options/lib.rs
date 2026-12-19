@@ -1,12 +1,13 @@
 //! Observe the replacer list and indentation before serializing any value.
 #![no_std]
 
+use core::num::NonZeroUsize;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, ObjectKind};
-use jillclimb_json_output::{Gap, Key, Member, Options};
+use jillclimb_json_output::{Gap, Key, ListedName, Member, Options};
 use jillclimb_json_work::{Context, Entry, JsonHost, Work};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
@@ -283,10 +284,10 @@ where
                 Action::Converted(target)
             }
             Action::Converted(Target::Item(list)) => {
-                let Some(key) = Key::new(host, budget, heap, value)? else {
+                let Some(item) = ListedName::new(host, budget, heap, value)? else {
                     return Ok(TYPE_ERROR);
                 };
-                pin!(append(host, budget, heap, work, state.base, key)).await?;
+                pin!(append(host, budget, work, state.base, item)).await?;
                 Action::Read(list)
             }
             Action::Converted(Target::Spaces) => {
@@ -316,26 +317,39 @@ where
     }))
 }
 
+/// Keep first-occurrence order in scratch. Links index the same records
+/// across growth, suspension and nested calls without retaining heap names.
 async fn append<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
     work: &mut Work<H>,
     base: usize,
-    key: Key,
+    (key, name): (Key, ListedName),
 ) -> Result<(), Fault<H::Error>>
 where
     H: JsonHost,
 {
-    for slot in work.records(base..work.end())? {
+    let end = work.end();
+    let mut index = base;
+    let mut depth = 0;
+    while index < end {
         budget.charge_fuel(host, 1).await?;
-        let Entry::Key(existing) = slot.entry() else {
+        let Entry::Listed(old, existing, mut children) = work.read(index)? else {
             return Err(Fault::InvalidState);
         };
-        if existing.same(key, heap)? {
+        if existing == name {
             return Ok(());
         }
+        let edge = name.edge(depth).ok_or(Fault::InvalidState)?;
+        let child = children.get_mut(edge).ok_or(Fault::InvalidState)?;
+        let Some(next) = *child else {
+            *child = NonZeroUsize::new(end);
+            work.set(host, budget, index, Entry::Listed(old, existing, children))?;
+            break;
+        };
+        depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
+        index = next.get();
     }
-    pin!(work.push(host, budget, Entry::Key(key))).await?;
+    pin!(work.push(host, budget, Entry::Listed(key, name, [None; 2]))).await?;
     Ok(())
 }

@@ -35,7 +35,7 @@ struct NativeResult {
 }
 
 impl NativeResult {
-    fn measure<'p, 'w, H>(
+    async fn measure<'p, 'w, H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -55,7 +55,10 @@ impl NativeResult {
             self.history = Tracking::receiver(heap, self.regexp, Value::String(self.input))?
                 .matched(host, budget, pattern.captures(), &matched)?;
         }
-        let captures = Captures::measure(host, budget, heap, self.input, pattern, matched)?;
+        let captures = pin!(Captures::measure(
+            host, budget, heap, self.input, pattern, matched
+        ))
+        .await?;
         self.slots = self
             .slots
             .checked_add(captures.slots())
@@ -241,7 +244,7 @@ where
         history: None,
     };
 
-    let captures = result.measure(host, &mut guard, heap, pattern, matched)?;
+    let captures = pin!(result.measure(host, &mut guard, heap, pattern, matched)).await?;
     if result.update.is_some() && !result.last.writable {
         drop((stack, slots, guard));
         // With a non-global matcher, exec may have succeeded before
@@ -254,7 +257,7 @@ where
     pin!(heap.reserve(host, &mut guard, result.slots, result.units)).await?;
     let mut batch = heap.batch();
     let value = if let Some(captures) = captures {
-        Value::Object(captures.write(host, &mut guard, &mut batch)?)
+        Value::Object(pin!(captures.write(host, &mut guard, &mut batch)).await?)
     } else {
         Value::Undefined
     };

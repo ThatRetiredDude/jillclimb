@@ -35,7 +35,9 @@ use willclimb::{
     Resource, SnapshotReader, SnapshotWriter, Step, Store, SyncDirection, Trap, Value,
 };
 
-pub use jillclimb_extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
+pub use jillclimb_extension_snapshot::{
+    Checkpoint, Modules, RestoreCatalog, RestoreModules, SNAPSHOT_VERSION,
+};
 pub use willclimb::{EmbeddingLimits, SnapshotError};
 
 /// Opt-in [WebAssembly JavaScript interface limits](https://webassembly.github.io/spec/js-api/index.html#limits).
@@ -66,6 +68,31 @@ pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
 };
 
 const THROW_ERROR: u32 = u32::MAX;
+
+/// Restored Wasm state without authority to dispatch or publish a snapshot.
+pub struct PendingBridge<'a, H: Modules> {
+    bridge: Bridge<'a, H>,
+    binding: js::HandleId,
+}
+
+impl<'a, H: Modules> PendingBridge<'a, H> {
+    /// Connect the restored native methods before guest execution. Authenticate
+    /// both headers and both streams as one capture. For keyed bridges, the
+    /// JS resolver must already have granted this service. Otherwise this
+    /// call grants access to all aliases. On failure discard both halves.
+    pub fn trusted_rebind<J>(
+        mut self,
+        realm: &Realm<'_, J>,
+        service: ExtensionId,
+    ) -> Result<Bridge<'a, H>, js::ExecutionError<J::Error>>
+    where
+        J: Runtime,
+    {
+        realm.trusted_rebind_extension(self.binding, service)?;
+        self.bridge.bound = Some(self.binding);
+        Ok(self.bridge)
+    }
+}
 
 /// One service grant per realm. Handles are local, never transferable.
 /// The host must keep exclusive ownership across refill waits.
@@ -113,28 +140,33 @@ impl<'a, H: Modules> Bridge<'a, H> {
 
     /// Restore code and instance state without running any start function.
     /// Authenticate the paired snapshots before restoring either. Restore the
-    /// JS realm separately with its authorized key or [`Checkpoint::trusted_rebind`].
+    /// JS realm separately and use [`PendingBridge::trusted_rebind`] to reconnect it.
     pub async fn restore(
-        host: &'a H,
+        catalog: &'a mut RestoreCatalog<'_, H>,
         policy: Policy,
         limits: Limits,
         saved: &Checkpoint,
         reader: &mut impl SnapshotReader,
-    ) -> Result<Self, SnapshotError> {
+    ) -> Result<PendingBridge<'a, H>, SnapshotError>
+    where
+        H: RestoreModules,
+    {
         let state = pin!(jillclimb_extension_snapshot::restore(
-            host, policy, limits, saved, reader
+            catalog, policy, limits, saved, reader
         ))
         .await?;
-        let mut inputs = host.buffer();
-        inputs.reserve(saved.capacity).map_err(Error::from)?;
-        Ok(Self {
-            host,
+        let bridge = Self {
+            host: state.host,
             limits: state.limits,
             modules: state.modules,
             store: state.store,
-            inputs,
+            inputs: state.inputs,
             capacity: saved.capacity,
-            bound: Some(saved.binding),
+            bound: None,
+        };
+        Ok(PendingBridge {
+            bridge,
+            binding: saved.binding,
         })
     }
 
@@ -1577,7 +1609,8 @@ where
 
 /// Install a bridge with a host-selected identity. On resume, grant this
 /// key through `Realm::restore_with_functions` only for the authenticated
-/// pair and the service attached to its restored Wasm store.
+/// pair and the service attached to its restored Wasm store. Pass that
+/// same service to [`PendingBridge::trusted_rebind`].
 pub async fn realm_with_key<'h, J>(
     host: &'h J,
     policy: &js::Policy,

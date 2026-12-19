@@ -17,12 +17,43 @@ const KEY: u32 = 33;
 
 const START: u32 = 0;
 const BUILTINS: u32 = 1;
-const GROUPS: u32 = 2;
+const NAMES: u32 = 2;
 const CONSTANTS: u32 = 3;
 const NAMESPACE: u32 = 4;
-const VALUES: u32 = 5;
-const STRING_VALUES: u32 = 6;
 const NORMALIZED_KEY: u32 = 7;
+
+/// Facts needed by validation after the entire options dictionary converts.
+#[derive(Default)]
+struct Builtins {
+    strings: bool,
+    duplicate: bool,
+}
+
+impl Builtins {
+    /// Only the private sequence collector supplies names, already converted
+    /// to `USVString`. Never consult an iterator on this intermediate list.
+    async fn read<J>(call: &mut HostCall<'_, J>, names: ObjectId) -> Result<Self, OutputError>
+    where
+        J: ExtensionHost,
+    {
+        let seen = call.private_map(false).await?;
+        let mut duplicate = false;
+        let mut i = 0u32;
+        while let key @ Value::String(_) = call.own_data(names, i).await? {
+            if call.map_get(seen, key)? == Value::Undefined {
+                call.map_set(seen, key, Value::Boolean(true)).await?;
+            } else {
+                duplicate = true;
+            }
+            i = i.checked_add(1).ok_or(OutputError)?;
+        }
+        let strings = Value::String(call.intern_str("js-string").await?);
+        Ok(Self {
+            strings: call.map_get(seen, strings)? == Value::Boolean(true),
+            duplicate,
+        })
+    }
+}
 
 pub async fn install<J>(
     call: &mut HostCall<'_, J>,
@@ -74,25 +105,25 @@ where
     let intrinsics = field(call, context, "intrinsics").await?;
     match step {
         START if matches!(input, Value::Null | Value::Undefined) => {
-            finish(call, Value::Null, false, false).await
+            finish(call, Value::Null, Builtins::default()).await
         }
         START => get(call, intrinsics, input, "builtins", BUILTINS, value).await,
         BUILTINS if matches!(value, Value::Object(_)) => {
-            // GroupBy handles the iterator protocol, including IteratorClose
-            // if converting an element throws. Its result has no prototype.
+            // GroupBy would expose the iterator to a return hook if the
+            // key conversion threw. Use the same sequence steps as Tag.
             let key = call.own_data(context, "key").await?;
             invoke(
                 call,
                 intrinsics,
-                "groupBy",
-                HostArguments::Two([value, key]),
-                GROUPS,
+                "items",
+                HostArguments::Three([value, Value::Object(intrinsics), key]),
+                NAMES,
                 Value::Undefined,
             )
             .await
         }
         BUILTINS if !matches!(value, Value::Undefined) => Ok(HostResult::Error(ErrorKind::Type)),
-        BUILTINS | GROUPS => {
+        BUILTINS | NAMES => {
             get(
                 call,
                 intrinsics,
@@ -112,39 +143,17 @@ where
             } else {
                 value
             };
-            let Value::Object(groups) = state else {
-                return finish(call, namespace, false, false).await;
+            let builtins = match state {
+                Value::Undefined => Builtins::default(),
+                Value::Object(names) => Builtins::read(call, names).await?,
+                Value::Null
+                | Value::Boolean(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Symbol(_)
+                | Value::BigInt(_) => return Err(OutputError),
             };
-            let strings = call.own_data(groups, "js-string").await?;
-            let next = if matches!(strings, Value::Object(_)) {
-                STRING_VALUES
-            } else {
-                VALUES
-            };
-            invoke(
-                call,
-                intrinsics,
-                "values",
-                HostArguments::One(state),
-                next,
-                namespace,
-            )
-            .await
-        }
-        VALUES | STRING_VALUES => {
-            let Value::Object(values) = value else {
-                return Err(OutputError);
-            };
-            let mut duplicate = false;
-            let mut i = 0u32;
-            while let Value::Object(group) = call.own_data(values, i).await? {
-                if call.owns_index(group, 1).await? {
-                    duplicate = true;
-                    break;
-                }
-                i = i.checked_add(1).ok_or(OutputError)?;
-            }
-            finish(call, state, step == STRING_VALUES, duplicate).await
+            finish(call, namespace, builtins).await
         }
         _ => Err(OutputError),
     }
@@ -196,17 +205,16 @@ where
 async fn finish<J>(
     call: &mut HostCall<'_, J>,
     namespace: Value,
-    strings: bool,
-    duplicate: bool,
+    builtins: Builtins,
 ) -> Result<HostResult, OutputError>
 where
     J: ExtensionHost,
 {
     let flags = call
         .record(&[
-            ("strings", Value::Boolean(strings)),
+            ("strings", Value::Boolean(builtins.strings)),
             ("namespace", namespace),
-            ("duplicate", Value::Boolean(duplicate)),
+            ("duplicate", Value::Boolean(builtins.duplicate)),
         ])
         .await?;
     Ok(HostResult::Return(Value::Object(flags)))

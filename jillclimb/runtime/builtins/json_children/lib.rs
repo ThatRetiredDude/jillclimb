@@ -170,7 +170,7 @@ where
             member
         }
         Children::Names { next, end } if *next < *end => {
-            let Entry::Key(key) = work.read(*next)? else {
+            let (Entry::Key(key) | Entry::Listed(key, ..)) = work.read(*next)? else {
                 return Err(Fault::InvalidState);
             };
             *next = next.checked_add(1).ok_or(Fault::Overflow)?;

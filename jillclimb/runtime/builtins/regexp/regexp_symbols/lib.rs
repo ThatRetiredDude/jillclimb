@@ -258,7 +258,7 @@ impl Scan<'_> {
             if whole.is_empty() {
                 index = advance(list.subject(heap)?, index, self.unicode).ok_or(Fault::Overflow)?;
             }
-            list.push(host, guard, heap, Some(whole))?;
+            pin!(list.push(host, guard, heap, Some(whole))).await?;
             if list.length() == total {
                 self.remember(host, guard, &matched)?;
             }

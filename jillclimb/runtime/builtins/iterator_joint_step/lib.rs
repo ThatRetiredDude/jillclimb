@@ -51,7 +51,12 @@ impl Resume {
                 helper.advance(host, budget, heap, registers, phase, Some(progress))?
             }
             Next::Close(pending) => {
-                let step = pending.resume(host, budget, heap, result, |i| helper.live(heap, i))?;
+                let step = pin!(
+                    pending
+                        .resume(result)
+                        .run(host, budget, heap, |i| helper.live(heap, i))
+                )
+                .await?;
                 Action::Ready(Flow::Step(step.map_resume(Next::Close)))
             }
         };
@@ -170,9 +175,8 @@ impl Helper {
         } else {
             joint.count
         };
-        let step = jillclimb_iterator_close::begin(host, budget, heap, count, completion, |i| {
-            self.live(heap, i)
-        })?;
+        let close = jillclimb_iterator_close::CloseAll::new(count, completion);
+        let step = pin!(close.run(host, budget, heap, |i| self.live(heap, i))).await?;
         Ok(Flow::Step(step.map_resume(Next::Close)))
     }
 
