@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/object_kind",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/shared_object",
         "//jillclimb/runtime/value",

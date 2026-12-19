@@ -38,7 +38,8 @@ pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentS
 pub use jillclimb_extension::{
     BigInt, ExtensionHost, ExtensionId, HostArguments, HostAttributes, HostBinding, HostCall,
     HostFunctionKey, HostKey, HostResult, HostResume, IsolatedShared, OrdinaryProperty,
-    OutputError, OwnValue, RealmIntrinsic, RealmSetup, SharedArgument, SharedRequest,
+    OutputError, OwnValue, PendingPromise, RealmIntrinsic, RealmSetup, SharedArgument,
+    SharedRequest,
 };
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,

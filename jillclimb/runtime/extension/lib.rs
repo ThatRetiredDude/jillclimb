@@ -385,6 +385,21 @@ pub struct HostStores<'a, H: ExtensionHost> {
     pub roots: Option<&'a dyn Retain<H::Error>>,
 }
 
+/// Return `promise` to the guest and persist the functions needed after
+/// the callback. Keep each persistent ID with its issuing realm. Claim
+/// both IDs there and drop the handles when done, including on cancellation.
+/// Dropping a function does not settle the promise.
+///
+/// Snapshots preserve retained functions and their shared settlement state.
+/// External work is not saved. On restore, explicitly claim or discard the
+/// saved IDs in the restored realm. Revoking the service prevents new calls
+/// but does not revoke these intrinsic functions.
+pub struct PendingPromise<'a> {
+    pub promise: ObjectId,
+    pub resolve: OwnedValue<'a>,
+    pub reject: OwnedValue<'a>,
+}
+
 /// Scoped access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
 pub struct HostCall<'a, H: ExtensionHost> {
@@ -407,10 +422,14 @@ pub struct HostCall<'a, H: ExtensionHost> {
     args: &'a [Value],
 }
 
-impl<H: ExtensionHost> HostCall<'_, H> {
+impl<'a, H: ExtensionHost> HostCall<'a, H> {
     /// Keep a callback argument or receiver. Persist the returned handle
     /// to hold it beyond this callback, then claim it on the issuing realm.
     pub fn retain(&mut self, value: Value) -> Result<OwnedValue<'_>, Fault<H::Error>> {
+        self.root(value)
+    }
+
+    fn root(&mut self, value: Value) -> Result<OwnedValue<'a>, Fault<H::Error>> {
         check_value(self.heap, self.integers, value)?;
         let (root, delta) = self
             .roots
@@ -822,6 +841,30 @@ impl<H: ExtensionHost> HostCall<'_, H> {
             slots: Some(ProxySlots { target, handler }),
         };
         self.create_in(self.heap.realm(), kind, None).await
+    }
+
+    /// Create a pending intrinsic promise. Invoke either function with
+    /// `Realm::call_owned` when idle. The first call wins. Resolution can
+    /// run a guest `then` getter immediately. Drive reactions and thenable
+    /// jobs with `Realm::run_next_job`.
+    pub async fn pending_promise(&mut self) -> Result<PendingPromise<'_>, OutputError> {
+        self.begin_output().await?;
+        let result = pin!(jillclimb_promise_objects::Capability::intrinsic(
+            self.host,
+            self.budget,
+            self.heap,
+        ))
+        .await;
+        let cap = self.output(result)?;
+        let result = self.root(Value::Object(cap.callbacks.resolve));
+        let resolve = self.output(result)?;
+        let result = self.root(Value::Object(cap.callbacks.reject));
+        let reject = self.output(result)?;
+        Ok(PendingPromise {
+            promise: cap.promise,
+            resolve,
+            reject,
+        })
     }
 
     /// Create an intrinsic promise already fulfilled with undefined.

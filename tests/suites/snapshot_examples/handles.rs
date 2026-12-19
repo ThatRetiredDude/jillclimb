@@ -12,7 +12,13 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-struct Bridge(Mutex<Option<HandleId>>);
+const REQUEST: ExtensionId = ExtensionId::new(2);
+
+#[derive(Default)]
+struct Bridge {
+    argument: Mutex<Option<HandleId>>,
+    requests: Mutex<Vec<(HandleId, HandleId)>>,
+}
 
 impl Host for Bridge {
     type Error = TryReserveError;
@@ -26,14 +32,23 @@ jillclimb_host::implement_storage!(Bridge);
 impl ExtensionHost for Bridge {
     async fn extension(
         &self,
-        _service: ExtensionId,
+        service: ExtensionId,
         mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
-        let result = if let Some(&v) = call.arguments().first() {
-            *self.0.lock().unwrap() = Some(call.retain(v).unwrap().persist().unwrap());
+        let result = if service == REQUEST {
+            let pending = call.pending_promise().await.unwrap();
+            let pair = (
+                pending.resolve.persist().unwrap(),
+                pending.reject.persist().unwrap(),
+            );
+            self.requests.lock().unwrap().push(pair);
+            Value::Object(pending.promise)
+        } else if let Some(&v) = call.arguments().first() {
+            *self.argument.lock().unwrap() = Some(call.retain(v).unwrap().persist().unwrap());
             Value::Undefined
         } else {
-            call.resolve(self.0.lock().unwrap().unwrap()).unwrap()
+            call.resolve(self.argument.lock().unwrap().unwrap())
+                .unwrap()
         };
         Ok(Some(HostResult::Return(result)))
     }
@@ -126,7 +141,7 @@ fn retained_exception() {
 /// The callback retains a temporary argument without reentering the realm.
 #[test]
 fn argument_across_calls() {
-    let host = Bridge(Mutex::new(None));
+    let host = Bridge::default();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
     let service = ExtensionId::new(1);
@@ -151,7 +166,11 @@ fn argument_across_calls() {
                 .unwrap(),
             Value::Number(42.0)
         );
-        drop(instance.claim(host.0.lock().unwrap().unwrap()).unwrap());
+        drop(
+            instance
+                .claim(host.argument.lock().unwrap().unwrap())
+                .unwrap(),
+        );
     }
 }
 
@@ -285,4 +304,67 @@ fn writer_failure_keeps_handles_live() {
         run(realm.call_owned(&f, None, &[])).unwrap().get().unwrap(),
         Value::Number(42.0)
     );
+}
+
+/// Independent requests survive compaction and restore. Only local functions
+/// can settle them, even after the service is revoked.
+#[test]
+fn pending_requests() {
+    let host = Bridge::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let method = run(realm.install(
+        None,
+        "request",
+        HostBinding::Function {
+            arity: 0,
+            service: REQUEST,
+        },
+    ))
+    .unwrap();
+    let script = |src: &str| run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
+    let thenable =
+        run(realm.execute_owned(&script(include_str!("handles_cases/requests.js")))).unwrap();
+    let requests = std::mem::take(&mut *host.requests.lock().unwrap());
+    let [first, second] = requests.as_slice() else {
+        panic!("expected two requests")
+    };
+    assert!(!realm.has_ready_job().unwrap());
+    realm.bind_function(&method, None).unwrap();
+    let mut out = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    let restored = copy.claim(thenable.id()).unwrap();
+    let check = script(include_str!("handles_cases/requests_check.js"));
+    for (instance, other, value) in [(&realm, &copy, thenable), (&copy, &realm, restored)] {
+        let resolve = instance.claim(second.0).unwrap();
+        let reject = instance.claim(second.1).unwrap();
+        assert!(matches!(
+            run(other.call_owned(&resolve, None, &[])),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        run(instance.call_owned(&resolve, None, &[&value])).unwrap();
+        run(instance.call_owned(&reject, None, &[])).unwrap();
+        assert!(instance.has_ready_job().unwrap());
+        while run(instance.run_next_job()).unwrap() {}
+        drop(instance.claim(first.0).unwrap());
+        let reject = instance.claim(first.1).unwrap();
+        run(instance.call_owned(&reject, None, &[&value])).unwrap();
+        while run(instance.run_next_job()).unwrap() {}
+        assert_eq!(run(instance.execute(&check)).unwrap(), Value::Boolean(true));
+    }
+
+    assert!(matches!(
+        run(realm.call_object(&method, Value::Undefined, &[])),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            jillclimb::Capability::Extension
+        )))
+    ));
+    assert!(host.requests.lock().unwrap().is_empty());
 }
