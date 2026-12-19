@@ -424,7 +424,8 @@ pub struct HostCall<'a, H: ExtensionHost> {
 
 impl<'a, H: ExtensionHost> HostCall<'a, H> {
     /// Keep a callback argument or receiver. Persist the returned handle
-    /// to hold it beyond this callback, then claim it on the issuing realm.
+    /// to hold it beyond this callback, then claim it on the issuing realm
+    /// or [release](Self::release) it in a later callback.
     pub fn retain(&mut self, value: Value) -> Result<OwnedValue<'_>, Fault<H::Error>> {
         self.root(value)
     }
@@ -438,6 +439,14 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         self.budget
             .charge(self.host, Resource::MemoryBytes, delta)?;
         Ok(root)
+    }
+
+    /// Release one persisted reference without re-entering JavaScript.
+    /// Use an ID from this realm or its authenticated checkpoint.
+    /// Returns `Fault::InvalidState` if no persisted reference remains.
+    /// Owned handles and other persisted references stay live.
+    pub fn release(&self, id: HandleId) -> Result<(), Fault<H::Error>> {
+        self.roots.ok_or(Fault::InvalidState)?.release(id)
     }
 
     /// Resolve a host-held identity without re-entering the running realm.

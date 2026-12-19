@@ -24,6 +24,7 @@ pub trait RootHost: Host {
 /// for any increase in root storage before applying the callback's response.
 pub trait Retain<E>: Sync {
     fn resolve(&self, id: HandleId) -> Result<Value, Fault<E>>;
+    fn release(&self, id: HandleId) -> Result<(), Fault<E>>;
     fn retain(&self, value: Value, room: usize) -> Result<(OwnedValue<'_>, usize), Fault<E>>;
 }
 
@@ -262,6 +263,10 @@ impl<H: RootHost> Retain<H::Error> for Roots<'_, H> {
     fn resolve(&self, id: HandleId) -> Result<Value, Fault<H::Error>> {
         self.change(id, Op::Read).map_err(Fault::widen)
     }
+    fn release(&self, id: HandleId) -> Result<(), Fault<H::Error>> {
+        self.change(id, Op::Release).map_err(Fault::widen)?;
+        Ok(())
+    }
     fn retain(
         &self,
         value: Value,
@@ -359,6 +364,9 @@ impl<H: RootHost> Owner for Roots<'_, H> {
                 Op::Read => {}
                 Op::Clone => slot.acquire()?,
                 Op::Drop => slot.refs = slot.refs.checked_sub(1).ok_or(Fault::InvalidState)?,
+                Op::Release => {
+                    slot.pending = slot.pending.checked_sub(1).ok_or(Fault::InvalidState)?;
+                }
                 Op::Persist => {
                     let pending = slot.pending.checked_add(1).ok_or(Fault::Overflow)?;
                     slot.refs = slot.refs.checked_sub(1).ok_or(Fault::InvalidState)?;
@@ -381,6 +389,7 @@ enum Op {
     Read,
     Clone,
     Drop,
+    Release,
     Persist,
     Claim,
     Restore,

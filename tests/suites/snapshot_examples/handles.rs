@@ -43,6 +43,13 @@ impl ExtensionHost for Bridge {
             );
             self.requests.lock().unwrap().push(pair);
             Value::Object(pending.promise)
+        } else if let Some(Value::Null) = call.arguments().first() {
+            let id = self.argument.lock().unwrap().unwrap();
+            Value::Boolean(match call.release(id) {
+                Ok(()) => true,
+                Err(Fault::InvalidState) => false,
+                Err(error) => panic!("{error:?}"),
+            })
         } else if let Some(&v) = call.arguments().first() {
             *self.argument.lock().unwrap() = Some(call.retain(v).unwrap().persist().unwrap());
             Value::Undefined
@@ -51,6 +58,55 @@ impl ExtensionHost for Bridge {
                 .unwrap()
         };
         Ok(Some(HostResult::Return(result)))
+    }
+}
+
+/// Cancellation consumes one reservation. The other survives collection and
+/// restore, and releasing its ID after claim cannot revoke the owned callback.
+#[test]
+fn cancel_retained_callback() {
+    let host = Bridge::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let service = ExtensionId::new(1);
+    let method =
+        run(realm.install(None, "host", HostBinding::Function { arity: 1, service })).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("handles_cases/cancel_retained_callback.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    let id = host.argument.lock().unwrap().unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    let saved = copy.trusted_restored_object(method.id()).unwrap();
+    copy.bind_function(&saved, Some(service)).unwrap();
+    for instance in [&realm, &copy] {
+        let callback = instance.claim(id).unwrap();
+        assert_eq!(
+            run(instance.call_owned(&callback, None, &[]))
+                .unwrap()
+                .get()
+                .unwrap(),
+            Value::Number(42.0)
+        );
+        drop(callback);
+        assert!(matches!(
+            instance.claim(id),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        let mut next = Output::new(Encoding::Fixed);
+        assert!(instance.snapshot(&mut next).unwrap().bytes() < checkpoint.bytes());
     }
 }
 
