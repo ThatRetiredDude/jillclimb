@@ -36,6 +36,13 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 pub struct Resume(Action);
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(&self.0, Action::Iterable(next) if next.preserves_throw(heap))
+    }
+
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,

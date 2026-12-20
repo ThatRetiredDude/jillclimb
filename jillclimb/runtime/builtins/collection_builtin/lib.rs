@@ -18,6 +18,18 @@ use jillclimb_weak_cell::Target;
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(jillclimb_heap::PendingGetter<Stage>);
 
+impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        self.0.enter(heap).is_ok_and(|stage| {
+            matches!(stage, Stage::Construct(next) if next.preserves_throw())
+                || matches!(stage, Stage::Group(next) if next.preserves_throw())
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Construct(jillclimb_collection_constructor::Resume),

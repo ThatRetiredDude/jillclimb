@@ -19,6 +19,10 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        self.items.preserves_throw()
+    }
+
     pub async fn resume<H>(
         self,
         host: &H,

@@ -18,6 +18,13 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 pub struct Resume(PendingGetter<Stage>);
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(self.0.enter(heap), Ok(Stage::Items(_, next)) if next.preserves_throw())
+    }
+
     pub const fn owner(&self) -> PendingGetter<()> {
         self.0.owner()
     }

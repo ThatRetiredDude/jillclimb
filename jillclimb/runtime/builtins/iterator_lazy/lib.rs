@@ -30,6 +30,13 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(&self.next, Next::Close(_, next) if next.preserves_throw(heap))
+    }
+
     pub async fn resume<H>(
         self,
         host: &H,

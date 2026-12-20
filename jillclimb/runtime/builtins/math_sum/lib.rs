@@ -111,6 +111,12 @@ pub struct Resume {
     stage: Stage,
 }
 
+impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.stage, Stage::Close(_, next) if next.preserves_throw())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Open(jillclimb_iterator_record::Opening),

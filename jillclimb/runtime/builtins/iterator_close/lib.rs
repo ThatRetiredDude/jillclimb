@@ -15,6 +15,15 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        self.closing
+            .enter(heap)
+            .is_ok_and(|next| next.preserves_throw())
+    }
+
     pub const fn resume(self, result: Result<Value, Value>) -> CloseAll {
         CloseAll {
             remaining: self.remaining,

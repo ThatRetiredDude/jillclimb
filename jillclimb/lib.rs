@@ -83,9 +83,9 @@ pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, Suspens
 pub use jillclimb_text_module::TextModule;
 pub use jillclimb_value::{BigIntId, ModuleIdentity, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
-    BigIntHandle, ErrorLabel, ExecutionError, GlobalBinding, Lock, ModuleError, ObjectHandle,
-    ObjectPreview, OwnedObject, PeerCapture, Realm, Runtime, StringHandle, SymbolHandle, Timeout,
-    UnhandledRejections, ValueHandle,
+    BigIntHandle, ErrorLabel, ExceptionTrace, ExecutionError, GlobalBinding, GuestFrame, Lock,
+    ModuleError, ObjectHandle, ObjectPreview, OwnedObject, PeerCapture, Realm, Runtime,
+    StringHandle, SymbolHandle, Timeout, UnhandledRejections, ValueHandle,
 };
 pub use jillclimb_vm_call::Activation;
 

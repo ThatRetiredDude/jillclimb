@@ -5,7 +5,10 @@ host_test(
     name = "error_stack_test",
     size = "small",
     src = "test.rs",
-    compile_data = glob(["cases/*.js"]),
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

@@ -98,3 +98,89 @@ fn snapshot_round_trip() {
         assert_eq!(run(restored.execute(&next)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// Only the final guest unwind survives catch and native callback dispatch.
+#[test]
+fn exception_frames() {
+    use jillclimb::{ExceptionTrace, Goal, GuestFrame};
+
+    let source = include_str!("cases/trace.js");
+    let policy = Policy::default();
+    let mut frames: [GuestFrame; 3] = Default::default();
+    let mut names = [0; 32];
+    let mut trace = ExceptionTrace::new(&mut frames, &mut names);
+    for goal in [Goal::Script, Goal::Module] {
+        let options = CompileOptions { goal, strict: true };
+        let program = run(compile(&Local, source, options, &policy)).unwrap();
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute_with_trace(&program, &mut trace)),
+            Err(ExecutionError::Exception(thrown)) if thrown.object().is_some()
+        ));
+        assert!(!trace.truncated());
+        let mut iter = trace.frames();
+        for expected in ["parseRow", "readRows"] {
+            let (frame, name) = iter.next().unwrap();
+            assert_eq!(String::from_utf16(name.unwrap()).unwrap(), expected);
+            assert!(!frame.name_truncated);
+            let span = frame.source.clone().unwrap();
+            assert!(
+                source[span.start as usize..span.end as usize]
+                    .starts_with(&format!("function {expected}("))
+            );
+        }
+        let (top, name) = iter.next().unwrap();
+        assert!(top.function.is_none() && top.source.is_none() && name.is_none());
+        assert_eq!(iter.len(), 0);
+    }
+}
+
+/// Native continuations must attribute a deferred throw to the original
+/// callback even if iterator cleanup throws the very same primitive.
+#[test]
+fn deferred_native_unwind() {
+    use jillclimb::{ExceptionTrace, Goal, GuestFrame};
+
+    let policy = Policy::permissive();
+    let mut frames: [GuestFrame; 3] = Default::default();
+    let mut names = [0; 16];
+    let mut trace = ExceptionTrace::new(&mut frames, &mut names);
+    for goal in [Goal::Script, Goal::Module] {
+        for mode in [
+            "absent",
+            "success",
+            "different",
+            "same",
+            "getter",
+            "function",
+            "visit",
+            "group",
+            "normal",
+        ] {
+            let source = include_str!("cases/native_unwind.js.in").replace("MODE", mode);
+            let options = CompileOptions { goal, strict: true };
+            let program = run(compile(&Local, &source, options, &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute_with_trace(&program, &mut trace)),
+                Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(7.0)
+            ));
+            let captured: Vec<_> = trace
+                .frames()
+                .map(|(_, name)| name.map(String::from_utf16_lossy))
+                .collect();
+            // Normal close has no pending throw. Its cleanup error wins.
+            let origin = if mode == "normal" {
+                "cleanup"
+            } else {
+                "parseRow"
+            };
+            assert_eq!(
+                captured,
+                [Some(origin.into()), Some("readRows".into()), None],
+                "{goal:?} mode {mode}"
+            );
+            assert!(!trace.truncated());
+        }
+    }
+}

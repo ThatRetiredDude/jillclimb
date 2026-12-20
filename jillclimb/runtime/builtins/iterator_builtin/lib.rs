@@ -21,6 +21,14 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(&self.next, Next::Visit(next) if next.preserves_throw())
+            || matches!(&self.next, Next::Lazy(next) if next.preserves_throw(heap))
+    }
+
     /// The outer dispatcher must join the issuing heap before charging its step.
     pub const fn owner(&self) -> PendingGetter<()> {
         self.owner

@@ -306,6 +306,11 @@ where
         self.budget
     }
 
+    /// Includes native continuations, even those transparent to call limits.
+    pub const fn depth(&self) -> usize {
+        self.depth
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.depth == 0
     }

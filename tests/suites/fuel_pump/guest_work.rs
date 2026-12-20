@@ -1234,3 +1234,63 @@ fn metered_callbacks_on_small_stack() {
         assert_eq!(result.unwrap(), Value::Boolean(true));
     }
 }
+
+/// Fuel scales with the captured prefix and one omitted-frame probe.
+/// Suppressed iterator cleanup costs no extra trace fuel across grants.
+#[test]
+fn bounded_exception_frames() {
+    use jillclimb::{ExceptionTrace, ExecutionError, GuestFrame};
+    let host = Metered::default();
+
+    let policy = Policy::permissive();
+    let [setup, program] = [
+        include_str!("guest_work_cases/deep_trace_setup.js"),
+        include_str!("guest_work_cases/deep_trace.js"),
+    ]
+    .map(|source| run(compile(&host, source, CompileOptions::default(), &policy)).unwrap());
+    let plain = Realm::new(&host, &policy);
+    run(plain.execute(&setup)).unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = plain.snapshot(&mut out).unwrap();
+    assert!(matches!(
+        run(plain.execute(&program)),
+        Err(ExecutionError::Exception(_))
+    ));
+    let baseline = plain.used(Resource::Fuel).unwrap();
+    for capacity in [0, 2] {
+        let mut frames = vec![GuestFrame::default(); capacity];
+        let mut names = [0; 5];
+        let mut trace = ExceptionTrace::new(&mut frames, &mut names);
+        let mut empty = Policy::permissive();
+        empty.set(
+            Resource::Fuel,
+            Limit::Finite(saved.budget().used(Resource::Fuel)),
+        );
+        let realm = run(Realm::restore(&host, &empty, &saved, &mut out.input())).unwrap();
+        assert!(matches!(
+            refilled(&host, realm.execute_with_trace(&program, &mut trace)).0,
+            Err(ExecutionError::Exception(_))
+        ));
+        assert!(trace.truncated());
+        assert_eq!(trace.frames().len(), capacity);
+        let mut copied = 0;
+        for ((frame, name), expected) in trace.frames().zip(["dive", "d"]) {
+            let name = name.unwrap();
+            copied += name.len();
+            assert_eq!(String::from_utf16(name).unwrap(), expected);
+            assert_eq!(frame.name_truncated, expected == "d");
+        }
+        assert_eq!(
+            realm.used(Resource::Fuel).unwrap(),
+            baseline + capacity + 1 + copied
+        );
+
+        // Dropping a fuel wait hides partial frames even when reusing a successful capture.
+        let mut limited = Policy::permissive();
+        limited.set(Resource::Fuel, Limit::Finite(baseline));
+        let limited = run(Realm::restore(&host, &limited, &saved, &mut out.input())).unwrap();
+        assert!(poll(pin!(limited.execute_with_trace(&program, &mut trace))).is_pending());
+        assert_eq!(trace.frames().len(), 0);
+        assert!(!trace.truncated());
+    }
+}

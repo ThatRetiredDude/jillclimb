@@ -20,6 +20,10 @@ type Step = CallStep<Resume>;
 pub struct Resume(State);
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.0, State::Close(next) if next.preserves_throw())
+    }
+
     pub async fn resume<H>(
         self,
         host: &H,

@@ -34,6 +34,10 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.pending, Pending::Close(_, next) if next.preserves_throw())
+    }
+
     pub fn resume<H>(
         self,
         host: &H,

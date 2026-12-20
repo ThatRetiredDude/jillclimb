@@ -24,6 +24,10 @@ pub enum Progress {
 pub struct ToArray(Resume);
 
 impl ToArray {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.0.stage, Stage::Close(next) if next.preserves_throw())
+    }
+
     /// Finish an `Iterator.prototype.toArray` call in the current realm.
     pub async fn resume_array<H>(
         self,

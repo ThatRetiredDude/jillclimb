@@ -19,6 +19,10 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 pub struct Resume(After);
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.0, After::Consume(Consumer::Read(_, next)) if next.preserves_throw())
+    }
+
     pub async fn resume<H>(
         self,
         host: &H,

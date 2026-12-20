@@ -565,6 +565,10 @@ pub struct Closing {
 }
 
 impl Closing {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(self.original, BuiltinStep::Throw(_) | BuiltinStep::Error(_))
+    }
+
     /// Restore a parked return method, never a return getter.
     pub const fn after_return(original: BuiltinStep) -> Self {
         Self {

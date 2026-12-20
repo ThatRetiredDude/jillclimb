@@ -637,6 +637,17 @@ impl Inputs {
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(PendingGetter<Saved>);
 
+impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        self.0.enter(heap).is_ok_and(
+            |saved| matches!(saved.next, Phase::Close(_, next, _) if next.preserves_throw()),
+        )
+    }
+}
+
 /// Only asynchronous copies have an await point to restore.
 #[derive(Clone, Copy, Debug)]
 pub struct AsyncResume {

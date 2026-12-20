@@ -46,6 +46,14 @@ enum Window {
 }
 
 impl Resume {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(&self.pending, Pending::Close(_, next) if next.preserves_throw(heap))
+            || matches!(&self.pending, Pending::ClosePadding(_, next) if next.preserves_throw())
+    }
+
     pub fn resume<H>(
         self,
         host: &H,

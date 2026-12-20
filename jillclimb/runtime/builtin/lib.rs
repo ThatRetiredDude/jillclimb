@@ -69,6 +69,14 @@ impl Resume<'_> {
 pub struct Parked(jillclimb_frame_slots::Saved<Next>);
 
 impl Parked {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        matches!(self.0.state(), Next::Iterator(next) if next.preserves_throw(heap))
+            || matches!(self.0.state(), Next::Object(next) if next.preserves_throw(heap))
+    }
+
     pub fn in_frame(self, slots: jillclimb_frame_slots::ArgumentSlots<'_>) -> Option<Resume<'_>> {
         let (next, args) = self.0.enter(slots)?;
         Some(Resume(next, args))

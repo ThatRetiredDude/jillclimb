@@ -277,6 +277,10 @@ pub enum Progress {
 pub struct Resume(Stage);
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.0, Stage::Close(_, next) if next.preserves_throw())
+    }
+
     pub fn resume<H>(
         self,
         host: &H,

@@ -1,0 +1,30 @@
+const mode = "MODE";
+function parseRow() {
+  throw 7;
+}
+function cleanup() {
+  if (mode === "success") return {};
+  if (mode === "different") throw 8;
+  throw 7;
+}
+function readRows() {
+  if (mode === "function") {
+    Function({ toString: parseRow });
+    return;
+  }
+  const rows = [1].values();
+  if (mode !== "absent") {
+    Object.defineProperty(rows, "return", {
+      get() {
+        if (mode === "getter") throw 7;
+        try { parseRow(); } catch {}
+        return cleanup;
+      },
+    });
+  }
+  if (mode === "normal") rows.some(() => true);
+  else if (mode === "visit") rows.forEach(parseRow);
+  else if (mode === "group") Map.groupBy(rows, parseRow);
+  else Array.from(rows, parseRow);
+}
+readRows();

@@ -1360,7 +1360,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        self.evaluate(program, |_, result| Ok(self.capture(result?)?.object()))
+        self.evaluate(program, None, |_, result| {
+            Ok(self.capture(result?)?.object())
+        })
     }
 
     /// Keep a short-lived result until the next collection.
@@ -1371,7 +1373,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        self.evaluate(program, |_, result| Ok(self.capture(result?)?))
+        self.evaluate(program, None, |_, result| Ok(self.capture(result?)?))
     }
 
     /// Run a program and identify its result for a possible host grant.
@@ -1384,7 +1386,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        self.evaluate(program, move |budget, result| {
+        self.evaluate(program, None, move |budget, result| {
             let value = result?;
             if matches!(value, Value::Object(_)) {
                 Ok(Some(OwnedObject(self.roots.own(budget, value)?)))
@@ -1402,7 +1404,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        self.evaluate(program, move |budget, result| {
+        self.evaluate(program, None, move |budget, result| {
             self.own_result(budget, result)
         })
     }
@@ -1434,7 +1436,23 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        self.evaluate(program, |_, result| result)
+        self.evaluate(program, None, |_, result| result)
+    }
+
+    /// Evaluate a script or standalone module as in [`Self::execute`], recording
+    /// the final synchronous unwind into host storage. A handler (including
+    /// finally) ends an unwind. Rethrows start a new one. Tail calls and
+    /// asynchronous ancestry are absent. No guest properties are inspected.
+    pub fn execute_with_trace<B>(
+        &self,
+        program: &TopLevel<B>,
+        trace: &mut ExceptionTrace<'_>,
+    ) -> impl Future<Output = Result<Value, ExecutionError<H::Error>>> + Send
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        trace.clear();
+        self.evaluate(program, Some(trace), |_, result| result)
     }
 
     // Finish within the same lease. Returning this future directly also
@@ -1442,6 +1460,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     async fn evaluate<B, T, V>(
         &self,
         program: &TopLevel<B>,
+        mut trace: Option<&mut ExceptionTrace<'_>>,
         complete: impl FnOnce(
             &mut Budget,
             Result<Value, ExecutionError<H::Error>>,
@@ -1468,15 +1487,19 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Entry::Module(pin!(self.standalone(&mut state.execution, root, changes)).await?)
             }
         };
-        let result = pin!(self.drive(
+        let result = pin!(self.drive_traced(
             &mut state.execution,
             ActiveGraph::Realm(&mut state.modules),
             entry,
-            changes
+            changes,
+            trace.as_deref_mut()
         ))
         .await;
         let result = pin!(self.finish(lease, result)).await;
         let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        if let Some(trace) = trace {
+            trace.visible = matches!(result, Err(ExecutionError::Exception(_)));
+        }
         complete(&mut state.execution.budget, result)
     }
 
@@ -2300,12 +2323,23 @@ impl<'h, H: Runtime> Realm<'h, H> {
         .await
     }
 
-    async fn drive(
+    fn drive(
+        &self,
+        state: &mut Execution<H>,
+        graph: ActiveGraph<'_, H>,
+        entry: Entry<'_>,
+        changes: &Changes,
+    ) -> impl Future<Output = Result<Value, ExecutionError<H::Error>>> + Send {
+        self.drive_traced(state, graph, entry, changes, None)
+    }
+
+    async fn drive_traced(
         &self,
         state: &mut Execution<H>,
         mut graph: ActiveGraph<'_, H>,
         entry: Entry<'_>,
         changes: &Changes,
+        mut trace: Option<&mut ExceptionTrace<'_>>,
     ) -> Result<Value, ExecutionError<H::Error>> {
         let host = self.host;
         let root = if let Entry::Script(program) = entry {
@@ -2408,6 +2442,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     dispatch!(stores.call(host, &mut stack, nested_jobs, changes, action))
                 }
                 Flow::Async(action) => {
+                    // A rejection (including async generator completion) ends
+                    // synchronous propagation into the caller.
+                    if let Some(trace) = trace.as_deref_mut()
+                        && trace.cleanup.is_none()
+                    {
+                        trace.clear();
+                    }
                     changes.mark();
                     let mut functions = jillclimb_vm_async::Functions {
                         host,
@@ -2459,7 +2500,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     if stack.is_empty() {
                         return entry.finish(host, stack.budget(), &mut stores, &staged, result);
                     }
-                    dispatch!(stores.resume(host, &mut stack, root, dst, result))
+                    // While IteratorClose owns the throw, no nested
+                    // completion can replace its trace.
+                    let capture = trace.as_deref_mut().filter(|t| match t.cleanup {
+                        Some(depth) => depth == stack.depth(),
+                        None => result.is_err(),
+                    });
+                    dispatch!(stores.resume(host, &mut stack, root, dst, result, capture))
                 }
             };
             if next.is_ok()
@@ -3912,15 +3959,20 @@ impl<H: Runtime> Stores<'_, H> {
         root: Option<&Program<&[u8]>>,
         dst: Option<Register>,
         result: Result<Value, Value>,
+        trace: Option<&mut ExceptionTrace<'_>>,
     ) -> Result<Flow, Fault<H::Error>> {
         let mut view = stack.top()?;
         if let Some(heap) = self.heap.as_mut() {
             view.context.activate(heap, self.environments)?;
         }
         if let Activation::Native(native) = view.context {
+            // An intrinsic error can initiate cleanup without a guest
+            // unwind. Its suppressed callback must not supply frames.
+            let suppress = trace.is_some()
+                && native.preserves_throw(self.heap.as_ref().ok_or(Fault::InvalidState)?);
             let reply = native.reply(result);
             let mut calls = self.calls(host).ok_or(Fault::InvalidState)?;
-            match reply {
+            let next = match reply {
                 jillclimb_vm_call::NativeReply::Json(reply) => {
                     pin!(calls.resume_json(stack, reply)).await
                 }
@@ -3933,10 +3985,37 @@ impl<H: Runtime> Stores<'_, H> {
                 jillclimb_vm_call::NativeReply::Builtin(reply) => {
                     pin!(calls.resume_builtin(stack, reply)).await
                 }
+            }?;
+            if let Some(trace) = trace {
+                let saved = trace.cleanup.take().is_some();
+                if suppress && !saved {
+                    trace.clear();
+                }
+                if matches!(&next, Flow::Call(CallAction::Invoke(..)))
+                    && let Activation::Native(owner) = stack.top()?.context
+                    && owner.preserves_throw(self.heap.as_ref().ok_or(Fault::InvalidState)?)
+                {
+                    trace.cleanup = Some(stack.depth());
+                } else if !next.propagates_throw(result, saved) {
+                    trace.clear();
+                }
             }
+            Ok(next)
         } else if let Some(reason) = self.complete_guest(host, root, &mut view, dst, result)? {
+            if let Some(trace) = trace
+                && let Activation::Guest(cursor) = view.context
+                && !matches!(
+                    cursor.returns,
+                    FrameReturn::Async(_) | FrameReturn::AsyncGenerator(_)
+                )
+            {
+                pin!(trace.record(host, view.budget, root, self.programs, cursor)).await?;
+            }
             finish_guest(host, stack, self, Err(reason))
         } else {
+            if let Some(trace) = trace {
+                trace.clear();
+            }
             Ok(Flow::Run)
         }
     }
@@ -4085,6 +4164,128 @@ pub enum Timeout {
     PendingAt(i64),
     /// One wait expired. Run its reactions with `Realm::run_next_job`.
     Fired,
+}
+
+/// Host-owned scratch space for [`Realm::execute_with_trace`]. Both limits are
+/// chosen by the caller. Names share a pool of UTF-16 code units, filled
+/// innermost first. No realm handles or references to guest storage survive.
+pub struct ExceptionTrace<'a> {
+    frames: &'a mut [GuestFrame],
+    names: &'a mut [u16],
+    count: usize,
+    used: usize,
+    omitted: bool,
+    cleanup: Option<usize>,
+    visible: bool,
+}
+
+impl<'a> ExceptionTrace<'a> {
+    pub const fn new(frames: &'a mut [GuestFrame], names: &'a mut [u16]) -> Self {
+        Self {
+            frames,
+            names,
+            count: 0,
+            used: 0,
+            omitted: false,
+            cleanup: None,
+            visible: false,
+        }
+    }
+
+    /// Frames and their static names, innermost first. Empty unless the
+    /// evaluation returned [`ExecutionError::Exception`].
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = (&GuestFrame, Option<&[u16]>)> {
+        self.frames
+            .iter()
+            .take(if self.visible { self.count } else { 0 })
+            .map(|frame| {
+                let name = frame.name.clone().and_then(|range| self.names.get(range));
+                (frame, name)
+            })
+    }
+
+    /// Whether the frame buffer omitted outer guest frames.
+    pub const fn truncated(&self) -> bool {
+        self.visible && self.omitted
+    }
+
+    const fn clear(&mut self) {
+        self.count = 0;
+        self.used = 0;
+        self.omitted = false;
+        self.cleanup = None;
+        self.visible = false;
+    }
+
+    async fn record<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        root: Option<&Program<&[u8]>>,
+        programs: &Programs<H>,
+        cursor: &Cursor,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Runtime,
+    {
+        if self.omitted {
+            return Ok(());
+        }
+        pin!(budget.charge_fuel(host, 1)).await?;
+        if let Some(code) = cursor.code
+            && programs.is_adapter(code)?
+        {
+            return Ok(());
+        }
+        let Some(frame) = self.frames.get_mut(self.count) else {
+            self.omitted = true;
+            return Ok(());
+        };
+        *frame = GuestFrame {
+            instruction: cursor.pc.0,
+            function: cursor.function.map(|id| id.0),
+            ..GuestFrame::default()
+        };
+        if let Some(id) = cursor.function {
+            let program = current(root, programs, cursor)?;
+            let function = program.function(id).ok_or(Fault::InvalidState)?;
+            if function.source_start < function.source_end {
+                frame.source = Some(function.source_start..function.source_end);
+            }
+            if let Some(id) = function.name {
+                let Some(jillclimb_bytecode::Constant::String(text)) = program.constant(id) else {
+                    return Err(Fault::InvalidState);
+                };
+                let units = program.text(text).ok_or(Fault::InvalidState)?;
+                let dest = self.names.get_mut(self.used..).ok_or(Fault::InvalidState)?;
+                let len = dest.len().min(units.len());
+                frame.name_truncated = len < units.len();
+                pin!(budget.charge_fuel(host, len)).await?;
+                for (slot, unit) in dest.iter_mut().zip(units) {
+                    *slot = unit;
+                }
+                let end = self.used.checked_add(len).ok_or(Fault::Overflow)?;
+                frame.name = Some(self.used..end);
+                self.used = end;
+            }
+        }
+        self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+}
+
+/// Positions are local to the frame's defining program. Bytecode has no
+/// per-instruction source map. The optional half-open span covers the whole
+/// function in [`Program::encoded_source_bytes`].
+#[derive(Clone, Debug, Default)]
+pub struct GuestFrame {
+    pub instruction: u32,
+    /// Function table index, absent at top level.
+    pub function: Option<u32>,
+    pub source: Option<core::ops::Range<u32>>,
+    /// The returned name is a prefix and may end in an unpaired surrogate.
+    pub name_truncated: bool,
+    name: Option<core::ops::Range<usize>>,
 }
 
 /// A diagnostic label can also describe errors outside the VM's `ErrorKind` set.

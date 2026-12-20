@@ -415,6 +415,12 @@ pub fn vm_root(
     }
     expose(drive, realm.bind_shared(object, inputs.shared));
     expose(drive, realm.execute(program));
+    let mut frames = [js::GuestFrame::default()];
+    let mut names = [0];
+    let mut trace = js::ExceptionTrace::new(&mut frames, &mut names);
+    expose(drive, realm.execute_with_trace(program, &mut trace));
+    observe(trace.frames().next());
+    observe(trace.truncated());
     expose(drive, realm.execute_owned(program));
     expose(drive, realm.execute_owned_object(program));
     if let Ok(value) = realm.retain(receiver) {

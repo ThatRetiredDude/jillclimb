@@ -160,6 +160,18 @@ impl Resume<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct Parked(jillclimb_frame_slots::Saved<WorkState>);
 
+impl Parked {
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        let next = &self.0.state().next;
+        matches!(next, Next::From(n) if n.preserves_throw(heap))
+            || matches!(next, Next::Sum(n) if n.preserves_throw())
+            || matches!(next, Next::Iterator(n) if n.preserves_throw(heap))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WorkState {
     next: Next,
@@ -236,6 +248,19 @@ enum IteratorResume {
 }
 
 impl IteratorResume {
+    fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::ToArray(n) => n.preserves_throw(),
+            Self::Join(n) => n.preserves_throw(),
+            Self::Buffered(n) => n.preserves_throw(),
+            Self::Joint(n) => n.preserves_throw(heap),
+            Self::JointStep(n) => n.preserves_throw(heap),
+        }
+    }
+
     async fn resume<H>(
         self,
         host: &H,

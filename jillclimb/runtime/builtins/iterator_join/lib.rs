@@ -22,6 +22,10 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub const fn preserves_throw(&self) -> bool {
+        matches!(&self.stage, Stage::Close(next) if next.preserves_throw())
+    }
+
     pub async fn resume<H>(
         self,
         host: &H,

@@ -312,6 +312,23 @@ impl Native {
         }
     }
 
+    /// `IteratorClose` with an abrupt original completion ignores every
+    /// result of the pending getter or return method.
+    pub fn preserves_throw<H>(&self, heap: &Heap<H>) -> bool
+    where
+        H: HeapHost,
+    {
+        match &self.0 {
+            NativeFrame::Work { next, .. } => {
+                next.as_ref().is_some_and(|n| n.preserves_throw(heap))
+            }
+            NativeFrame::Builtin(_, next) => next.as_ref().is_some_and(|n| n.preserves_throw(heap)),
+            NativeFrame::Bound(bound) => {
+                matches!(&bound.resume, Some(Resume::Method(Method::Collection(n))) if n.preserves_throw(heap))
+            }
+        }
+    }
+
     /// A native caller retains its realm across a guest activation.
     pub const fn realm(&self) -> RealmId {
         match self.site() {
@@ -983,6 +1000,23 @@ enum Handler {
 }
 
 impl Flow {
+    /// A saved completion belongs to the closing iterator, independently
+    /// of the callback result. Otherwise check for immediate replacement
+    /// or a deferred argument/prototype conversion in the Function constructor.
+    pub fn propagates_throw(&self, result: Result<Value, Value>, saved: bool) -> bool {
+        match self {
+            Self::Complete(_, Err(reason)) => saved || result.is_err_and(|v| v.same_value(*reason)),
+            Self::Dynamic(Dynamic::Function(FunctionCall::Resume(_, Err(_)))) => true,
+            Self::Complete(_, Ok(_))
+            | Self::Dynamic(_)
+            | Self::Call(_)
+            | Self::Async(_)
+            | Self::Generator(_)
+            | Self::Run
+            | Self::Error(_) => false,
+        }
+    }
+
     pub const fn error(kind: ErrorKind) -> Self {
         Self::Error(GuestError::Kind(kind))
     }
