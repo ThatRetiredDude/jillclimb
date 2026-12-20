@@ -6,8 +6,10 @@ in your process.
 ## Project status
 
 > [!WARNING]
-> jillclimb is an experimental project that we're sharing early. We make no
-> guarantees about its correctness, security, or stability.
+> jillclimb is an experimental project that we're sharing early. While we've
+> tested the code for security vulnerabilities, some issues may remain. We
+> provide this repository "as is," without warranties of any kind, express or
+> implied, including as to its correctness, security, or stability.
 >
 > Vulnerabilities affecting only jillclimb are not currently eligible for
 > rewards under
