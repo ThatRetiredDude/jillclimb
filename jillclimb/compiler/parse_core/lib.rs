@@ -382,10 +382,9 @@ impl From<jillclimb_lexer::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset) | Self::Grammar { offset, .. } | Self::Literal { offset, .. } => {
-                f.write_str("syntax error at byte ")?;
-                jillclimb_decimal::write_unsigned(f, *offset)
-            }
+            Self::Syntax(offset) => syntax(f, *offset, None),
+            Self::Grammar { offset, cause } => syntax(f, *offset, Some(cause.message())),
+            Self::Literal { offset, cause } => syntax(f, *offset, Some(cause.message())),
             Self::Unsupported => f.write_str("unsupported syntax"),
             Self::Overflow => f.write_str("syntax representation overflow"),
             Self::InvalidState => f.write_str("invalid parser state"),
@@ -455,10 +454,10 @@ impl<E> From<Fault<E>> for ParseError<E> {
 impl<E: fmt::Display> fmt::Display for ParseError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset)
-            | Self::Grammar { offset, .. }
-            | Self::Literal { offset, .. }
-            | Self::RegExp { offset, .. } => Error::Syntax(*offset).fmt(f),
+            Self::Syntax(offset) => syntax(f, *offset, None),
+            Self::Grammar { offset, cause } => syntax(f, *offset, Some(cause.message())),
+            Self::Literal { offset, cause } => syntax(f, *offset, Some(cause.message())),
+            Self::RegExp { offset, cause } => syntax(f, *offset, Some(cause.message())),
             Self::Fault(fault) => fault.fmt(f),
         }
     }
@@ -473,6 +472,50 @@ impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
             Self::RegExp { cause, .. } => Some(cause),
             Self::Fault(fault) => Some(fault),
         }
+    }
+}
+
+/// The original, source-independent cause of a syntax or early error.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SyntaxCause {
+    Grammar(GrammarSyntax),
+    Literal(LiteralSyntax),
+    RegExp(RegExpSyntax),
+}
+
+impl SyntaxCause {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Grammar(cause) => cause.message(),
+            Self::Literal(cause) => cause.message(),
+            Self::RegExp(cause) => cause.message(),
+        }
+    }
+
+    pub fn error(&self) -> &(dyn core::error::Error + 'static) {
+        match self {
+            Self::Grammar(error) => error,
+            Self::Literal(error) => error,
+            Self::RegExp(error) => error,
+        }
+    }
+}
+
+impl fmt::Debug for SyntaxCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.error(), f)
+    }
+}
+
+impl fmt::Display for SyntaxCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.error(), f)
+    }
+}
+
+impl core::error::Error for SyntaxCause {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(self.error())
     }
 }
 
@@ -523,6 +566,16 @@ impl fmt::Display for GrammarSyntax {
 }
 
 impl core::error::Error for GrammarSyntax {}
+
+fn syntax(f: &mut fmt::Formatter<'_>, offset: usize, cause: Option<&str>) -> fmt::Result {
+    f.write_str("syntax error at byte ")?;
+    jillclimb_decimal::write_unsigned(f, offset)?;
+    if let Some(reason) = cause {
+        f.write_str(": ")?;
+        f.write_str(reason)?;
+    }
+    Ok(())
+}
 
 /// Unconditionally reserved spellings per ECMA-262 §12.7.2. Grammar
 /// lookahead supplies raw text. Identifier validation supplies decoded text.

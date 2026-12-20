@@ -76,6 +76,29 @@ impl Fixture {
         ready(operation)
     }
 
+    fn assert_syntax(&mut self, step: BuiltinStep, expected: &str) {
+        jillclimb_heap_test_host::assert_intrinsic_error(&self.heap, step, ErrorKind::Syntax);
+        let BuiltinStep::Throw(Value::Object(id)) = step else {
+            panic!("expected a guest exception, got {step:?}");
+        };
+        let Some(Descriptor {
+            configurable: true,
+            enumerable: false,
+            kind:
+                Kind::Data {
+                    value: Value::String(message),
+                    writable: true,
+                },
+        }) = self
+            .heap
+            .own_units(&Local, &mut self.budget, id, &b"message".map(u16::from))
+            .unwrap()
+        else {
+            panic!("expected an own error message");
+        };
+        assert_eq!(self.heap.string(message).unwrap(), units(expected));
+    }
+
     fn split(&mut self, id: ObjectId, input: &str, limit: Value) -> Vec<Option<Vec<u16>>> {
         let input = Value::String(self.string(input));
         self.split_value(id, input, limit)
@@ -254,10 +277,8 @@ fn abrupt_order() {
     f.define(id, "flags", Descriptor::data(invalid));
     assert_eq!(f.call(receiver, symbol, Value::Null).unwrap(), type_error);
     for limit in [symbol, Value::Number(0.0)] {
-        assert_eq!(
-            f.call(receiver, input, limit).unwrap(),
-            BuiltinStep::Error(ErrorKind::Syntax)
-        );
+        let step = f.call(receiver, input, limit).unwrap();
+        f.assert_syntax(step, "invalid RegExp flags");
     }
 }
 
@@ -363,6 +384,14 @@ fn generic_source() {
         [Some(units("1")), Some(units("4"))]
     );
 
+    // Invalid source wins over limit conversion, even with a zero limit.
+    let bad_source = Value::String(f.string("[z-a]"));
+    f.define(id, "source", Descriptor::data(bad_source));
+    for limit in [Value::Symbol(symbol), Value::Number(0.0)] {
+        let step = f.call(Value::Object(id), Value::Null, limit).unwrap();
+        f.assert_syntax(step, "character class range is reversed");
+    }
+
     let flags = Value::String(f.string(&"g".repeat(40)));
     f.define(id, "flags", Descriptor::data(flags));
     f.define(id, "source", Descriptor::data(Value::Symbol(symbol)));
@@ -371,8 +400,6 @@ fn generic_source() {
         BuiltinStep::Error(ErrorKind::Type)
     );
     f.define(id, "source", Descriptor::data(Value::Undefined));
-    assert_eq!(
-        f.call(Value::Object(id), Value::Null, Value::Null).unwrap(),
-        BuiltinStep::Error(ErrorKind::Syntax)
-    );
+    let step = f.call(Value::Object(id), Value::Null, Value::Null).unwrap();
+    f.assert_syntax(step, "invalid RegExp flags");
 }

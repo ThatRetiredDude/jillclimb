@@ -11,7 +11,7 @@ use jillclimb_coerce::Text;
 use jillclimb_compile_permission::{StringCompilationHost, authorize};
 use jillclimb_heap::Strings;
 use jillclimb_parsed::{Generated, LowerAccess, Parsed};
-use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost};
+use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost, SyntaxCause};
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
 use jillclimb_utf16::{SourceEncoding, SourceText};
 use jillclimb_value::Value;
@@ -165,9 +165,15 @@ impl Input<'_> {
                     .map_err(Fault::widen)?;
                 None
             }
-            Err(ParseError::Syntax(_) | ParseError::Literal { .. } | ParseError::RegExp { .. }) => {
+            Err(ParseError::Literal { cause, .. }) => {
+                rejection = Rejection::Syntax(Some(SyntaxCause::Literal(cause)));
                 None
             }
+            Err(ParseError::RegExp { cause, .. }) => {
+                rejection = Rejection::Syntax(Some(SyntaxCause::RegExp(cause)));
+                None
+            }
+            Err(ParseError::Syntax(_)) => None,
             Err(ParseError::Fault(error)) => return Err(error),
         };
         let syntax = match self.syntax(size, tree.as_mut()) {
@@ -357,7 +363,7 @@ impl Input<'_> {
                 length: bytes,
             });
         }
-        Ok(Rejection::Syntax(Some(cause)))
+        Ok(Rejection::Syntax(Some(SyntaxCause::Grammar(cause))))
     }
 
     // Measure and write using the same primitive spellings and separators.
@@ -441,7 +447,7 @@ pub enum Rejection {
     ArgumentType,
     Depth,
     EscapedKeyword { start: u32, length: u32 },
-    Syntax(Option<GrammarSyntax>),
+    Syntax(Option<SyntaxCause>),
 }
 
 impl fmt::Display for Rejection {
@@ -464,7 +470,7 @@ impl core::error::Error for Rejection {
             Self::ArgumentType | Self::Depth | Self::EscapedKeyword { .. } | Self::Syntax(None) => {
                 None
             }
-            Self::Syntax(Some(cause)) => Some(cause),
+            Self::Syntax(Some(cause)) => Some(cause.error()),
         }
     }
 }

@@ -9,6 +9,7 @@ interpreter_library(
         "//tests/suites/module_jobs:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/builtins/json",
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/environment",
@@ -16,6 +17,7 @@ interpreter_library(
         "//jillclimb/runtime/modules",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/utf16",
         "//jillclimb/runtime/value",
     ],
 )

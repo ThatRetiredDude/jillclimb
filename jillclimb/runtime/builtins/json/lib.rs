@@ -546,15 +546,19 @@ pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> R
 }
 
 /// The caller can pause between any two output units, even in an escape.
-pub fn quoted(mut input: &[u16]) -> impl Iterator<Item = u16> {
+pub fn quoted(input: &[u16]) -> impl Iterator<Item = u16> {
+    quoted_units(input.iter().copied())
+}
+
+/// Also quote immutable bytecode literals without decoding into scratch.
+pub fn quoted_units(units: impl Iterator<Item = u16>) -> impl Iterator<Item = u16> {
+    let mut input = units.peekable();
     let quote = core::iter::once(u16::from(b'"'));
     let body = core::iter::from_fn(move || {
-        let (&unit, rest) = input.split_first()?;
-        input = rest;
+        let unit = input.next()?;
         if (0xd800..=0xdbff).contains(&unit)
-            && let Some((&low @ 0xdc00..=0xdfff, rest)) = input.split_first()
+            && let Some(low) = input.next_if(|u| (0xdc00..=0xdfff).contains(u))
         {
-            input = rest;
             return Some([unit, low, 0, 0, 0, 0].into_iter().take(2));
         }
         let escape = match unit {

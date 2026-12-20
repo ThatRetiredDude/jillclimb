@@ -3,6 +3,7 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::fmt;
 use core::future::Future;
 use core::pin::pin;
 
@@ -15,6 +16,7 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Account, Budget, Fault, Host, Reservation, Resource, Stop, live};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
+use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{ModuleIdentity, ObjectId};
 
 /// An index into the immutable program list supplied for one evaluation.
@@ -27,13 +29,157 @@ pub struct ModuleKey(pub u32);
 pub struct ModuleSlot(Slot);
 
 pub enum LinkError<E> {
-    Guest(ErrorKind),
+    Guest(LinkFailure),
     Fault(Fault<E>),
 }
 
 impl<E> From<Fault<E>> for LinkError<E> {
     fn from(value: Fault<E>) -> Self {
         Self::Fault(value)
+    }
+}
+
+/// A static edge names constants of its referring program. A dynamic
+/// root is named by the queued import, not by any registry index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkFailure {
+    Dependency {
+        referrer: ModuleKey,
+        specifier: ConstantId,
+        reason: LinkReason,
+    },
+    Loader(ErrorKind),
+    PrivateDependency,
+}
+
+impl LinkFailure {
+    pub const fn reason(self) -> LinkReason {
+        match self {
+            Self::Dependency { reason, .. } => reason,
+            Self::Loader(kind) => LinkReason::Rejected(kind),
+            Self::PrivateDependency => LinkReason::PrivateDependency,
+        }
+    }
+
+    pub const fn kind(self) -> ErrorKind {
+        match self.reason() {
+            LinkReason::Rejected(kind) => kind,
+            LinkReason::PrivateDependency => ErrorKind::Type,
+            LinkReason::MissingExport(_)
+            | LinkReason::AmbiguousExport(_)
+            | LinkReason::UnsupportedAttribute(_) => ErrorKind::Syntax,
+        }
+    }
+
+    /// Use the original registry. No reference into temporary graph storage
+    /// survives linking, and no name is copied or shortened on the error path.
+    pub fn context<B>(self, programs: &[TopLevel<B>]) -> Option<LinkContext<'_>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let Self::Dependency {
+            referrer,
+            specifier,
+            reason,
+        } = self
+        else {
+            return None;
+        };
+        let program = programs.get(usize::try_from(referrer.0).ok()?)?;
+        let text = |id| {
+            let Constant::String(text) = program.constant(id)? else {
+                return None;
+            };
+            program.literal(text)
+        };
+        let name = match reason {
+            LinkReason::MissingExport(id)
+            | LinkReason::AmbiguousExport(id)
+            | LinkReason::UnsupportedAttribute(id) => Some(text(id)?),
+            LinkReason::Rejected(_) | LinkReason::PrivateDependency => None,
+        };
+        Some(LinkContext {
+            reason,
+            specifier: text(specifier)?,
+            name,
+        })
+    }
+}
+
+impl fmt::Display for LinkFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "module linking failed with {}: {}",
+            self.kind(),
+            self.reason().message()
+        )
+    }
+}
+
+impl core::error::Error for LinkFailure {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkReason {
+    MissingExport(ConstantId),
+    AmbiguousExport(ConstantId),
+    UnsupportedAttribute(ConstantId),
+    /// The host supplied only the class. Do not infer a lookup failure.
+    Rejected(ErrorKind),
+    PrivateDependency,
+}
+
+impl LinkReason {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::MissingExport(_) => "missing export",
+            Self::AmbiguousExport(_) => "ambiguous export",
+            Self::UnsupportedAttribute(_) => "unsupported import attribute",
+            Self::Rejected(_) => "loader rejected module",
+            Self::PrivateDependency => "cannot reuse private module",
+        }
+    }
+}
+
+/// A lossless borrowed view, including any unpaired UTF-16 surrogates.
+#[derive(Clone, Copy)]
+pub struct LinkContext<'a> {
+    reason: LinkReason,
+    specifier: EncodedUnits<'a>,
+    name: Option<EncodedUnits<'a>>,
+}
+
+impl<'a> LinkContext<'a> {
+    pub fn specifier(self) -> impl ExactSizeIterator<Item = u16> + 'a {
+        self.specifier.units()
+    }
+
+    pub fn name(self) -> Option<impl ExactSizeIterator<Item = u16> + 'a> {
+        self.name.map(EncodedUnits::units)
+    }
+
+    /// Use the same quoted spelling for the host and the import promise.
+    pub fn units(self) -> impl Iterator<Item = u16> + 'a {
+        let name = self
+            .name()
+            .into_iter()
+            .flat_map(|name| jillclimb_json::quoted_units(name).chain(" from ".encode_utf16()));
+        self.reason
+            .message()
+            .encode_utf16()
+            .chain(" ".encode_utf16())
+            .chain(name)
+            .chain(jillclimb_json::quoted_units(self.specifier()))
+    }
+}
+
+impl fmt::Display for LinkContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use core::fmt::Write;
+        for scalar in char::decode_utf16(self.units()) {
+            f.write_char(scalar.map_err(|_| fmt::Error)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -1277,10 +1423,17 @@ where
     while let Some(key) = next {
         budget.charge_fuel(table.host, 1).await?;
         next = table.node(key)?.next;
+        // next_entry associated each following import or re-export with
+        // the most recent request. Keep that operand, not the target key:
+        // distinct specifiers can resolve to the same target.
+        let mut request = None;
         for index in 0..table.node(key)?.entries {
             budget.charge_fuel(table.host, 1).await?;
             let at = Position { key, index };
             let entry = table.entry(at)?;
+            if let ModuleEntry::Request { specifier } = entry {
+                request = Some(specifier);
+            }
             if let ModuleEntry::ImportNamespace { .. } = entry {
                 let target = table.target(at)?;
                 table.declaration_mut(at)?.binding = Some(Binding::Namespace(target));
@@ -1290,12 +1443,21 @@ where
             {
                 let target = table.target(at)?;
                 let resolved = pin!(table.resolve(budget, target, at.name(imported))).await?;
-                let Resolution::Binding(binding) = resolved else {
-                    return Err(LinkError::Guest(ErrorKind::Syntax));
+                let reason = match resolved {
+                    Resolution::Binding(binding) => {
+                        if matches!(entry, ModuleEntry::Import { .. }) {
+                            table.declaration_mut(at)?.binding = Some(binding);
+                        }
+                        continue;
+                    }
+                    Resolution::Missing => LinkReason::MissingExport(imported),
+                    Resolution::Ambiguous => LinkReason::AmbiguousExport(imported),
                 };
-                if matches!(entry, ModuleEntry::Import { .. }) {
-                    table.declaration_mut(at)?.binding = Some(binding);
-                }
+                return Err(LinkError::Guest(LinkFailure::Dependency {
+                    referrer: key,
+                    specifier: request.ok_or(Fault::InvalidState)?,
+                    reason,
+                }));
             }
         }
     }

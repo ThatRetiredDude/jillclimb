@@ -167,7 +167,7 @@ fn overrides() {
     define(&mut heap, &mut budget, ctor, species, Value::Null);
     assert!(matches!(
         stage(&mut heap, &mut budget, id, true),
-        Err(Rejection::Syntax)
+        Err(Rejection::Syntax(_))
     ));
     let valid = Value::String(run(ascii_string(&Local, &mut budget, &mut heap, b"iy")).unwrap());
     define(&mut heap, &mut budget, id, flags, valid);

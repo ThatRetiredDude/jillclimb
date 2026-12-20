@@ -517,7 +517,9 @@ impl<'a, H: Modules> BoundBridge<'a, H> {
                 return Ok(NativeResult::Error(js::ErrorKind::Range));
             }
             Err(Error::Unlinkable) => ("LinkError", "incompatible WebAssembly import"),
-            Err(Error::Trap(_) | Error::Exhaustion) => ("RuntimeError", "WebAssembly trap"),
+            Err(error @ (Error::Trap(_) | Error::Exhaustion)) => {
+                ("RuntimeError", runtime_message(error)?)
+            }
             other => return other,
         };
         let root = if id == execution::FUNCTION {
@@ -1086,13 +1088,13 @@ impl<'a, H: Modules> BoundBridge<'a, H> {
                     let reason = pin!(self.exception(call, ctx, exception, realm)).await?;
                     return Ok(NativeResult::Throw(reason));
                 }
-                Err(Error::Trap(_) | Error::Exhaustion) if realm != ctx => {
+                Err(error @ (Error::Trap(_) | Error::Exhaustion)) if realm != ctx => {
                     let base = field(call, realm, "errorPrototype").await?;
                     let proto = interface::fallback(call, ctx, base, RUNTIME_ERROR)
                         .await
                         .map_err(output_fault)?;
                     let msg = Js::String(
-                        call.intern_str("WebAssembly trap")
+                        call.intern_str(runtime_message(error)?)
                             .await
                             .map_err(output_fault)?,
                     );
@@ -1869,6 +1871,32 @@ where
 
 fn work_units(n: usize) -> Result<u64, Error> {
     u64::try_from(n).map_err(|_| Error::Overflow)
+}
+
+/// Both local and foreign wrappers expose the same trap, without consulting
+/// any guest property or translating exceptions thrown by imports.
+const fn runtime_message(error: Error) -> Result<&'static str, Error> {
+    if let Error::Exhaustion = error {
+        return Ok("WebAssembly call stack exhausted");
+    }
+    let Error::Trap(trap) = error else {
+        return Err(error);
+    };
+    Ok(match trap {
+        Trap::DivideByZero => "integer divide by zero",
+        Trap::IntegerOverflow => "integer overflow",
+        Trap::InvalidConversion => "invalid conversion to integer",
+        Trap::Unreachable => "unreachable instruction",
+        Trap::Null => "null reference",
+        Trap::MemoryBounds => "out of bounds memory access",
+        Trap::UnalignedAtomic => "unaligned atomic access",
+        Trap::BlockingWait => "blocking wait is not allowed",
+        Trap::TableBounds => "out of bounds table access",
+        Trap::ArrayBounds => "out of bounds array access",
+        Trap::TypeMismatch => "reference type mismatch",
+        Trap::CastFailure => "reference cast failed",
+        Trap::InvalidState => return Err(Error::InvalidState),
+    })
 }
 
 const fn terminal(error: &Error) -> bool {

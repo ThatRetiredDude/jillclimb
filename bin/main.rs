@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 use jillclimb::{
     BigInt, BigIntHandle, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Goal, Host, HostBinding, HostDispatch, HostResult, Limit, Policy, Realm, Resource,
-    StringHandle, ValueHandle, compile,
+    Fault, Goal, Host, HostBinding, HostDispatch, HostResult, Limit, OrdinaryProperty, OwnValue,
+    Policy, Realm, Resource, StringHandle, ValueHandle, compile,
 };
 use jillclimb_local_storage::implement_storage;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -306,8 +306,36 @@ impl Shell {
         let value = realm.value_handle(&result)?;
         if thrown {
             let error = ExecutionError::<io::Error>::Exception(value);
-            if let Some(kind) = realm.error_kind(value)? {
-                return Err(anyhow::Error::new(error).context(format!("uncaught {kind}")));
+            if let Some(id) = value.object()
+                && let Some(label) = realm.error_label(value)?
+            {
+                let mut text = format!("uncaught {label}");
+                // Inspect own data only. A proxy or a guest getter must not run
+                // while we are reporting an earlier exception.
+                let property = realm.inspect_object(id, &b"message".map(u16::from))?;
+                if let Some(OwnValue::Data(ValueHandle::String(message))) =
+                    property.map(OrdinaryProperty::value)
+                {
+                    realm.with_string(message, |units| {
+                        if !units.is_empty() {
+                            text.push_str(": ");
+                            for scalar in char::decode_utf16(units.iter().copied()) {
+                                match scalar {
+                                    Ok(c)
+                                        if c.is_control()
+                                            || matches!(c, '\u{2028}' | '\u{2029}') =>
+                                    {
+                                        text.extend(c.escape_debug())
+                                    }
+                                    Ok(c) => text.push(c),
+                                    Err(lone) => text
+                                        .push_str(&format!("\\u{:04X}", lone.unpaired_surrogate())),
+                                }
+                            }
+                        }
+                    })?;
+                }
+                return Err(anyhow::Error::new(error).context(text));
             }
             return Err(error.into());
         }

@@ -311,19 +311,17 @@ fn grammar_modes() {
     }
     assert_eq!(syntax("/a{5,1}/"), Err(Error::Syntax(Syntax::Quantifier)));
     assert_eq!(syntax("/x**/"), Err(Error::Syntax(Syntax::AtomCharacter)));
-    for bad in [
-        "/(/",
-        "/)/",
-        "/[/",
-        "/[z-a]/",
-        "/{3}/",
-        "/^+/",
-        "/(?<=a)?/",
-        "/x/x/",
-        "/a\\\nb/",
-        "/a/guv",
-        "/a/gg",
+    for (bad, cause) in [
+        ("/(/", Syntax::UnclosedGroup),
+        ("/)/", Syntax::UnmatchedParenthesis),
+        ("/[/", Syntax::UnclosedClass),
+        ("/[z-a]/", Syntax::ReversedRange),
+        ("/a/guv", Syntax::Flags),
+        ("/a/gg", Syntax::Flags),
     ] {
+        assert_eq!(syntax(bad), Err(Error::Syntax(cause)), "{bad}");
+    }
+    for bad in ["/{3}/", "/^+/", "/(?<=a)?/", "/x/x/", "/a\\\nb/"] {
         assert_eq!(syntax(bad), Err(Error::Syntax(Syntax::Pattern)), "{bad}");
     }
     let mut slots = [Slot::default(); 10];
@@ -472,13 +470,16 @@ fn bytecode_operands() {
     assert_eq!(p.node(p.root()), Some(Node::Literal(0x10000, p.flags())));
     let p = jillclimb_regexp::parse_encoded(&bytes[1..3], &[b'v', 0], &mut slots, STEP).unwrap();
     assert_eq!(p.node(p.root()), Some(Node::Literal(0xd800, p.flags())));
+    assert!(matches!(
+        jillclimb_regexp::parse_encoded(&[b'[', 0], &[], &mut slots, STEP),
+        Err(Error::Syntax(Syntax::UnclosedClass))
+    ));
     for (source, flags) in [
         (&bytes[..], &[][..]),
         (&bytes[1..], b"u".as_slice()),
         (&bytes[1..], &[b'g', 1]),
         (&bytes[1..], &[b'u', 0, b'v', 0]),
         (&bytes[1..], &[b'y', 0, b'y', 0]),
-        (&[b'[', 0], &[]),
     ] {
         assert!(matches!(
             jillclimb_regexp::parse_encoded(source, flags, &mut slots, STEP),

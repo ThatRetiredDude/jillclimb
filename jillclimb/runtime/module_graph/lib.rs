@@ -19,7 +19,7 @@ use jillclimb_value::{ModuleIdentity, ModuleName, ObjectId};
 pub use jillclimb_requests::{
     DynamicRequest, ModuleLoader, ModuleRequest, ModuleResolution, ReferrerId, module_specifier,
 };
-pub use jillclimb_table::{LinkError, ModuleKey, ModuleSlot};
+pub use jillclimb_table::{LinkContext, LinkError, LinkFailure, LinkReason, ModuleKey, ModuleSlot};
 
 /// Edges retained when a module was linked in this realm.
 pub trait DependencyEdges<H: ProgramHost> {
@@ -146,7 +146,9 @@ where
             ModuleResolution::Denied => {
                 return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
             }
-            ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
+            ModuleResolution::Rejected(kind) => {
+                return Err(LinkError::Guest(LinkFailure::Loader(kind)));
+            }
             ModuleResolution::Module(key) => key,
         };
         let target = root_module(sources, key)?;

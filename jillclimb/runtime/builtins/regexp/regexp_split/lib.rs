@@ -8,17 +8,16 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault, Host};
-use jillclimb_regexp::Pattern;
+use jillclimb_regexp::{Pattern, Syntax};
 use jillclimb_regexp_exec::{MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::advance;
-use jillclimb_regexp_instance::{IntrinsicClone, PatternSource};
+use jillclimb_regexp_instance::{IntrinsicClone, PatternSource, Rejection};
 use jillclimb_regexp_result::List;
 use jillclimb_regexp_species::species;
 use jillclimb_value::{ObjectId, Value};
 
 const FLAGS: usize = b"dgimsuvy".len();
-const SYNTAX_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Syntax);
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 /// Only for an inaccessible fresh species clone with intrinsic execution.
@@ -158,15 +157,18 @@ where
     // the flags. Even a zero limit must validate the cloned pattern.
     let Some(pattern) = sticky.and_then(|flags| PatternSource::new(units, flags)) else {
         budget.check(host)?;
-        return Ok(SYNTAX_ERROR);
+        return pin!(Rejection::Syntax(Syntax::Flags).raise(host, budget, heap)).await;
     };
     let mut slots = None;
     let prepared = pin!(pattern.reserve(host, budget, &mut slots)).await?;
     let (parsed, guard) = pin!(prepared.parse(host)).await.map_err(Fault::widen)?;
-    let Some(pattern) = parsed else {
-        drop(slots);
-        budget.check(host)?;
-        return Ok(SYNTAX_ERROR);
+    let pattern = match parsed {
+        Ok(pattern) => pattern,
+        Err(cause) => {
+            drop(slots);
+            budget.check(host)?;
+            return pin!(Rejection::Syntax(cause).raise(host, budget, heap)).await;
+        }
     };
     let limit = if matches!(call.arg(1), Value::Undefined) {
         u32::MAX

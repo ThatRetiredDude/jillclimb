@@ -126,13 +126,19 @@ pub enum Error {
     Escape,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl Error {
+    pub const fn message(self) -> &'static str {
+        match self {
             Self::Delimiter => "expected a string or template delimiter",
             Self::Unterminated => "unterminated string or template",
             Self::Escape => "invalid string escape",
-        })
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
     }
 }
 

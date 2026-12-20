@@ -540,3 +540,28 @@ fn window_after_jobs_and_errors() {
     branch.run(include_str!("cases/window_click.js")).unwrap();
     assert_eq!(branch.view().unwrap(), r#""<b>done</b>""#);
 }
+
+/// The browser transcript uses the compiler's byte offset and exact cause.
+#[test]
+fn literal_diagnostics() {
+    let repl = Repl::new().unwrap();
+    for (source, reason) in [
+        (
+            include_str!("cases/diagnostic_escape.raw.js"),
+            "invalid string escape",
+        ),
+        (
+            include_str!("cases/diagnostic_unterminated.raw.js"),
+            "unterminated string or template",
+        ),
+    ] {
+        assert_eq!(
+            repl.run(source).unwrap()["diagnostic"],
+            format!("JavaScript syntax error at byte 9: {reason}")
+        );
+    }
+    assert_eq!(
+        repl.run(include_str!("cases/product.js")).unwrap()["completion"],
+        "42"
+    );
+}

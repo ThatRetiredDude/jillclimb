@@ -287,7 +287,11 @@ impl Action {
     fn check(self, result: Result<Value, ModuleError<io::Error>>) {
         match result {
             Ok(Value::Undefined) => assert_eq!(self, Self::Resume),
-            Err(ModuleError::Link(ErrorKind::Syntax)) => assert_eq!(self, Self::Reject),
+            Err(ModuleError::Link(failure))
+                if failure.reason() == jillclimb::LinkReason::Rejected(ErrorKind::Syntax) =>
+            {
+                assert_eq!(self, Self::Reject)
+            }
             Err(ModuleError::Execution(ExecutionError::Fault(error))) => match error {
                 Fault::Capacity => {
                     assert!(matches!(self, Self::Short | Self::Long | Self::Disjoint))
@@ -504,7 +508,7 @@ fn default_attribute_set_is_empty() {
         let realm = Realm::new(&host, &policy);
         assert!(matches!(
             run(realm.execute_module(ROOT, &programs, &host)),
-            Err(ModuleError::Link(ErrorKind::Syntax))
+            Err(ModuleError::Link(failure)) if matches!(failure.reason(), jillclimb::LinkReason::UnsupportedAttribute(_))
         ));
         assert_eq!(host.visits.load(Relaxed), 2);
         assert!(!host.live.load(Relaxed));
@@ -596,7 +600,9 @@ fn named_imports_suspend_during_validation() {
     let mut task = pin!(realm.execute_module(ROOT, &programs, &host));
     loop {
         if let Poll::Ready(result) = poll(task.as_mut()) {
-            assert!(matches!(result, Err(ModuleError::Link(ErrorKind::Syntax))));
+            assert!(
+                matches!(result, Err(ModuleError::Link(failure)) if matches!(failure.reason(), jillclimb::LinkReason::MissingExport(_)))
+            );
             break;
         }
         let ticket = host.pump.request().unwrap();
@@ -1100,7 +1106,7 @@ fn validate_twice(sources: &[Program<Vec<u8>>], ambiguous: bool) {
         if ambiguous {
             assert!(matches!(
                 result,
-                Err(jillclimb_table::LinkError::Guest(ErrorKind::Syntax))
+                Err(jillclimb_table::LinkError::Guest(failure)) if matches!(failure.reason(), jillclimb::LinkReason::AmbiguousExport(_))
             ));
         } else {
             assert!(result.is_ok());

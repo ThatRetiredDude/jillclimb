@@ -848,7 +848,7 @@ impl<'p, 'n, E, F: Tick<Error = E>> Parser<'p, 'n, F> {
         let entry = self
             .slots
             .get(self.stack)
-            .ok_or(Error::Syntax(Syntax::Pattern))?
+            .ok_or(Error::Syntax(Syntax::UnmatchedParenthesis))?
             .0;
         self.stack = self.stack.checked_add(1).ok_or(Error::Overflow)?;
         Ok(entry)
@@ -867,7 +867,7 @@ impl<'p, 'n, E, F: Tick<Error = E>> Parser<'p, 'n, F> {
 
     fn finish(mut self, branch: Branch, flags: Flags) -> Result<Pattern<'n>, Error<E>> {
         if self.stack != self.slots.len() {
-            return Err(Error::Syntax(Syntax::Pattern));
+            return Err(Error::Syntax(Syntax::UnclosedGroup));
         }
         let root = self.finish_branch(branch)?;
         self.check_references()?;
@@ -1413,7 +1413,12 @@ impl<'p, 'n, E, F: Tick<Error = E>> Parser<'p, 'n, F> {
         } else {
             self.cursor.point(flags.unicode())
         };
-        Ok(Operand::Point(cp.ok_or(Error::Syntax(Syntax::Pattern))?))
+        let cause = if self.cursor.done() {
+            Syntax::UnclosedClass
+        } else {
+            Syntax::Pattern
+        };
+        Ok(Operand::Point(cp.ok_or(Error::Syntax(cause))?))
     }
 
     fn operand_set(&mut self, operand: Operand) -> Result<SetId, Error<E>> {
@@ -1438,7 +1443,7 @@ impl<'p, 'n, E, F: Tick<Error = E>> Parser<'p, 'n, F> {
     fn range(&mut self, left: Operand, right: Operand, flags: Flags) -> Result<SetId, Error<E>> {
         if let (Operand::Point(a), Operand::Point(b)) = (left, right) {
             if a > b {
-                return Err(Error::Syntax(Syntax::Pattern));
+                return Err(Error::Syntax(Syntax::ReversedRange));
             }
             return self.set(Set::Range(a, b));
         }
@@ -1657,6 +1662,6 @@ pub fn parse_literal<'n, 's, E>(
     slots: &'n mut [Slot],
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<Pattern<'n>, Error<E>> {
-    let (cursor, flags) = Cursor::literal(literal).ok_or(Error::Syntax(Syntax::Pattern))?;
+    let (cursor, flags) = Cursor::checked_literal(literal).map_err(Error::Syntax)?;
     Parser::new(cursor, flags, slots, step)?.parse(flags)
 }

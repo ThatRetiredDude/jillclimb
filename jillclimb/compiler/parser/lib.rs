@@ -12,7 +12,9 @@ use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop,
 use jillclimb_utf16::SourceText;
 
 pub use jillclimb_parse_context::EvalScope;
-pub use jillclimb_parse_core::{GrammarSyntax, LiteralSyntax, ParseError, RegExpSyntax};
+pub use jillclimb_parse_core::{
+    GrammarSyntax, LiteralSyntax, ParseError, RegExpSyntax, SyntaxCause,
+};
 pub use jillclimb_parse_regexp::{PatternAccess, PatternHost, PatternSlot};
 pub use jillclimb_syntax::{Id, Kind, Legacy, Node, NodeHost, Span};
 

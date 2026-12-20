@@ -10,7 +10,6 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/bytecode",
-        "//jillclimb/runtime/call",
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",

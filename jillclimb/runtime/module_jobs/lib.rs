@@ -5,15 +5,15 @@ use core::pin::pin;
 
 use jillclimb_bytecode::TopLevel;
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
-use jillclimb_heap::{Heap, HeapHost, ImportDelivery, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ImportDelivery, ObjectKind, Render, Strings};
 use jillclimb_import_permission::ImportAttributes;
 use jillclimb_jobs::{Job, JobHost, Jobs};
-use jillclimb_module_graph::{FreshRoot, LinkError, ModuleLoader};
+use jillclimb_module_graph::{FreshRoot, LinkContext, LinkError, LinkFailure, ModuleLoader};
 use jillclimb_module_state::{ModuleStateHost, Modules};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, StringId, Value};
 
 pub use jillclimb_module_state::{
     AuthorizedLoad, Dispatch, ModuleResult, Pending, pending, request,
@@ -26,6 +26,36 @@ where
 {
     pub programs: &'a Programs<H>,
     pub modules: &'a Modules<H>,
+}
+
+/// Only the original request or a verified static dependency may be named.
+/// In particular do not retain a heap slice across a storage reservation.
+#[derive(Clone, Copy)]
+enum Message<'a> {
+    Request(&'static str, StringId),
+    Link(LinkContext<'a>),
+}
+
+impl<H: Host> Render<H> for Message<'_> {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        match self {
+            Self::Request(reason, id) => {
+                let units = strings.get(id).ok_or(Fault::InvalidState)?;
+                let text = reason
+                    .encode_utf16()
+                    .chain(" ".encode_utf16())
+                    .chain(jillclimb_json::quoted(units));
+                pin!(write(host, budget, output, text)).await
+            }
+            Self::Link(context) => pin!(write(host, budget, output, context.units())).await,
+        }
+    }
 }
 
 /// Each operation requires a fresh loader grant, including memoized
@@ -49,9 +79,62 @@ where
     let edges = modules.retained_edges(programs, budget)?;
     match pin!(edges.authorize(host, budget, registry, loader, heap, pending)).await {
         Ok(dispatch) => Ok(dispatch),
-        Err(LinkError::Guest(kind)) => Ok(Dispatch::Reject(kind)),
+        Err(LinkError::Guest(failure)) => Ok(Dispatch::Reject(failure)),
         Err(LinkError::Fault(error)) => Err(error),
     }
+}
+
+/// Resolve only guest spellings before the error allocation. The loader's
+/// class is not evidence of a missing module or of any private host path.
+pub async fn reject<H, B>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    programs: &[TopLevel<B>],
+    failure: LinkFailure,
+    specifier: StringId,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+    B: AsRef<[u8]> + Sync,
+{
+    let message = match failure {
+        LinkFailure::Dependency { .. } => {
+            Message::Link(failure.context(programs).ok_or(Fault::InvalidState)?)
+        }
+        LinkFailure::Loader(_) | LinkFailure::PrivateDependency => {
+            Message::Request(failure.reason().message(), specifier)
+        }
+    };
+    let object = pin!(jillclimb_error_object::rendered(
+        host,
+        budget,
+        heap,
+        failure.kind().prototype(),
+        message
+    ))
+    .await?;
+    Ok(Value::Object(object))
+}
+
+async fn write<H>(
+    host: &H,
+    budget: &mut Budget,
+    mut output: Option<&mut [u16]>,
+    units: impl Iterator<Item = u16>,
+) -> Result<usize, Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut length = 0usize;
+    for unit in units {
+        budget.charge_fuel(host, 1).await?;
+        if let Some(dest) = &mut output {
+            *dest.get_mut(length).ok_or(Fault::Capacity)? = unit;
+        }
+        length = length.checked_add(1).ok_or(Fault::Overflow)?;
+    }
+    Ok(length)
 }
 
 /// Defer resolution until the evaluation reaction. In particular, read a

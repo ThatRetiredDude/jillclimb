@@ -230,3 +230,24 @@ fn compilation_buffers() {
         );
     }
 }
+
+/// Both compilation and uncaught error output retain their safe causes.
+/// An own accessor is opaque and the next line still runs.
+#[test]
+fn diagnostics() {
+    let output = run(&["--repl"], include_str!("cases/diagnostics.raw.js"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"42\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        errors.lines().collect::<Vec<_>>(),
+        [
+            "JavaScript syntax error at byte 9: invalid string escape",
+            "JavaScript syntax error at byte 9: unterminated string or template",
+            "uncaught SyntaxError: invalid atom character",
+            "uncaught SyntaxError: invalid quantifier",
+            "uncaught Error",
+            r"uncaught Error: line\nbreak",
+        ]
+    );
+}

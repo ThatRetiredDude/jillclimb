@@ -27,25 +27,32 @@ pub struct Literal<'a> {
 
 impl<'a> Literal<'a> {
     pub fn read(text: SourceText<'a>) -> Option<Self> {
-        let body = text.spelling.strip_prefix('/')?;
+        Self::checked(text).ok()
+    }
+
+    fn checked(text: SourceText<'a>) -> Result<Self, Syntax> {
+        let body = text.spelling.strip_prefix('/').ok_or(Syntax::Pattern)?;
         let mut flags = Flags::default();
         // Reject invalid flags immediately, including a duplicate or the
         // ninth flag. Even an unterminated input entails bounded scanning.
         for (i, byte) in body.bytes().enumerate().rev() {
             if byte == b'/' {
-                let pattern = body.get(..i)?;
+                let pattern = body.get(..i).ok_or(Syntax::Pattern)?;
                 if pattern.is_empty() {
-                    return None;
+                    return Err(Syntax::Pattern);
                 }
-                return Some(Self {
+                return Ok(Self {
                     pattern: text.encoding.text(pattern),
-                    letters: body.get(i..)?.strip_prefix('/')?,
+                    letters: body
+                        .get(i..)
+                        .and_then(|letters| letters.strip_prefix('/'))
+                        .ok_or(Syntax::Pattern)?,
                     flags,
                 });
             }
-            flags.add(byte)?;
+            flags.add(byte).ok_or(Syntax::Flags)?;
         }
-        None
+        Err(Syntax::Pattern)
     }
 
     pub fn pattern(&self) -> SourceUnits<'a> {
@@ -181,8 +188,12 @@ impl<'a> Cursor<'a> {
 
     /// Expects one lexically complete `RegularExpressionLiteral`.
     pub fn literal(text: impl Into<SourceText<'a>>) -> Option<(Self, Flags)> {
-        let literal = Literal::read(text.into())?;
-        Some((Self::new(Source::Literal(literal.pattern())), literal.flags))
+        Self::checked_literal(text).ok()
+    }
+
+    pub fn checked_literal(text: impl Into<SourceText<'a>>) -> Result<(Self, Flags), Syntax> {
+        let literal = Literal::checked(text.into())?;
+        Ok((Self::new(Source::Literal(literal.pattern())), literal.flags))
     }
 
     fn new(rest: Source<'a>) -> Self {
@@ -749,6 +760,11 @@ pub enum Syntax {
     Quantifier,
     /// A reference has no corresponding capture in the complete pattern.
     Backreference,
+    Flags,
+    UnclosedGroup,
+    UnmatchedParenthesis,
+    UnclosedClass,
+    ReversedRange,
     /// Another pattern or flag constraint failed.
     Pattern,
 }
@@ -760,6 +776,11 @@ impl Syntax {
             Self::AtomCharacter => "invalid atom character",
             Self::Quantifier => "invalid quantifier",
             Self::Backreference => "invalid backreference",
+            Self::Flags => "invalid RegExp flags",
+            Self::UnclosedGroup => "unterminated RegExp group",
+            Self::UnmatchedParenthesis => "unmatched closing parenthesis",
+            Self::UnclosedClass => "unterminated character class",
+            Self::ReversedRange => "character class range is reversed",
             Self::Pattern => "invalid RegExp pattern or flags",
         }
     }

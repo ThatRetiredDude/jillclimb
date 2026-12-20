@@ -44,3 +44,11 @@ fn intrinsic_error_and_unchanged_matcher() {
         .join()
         .unwrap();
 }
+
+/// Each entry point publishes the parser's cause, not the source pattern.
+#[test]
+fn constructor_causes() {
+    let engine = Subject::new().unwrap();
+    let result = engine.script(include_str!("cases/constructor_causes.js"));
+    assert!(matches!(result, Ok(Observed::Boolean(true))), "{result:?}");
+}

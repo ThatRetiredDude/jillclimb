@@ -68,7 +68,7 @@ fn literal_syntax_causes() {
                 ),
                 (
                     include_str!("cases/literal_syntax_causes_13.raw.js"),
-                    RegExpSyntax::Pattern,
+                    RegExpSyntax::Flags,
                 ),
             ] {
                 let source = format!(
@@ -91,7 +91,10 @@ fn literal_syntax_causes() {
                     assert!(!cause.to_string().contains("secret"));
                     assert_eq!(
                         error.to_string(),
-                        format!("JavaScript syntax error at byte {}", prefix.len())
+                        format!(
+                            "JavaScript syntax error at byte {}: {expected}",
+                            prefix.len()
+                        )
                     );
                 }
             }

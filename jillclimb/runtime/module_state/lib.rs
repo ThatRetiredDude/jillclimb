@@ -7,7 +7,6 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 
 use jillclimb_bytecode::{Constant, ModuleEntry, ModuleEntryId, TopLevel};
-use jillclimb_call::ErrorKind;
 use jillclimb_environment::{EnvironmentAccess, Environments};
 use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -17,7 +16,7 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{Import, Job, JobHost, Jobs, Promise, Settlement};
 use jillclimb_module_graph::{
     CheckedLoad, DependencyEdges, DynamicRequest, Evaluation, FreshRoot, GrantedRoot, ImportSite,
-    LinkError, Lookup, ModuleLoader, ModuleStores, module_specifier,
+    LinkError, LinkFailure, Lookup, ModuleLoader, ModuleStores, module_specifier,
 };
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, live};
@@ -1063,10 +1062,10 @@ impl<'a, H: ModuleStateHost + ProgramHost> RetainedEdges<'a, H> {
             // without a stable identity. No future grant can prove reuse
             // in either case. Reject the promise so later jobs can run.
             let Some(code) = self.edge(host, budget, CodeId(import.referrer), row)? else {
-                return Ok(Dispatch::Reject(ErrorKind::Type));
+                return Ok(Dispatch::Reject(LinkFailure::PrivateDependency));
             };
             let Some(shared) = programs.shared(code)? else {
-                return Ok(Dispatch::Reject(ErrorKind::Type));
+                return Ok(Dispatch::Reject(LinkFailure::PrivateDependency));
             };
             Some(shared.identity())
         } else {
@@ -1784,7 +1783,7 @@ where
 pub enum Dispatch<'a, H: ModuleStateHost, M> {
     Load(M),
     Cached(AuthorizedLoad<'a, H>),
-    Reject(ErrorKind),
+    Reject(LinkFailure),
 }
 
 /// The queue head inspected under the running realm's grant. Neither a raw

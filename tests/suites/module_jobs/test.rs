@@ -224,6 +224,7 @@ struct Loader {
     root_identities: AtomicUsize,
     shared: bool,
     other: Option<ModuleResolution>,
+    rejection: Option<ErrorKind>,
     calls: AtomicUsize,
     referrer: Mutex<Option<ReferrerId>>,
     links: AtomicUsize,
@@ -291,7 +292,9 @@ impl ModuleLoader for Loader {
         {
             Ok(ModuleResolution::Module(ModuleKey(0)))
         } else {
-            Ok(ModuleResolution::Rejected(ErrorKind::Syntax))
+            Ok(ModuleResolution::Rejected(
+                self.rejection.unwrap_or(ErrorKind::Syntax),
+            ))
         }
     }
 }
@@ -4546,4 +4549,142 @@ fn reversed_namespace_owners_scale() {
         2 * (large - base) <= 5 * (small - base),
         "base: {base}, small: {small}, large: {large}"
     );
+}
+
+/// Grant only the outstanding minimum. Retain the same future through every
+/// wait, including sizing, reserving, copying and interning a rejection.
+fn funded<F>(host: &Services, task: F) -> (F::Output, usize, usize)
+where
+    F: Future,
+{
+    let mut task = pin!(task);
+    let (mut fuel, mut memory) = (0, 0);
+    loop {
+        if let Poll::Ready(result) = jillclimb_host::poll(task.as_mut()) {
+            return (result, fuel, memory);
+        }
+        let ticket = host.pump.request().unwrap();
+        let request = ticket.request();
+        match request.resource() {
+            Resource::Fuel => fuel += 1,
+            Resource::MemoryBytes => memory += 1,
+            other => panic!("unexpected request: {other:?}"),
+        }
+        ticket.grant_minimum().unwrap();
+    }
+}
+
+/// Two requests differ only after a long, multiline UTF-16 prefix. The
+/// loader's class survives, with no second conversion, loader call or hook.
+#[test]
+fn request_diagnostics() {
+    // Minimum memory grants can change heap growth and copy costs.
+    // Compare fuel schedules with identical allocation policies.
+    for small_heap in [false, true] {
+        let [uninterrupted, refilled] = [false, true].map(|limited| {
+            let host = Services::new();
+            let loader = Loader {
+                rejection: Some(ErrorKind::Range),
+                ..Loader::default()
+            };
+            let mut policy = Policy::default();
+            if limited {
+                policy.set(Resource::Fuel, Limit::Finite(0));
+            }
+            if small_heap {
+                policy.set(Resource::MemoryBytes, Limit::Finite(0));
+            }
+            let realm = Realm::new(&host, &policy);
+            let setup = program(Goal::Script, include_str!("cases/request_diagnostics.js"));
+            funded(&host, pin!(realm.execute(&setup))).0.unwrap();
+            let start = realm.used(Resource::Fuel).unwrap();
+            let mut waits = 0;
+            let mut allocations = 0;
+            for calls in 1..=2 {
+                let (done, fuel, memory) = funded(
+                    &host,
+                    pin!(realm.run_next_module_job::<Vec<u8>, _>(&[], &loader)),
+                );
+                assert!(done.unwrap());
+                assert_eq!(loader.calls.load(Relaxed), calls);
+                if limited {
+                    assert!(fuel > 4096);
+                }
+                waits += fuel;
+                allocations += memory;
+            }
+            let jobs = realm.used(Resource::Fuel).unwrap() - start;
+            assert_eq!(waits != 0, limited);
+            assert_eq!(allocations != 0, small_heap);
+            while funded(&host, pin!(realm.run_next_job())).0.unwrap() {}
+            let check = program(
+                Goal::Script,
+                include_str!("cases/request_diagnostics_check.js"),
+            );
+            assert_eq!(
+                funded(&host, pin!(realm.execute(&check))).0.unwrap(),
+                Value::Boolean(true)
+            );
+            assert_eq!(loader.calls.load(Relaxed), 2);
+            eprintln!(
+                "two imports: {waits} fuel waits, {allocations} memory waits, 2 calls, {jobs} fuel"
+            );
+            (jobs, realm.used(Resource::Fuel).unwrap())
+        });
+        assert_eq!(refilled, uninterrupted);
+    }
+}
+
+/// Resolve through two stars with conflicting bindings. The diagnostic must
+/// identify the original imported name, not the alias or either star's edge.
+#[test]
+fn ambiguous_import_diagnostics() {
+    let host = Services::new();
+    let loader = Loader {
+        other: Some(ModuleResolution::Module(ModuleKey(2))),
+        ..Loader::default()
+    };
+    for tail in ["A", "B"] {
+        let realm = Realm::new(&host, &Policy::default());
+        let name = format!(r"{}\n{tail}", "λ🐈".repeat(128));
+        let root = format!(include_str!("cases/ambiguous_root.js.in"), name = name);
+        let other = format!(include_str!("cases/ambiguous_other.js.in"), name = name);
+        let graph = [
+            program(Goal::Module, &root),
+            program(Goal::Module, include_str!("cases/ambiguous_stars.js")),
+            program(Goal::Module, &other),
+        ];
+        script(&realm, include_str!("cases/ambiguous_import.js"));
+        // Snapshot the rejection before its catch handler runs. Neither
+        // delivery may need the original graph or another loader call.
+        assert!(run_load(&realm, &graph, &loader).unwrap());
+        let calls = loader.calls.load(Relaxed);
+        let mut image = Output::new(Encoding::Fixed);
+        let saved = realm.snapshot(&mut image).unwrap();
+        let copy = run(pin!(Realm::restore(
+            &host,
+            &Policy::default(),
+            &saved,
+            &mut image.input()
+        )))
+        .unwrap();
+        for realm in [&realm, &copy] {
+            drain(realm, &[], &loader);
+            let ValueHandle::String(message) =
+                script_value(realm, include_str!("cases/ambiguous_result.js"))
+            else {
+                panic!("expected a SyntaxError message");
+            };
+            let expected = format!(r#"ambiguous export "{name}" from "leaf""#);
+            assert!(
+                realm
+                    .with_string(message, |text| text
+                        .iter()
+                        .copied()
+                        .eq(expected.encode_utf16()))
+                    .unwrap()
+            );
+            assert_eq!(loader.calls.load(Relaxed), calls);
+        }
+    }
 }

@@ -94,6 +94,55 @@ fn fields(name: &str) -> (StoredCheckpoint, Vec<Atom>) {
 fn current_writer() {
     record(|name, bytes| {
         let saved = load(name);
+        // The imports setup parks a rejected promise. Its new own message
+        // adds a string and a property, not a wire format change. Pin both
+        // streams and every changed field against the original fixture.
+        let saved = if name == "imports/realm-38-25.textproto" {
+            jillclimb_fixture_text::verify(&saved);
+            jillclimb_fixture_text::verify(bytes);
+            let mut expected = String::from_utf8(saved).unwrap();
+            for (old, new) in [
+                (
+                    "  logical_bytes: 102721\n  fuel: 9353\n",
+                    "  logical_bytes: 102810\n  fuel: 9515\n",
+                ),
+                (
+                    "bcd4b41f3469940b6cfa0fcf9ad010e6c0950be1ef3a69ea87fdf76d557be9c0",
+                    "2cdc27590bf99bd817700be30f5cf5e6d4f8b60cbfb6ce6e5c56b3608ee8467e",
+                ),
+                (
+                    "    slot_count: 5040\n    utf16_count: 7308\n",
+                    "    slot_count: 5042\n    utf16_count: 7340\n",
+                ),
+                (
+                    "    slot { id: 5039 kind: SLOT_OBJECT object { extensible: true \
+                     prototype { present: true id: 240 } kind: OBJECT_ERROR } }\n",
+                    concat!(
+                        r#"    slot { id: 5039 kind: SLOT_STRING string_end: 7340 "#,
+                        r#"text: "loader rejected module \"missing\"" }"#,
+                        "\n    slot { id: 5040 kind: SLOT_OBJECT object { extensible: true ",
+                        "prototype { present: true id: 240 } kind: OBJECT_ERROR } }\n",
+                        "    slot { id: 5041 kind: SLOT_PROPERTY property { owner_id: 5040 ",
+                        "key { tag: STRING string_id: 196 } has_descriptor: true ",
+                        "configurable: true enumerable: false descriptor_kind: DESCRIPTOR_DATA ",
+                        "writable: true value { tag: STRING string_id: 5039 } } }\n",
+                    ),
+                ),
+                ("        object_id: 5039\n", "        object_id: 5040\n"),
+            ] {
+                assert_eq!(expected.matches(old).count(), 1, "{old}");
+                expected = expected.replacen(old, new, 1);
+            }
+            let (checkpoint, data) = fixture(bytes);
+            let imports = HOST_CASES
+                .iter()
+                .find(|case| case.name == "imports")
+                .unwrap();
+            (imports.restore)(&checkpoint, data);
+            expected.into_bytes()
+        } else {
+            saved
+        };
         // Splitting crowded intern buckets changes the setup's execution
         // cost. Restore still preserves the original charge. Pin both
         // totals, the complete realm body and every other header field.

@@ -9,7 +9,7 @@
         const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
         const e = new WebAssembly.Instance(module, {{app: {{cb}}}}).exports;
         e.go();
-        const [first, existing, trap, exception] = c.refs;
+        const [first, existing, trap, exception, divide] = c.refs;
         const pair = first(3), next = pair[1];
         function throwsHere(fn, arg) {{
           try {{ fn(arg); }} catch (e) {{ return Object.getPrototypeOf(e) === errorProto; }}
@@ -24,9 +24,18 @@
         if (first.constructor("return globalThis")() !== c) failures |= 32;
         e.go();
         if (first !== c.refs[0] || first !== e.get() || first(0)[1] !== next) failures |= 64;
-        try {{ trap(); failures |= 128; }} catch (e) {{
-          if (e.name !== "RuntimeError" ||
-              Object.getPrototypeOf(Object.getPrototypeOf(e)) !== error) failures |= 256;
+        // The first exposure determines the wrapper's realm, not its trap message.
+        for (const [foreign, local, message] of [
+          [trap, e.localTrap, "unreachable instruction"],
+          [divide, e.localDivide, "integer divide by zero"],
+        ]) {{
+          try {{ foreign(); failures |= 128; }} catch (e) {{
+            if (e.name !== "RuntimeError" || e.message !== message ||
+                Object.getPrototypeOf(Object.getPrototypeOf(e)) !== error) failures |= 256;
+          }}
+          try {{ local(); failures |= 128; }} catch (e) {{
+            if (!(e instanceof WebAssembly.RuntimeError) || e.message !== message) failures |= 256;
+          }}
         }}
         try {{ exception(); failures |= 512; }} catch (e) {{
           if (Object.getPrototypeOf(Object.getPrototypeOf(e)) !== object) failures |= 1024;

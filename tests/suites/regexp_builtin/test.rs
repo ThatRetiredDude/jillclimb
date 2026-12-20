@@ -30,7 +30,7 @@ impl Realm {
         let host = Provider::default();
         let mut heap = Heap::new();
         let mut budget = Budget::new(policy);
-        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8;
+        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 9;
         run(heap.reserve(
             &host,
             &mut budget,
@@ -62,6 +62,11 @@ impl Realm {
             .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
             .unwrap();
         heap.install_intrinsic(Intrinsic::TypeErrorPrototype, error)
+            .unwrap();
+        let syntax = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::SyntaxErrorPrototype, syntax)
             .unwrap();
         heap.create_well_known(&host, &mut budget, WellKnownSymbol::Match)
             .unwrap();
@@ -157,14 +162,14 @@ impl Realm {
         String::from_utf16(self.heap.string(id).unwrap()).unwrap()
     }
 
-    fn check_type_error(&mut self, result: BuiltinStep, message: &str) {
+    fn check_error(&mut self, result: BuiltinStep, kind: ErrorKind, message: &str) {
         let BuiltinStep::Throw(Value::Object(id)) = result else {
             panic!("{result:?}")
         };
         assert_eq!(self.heap.kind(id).unwrap(), ObjectKind::Error);
         assert_eq!(
             self.heap.prototype(id).unwrap(),
-            Some(self.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+            Some(self.heap.intrinsic(kind.prototype()).unwrap())
         );
         let Value::String(text) = self.field(id, "message") else {
             panic!("missing message")
@@ -355,7 +360,7 @@ fn escape_type_check() {
         let step = realm
             .invoke(RegExpMethod::Escape, Value::Null, &[value])
             .unwrap();
-        realm.check_type_error(step, "RegExp.escape: expected a string");
+        realm.check_error(step, ErrorKind::Type, "RegExp.escape: expected a string");
     }
     let result = realm
         .invoke(RegExpMethod::Escape, boxed, &[Value::String(input)])
@@ -389,7 +394,7 @@ fn diagnostic_boundaries() {
         let step = realm.invoke(method, Value::Null, &[]).unwrap();
         let end = realm.budget.used(Resource::Fuel);
         assert!(end > start);
-        realm.check_type_error(step, message);
+        realm.check_error(step, ErrorKind::Type, message);
         for fuel in start..=end {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
             let mut limited = Realm::new(&policy);
@@ -565,21 +570,28 @@ fn instance_identity() {
 fn constructor_failures() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut realm = Realm::new(&policy);
-        for (pattern, flags) in [
-            ("x", "uv"),
-            ("x", "gg"),
-            ("(?", ""),
-            ("(?<x>a)(?<x>b)", "u"),
+        for (pattern, flags, message) in [
+            ("x", "uv", "invalid RegExp flags"),
+            ("x", "gg", "invalid RegExp flags"),
+            ("(?", "", "invalid RegExp pattern or flags"),
+            ("(?<x>a)(?<x>b)", "u", "invalid RegExp pattern or flags"),
         ] {
             let args = [
                 Value::String(realm.string(pattern)),
                 Value::String(realm.string(flags)),
             ];
+            run(realm.heap.reserve(
+                &realm.host,
+                &mut realm.budget,
+                4,
+                message.len() + "message".len(),
+            ))
+            .unwrap();
             let used = realm.budget.used(Resource::MemoryBytes);
-            assert_eq!(
-                realm.invoke(RegExpMethod::Constructor, Value::Undefined, &args),
-                Ok(BuiltinStep::Error(ErrorKind::Syntax))
-            );
+            let step = realm
+                .invoke(RegExpMethod::Constructor, Value::Undefined, &args)
+                .unwrap();
+            realm.check_error(step, ErrorKind::Syntax, message);
             assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
         }
         assert_eq!(realm.host.pattern_requests.load(Relaxed), 2);
@@ -620,10 +632,10 @@ fn recompile_order() {
     realm.define(id, last.key(), Partial::value(Value::Number(4.0)));
     let original = realm.heap.kind(id).unwrap();
     let invalid = [Value::String(realm.string("["))];
-    assert_eq!(
-        realm.invoke(RegExpMethod::Compile, Value::Object(id), &invalid),
-        Ok(BuiltinStep::Error(ErrorKind::Syntax))
-    );
+    let step = realm
+        .invoke(RegExpMethod::Compile, Value::Object(id), &invalid)
+        .unwrap();
+    realm.check_error(step, ErrorKind::Syntax, "unterminated character class");
     assert_eq!(realm.heap.kind(id).unwrap(), original);
     assert_eq!(realm.last_index(id).value, Value::Number(4.0));
     let new = [Value::String(realm.string("fresh"))];

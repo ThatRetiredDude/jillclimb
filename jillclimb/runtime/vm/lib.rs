@@ -35,7 +35,7 @@ use jillclimb_intrinsic::{Builtin, Intrinsic, JsonMethod};
 use jillclimb_jobs::{Function as PromiseFunction, Job, JobHost, Jobs, OwnedJobs, Settlement};
 use jillclimb_lexical::Bindings;
 use jillclimb_module_graph::{
-    DynamicRequest, Evaluation, Graph, LinkError, ModuleKey, ModuleLoader, Scratch,
+    DynamicRequest, Evaluation, Graph, LinkError, LinkFailure, ModuleKey, ModuleLoader, Scratch,
 };
 use jillclimb_module_jobs::{Dispatch, ModuleResult};
 use jillclimb_module_state::{
@@ -1562,10 +1562,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         .await;
         let modules = match linked {
             Ok(modules) => modules,
-            Err(LinkError::Guest(kind)) => {
+            Err(LinkError::Guest(failure)) => {
                 drop(storage);
                 pin!(state.execution.budget.charge_fuel(host, 0)).await?;
-                return Err(ModuleError::Link(kind));
+                return Err(ModuleError::Link(failure));
             }
             Err(LinkError::Fault(error)) => return Err(error.into()),
         };
@@ -2089,16 +2089,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut storage = Scratch::empty();
         let action = match resolved {
             Dispatch::Cached(result) => Dispatch::Cached(result),
-            Dispatch::Reject(kind) => Dispatch::Reject(kind),
+            Dispatch::Reject(failure) => Dispatch::Reject(failure),
             Dispatch::Load(root) => {
                 let linked =
                     pin!(self.link_modules(state, Graph::Import(root), changes, &mut storage))
                         .await;
                 match linked {
                     Ok(modules) => Dispatch::Load(modules),
-                    Err(LinkError::Guest(kind)) => {
+                    Err(LinkError::Guest(failure)) => {
                         storage = Scratch::empty();
-                        Dispatch::Reject(kind)
+                        Dispatch::Reject(failure)
                     }
                     Err(LinkError::Fault(error)) => return Err(error.into()),
                 }
@@ -2123,13 +2123,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 state.execution.heap.as_ref().ok_or(Fault::InvalidState)?,
                 &state.execution.environments,
             )?,
-            Dispatch::Reject(kind) => {
+            Dispatch::Reject(failure) => {
                 let heap = state.execution.heap.as_mut().ok_or(Fault::InvalidState)?;
-                Err(pin!(jillclimb_bootstrap::guest_error(
+                Err(pin!(jillclimb_module_jobs::reject(
                     host,
                     &mut state.execution.budget,
                     heap,
-                    kind
+                    programs,
+                    failure,
+                    import.name.specifier
                 ))
                 .await?)
             }
@@ -4311,7 +4313,7 @@ impl fmt::Display for ErrorLabel {
 /// Linking failures are separate from exceptions thrown during evaluation.
 #[derive(Debug)]
 pub enum ModuleError<E> {
-    Link(ErrorKind),
+    Link(LinkFailure),
     Execution(ExecutionError<E>),
 }
 
@@ -4330,7 +4332,7 @@ impl<E> From<Fault<E>> for ModuleError<E> {
 impl<E: fmt::Display> fmt::Display for ModuleError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Link(kind) => write!(f, "module linking failed with {kind}"),
+            Self::Link(failure) => failure.fmt(f),
             Self::Execution(error) => error.fmt(f),
         }
     }
@@ -4339,7 +4341,7 @@ impl<E: fmt::Display> fmt::Display for ModuleError<E> {
 impl<E: Error + 'static> Error for ModuleError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Link(_) => None,
+            Self::Link(failure) => Some(failure),
             Self::Execution(error) => Some(error),
         }
     }

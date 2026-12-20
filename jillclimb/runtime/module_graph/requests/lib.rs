@@ -13,7 +13,8 @@ use jillclimb_call::ErrorKind;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation};
 use jillclimb_programs::{CodeId, ProgramHost, Programs, Referrer};
 use jillclimb_table::{
-    LinkError, ModuleKey, ModuleSlot, Position, RequestInput, Table, Walk, attribute,
+    LinkError, LinkFailure, LinkReason, ModuleKey, ModuleSlot, Position, RequestInput, Table, Walk,
+    attribute,
 };
 
 pub use jillclimb_programs::ReferrerId;
@@ -159,11 +160,11 @@ impl ModuleRequest<'_> {
         self.program.text(text)
     }
 
-    async fn attributes_supported<H, B>(
+    async fn unsupported_attribute<H, B>(
         &self,
         input: &mut RequestInput<'_, '_, H, B>,
         supported: &[&str],
-    ) -> Result<bool, Fault<H::Error>>
+    ) -> Result<Option<ConstantId>, Fault<H::Error>>
     where
         H: Host,
         B: AsRef<[u8]>,
@@ -186,9 +187,11 @@ impl ModuleRequest<'_> {
                     continue 'attributes;
                 }
             }
-            return Ok(false);
+            let (id, _) = attribute(self.attributes.get(index).ok_or(Fault::InvalidState)?)
+                .ok_or(Fault::Bytecode(BytecodeError::Module))?;
+            return Ok(Some(id));
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -216,8 +219,12 @@ impl<'a> Dependency<'a> {
         };
         // InnerModuleLoading checks supported keys before reusing an
         // existing request or asking the host to load a dependency.
-        if !pin!(request.attributes_supported(input, supported)).await? {
-            return Err(LinkError::Guest(ErrorKind::Syntax));
+        if let Some(key) = pin!(request.unsupported_attribute(input, supported)).await? {
+            return Err(LinkError::Guest(LinkFailure::Dependency {
+                referrer: at.key,
+                specifier,
+                reason: LinkReason::UnsupportedAttribute(key),
+            }));
         }
         if let Some(key) = pin!(previous(input)).await? {
             return Ok(Self::Loaded(key));
@@ -273,13 +280,20 @@ where
         let target = match dependency {
             Dependency::Loaded(key) => key,
             Dependency::Resolve(request) => {
+                let specifier = request.specifier;
                 let resolution = pin!(input.host_call(|| loader.resolve(key, request))).await?;
                 match resolution {
                     ModuleResolution::Module(key) => key,
                     ModuleResolution::Denied => {
                         return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
                     }
-                    ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
+                    ModuleResolution::Rejected(kind) => {
+                        return Err(LinkError::Guest(LinkFailure::Dependency {
+                            referrer: key,
+                            specifier,
+                            reason: LinkReason::Rejected(kind),
+                        }));
+                    }
                 }
             }
         };

@@ -182,7 +182,7 @@ fn pattern_view_must_match_reservation() {
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         let mut slots = None;
         let prepared = ready(source.reserve(&Local, &mut budget, &mut slots)).unwrap();
-        assert!(ready(prepared.parse(&Local)).unwrap().0.is_some());
+        ready(prepared.parse(&Local)).unwrap().0.unwrap();
     }
 }
 
@@ -405,11 +405,12 @@ fn observable_constructor_order() {
         let state = call(step, convert, source, &[hint]);
         let step = r.send(state, Ok(Value::Undefined));
         let state = call(step, convert, flags, &[hint]);
-        assert!(matches!(
-            r.send(state, Ok(Value::Undefined)),
-            CallStep::Complete(BuiltinStep::Error(ErrorKind::Syntax))
-        ));
-        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        let CallStep::Complete(step) = r.send(state, Ok(Value::Undefined)) else {
+            panic!("expected a syntax error");
+        };
+        jillclimb_heap_test_host::assert_intrinsic_error(&r.heap, step, ErrorKind::Syntax);
+        // Only the exception, its message and its property are published.
+        assert_eq!(r.heap.slot_count().unwrap(), slots + 3);
         let y = r.text("y");
         let id = returned(r.send(state, Ok(y)));
         assert_eq!(r.heap.prototype(id).unwrap(), Some(proto));

@@ -3,7 +3,7 @@
         const t = new W.Table({{element: "anyfunc", initial: 1}});
         function attempt(n) {{
             try {{ new W.Instance(mod, {{m: {{t, f: () => n}}}}); }}
-            catch (e) {{ if (e instanceof W.RuntimeError) return t.get(0); }}
+            catch (e) {{ if (e instanceof W.RuntimeError && e.message === "unreachable instruction") return t.get(0); }}
         }}
         const first = attempt(1), second = attempt(2);
         first() === 1 && second() === 2

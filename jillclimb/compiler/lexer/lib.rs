@@ -223,7 +223,11 @@ impl fmt::Display for Error {
             Self::Unsupported(offset) => ("unsupported token at byte ", offset),
         };
         f.write_str(prefix)?;
-        jillclimb_decimal::write_unsigned(f, offset)
+        jillclimb_decimal::write_unsigned(f, offset)?;
+        if let Self::Literal { cause, .. } = self {
+            write!(f, ": {cause}")?;
+        }
+        Ok(())
     }
 }
 

@@ -55,14 +55,14 @@ pub use jillclimb_import_permission::{ImportAttributes, ImportHost, ImportPermis
 pub use jillclimb_jobs::{JobHost, JobSlot, RequestArenas};
 pub use jillclimb_json_module::{JsonModule, JsonModuleError, JsonModuleSlot, JsonModuleStorage};
 pub use jillclimb_module_graph::{
-    DynamicRequest, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot,
-    ReferrerId, module_specifier,
+    DynamicRequest, LinkContext, LinkFailure, LinkReason, ModuleKey, ModuleLoader, ModuleRequest,
+    ModuleResolution, ModuleSlot, ReferrerId, module_specifier,
 };
 pub use jillclimb_module_state::{ModuleStateHost, ModuleStateSlot};
 pub use jillclimb_parsed::{LowerAccess, LowerFrame, LowerHost};
 pub use jillclimb_parser::{
     GrammarAccess, GrammarSyntax, Kind, LiteralSyntax, Node, NodeHost, ParseFrame, ParseFrameHost,
-    ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, Tree,
+    ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, SyntaxCause, Tree,
 };
 pub use jillclimb_policy::{
     Budget, Cancellation, Capability, ExcessGrant, Fault, Host, Limit, OwnedBudget, Policy,
@@ -134,7 +134,13 @@ impl<E> From<ParseError<E>> for CompileError<E> {
 impl<E: fmt::Display> fmt::Display for CompileError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax { offset, .. } => write!(f, "JavaScript syntax error at byte {offset}"),
+            Self::Syntax { offset, cause } => {
+                write!(f, "JavaScript syntax error at byte {offset}")?;
+                if let Some(reason) = cause {
+                    write!(f, ": {reason}")?;
+                }
+                Ok(())
+            }
             Self::Fault(error) => error.fmt(f),
         }
     }
@@ -149,42 +155,6 @@ impl<E: Error + 'static> Error for CompileError<E> {
                 cause: Some(cause), ..
             } => Some(cause.error()),
         }
-    }
-}
-
-/// The original, source-independent cause of a syntax or early error.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum SyntaxCause {
-    Grammar(GrammarSyntax),
-    Literal(LiteralSyntax),
-    RegExp(RegExpSyntax),
-}
-
-impl SyntaxCause {
-    fn error(&self) -> &(dyn Error + 'static) {
-        match self {
-            Self::Grammar(error) => error,
-            Self::Literal(error) => error,
-            Self::RegExp(error) => error,
-        }
-    }
-}
-
-impl fmt::Debug for SyntaxCause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.error(), f)
-    }
-}
-
-impl fmt::Display for SyntaxCause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.error(), f)
-    }
-}
-
-impl Error for SyntaxCause {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.error())
     }
 }
 

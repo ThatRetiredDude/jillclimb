@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_property::Descriptor;
@@ -448,6 +448,29 @@ enum Message<'a, T> {
     Diagnostic(&'a str),
 }
 
+/// Use a resumable producer for unbounded diagnostics. Measure before
+/// reserving, then reacquire the heap view and publish in one transaction.
+pub async fn rendered<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    intrinsic: Intrinsic,
+    source: impl Render<H> + Copy,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = heap.intrinsic(intrinsic)?;
+    let length = pin!(source.render(host, budget, heap.strings()?, None)).await?;
+    let units = length.checked_add("message".len()).ok_or(Fault::Overflow)?;
+    pin!(heap.reserve(host, budget, 4, units)).await?;
+    let mut batch = heap.batch();
+    let message = pin!(batch.create_string_async(host, budget, length, source)).await?;
+    let object = finish_text(host, budget, &mut batch, prototype, message)?;
+    batch.commit();
+    Ok(object)
+}
+
 async fn publish_text<H>(
     host: &H,
     budget: &mut Budget,
@@ -468,17 +491,31 @@ where
     pin!(heap.reserve(host, budget, 4, units)).await?;
     let mut batch = heap.batch();
     let message = batch.create_string(host, budget, length, write)?;
-    let object = batch.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
+    let object = finish_text(host, budget, &mut batch, prototype, message)?;
+    batch.commit();
+    Ok(object)
+}
+
+fn finish_text<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    prototype: ObjectId,
+    message: jillclimb_value::StringId,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let object = heap.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
     define(
         host,
         budget,
-        &mut batch,
+        heap,
         object,
         "message",
         Value::String(message),
     )?;
     budget.check(host)?;
-    batch.commit();
     Ok(object)
 }
 

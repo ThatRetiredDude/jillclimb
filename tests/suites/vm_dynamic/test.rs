@@ -727,3 +727,14 @@ fn escaped_keyword_location() {
         Value::Boolean(true)
     );
 }
+
+/// Eval and the Function constructor keep the scanner and pattern reasons,
+/// but neither the guest source nor a guest-supplied error constructor.
+#[test]
+fn literal_diagnostics() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(&realm, include_str!("cases/literal_diagnostics.js")),
+        Value::Boolean(true)
+    );
+}

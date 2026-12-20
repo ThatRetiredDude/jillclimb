@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 use jillclimb::{
     Budget, CacheError, Capability, CompileError, CompileOptions, ErrorKind, ExecutionError, Fault,
-    Goal, JsonModule, JsonModuleError, JsonModuleSlot, Limit, ModuleError, ModuleKey, ModuleLoader,
-    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Stop,
-    TextModule, Value, ValueHandle, compile, export_cache, import_cache, module_specifier,
+    Goal, JsonModule, JsonModuleError, JsonModuleSlot, Limit, LinkFailure, LinkReason, ModuleError,
+    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm,
+    Resource, Stop, TextModule, Value, ValueHandle, compile, export_cache, import_cache,
+    module_specifier,
 };
 use jillclimb_default_export::identity;
 use jillclimb_host::{JsonScratch, Local, run};
@@ -816,7 +817,7 @@ fn invalid_exports() {
     let realm = Realm::new(&Local, &policy);
     script(&realm, include_str!("cases/invalid_exports.js"));
     let loader = Loader::default();
-    for texts in [
+    for (texts, expected) in [
         vec![
             include_str!("cases/invalid_exports_2.js"),
             include_str!("cases/invalid_exports_3.js"),
@@ -841,15 +842,38 @@ fn invalid_exports() {
             include_str!("cases/invalid_exports_14.js"),
         ],
         vec![include_str!("cases/invalid_exports_15.js")],
-    ] {
-        let result = run(realm.execute_module(ModuleKey(0), &registry(&texts), &loader));
-        assert!(
-            matches!(result, Err(ModuleError::Link(ErrorKind::Syntax))),
-            "{result:?}"
+    ]
+    .into_iter()
+    .zip([
+        r#"missing export "no" from "1""#,
+        r#"missing export "no" from "1""#,
+        r#"missing export "default" from "1""#,
+        r#"ambiguous export "a" from "1""#,
+        r#"missing export "a" from "0""#,
+        r#"loader rejected module "broken""#,
+    ]) {
+        let sources = registry(&texts);
+        let error = run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap_err();
+        let ModuleError::Link(failure) = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(failure.kind(), ErrorKind::Syntax);
+        assert_eq!(failure.context(&sources).unwrap().to_string(), expected);
+        let reason = match failure.reason() {
+            LinkReason::MissingExport(_) => "missing export",
+            LinkReason::AmbiguousExport(_) => "ambiguous export",
+            LinkReason::Rejected(ErrorKind::Syntax) => "loader rejected module",
+            other => panic!("{other:?}"),
+        };
+        assert!(expected.starts_with(reason));
+        assert_eq!(
+            error.to_string(),
+            format!("module linking failed with SyntaxError: {reason}")
         );
-        let error = result.unwrap_err();
-        assert_eq!(error.to_string(), "module linking failed with SyntaxError");
-        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().downcast_ref(),
+            Some(failure)
+        );
         assert_eq!(
             script(&realm, include_str!("cases/invalid_exports_16.js")),
             Value::Number(0.0)
@@ -943,7 +967,7 @@ fn static_attribute_keys_precede_resolution() {
             ]);
             assert!(matches!(
                 run(realm.execute_module(ModuleKey(0), &sources, &loader)),
-                Err(ModuleError::Link(ErrorKind::Syntax))
+                Err(ModuleError::Link(failure)) if matches!(failure.reason(), LinkReason::UnsupportedAttribute(_))
             ));
         }
         assert!(loader.requests.lock().unwrap().is_empty());
@@ -993,7 +1017,7 @@ fn static_attribute_check_obeys_fuel() {
     let realm = Realm::new(&Local, &Policy::default());
     assert!(matches!(
         run(realm.execute_module(ModuleKey(0), &sources, &loader)),
-        Err(ModuleError::Link(ErrorKind::Syntax))
+        Err(ModuleError::Link(failure)) if matches!(failure.reason(), LinkReason::UnsupportedAttribute(_))
     ));
     let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
     let spent = saved.budget().used(Resource::Fuel);
@@ -1006,7 +1030,7 @@ fn static_attribute_check_obeys_fuel() {
             if fuel == spent {
                 assert!(matches!(
                     run(task),
-                    Err(ModuleError::Link(ErrorKind::Syntax))
+                    Err(ModuleError::Link(failure)) if matches!(failure.reason(), LinkReason::UnsupportedAttribute(_))
                 ));
             } else {
                 assert!(jillclimb_host::poll(task).is_pending());
@@ -2314,6 +2338,42 @@ fn check_pending_records(loader: &Loader, parent: &str) {
             copy.promise_result(copy.object_handle(&root).unwrap())
                 .unwrap(),
             Some(ValueHandle::Undefined)
+        );
+    }
+}
+
+/// Identify the failing request rather than an alias, previous request or
+/// truncated display prefix. The embedder can also recover the raw units.
+#[test]
+fn link_names() {
+    let realm = Realm::new(&Local, &Policy::default());
+    for suffix in ["A", "B"] {
+        let prefix = "λ🐈".repeat(128);
+        let name = format!(r"{prefix}\n{suffix}");
+        let source = format!(include_str!("cases/link_names.js.in"), name = name);
+        let programs = registry(&[&source, "", ""]);
+        let Err(ModuleError::Link(failure)) =
+            run(realm.execute_module(ModuleKey(0), &programs, &Loader::default()))
+        else {
+            panic!("expected missing export")
+        };
+        assert!(matches!(
+            failure,
+            LinkFailure::Dependency {
+                referrer: ModuleKey(0),
+                ..
+            }
+        ));
+        assert!(matches!(failure.reason(), LinkReason::MissingExport(_)));
+        let context = failure.context(&programs).unwrap();
+        assert_eq!(
+            decode(context.name().unwrap()),
+            format!("{prefix}\n{suffix}")
+        );
+        assert_eq!(decode(context.specifier()), "2");
+        assert_eq!(
+            context.to_string(),
+            format!(r#"missing export "{name}" from "2""#)
         );
     }
 }

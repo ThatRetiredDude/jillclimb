@@ -2447,11 +2447,11 @@ fn regexp_early_errors() {
     for (source, expected) in [
         (
             include_str!("cases/regexp_early_errors.raw.js"),
-            RegExpSyntax::Pattern,
+            RegExpSyntax::UnclosedGroup,
         ),
         (
             include_str!("cases/regexp_early_errors_2.raw.js"),
-            RegExpSyntax::Pattern,
+            RegExpSyntax::Flags,
         ),
         (
             include_str!("cases/regexp_early_errors_3.raw.js"),

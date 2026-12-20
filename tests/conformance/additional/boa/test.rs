@@ -388,7 +388,16 @@ fn literal_message(
     let reason = match cause {
         Some(RegExpSyntax::AtomCharacter) => "Invalid atom character",
         Some(RegExpSyntax::Quantifier) => "Invalid quantifier",
-        None | Some(RegExpSyntax::Pattern | RegExpSyntax::Backreference) => return Ok(None),
+        None
+        | Some(
+            RegExpSyntax::Pattern
+            | RegExpSyntax::Backreference
+            | RegExpSyntax::Flags
+            | RegExpSyntax::UnclosedGroup
+            | RegExpSyntax::UnmatchedParenthesis
+            | RegExpSyntax::UnclosedClass
+            | RegExpSyntax::ReversedRange,
+        ) => return Ok(None),
     };
     let Some((prefix, rest)) = source.split_at_checked(offset) else {
         return Err(Error::Setup("invalid syntax offset".into()));

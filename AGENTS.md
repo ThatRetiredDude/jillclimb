@@ -20,6 +20,9 @@ Explain failures in short, original, lowercase prose with no final period. Name
 the operation or suggest a fix when useful. Keep identifier casing and
 substitutions unchanged. Preserve wording required by the specs or Test262.
 
+Carry typed causes to the caller. Use only guest-visible context, never host
+paths or guest callbacks. Meter diagnostic work and storage like other results.
+
 ## Build
 
 Install the pinned tools with `mise install --locked`. Prefer, in order:

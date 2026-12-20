@@ -279,7 +279,7 @@ fn late_error_keeps_first_stop() {
     for (source, cause) in [
         (
             include_str!("cases/late_error_keeps_first_stop.raw.js"),
-            RegExpSyntax::Pattern,
+            RegExpSyntax::UnclosedGroup,
         ),
         (
             include_str!("cases/late_error_keeps_first_stop_2.raw.js"),
@@ -337,7 +337,10 @@ fn quantifier_error_requires_full_work() {
             cause: RegExpSyntax::Quantifier
         }
     );
-    assert_eq!(error.to_string(), "syntax error at byte 0");
+    assert_eq!(
+        error.to_string(),
+        "syntax error at byte 0: invalid quantifier"
+    );
     let cause = std::error::Error::source(&error).unwrap();
     assert_eq!(
         cause.downcast_ref::<RegExpSyntax>(),

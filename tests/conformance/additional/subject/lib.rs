@@ -252,7 +252,7 @@ impl Session<'_> {
                 settlement?.ok_or(Error::PendingModule)?
             }
             Ok(value) => value,
-            Err(ModuleError::Link(kind)) => return Err(Error::Link(kind)),
+            Err(ModuleError::Link(failure)) => return Err(Error::Link(failure.kind())),
             Err(ModuleError::Execution(error)) => return Err(self.error(error)),
         };
         match value {

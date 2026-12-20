@@ -57,6 +57,7 @@ for (const scenario of [
   clickTargets,
   toggleClicks,
   timeline,
+  diagnostics,
   atlas,
   recovery,
   staleTab,
@@ -83,6 +84,21 @@ for (const scenario of [
       throw error;
     }
   });
+}
+
+// The packaged worker and transcript keep the scanner cause across turns.
+async function diagnostics(page) {
+  for (const [source, reason] of [
+    ['/* λ */ "\\xGG"', "invalid string escape"],
+    ['/* λ */ "unfinished', "unterminated string or template"],
+  ]) {
+    await submit(page, source);
+    await page.getByText("JavaScript syntax error at byte 9: " + reason, {
+      exact: true,
+    }).waitFor();
+  }
+  await submit(page, "6 * 7");
+  await page.locator("article pre").filter({ hasText: /^42$/ }).waitFor();
 }
 
 // Pinning commits the dirty note first. Atlas navigation, checkpoint

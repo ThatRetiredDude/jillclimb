@@ -105,7 +105,10 @@ fn widening_preserves_typed_causes() {
         cause: GrammarSyntax::AsyncForOf,
     };
     let grammar = ParseError::from(rejection).widen::<HostError>();
-    assert_eq!(grammar.to_string(), "syntax error at byte 11");
+    assert_eq!(
+        grammar.to_string(),
+        format!("syntax error at byte 11: {}", GrammarSyntax::AsyncForOf)
+    );
     for leaf in [rejection.source(), grammar.source()] {
         assert_eq!(
             leaf.unwrap().downcast_ref::<GrammarSyntax>(),
@@ -117,7 +120,10 @@ fn widening_preserves_typed_causes() {
         cause: LiteralSyntax::Escape,
     }
     .widen::<HostError>();
-    assert_eq!(literal.to_string(), "syntax error at byte 9");
+    assert_eq!(
+        literal.to_string(),
+        "syntax error at byte 9: invalid string escape"
+    );
     assert_eq!(
         literal.source().unwrap().downcast_ref::<LiteralSyntax>(),
         Some(&LiteralSyntax::Escape)
@@ -127,7 +133,10 @@ fn widening_preserves_typed_causes() {
         cause: RegExpSyntax::AtomCharacter,
     }
     .widen::<HostError>();
-    assert_eq!(pattern.to_string(), "syntax error at byte 7");
+    assert_eq!(
+        pattern.to_string(),
+        "syntax error at byte 7: invalid atom character"
+    );
     assert_eq!(
         pattern.source().unwrap().downcast_ref::<RegExpSyntax>(),
         Some(&RegExpSyntax::AtomCharacter)

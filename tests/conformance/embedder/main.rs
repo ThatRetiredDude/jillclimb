@@ -1010,7 +1010,9 @@ fn evaluate<'a, 'b>(
         Ok(ValueHandle::Undefined) => Observation::Immediate(Completion::Normal),
         Ok(_) if subject.goal == Goal::Script => Observation::Immediate(Completion::Normal),
         Ok(_) => return Ok(Reply::Terminal(Fault::InvalidState)),
-        Err(ModuleError::Link(kind)) => Observation::Immediate(Completion::Resolution(kind)),
+        Err(ModuleError::Link(failure)) => {
+            Observation::Immediate(Completion::Resolution(failure.kind()))
+        }
         Err(ModuleError::Execution(error)) => match capture(error) {
             Ok(completion) => Observation::Immediate(completion),
             Err(reply) => return Ok(reply),

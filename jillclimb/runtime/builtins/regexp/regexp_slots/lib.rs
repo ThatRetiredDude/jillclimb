@@ -95,20 +95,12 @@ impl<'n> Prepared<'_, 'n> {
         self,
         host: &impl Cancellation,
     ) -> Result<(Pattern<'n>, &'n mut Budget), Fault<Infallible>> {
-        let (pattern, budget) = pin!(self.check(host)).await?;
+        let (pattern, budget) = pin!(self.parse(host)).await?;
         Ok((pattern.map_err(|_| Fault::InvalidState)?, budget))
     }
 
-    /// Only a syntax error returns `None`. All other failures are terminal.
+    /// Preserve the parser's rejection separately from terminal faults.
     pub async fn parse(
-        self,
-        host: &impl Cancellation,
-    ) -> Result<(Option<Pattern<'n>>, &'n mut Budget), Fault<Infallible>> {
-        let (pattern, budget) = pin!(self.check(host)).await?;
-        Ok((pattern.ok(), budget))
-    }
-
-    async fn check(
         self,
         host: &impl Cancellation,
     ) -> Result<(Result<Pattern<'n>, Syntax>, &'n mut Budget), Fault<Infallible>> {
@@ -331,21 +323,17 @@ impl Target {
         {
             let mut storage = None;
             let prepared = pin!(text.reserve(host, budget, &mut storage)).await?;
-            match pin!(prepared.check(host)).await {
+            match pin!(prepared.parse(host)).await {
                 Ok((result, _)) => result.err(),
                 Err(error) => return Err(error.widen()),
             }
         } else {
-            Some(Syntax::Pattern)
+            Some(Syntax::Flags)
         };
         // Releasing the host's scratch storage can make cancellation visible.
         budget.check(host)?;
-        match syntax {
-            Some(Syntax::Pattern | Syntax::AtomCharacter | Syntax::Quantifier) => {
-                return Ok(Err(Rejection::Syntax));
-            }
-            Some(Syntax::Backreference) => return Ok(Err(Rejection::Backreference)),
-            None => {}
+        if let Some(cause) = syntax {
+            return Ok(Err(Rejection::Syntax(cause)));
         }
         let (slots, units) = self.capacity(heap, &source, &flags)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
@@ -416,8 +404,7 @@ impl Target {
 #[derive(Debug)]
 pub enum Rejection {
     Type,
-    Syntax,
-    Backreference,
+    Syntax(Syntax),
 }
 
 impl Rejection {
@@ -432,9 +419,8 @@ impl Rejection {
     {
         match self {
             Self::Type => Ok(BuiltinStep::Error(ErrorKind::Type)),
-            Self::Syntax => Ok(BuiltinStep::Error(ErrorKind::Syntax)),
-            Self::Backreference => {
-                let issue = Diagnostic::Syntax(Syntax::Backreference.message());
+            Self::Syntax(cause) => {
+                let issue = Diagnostic::Syntax(cause.message());
                 let id = pin!(issue.create(host, budget, heap)).await?;
                 Ok(BuiltinStep::Throw(Value::Object(id)))
             }

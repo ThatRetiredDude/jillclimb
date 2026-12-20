@@ -871,7 +871,7 @@ fn grammar_rejection() {
             .err()
             .unwrap();
         let cause = GrammarSyntax::ShorthandInitializer;
-        assert_eq!(error, Rejection::Syntax(Some(cause)));
+        assert_eq!(error, Rejection::Syntax(Some(SyntaxCause::Grammar(cause))));
         assert_eq!(
             error.source().unwrap().downcast_ref::<GrammarSyntax>(),
             Some(&cause)
