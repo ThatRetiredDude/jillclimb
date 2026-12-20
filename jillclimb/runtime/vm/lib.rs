@@ -20,7 +20,8 @@ use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_cursor::{Cursor, FrameReturn};
 use jillclimb_environment::{BindingKind, EnvironmentAccess, Environments, SnapshotLink};
 use jillclimb_extension::{
-    ExtensionHost, ExtensionId, HostBinding, HostFunctionKey, OrdinaryProperty, OwnValue,
+    ExtensionHost, ExtensionId, HostBinding, HostFunctionKey, Installation, OrdinaryProperty,
+    OwnValue,
 };
 use jillclimb_frames::{Arguments, RegisterHost, Stack, StackHost, StackRoots, View};
 use jillclimb_functions::Invocation;
@@ -676,6 +677,39 @@ impl<'h, H: Runtime> Realm<'h, H> {
         parent: Option<ObjectHandle>,
         name: &str,
         binding: HostBinding,
+    ) -> Result<ObjectHandle, ExecutionError<H::Error>> {
+        self.install_binding(parent, name, Installation::Binding(binding))
+            .await
+    }
+
+    /// Install a `Function` or `KeyedFunction` for calls and construction
+    /// without invoking the service. Both operations require the host to
+    /// grant `ExtensionHost::native_service` at dispatch.
+    ///
+    /// The method's context is the guest-visible parent or global. Calls
+    /// pass the usual receiver. Construction passes the actual new target
+    /// instead of allocating a receiver. The service must choose a prototype
+    /// and return an object. The method has no own `prototype` by default.
+    ///
+    /// The handle controls the private grant for all aliases, not the public
+    /// method. Use [`Self::retain_object`] to keep it across collection.
+    pub async fn install_constructor(
+        &self,
+        parent: Option<ObjectHandle>,
+        name: &str,
+        binding: HostBinding,
+        method: u32,
+    ) -> Result<ObjectHandle, ExecutionError<H::Error>> {
+        let binding = binding.initializer().ok_or(Fault::InvalidState)?;
+        self.install_binding(parent, name, Installation::Constructor(binding, method))
+            .await
+    }
+
+    async fn install_binding(
+        &self,
+        parent: Option<ObjectHandle>,
+        name: &str,
+        binding: Installation,
     ) -> Result<ObjectHandle, ExecutionError<H::Error>> {
         let Some(mut lease) = WriteLease::new(self) else {
             return Err(ExecutionError::Busy);

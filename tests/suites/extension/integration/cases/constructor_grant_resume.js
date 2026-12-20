@@ -1,0 +1,1 @@
+new Bound() === Widget;

@@ -11,14 +11,18 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostArguments, HostAttributes, HostBinding, HostDispatch, HostResult, HostResume, Immediate,
-    Limit, NativeResult, ObjectPreview, OwnValue, Policy, Pristine, Realm, Resource, Value,
-    ValueHandle, compile, export_cache, import_cache,
+    HostArguments, HostAttributes, HostBinding, HostDispatch, HostFunctionKey, HostResult,
+    HostResume, Immediate, Limit, NativeResult, ObjectPreview, OwnValue, Policy, Pristine, Realm,
+    Resource, Value, ValueHandle, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const NATIVE: u32 = 100;
+const ECHO: u32 = 23;
+const THROW: u32 = 24;
+const WIDGET_SERVICE: ExtensionId = ExtensionId::new(NATIVE + ECHO);
+const CREATE: u32 = 42;
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
@@ -70,7 +74,7 @@ jillclimb_host::implement_storage!(Services; scripts);
 
 impl ExtensionHost for Services {
     fn native_service(&self, service: ExtensionId) -> bool {
-        (NATIVE + 9..=NATIVE + 22).contains(&service.index())
+        (NATIVE + 9..=NATIVE + THROW).contains(&service.index())
     }
 
     async fn extension(
@@ -247,6 +251,19 @@ impl ExtensionHost for Services {
                     );
                     None
                 }
+                (ECHO, Value::Number(_)) => Some(NativeResult::Return(value)),
+                (ECHO, Value::Object(parent)) => {
+                    assert_eq!(call.method_id(), Some(CREATE));
+                    assert_eq!(call.context(), Some(parent));
+                    let result = if let Some(target) = call.new_target() {
+                        assert_eq!(call.receiver(), Value::Undefined);
+                        Value::Object(target)
+                    } else {
+                        call.receiver()
+                    };
+                    Some(NativeResult::Return(result))
+                }
+                (THROW, _) => Some(NativeResult::Throw(Value::Null)),
                 _ => None,
             };
             Ok(result.map(|value| {
@@ -441,6 +458,118 @@ fn realm_local_bindings() {
         run(other.execute(&program)),
         Err(ExecutionError::Exception(_))
     ));
+}
+
+/// Constructibility belongs to the binding, not the service. The host
+/// receives the actual new target and can return that object directly.
+#[test]
+fn install_constructor() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let function = HostBinding::Function {
+        arity: 1,
+        service: WIDGET_SERVICE,
+    };
+    run(realm.install(None, "plain", function)).unwrap();
+    for (name, binding) in [("plain", function), ("Widget", HostBinding::Object)] {
+        assert!(matches!(
+            run(realm.install_constructor(None, name, binding, CREATE)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+    let grant = run(realm.install_constructor(None, "Widget", function, CREATE)).unwrap();
+    assert_eq!(host.requests.load(Relaxed), 0);
+    assert_eq!(realm.used(Resource::Fuel).unwrap(), 0);
+    let grant = realm.retain_object(grant).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/install_constructor.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let public = run(realm.execute_object(&program)).unwrap().unwrap();
+    assert_ne!(public, realm.object_handle(&grant).unwrap());
+}
+
+/// A bound alias outlives its property, not its private grant. Restore
+/// requires fresh authorization for that grant, even on the original host.
+#[test]
+fn constructor_grant() {
+    const KEY: HostFunctionKey = HostFunctionKey(7);
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let api = run(realm.install(None, "api", HostBinding::Object)).unwrap();
+    let binding = HostBinding::KeyedFunction {
+        arity: 1,
+        service: WIDGET_SERVICE,
+        key: KEY,
+    };
+    let grant = run(realm.install_constructor(Some(api), "Widget", binding, CREATE)).unwrap();
+    let grant = realm.retain_object(grant).unwrap();
+    let script =
+        |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!("cases/constructor_grant.js"));
+    let construct = script(include_str!("cases/constructor_grant_resume.js"));
+    assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+    let mut saved = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut saved).unwrap();
+    let denied = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut saved.input(),
+    ))
+    .unwrap();
+    // Resolving the key to an ordinary service cannot grant native dispatch.
+    let [restored, ordinary] = [WIDGET_SERVICE, ExtensionId::new(2)].map(|service| {
+        run(Realm::restore_with_functions(
+            &host,
+            &policy,
+            &checkpoint,
+            &mut saved.input(),
+            |key| {
+                assert_eq!(key, KEY);
+                Ok(Some(service))
+            },
+        ))
+        .unwrap()
+    });
+    // Rebinding changes the service even for an already bound guest alias.
+    realm
+        .bind_function(
+            realm.object_handle(&grant).unwrap(),
+            Some(ExtensionId::new(NATIVE + THROW)),
+        )
+        .unwrap();
+    assert!(matches!(
+        run(realm.execute(&construct)),
+        Err(ExecutionError::Exception(ValueHandle::Null))
+    ));
+    realm
+        .bind_function(realm.object_handle(&grant).unwrap(), Some(WIDGET_SERVICE))
+        .unwrap();
+    for instance in [&realm, &restored] {
+        assert_eq!(
+            run(instance.execute(&construct)).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+    assert_eq!(host.requests.load(Relaxed), 3);
+    realm
+        .bind_function(realm.object_handle(&grant).unwrap(), None)
+        .unwrap();
+    for instance in [&realm, &denied, &ordinary] {
+        assert!(matches!(
+            run(instance.execute(&construct)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Extension
+            )))
+        ));
+    }
+    assert_eq!(host.requests.load(Relaxed), 3);
 }
 
 /// Fresh and copied primary heaps admit host setup with zero guest CPU.

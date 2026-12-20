@@ -327,6 +327,7 @@ pub struct RealmInputs<'h> {
     name: &'h str,
     key: &'h [u16],
     binding: js::HostBinding,
+    method: u32,
     service: Option<js::ExtensionId>,
     shared: js::SharedId,
     string: js::StringHandle,
@@ -402,6 +403,10 @@ pub fn vm_root(
     expose(
         drive,
         realm.install(inputs.parent, inputs.name, inputs.binding),
+    );
+    expose(
+        drive,
+        realm.install_constructor(inputs.parent, inputs.name, inputs.binding, inputs.method),
     );
     let object = inputs.object;
     observe(realm.bind_function(object, inputs.service));

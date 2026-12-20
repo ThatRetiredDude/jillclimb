@@ -16,6 +16,7 @@ use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::ErrorKind;
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_extension::HostInput::{Argument, Receiver};
+use jillclimb_extension::Installation::Binding;
 use jillclimb_extension::{
     ArgumentSlots, Completion, ExtensionHost, ExtensionId, HostBinding, HostDispatch, HostFrame,
     HostResult, HostStores, OwnValue, RealmSetup, Target, bind, inspect_ordinary, install, invoke,
@@ -655,7 +656,7 @@ fn inspection_keeps_the_original_issuer() {
             &mut heap,
             None,
             name,
-            HostBinding::Object,
+            Binding(HostBinding::Object),
         ))
         .unwrap();
         (payer, heap, id)
@@ -713,7 +714,7 @@ fn installation_and_binding() {
         &mut heap,
         None,
         "services",
-        HostBinding::Object,
+        Binding(HostBinding::Object),
     ))
     .unwrap();
     let global = ready(install(
@@ -722,7 +723,7 @@ fn installation_and_binding() {
         &mut heap,
         Some(namespace),
         "global",
-        HostBinding::Global,
+        Binding(HostBinding::Global),
     ))
     .unwrap();
     assert_eq!(global, heap.intrinsic(Intrinsic::Global).unwrap());
@@ -736,7 +737,14 @@ fn installation_and_binding() {
     let before = heap.slot_count().unwrap();
     let mut stranger = Budget::new(&Policy::permissive());
     assert!(matches!(
-        ready(install(&host, &mut stranger, &mut heap, None, "foreign", f)),
+        ready(install(
+            &host,
+            &mut stranger,
+            &mut heap,
+            None,
+            "foreign",
+            Binding(f)
+        )),
         Err(Fault::InvalidState)
     ));
     assert!(matches!(
@@ -751,7 +759,7 @@ fn installation_and_binding() {
         &mut heap,
         Some(namespace),
         "call",
-        f,
+        Binding(f),
     ))
     .unwrap();
     assert!(matches!(
@@ -761,7 +769,7 @@ fn installation_and_binding() {
             &mut heap,
             Some(namespace),
             "call",
-            HostBinding::Global
+            Binding(HostBinding::Global),
         )),
         Err(Fault::InvalidState)
     ));
@@ -815,7 +823,15 @@ fn install_service(
         arity: 0,
         service: ExtensionId::new(index),
     };
-    ready(install(host, budget, heap, None, "service", binding)).unwrap()
+    ready(install(
+        host,
+        budget,
+        heap,
+        None,
+        "service",
+        Binding(binding),
+    ))
+    .unwrap()
 }
 
 /// Unlocking without delivering a clone must not leave a phantom reference.
@@ -1509,7 +1525,7 @@ fn snapshot_omits_authority() {
         &mut heap,
         None,
         "notify",
-        binding,
+        Binding(binding),
     ))
     .unwrap();
     let global = heap.intrinsic(Intrinsic::Global).unwrap();
@@ -1686,7 +1702,7 @@ fn explicit_child_bindings() {
                 &mut heap,
                 None,
                 "only",
-                BINDINGS[1].1,
+                Binding(BINDINGS[1].1),
             ))
             .unwrap();
             let setup = RealmSetup::new(group, BINDINGS);
@@ -1701,7 +1717,7 @@ fn explicit_child_bindings() {
                     &mut heap,
                     Some(target),
                     "denied",
-                    HostBinding::Object
+                    Binding(HostBinding::Object),
                 )),
                 Err(Fault::InvalidState)
             ));
@@ -2434,10 +2450,10 @@ fn array_output(host: &TestHost<'_>) -> Result<Completion, Fault<TryReserveError
         &mut heap,
         None,
         "emit",
-        HostBinding::Function {
+        Binding(HostBinding::Function {
             arity: 0,
             service: ExtensionId::new(ARRAY_OUTPUT),
-        },
+        }),
     ))?;
     let stores = HostStores {
         integers: &mut BigInts::new(),

@@ -6,9 +6,10 @@ use std::collections::TryReserveError;
 use std::future::Future;
 
 use jillclimb::{
-    Budget, Checkpoint, CompileOptions, Goal, GrammarAccess, HostBinding, LowerAccess, ModuleKey,
-    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine,
-    Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, ValueHandle, compile, parse,
+    Budget, Checkpoint, CompileOptions, ExtensionId, Goal, GrammarAccess, HostBinding, LowerAccess,
+    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy,
+    Pristine, Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, ValueHandle,
+    compile, parse,
 };
 use jillclimb_host::Local;
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -92,6 +93,11 @@ where
     let template = run(Pristine::new(host, &policy)).unwrap();
     let realm = Realm::from_template(host, &policy, &template);
     run(realm.install(None, "alias", HostBinding::Global)).unwrap();
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: ExtensionId::new(1),
+    };
+    run(realm.install_constructor(None, "Widget", binding, 0)).unwrap();
     let sources = [
         include_str!("cases/evaluate.js"),
         include_str!("cases/evaluate_2.js"),

@@ -63,7 +63,8 @@ pub trait ExtensionHost:
 /// Defines a new, writable and configurable non-enumerable property.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostBinding {
-    /// A non-constructible method with this name and length.
+    /// A function with this name and length. Call-only unless installed
+    /// with `Realm::install_constructor`.
     Function { arity: u32, service: ExtensionId },
     /// Like `Function`, with an immutable, guest-inaccessible key for restore.
     KeyedFunction {
@@ -85,6 +86,12 @@ pub enum HostBinding {
 /// A plain or keyed function suitable for private extension installation.
 #[derive(Clone, Copy)]
 pub struct InitializerBinding(HostBinding);
+
+/// Only a plain or keyed function can back a constructible host method.
+pub enum Installation {
+    Binding(HostBinding),
+    Constructor(InitializerBinding, u32),
+}
 
 impl HostBinding {
     pub const fn initializer(self) -> Option<InitializerBinding> {
@@ -116,6 +123,7 @@ impl HostBinding {
         batch: &mut Batch<'_, H>,
         parent: ObjectId,
         name: &str,
+        constructor: Option<u32>,
     ) -> Result<Grant, Fault<H::Error>>
     where
         H: HeapHost,
@@ -125,6 +133,7 @@ impl HostBinding {
         if batch.own(host, budget, parent, key)?.is_some() {
             return Err(Fault::InvalidState);
         }
+        let mut private_grant = None;
         let id = match self {
             Self::Global => batch.intrinsic(Intrinsic::Global)?,
             Self::AbstractModuleSource => batch.intrinsic(Intrinsic::AbstractModuleSource)?,
@@ -141,31 +150,17 @@ impl HostBinding {
                 } else {
                     HostCallable::Function
                 };
-                let id = batch.create_host_function(host, budget, kind, service)?;
-                for (label, value) in [
-                    ("length", Value::Number(f64::from(arity))),
-                    ("name", Value::String(name)),
-                ] {
-                    let label = batch.intern_str(host, budget, label)?;
-                    let descriptor = Descriptor {
-                        configurable: true,
-                        enumerable: false,
-                        kind: Kind::Data {
-                            value,
-                            writable: false,
-                        },
-                    };
-                    if !batch.define(
-                        host,
-                        budget,
-                        id,
-                        PropertyKey::String(label),
-                        descriptor.into(),
-                    )? {
-                        return Err(Fault::InvalidState);
-                    }
+                let binding = batch.create_host_function(host, budget, kind, service)?;
+                if let Some(method) = constructor {
+                    // Keep the live service on the grant so bound aliases and
+                    // restored methods follow the same checks as NativeCall::method.
+                    private_grant = Some(binding);
+                    let kind = ObjectKind::host_method(binding, parent, method, true);
+                    create_function(host, budget, batch, kind, name, arity)?
+                } else {
+                    define_function_properties(host, budget, batch, binding, name, arity)?;
+                    binding
                 }
-                id
             }
         };
         let descriptor = Descriptor {
@@ -175,7 +170,7 @@ impl HostBinding {
 
         Ok(Grant {
             key,
-            id,
+            id: private_grant.unwrap_or(id),
             descriptor,
         })
     }
@@ -192,7 +187,7 @@ impl HostBinding {
     where
         H: HeapHost,
     {
-        let grant = self.prepare(host, budget, batch, parent, name)?;
+        let grant = self.prepare(host, budget, batch, parent, name, None)?;
         if !batch.define(host, budget, parent, grant.key, grant.descriptor.into())? {
             return Err(Fault::InvalidState);
         }
@@ -2870,6 +2865,21 @@ where
 {
     let proto = batch.intrinsic(Intrinsic::FunctionPrototype)?;
     let id = batch.create_object(host, budget, kind, Some(proto))?;
+    define_function_properties(host, budget, batch, id, name, arity)?;
+    Ok(id)
+}
+
+fn define_function_properties<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: &mut Batch<'_, H>,
+    id: ObjectId,
+    name: StringId,
+    arity: u32,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
     for (label, value) in [
         ("length", Value::Number(f64::from(arity))),
         ("name", Value::String(name)),
@@ -2893,7 +2903,7 @@ where
             return Err(Fault::InvalidState);
         }
     }
-    Ok(id)
+    Ok(())
 }
 
 /// Stage a binding and its metadata before publishing the final property.
@@ -2904,7 +2914,7 @@ pub async fn install<H>(
     heap: &mut Heap<H>,
     parent: Option<ObjectId>,
     name: &str,
-    binding: HostBinding,
+    installation: Installation,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
@@ -2919,10 +2929,18 @@ where
     if heap.realm_of(parent)? != heap.realm() {
         return Err(Fault::InvalidState);
     }
-    let (slots, units) = binding.capacity(name)?;
+    let (binding, constructor) = match installation {
+        Installation::Binding(binding) => (binding, None),
+        Installation::Constructor(binding, method) => (binding.0, Some(method)),
+    };
+    let (mut slots, units) = binding.capacity(name)?;
+    if constructor.is_some() {
+        // The private grant needs one object. Only the public method has metadata.
+        slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+    }
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
-    let grant = binding.prepare(host, budget, &mut batch, parent, name)?;
+    let grant = binding.prepare(host, budget, &mut batch, parent, name, constructor)?;
     budget.check(host)?;
     if !batch.commit_define(host, budget, parent, grant.key, grant.descriptor.into())? {
         return Err(Fault::InvalidState);
@@ -2953,7 +2971,7 @@ where
     let (slots, units) = binding.capacity(name)?;
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
-    let grant = binding.prepare(host, budget, &mut batch, global, name)?;
+    let grant = binding.prepare(host, budget, &mut batch, global, name, None)?;
     // A refused revocation handle must roll back the unpublished grant.
     let handle = HostCall::acquire(host, budget, roots, Value::Object(grant.id))?;
     // A failed initializer must leave both the heap and the first
