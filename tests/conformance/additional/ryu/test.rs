@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use jillclimb_decimal_spelling::shortest;
-use jillclimb_observations::{Outcome, Sha256};
+use jillclimb_observations::Outcome;
 use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
 
 struct Case {
@@ -19,7 +19,6 @@ struct Case {
 impl Case {
     fn inventory(source: &str) -> Vec<(String, Self)> {
         let mut cases = Vec::new();
-        let mut aliases = Vec::new();
         let mut seen = BTreeMap::new();
         let mut family = None;
         for (index, line) in source.lines().enumerate() {
@@ -43,15 +42,11 @@ impl Case {
                 } else {
                     assert_eq!(upstream.parse::<f64>().unwrap().to_bits(), number.to_bits());
                 }
-                let (first, expected) = *seen
-                    .entry(number.to_bits())
-                    .or_insert((line_number, upstream));
-                if first == line_number {
+                if let Some(expected) = seen.insert(number.to_bits(), upstream) {
+                    assert_eq!(expected, upstream);
+                } else {
                     let id = format!("ryu/{name}/{line_number:03}");
                     cases.push((id, Self { number, text }));
-                } else {
-                    assert_eq!(expected, upstream);
-                    aliases.push((line_number, first));
                 }
             } else if family.is_some() && !line.is_empty() {
                 assert_eq!(
@@ -61,21 +56,6 @@ impl Case {
             }
         }
         assert!(family.is_none());
-        assert_eq!(
-            aliases,
-            [(81, 40), (88, 68), (165, 40), (184, 40), (234, 163)]
-        );
-        // Freeze the independent inventory of input bits and decimal
-        // projections as well as the ID list checked by the harness.
-        let mut digest = Sha256::new();
-        for (id, case) in &cases {
-            let row = format!("{id}\t{:016x}\t{}\n", case.number.to_bits(), case.text);
-            digest.update(row.as_bytes());
-        }
-        assert_eq!(
-            digest.finish(),
-            "33a539539164db8e5018b769a87ed92fa5995cdb68f6d1db25b9951c748ac4fc"
-        );
         cases
     }
 

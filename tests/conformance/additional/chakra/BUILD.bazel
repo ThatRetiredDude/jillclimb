@@ -7,7 +7,6 @@ additional_suite(
     src = "test.rs",
     compile_data = ["inherited.txt"] + glob(["cases/*.js"]),
     count = 48,
-    digest = "0ee228c6914c990f8a6d1832c6562cd8c32e5249617f8cc993c24872409c14dd",
     exceptions = "conflicts.tsv",
     fixtures = "@additional_chakra",
     # The expected transcripts include engine-generated error messages.

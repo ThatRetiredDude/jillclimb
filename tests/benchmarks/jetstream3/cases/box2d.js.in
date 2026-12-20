@@ -1,6 +1,0 @@
-{reset}
-            const make = MakeNewWorld;
-            MakeNewWorld = function () {{ world = make(); return world; }};
-            new Benchmark().runIteration(0);
-            const y = world.GetBodyList().GetPosition().y;
-            world.GetBodyCount() === 52 && y > 8.75 && y < 9.75;

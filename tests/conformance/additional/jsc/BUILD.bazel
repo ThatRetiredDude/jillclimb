@@ -8,7 +8,6 @@ additional_suite(
         "cases/*.js.in",
     ]),
     count = 53,
-    digest = "6e39d3d5834a77ee2ced27e324dfca93198e65d04e4eeaecc65f5a18a5bae996",
     fixtures = "@additional_jsc",
     # These scripts compare exception strings or a diagnostic substring.
     implementation_details = [

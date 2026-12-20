@@ -6,7 +6,6 @@ additional_suite(
     src = "test.rs",
     compile_data = ["vendor/jerryscript/match-assertions.js"] + glob(["cases/*.js"]),
     count = 20,
-    digest = "3180c7b037ce6f4e37c119e427a02a079b228191d712b499118caa167fccf5f3",
     exceptions = {
         "tests/jerry/regexp-prototype-match.js": exception(
             kind = "CONFLICT",

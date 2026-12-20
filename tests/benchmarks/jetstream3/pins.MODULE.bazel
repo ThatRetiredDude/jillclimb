@@ -2,6 +2,10 @@ upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
 upstream_files(
     name = "benchmark_jetstream3",
+    filegroups = {
+        "web_tooling_data": "web-tooling-benchmark/third_party",
+        "wsl_sources": "WSL",
+    },
     files = {
         "ARES-6/Air/allocate_stack.js": "0ab0c01c95a7666f3d2682640b13a5b27a4185d857058b8abc3ccf7426b45dc2",
         "ARES-6/Air/arg.js": "ddd98b25fb70d0f0857d94263f625210c393f44835e4a522f2d4d344307e1405",

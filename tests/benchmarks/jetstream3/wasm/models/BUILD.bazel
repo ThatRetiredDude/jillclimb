@@ -1,13 +1,20 @@
-load("//build:rust.bzl", "host_library")
+load("//build:rust.bzl", "host_binary")
 
-host_library(
+host_binary(
     name = "models",
     testonly = True,
-    src = "lib.rs",
-    compile_data = glob([
-        "lib_cases/*.js",
-        "lib_cases/*.js.in",
-    ]),
-    visibility = ["//tests/benchmarks/jetstream3/wasm:__pkg__"],
-    deps = ["//tests/benchmarks"],
+    src = "generate.rs",
+    compile_data = [
+        "generate_cases/catch.raw.js",
+        "generate_cases/preload.js",
+        "generate_cases/preload.js.in",
+        "generate_cases/run.raw.js",
+    ],
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/jetstream3/wasm/jetstream_wasm_cases:__pkg__"],
+    deps = [
+        "//tests/benchmarks/benchmark_inputs",
+        "@crates//serde",
+        "@crates//serde_json",
+    ],
 )

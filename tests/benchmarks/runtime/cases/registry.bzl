@@ -1,28 +1,22 @@
 """Pair guest sources, input recipes and pins by their family directory."""
 
+load("//tests/benchmarks:registry.bzl", "case_directories")
+
 _SOURCE = ["source.js", "source.raw.js", "source.js.in"]
 
 def _registry_impl(ctx):
-    families = {}
-    for src in ctx.files.srcs:
-        path = src.owner.name
-        parts = path.split("/")
-        if len(parts) != 3:
-            fail("expected <kind>/<family>/<file>, got " + path)
-        kind, family, file = parts
-        if not family or family.strip("abcdefghijklmnopqrstuvwxyz0123456789-"):
-            fail("invalid case family " + path)
-        if file not in _SOURCE + ["pins.tsv", "inputs.rs"]:
-            fail("unknown case file " + path)
-        families.setdefault((kind, family), {})[file] = json.encode(path)
-
     # Keep data builders and their dependencies out of the benchmark binaries.
     rows = []
     modules = []
     calls = []
-    for kind, family in sorted(families):
-        files = families[(kind, family)]
-        directory = json.encode(kind + "/" + family)
+    for path, files in sorted(case_directories(ctx.files.srcs).items()):
+        kind, _, family = path.partition("/")
+        if not family or family.strip("abcdefghijklmnopqrstuvwxyz0123456789-"):
+            fail("invalid case family " + path)
+        for file in files:
+            if file not in _SOURCE + ["pins.tsv", "inputs.rs"]:
+                fail("unknown case file " + path + "/" + file)
+        directory = json.encode(path)
         name = json.encode(family)
         ident = kind + "_" + family.replace("-", "_")
         sources = [files[f] for f in _SOURCE if f in files]

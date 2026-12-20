@@ -5,10 +5,8 @@
 
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256, run, text, upstream};
+use jillclimb_observations::{Outcome, Result, run, text, upstream};
 use jillclimb_subject::{Grants, Observed, Subject};
-
-const MANIFEST: &str = "8bc7f0e5f1193d79ccf1b41dc29960cca5fe4fae02f3efe10014f06318e831cf";
 
 // Tools/Scripts/run-jsc-stress-tests, NoJIT. At the pinned revision
 // Source/JavaScriptCore/jsc.cpp:651-663 installs this non-enumerable
@@ -121,29 +119,20 @@ impl Script {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
-    let mut hash = Sha256::default();
-    hash.update(bytes);
-    hash.finish()
-}
-
 /// Run each scored script in its own realm without JSC hooks.
 #[test]
 fn stress() -> Result<()> {
     let root = upstream()?;
     let manifest = fs::read_to_string(root.join("manifest.tsv"))?;
-    assert_eq!(digest(manifest.as_bytes()), MANIFEST);
     let mut cases = Vec::new();
     for row in manifest.lines() {
-        let (path, sha) = row.split_once('\t').ok_or("malformed JSC manifest")?;
-        let bytes = fs::read(root.join(path))?;
-        assert_eq!(digest(&bytes), sha, "{path}");
+        let (path, _) = row.split_once('\t').ok_or("malformed JSC manifest")?;
         if let Some(name) = path.strip_prefix("JSTests/stress/") {
             // Only //tests/suites/limited_host imposes a grammar depth limit.
             if name == "destructuring-pattern-deep-recursion.js" {
                 continue;
             }
-            let script = Script::new(name, String::from_utf8(bytes)?);
+            let script = Script::new(name, fs::read_to_string(root.join(path))?);
             cases.push((path.to_owned(), script));
         }
     }

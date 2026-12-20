@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "benchmark_inputs",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = glob([
+        "lib_cases/*.js",
+        "lib_cases/*.js.in",
+    ]),
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "//tests/benchmarks/benchmark_corpus",
+        "@crates//miniz_oxide",
+    ],
+)

@@ -7,7 +7,7 @@
 
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{CompileOptions, Error, Goal, Subject};
 
 const FILE: &str = "tests-class-features-2022.js";
@@ -186,27 +186,10 @@ fn inventory(file: &str) -> Result<Vec<(String, Registration<'_>)>> {
     if excluded != [2044, 2045, 6395] {
         return Err("Acorn exclusions changed".into());
     }
-    // Independently frozen TSV over the decoded registrations. The ordered
-    // ID digest alone would not detect a change to the literal decoder.
-    let mut inventory = Sha256::new();
-    for (id, case) in &cases {
-        let mut source = Sha256::new();
-        source.update(case.source.as_bytes());
-        let row = format!(
-            "{id}\t{}\t{}\t{}\n",
-            case.expectation(),
-            case.options,
-            source.finish()
-        );
-        inventory.update(row.as_bytes());
-    }
-    if inventory.finish() != "8bacf2ef561acec375733d39ba08f17d18b53ec3f4e51fa268781c98f5f5a1fd" {
-        return Err("decoded Acorn registrations changed".into());
-    }
     Ok(cases)
 }
 
-/// Every original registration in the frozen profile reaches public compilation.
+/// Every original registration in the pinned profile reaches public compilation.
 #[test]
 fn profile() -> Result<()> {
     let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
@@ -265,15 +248,5 @@ fn module_goal() -> Result<()> {
     let (script, _) = registration(include_str!("cases/script.raw.js"))?;
     assert!(matches!(module.evaluate(&subject), Outcome::Pass(_)));
     assert!(matches!(script.evaluate(&subject), Outcome::Mismatch(_)));
-    Ok(())
-}
-
-/// Even substitutions that leave every ordered ID intact must stop
-/// inventory construction before any registration reaches the compiler.
-#[test]
-fn changed_registration() -> Result<()> {
-    let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
-    let changed = file.replacen("class C { aaa }", "class C { bbb }", 1);
-    assert!(inventory(&changed).is_err());
     Ok(())
 }

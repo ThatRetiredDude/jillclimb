@@ -13,10 +13,12 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use base16ct::lower::encode_string as lower_hex;
 use jillclimb::{Budget, Ducet, Fault};
 use jillclimb_host::{Deadline, conformance_policy};
-use jillclimb_observations::{Outcome, Sha256};
+use jillclimb_observations::Outcome;
 use jillclimb_subject::{Error, supervise};
+use sha2::{Digest, Sha256};
 
 const ROWS: [usize; 2] = [208_070, 229_860];
 // S3.10 makes ties possible only for equal NFD sequences. Independently
@@ -182,7 +184,7 @@ fn profile() -> jillclimb_observations::Result<()> {
     let result = jillclimb_observations::run(cases, |(profile, [a, b])| {
         let outcome = profile.observe(a, b);
         if let Outcome::Pass(order) = &outcome {
-            signs.update(order.as_bytes());
+            signs.update(order);
             signs.update(b"\n");
             passed += 1;
         }
@@ -190,7 +192,7 @@ fn profile() -> jillclimb_observations::Result<()> {
     });
     // Check after the single-shard report is complete to retain raw outcomes
     // even if an apparently sorted result hides incorrect ties.
-    if passed == count && signs.finish() != SIGNS {
+    if passed == count && lower_hex(&signs.finalize()) != SIGNS {
         return Err("DUCET identical-strength ties differ from Unicode 17 NFD".into());
     }
     result

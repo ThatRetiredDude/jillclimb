@@ -8,7 +8,6 @@ additional_suite(
         "cases/*.js.in",
     ]),
     count = 182,
-    digest = "2e274428dba198bedf74c50f6b51208fe8146c3f0019eaba077b1b399f7b86c8",
     fixtures = "@additional_go_big",
     known_failures = [],
     title = "Go math/big",

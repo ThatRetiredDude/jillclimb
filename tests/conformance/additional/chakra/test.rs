@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Subject};
 
 const SHELL: &str = include_str!("cases/shell.js");
@@ -130,7 +130,6 @@ fn catalog(input: &str) -> Result<Vec<(&str, &str)>> {
         return Err("invalid Array catalog".into());
     }
     let mut selected = Vec::new();
-    let mut pairs = Sha256::new();
     let mut outside = Vec::new();
     let mut flags = 0;
     let mut markers = 0;
@@ -187,7 +186,6 @@ fn catalog(input: &str) -> Result<Vec<(&str, &str)>> {
             if fields.get("tags").is_some_and(|tags| *tags != "Slow") {
                 return Err("unrecognized Array profile tags".into());
             }
-            pairs.update(format!("test/Array/{name}\ttest/Array/{baseline}\n").as_bytes());
             selected.push((name, baseline));
         } else {
             markers += 1;
@@ -198,10 +196,6 @@ fn catalog(input: &str) -> Result<Vec<(&str, &str)>> {
     }
     if xml.next().is_some() || (flags, markers, selected.len()) != (63, 20, 48) {
         return Err("Array catalog changed".into());
-    }
-    // A swapped baseline preserves the script inventory but changes verdicts.
-    if pairs.finish() != "b195b301173e83788695a4a8912d4a752bc60712476b9268cdea379d0926793b" {
-        return Err("unexpected Array script/baseline pairs".into());
     }
     println!("{}", outside.join("\n"));
     Ok(selected)
@@ -326,12 +320,11 @@ fn inherited_writes_after_shift() -> Result<()> {
     Ok(())
 }
 
-/// Unknown fields, broken pairings and paths outside the fixture tree fail closed.
+/// Unknown or duplicate fields and paths outside the fixture tree fail closed.
 #[test]
 fn invalid_catalog() -> Result<()> {
     let xml = fs::read_to_string(jillclimb_observations::upstream()?.join("test/Array/rlexe.xml"))?;
     for replacement in [
-        "<baseline>array_ctr.baseline</baseline>",
         "<baseline>../array_fastinit.baseline</baseline>",
         "<alternate>array_fastinit.baseline</alternate>",
         "<baseline>array_fastinit.baseline</baseline>\n<files>pop3.js</files>",

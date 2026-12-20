@@ -32,8 +32,8 @@ host_test(
     env = {
         "BASELINE": "$(rootpath empty.txt)",
         "CASE_COUNT": "9",
-        "CASE_DIGEST": "7fb4d19c6e34b88a",
         "EMBEDDER": "$(rootpath :peer)",
+        "PROPOSAL_COUNT": "0",
         "SUITE": "transport_test",
         "SUITE_EXCEPTIONS": "$(rootpath empty.txt)",
     },

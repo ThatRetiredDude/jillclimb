@@ -11,7 +11,6 @@ additional_suite(
         "cases/*.js.in",
     ]),
     count = 10472,
-    digest = "4802cf9c316cd3a217974b27c1ba17c111f04c8a4dd1d821d06eae67d9b748fe",
     fixtures = "@additional_instant_addition",
     known_failures = [],
     shards = 4,

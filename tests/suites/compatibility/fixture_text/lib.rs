@@ -15,7 +15,7 @@ use jillclimb::{
     SnapshotStructure as Structure, SnapshotStructureCallback as StructureCallback, SnapshotWriter,
 };
 use jillclimb_fixture_packed as packed;
-use jillclimb_sha256::Sha256;
+use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "# proto-file: snapshot.proto\n# proto-message: jillclimb.fixture.Fixture\n";
 
@@ -524,8 +524,8 @@ fn fingerprint(header: &str, events: &[Event]) -> String {
     }
     let mut hash = Sha256::new();
     hash.update(header.as_bytes());
-    hash.update(&bytes);
-    hash.finish()
+    hash.update(bytes);
+    base16ct::lower::encode_string(&hash.finalize())
 }
 
 // Only the canonical subset emitted above is accepted. The host can inspect

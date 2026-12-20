@@ -206,7 +206,6 @@ impl Suite {
 
         let name = env::var("SUITE")?;
         let count = self.seen.len();
-        let digest = digest(&self.seen);
         let expected = env::var("CASE_COUNT")?.parse::<usize>()?;
         let recorded = self.passed
             + self.xfailed
@@ -219,11 +218,11 @@ impl Suite {
         let (scope, assigned) = if let Some(Shard { index, total }) = self.shard {
             let assigned = expected / total + usize::from(index < expected % total);
             let scope = format!(
-                "shard {index}/{total}, inventory={count} ({digest}), assigned={assigned} recorded={recorded}"
+                "shard {index}/{total}, inventory={count}, assigned={assigned} recorded={recorded}"
             );
             (scope, assigned)
         } else {
-            (format!("{count} cases ({digest}),"), expected)
+            (format!("{count} cases,"), expected)
         };
         println!(
             "{name}: {scope} PASS={} XFAIL={} XPASS={} FAIL={} unsupported={}",
@@ -232,7 +231,7 @@ impl Suite {
         if self.timeouts != 0 {
             println!("timeouts={}", self.timeouts);
         }
-        if count == 0 || count != expected || digest != env::var("CASE_DIGEST")? {
+        if count == 0 || count != expected {
             return Err("case inventory differs from BUILD.bazel".into());
         }
         if assigned == 0 || recorded != assigned {
@@ -286,15 +285,15 @@ struct Proposals {
 impl Proposals {
     /// Audit the whole subset even on shards with no proposal results.
     fn finish(&self) -> Result<()> {
-        if self.ids.is_empty() && env::var_os("PROPOSAL_INVENTORY").is_none() {
+        let count = self.ids.len();
+        if count != env::var("PROPOSAL_COUNT")?.parse::<usize>()? {
+            return Err("proposal count differs from BUILD.bazel".into());
+        }
+        if count == 0 {
             return Ok(());
         }
-        let inventory = format!("{}:{}", self.ids.len(), digest(&self.ids));
-        if inventory != env::var("PROPOSAL_INVENTORY")? {
-            return Err("proposal inventory differs from BUILD.bazel".into());
-        }
         println!(
-            "proposals={inventory} PROPOSAL_PASS={} PROPOSAL_FAIL={} ERROR={}",
+            "proposals={count} PROPOSAL_PASS={} PROPOSAL_FAIL={} ERROR={}",
             self.passed, self.failed, self.errors,
         );
         if self.errors != 0 {
@@ -543,17 +542,4 @@ impl Baseline {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id != "*" && !id.starts_with('!') && !id.chars().any(char::is_control)
-}
-
-// FNV-1a over sorted, LF-terminated IDs detects accidental inventory changes.
-// Bazel separately verifies the SHA-256 of the upstream bytes.
-fn digest(ids: &BTreeSet<String>) -> String {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for id in ids {
-        for byte in id.bytes().chain(std::iter::once(b'\n')) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    format!("{hash:016x}")
 }

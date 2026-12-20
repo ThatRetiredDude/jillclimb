@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use jillclimb_benchmark_inputs::{script, wasm};
 use jillclimb_benchmarks::Suite;
 
 /// A plain sample keeps its fixed clock and accepts deep calls, JSON and eval.
@@ -17,8 +18,9 @@ fn unbounded_sample() {
 #[test]
 fn only_successful_runs_have_execution_metrics() {
     let mut suite = Suite::new("controls", 12);
+    let inline = |source| script(std::iter::empty::<&str>(), "", source);
     let ready = include_str!("cases/fulfilled.js");
-    suite.run("ready", &[], "", ready);
+    suite.run_script("ready", &inline(ready));
     for (name, source) in [
         ("syntax", include_str!("cases/incomplete_if.raw.js")),
         ("wrong", include_str!("cases/wrong.js")),
@@ -26,31 +28,34 @@ fn only_successful_runs_have_execution_metrics() {
         ("rejected", include_str!("cases/rejected.js")),
         ("pending", include_str!("cases/pending.js")),
     ] {
-        suite.run(name, &[], "", source);
+        suite.run_script(name, &inline(source));
     }
-    suite.run("thrown", &[], "", include_str!("cases/throw.js"));
-    suite.run("repeated", &[], "", ready);
+    suite.run_script("thrown", &inline(include_str!("cases/throw.js")));
+    suite.run_script("repeated", &inline(ready));
 
     // A JS-only result or a module that was merely instantiated must never
     // produce Wasm metrics. Exercise the binary handoff and both profile dumps.
     let tmp = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap());
     let binary = jillclimb_wasm_host::wat(include_str!("cases/export.wat"));
-    std::fs::write(tmp.join("answer.wasm"), binary).unwrap();
-    let manifest = tmp.join("control.tsv");
-    std::fs::write(&manifest, "answer.wasm\ttest\n").unwrap();
-    suite.add_manifest(manifest);
-    let files = &[("guest", "answer.wasm")];
+    let module = tmp.join("answer.wasm");
+    std::fs::write(&module, binary).unwrap();
+    let files = &[("guest", module)];
     let instance = include_str!("cases/instance.js");
-    let wasm = format!(include_str!("cases/invoke.js.in"), instance = instance);
-    suite.run_wasm("answer", &wasm, files, "");
-    suite.run_wasm("no-module", include_str!("cases/no_module.js"), files, "");
-    suite.run_wasm(
-        "no-call",
-        &format!(include_str!("cases/no_call.js.in"), instance = instance),
-        files,
-        "",
+    let invoke = format!(include_str!("cases/invoke.js.in"), instance = instance);
+    suite.run_script("answer", &wasm(&invoke, files, ""));
+    suite.run_script(
+        "no-module",
+        &wasm(include_str!("cases/no_module.js"), files, ""),
     );
-    suite.run_wasm("answer-again", &wasm, files, "");
+    suite.run_script(
+        "no-call",
+        &wasm(
+            &format!(include_str!("cases/no_call.js.in"), instance = instance),
+            files,
+            "",
+        ),
+    );
+    suite.run_script("answer-again", &wasm(&invoke, files, ""));
 
     let dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
     let profiling = std::env::var_os("JILLCLIMB_LOADER").is_some();

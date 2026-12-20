@@ -1,0 +1,6 @@
+load("//tests/benchmarks:defs.bzl", "script_cases")
+
+script_cases(
+    name = "boa_cases",
+    compile_data = ["driver.js.in"],
+)

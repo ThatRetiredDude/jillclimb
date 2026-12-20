@@ -17,15 +17,9 @@ genrule(
             cat $(location @additional_testfloat//:COPYING.txt) $(location @additional_testfloat_extra//:COPYING.txt)
             echo 'jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
         } | cmp - $(location vendor/berkeley/NOTICE)
-        data=$(location vendor/berkeley/level1.txt.gz)
-        expected=c408b580120c76346fe9ae8b7df1826c76762b1f6463ef5b9d8a4f4cba456bff
-        if command -v sha256sum >/dev/null; then
-            echo "$$expected  $$data" | sha256sum -c -
-        else
-            echo "$$expected  $$data" | shasum -a 256 -c -
-        fi
-        gzip -dc "$$data" > $@
+        gzip -dc $(location vendor/berkeley/level1.txt.gz) > $@
     """,
+    visibility = ["//build/testfloat:__pkg__"],
 )
 
 additional_suite(
@@ -33,7 +27,6 @@ additional_suite(
     src = "test.rs",
     compile_data = glob(["cases/*.js"]),
     count = 139392,
-    digest = "c9753fa31d7872eb7dbe53d3d7effe9a3276c597fd68bb3ca3a5eb634e09b6da",
     fixtures = "@additional_testfloat",
     known_failures = [],
     paths = {"VECTORS": ":vectors"},

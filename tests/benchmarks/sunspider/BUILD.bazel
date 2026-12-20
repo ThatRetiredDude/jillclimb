@@ -1,20 +1,8 @@
-load("//tests/benchmarks:defs.bzl", "benchmark_test")
+load("//tests/benchmarks:defs.bzl", "upstream_suite")
 
-benchmark_test(
+upstream_suite(
     name = "sunspider",
     size = "large",
-    src = "test.rs",
-    args = ["--nocapture"],
-    compile_data = glob(["cases/*.js"]),
-    data = [
-        "@benchmark_sunspider//:files",
-        "@benchmark_sunspider//:manifest.tsv",
-    ],
-    env = {"MANIFEST": "$(rootpath @benchmark_sunspider//:manifest.tsv)"},
-    tags = [
-        "benchmark",
-        "manual",
-    ],
-    visibility = ["//tests/benchmarks:__pkg__"],
-    deps = ["//tests/benchmarks"],
+    cases = "//tests/benchmarks/sunspider/sunspider_cases",
+    repository = "@benchmark_sunspider",
 )

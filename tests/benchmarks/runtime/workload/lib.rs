@@ -6,19 +6,17 @@ use std::error::Error;
 use std::ops::ControlFlow;
 
 use jillclimb::{
-    Budget, CacheError, CacheReader, CompileError, CompileOptions, ExecutionError, ExtensionHost,
-    ExtensionId, Goal, Host, HostBinding, HostDispatch, HostResult, NativeResult, Node,
-    ObjectPreview, OwnValue, Policy, Program, Realm, Resource, RootKey, Tree, Value, ValueHandle,
-    compile, import_cache, parse,
+    CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Goal, Host,
+    HostBinding, HostDispatch, HostResult, NativeResult, ObjectPreview, OwnValue, Policy, Realm,
+    Resource, RootKey, Value, ValueHandle, compile,
 };
+use jillclimb_benchmark_source::{Code, CompilerHost, Source};
 use jillclimb_immediate_executor::run;
 use jillclimb_local_storage::implement_storage;
 use jillclimb_script_grant::ScriptGrant;
-use jillclimb_sha256::Sha256;
+use sha2::{Digest, Sha256};
 
 const READ: ExtensionId = ExtensionId::new(1);
-
-pub type Code = Program<Vec<u8>>;
 
 /// The host and trusted setup program contain no mutable guest state.
 pub struct Embedding<'a> {
@@ -89,48 +87,17 @@ impl<'a> Module<'a> {
         })
     }
 
-    fn options() -> CompileOptions {
-        CompileOptions {
-            goal: Goal::Module,
-            ..CompileOptions::default()
+    #[inline]
+    pub fn source(&self) -> Source<'_, impl CompilerHost<Error = TryReserveError>> {
+        Source {
+            host: &self.embedding.host,
+            text: self.source,
+            options: CompileOptions {
+                goal: Goal::Module,
+                ..CompileOptions::default()
+            },
+            policy: &self.embedding.policy,
         }
-    }
-
-    /// Parse source and check early errors without lowering or verifying bytecode.
-    pub fn parse(&self) -> Result<Tree<Vec<Node>>, CompileError<TryReserveError>> {
-        run(parse(
-            &self.embedding.host,
-            self.source,
-            Self::options(),
-            &self.embedding.policy,
-        ))
-    }
-
-    /// Read and verify cache records for this source without compiling it.
-    pub fn import<R>(&self, reader: &mut R) -> Result<Code, CacheError<TryReserveError, R::Error>>
-    where
-        R: CacheReader,
-    {
-        run(import_cache(
-            &self.embedding.host,
-            self.source,
-            Self::options(),
-            &self.embedding.policy,
-            reader,
-        ))
-    }
-
-    /// Compare the entire verified image outside the measured phase.
-    pub fn check_code(&self, code: &Code, expected: &Code) -> Result<(), Box<dyn Error>> {
-        let actual = code.borrowed().ok_or("missing bytecode")?;
-        let reference = expected.borrowed().ok_or("missing reference bytecode")?;
-        let mut budget = Budget::new(&self.embedding.policy);
-        if actual.options() != reference.options()
-            || !actual.identical(&self.embedding.host, &mut budget, &reference)?
-        {
-            return Err("wrong verified bytecode".into());
-        }
-        Ok(())
     }
 }
 
@@ -189,9 +156,8 @@ impl Prepared<'_, '_> {
         if events != module.trace {
             return Err("wrong call arguments, settlements or overlap".into());
         }
-        let mut hash = Sha256::new();
-        hash.update(output.as_bytes());
-        if hash.finish() != module.expected {
+        let digest = base16ct::lower::encode_string(&Sha256::digest(output));
+        if digest != module.expected {
             return Err("wrong emissions or writes".into());
         }
 
@@ -314,12 +280,7 @@ pub fn profile_json(
 
 #[inline(never)]
 pub fn profile_compile(module: &Module<'_>) -> Result<Code, CompileError<TryReserveError>> {
-    run(compile(
-        &module.embedding.host,
-        module.source,
-        Module::options(),
-        &module.embedding.policy,
-    ))
+    module.source().compile()
 }
 
 #[inline(never)]

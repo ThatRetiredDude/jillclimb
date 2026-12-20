@@ -21,7 +21,7 @@ use std::path::Path;
 use std::slice;
 use std::sync::LazyLock;
 
-use jillclimb_sha256::Sha256;
+use sha2::{Digest, Sha256};
 
 const PIN_HEADER: &str = "ordinal\tcase\tgroup\tsource_bytes\tbindings\tcalls\toverlap\tinitial_bytes\targ_bytes\treply_bytes\tfixture_sha256\toutput_sha256";
 const TYPICAL_BINDINGS: usize = 192;
@@ -193,9 +193,7 @@ impl Family {
 
 #[must_use]
 pub fn digest(bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    hash.finish()
+    base16ct::lower::encode_string(&Sha256::digest(bytes))
 }
 
 fn inventory() -> Vec<Case> {

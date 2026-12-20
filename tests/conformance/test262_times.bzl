@@ -3,12 +3,11 @@
 Linux x86-64, opt, jillclimb 40eff11, Test262 b0f0d09. Keep only observations
 of at least 500 ms. Initial sample: first 1,752 requests on each of shards 0
 and 1 of 16 (send to reply, one worker), plus a 287-case Bazel worker run.
-These are hints, never inputs to scoring. Refresh from a fresh --noslim_profile
-trace using "waiting for response from worker" inside each Test262Case action,
-not action duration (which includes waiting for admission).
+Ordinals may move when the corpus changes. Stale hints only affect scheduling.
+To refresh the hints, use "waiting for response from worker" from each
+Test262Case action in a fresh --noslim_profile trace. Total action time
+includes waiting for admission.
 """
-
-TIMED_INVENTORY = "8fa2c42469ecaf58"
 
 SLOW_MS = {
     74: 6000,  # annexB/built-ins/RegExp/RegExp-leading-escape-BMP.js:sloppy

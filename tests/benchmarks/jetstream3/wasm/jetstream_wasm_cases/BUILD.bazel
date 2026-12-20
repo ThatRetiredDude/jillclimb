@@ -1,0 +1,168 @@
+load("//build:inventory.bzl", "rust_inventory")
+load("//tests/benchmarks:fixtures.bzl", "case_suite")
+load(":cases.bzl", "dotnet_case", "emscripten_case", "managed_case", "model_case")
+
+_CLASSIC = "@jetstream_classic//:"
+
+_MANAGED = "@jetstream_managed//:"
+
+_MODELS = "@jetstream_models//:"
+
+_TEXT_ENCODING = _CLASSIC + "utils/polyfills/fast-text-encoding/1.0.3/text.js"
+
+_BERT = _MODELS + "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/"
+
+rust_inventory(testonly = True)
+
+case_suite(
+    name = "jetstream_wasm_cases",
+    testonly = True,
+    cases = [
+        emscripten_case(
+            name = "tsf-wasm",
+            binary = _CLASSIC + "wasm/TSF/build/tsf.wasm",
+            exit_status = "tsf-wasm/exit-status.raw.js",
+            note = "50 programs, check exit status",
+            scripts = [
+                _CLASSIC + "wasm/TSF/build/tsf.js",
+                _CLASSIC + "wasm/TSF/benchmark.js",
+            ],
+        ),
+        emscripten_case(
+            name = "richards-wasm",
+            binary = _CLASSIC + "wasm/richards/build/richards.wasm",
+            exit_status = None,
+            note = "200000 tasks, separate JS to Wasm calls and upstream counter checks",
+            scripts = [
+                _CLASSIC + "wasm/richards/build/richards.js",
+                _CLASSIC + "wasm/richards/benchmark.js",
+            ],
+        ),
+        emscripten_case(
+            name = "sqlite3-wasm",
+            binary = _CLASSIC + "sqlite3/build/jswasm/speedtest1.wasm",
+            exit_status = "sqlite3-wasm/exit-status.raw.js",
+            note = "speedtest1 --size 2 --vfs unix, check exit status",
+            scripts = [
+                _TEXT_ENCODING,
+                _CLASSIC + "sqlite3/benchmark.js",
+                _CLASSIC + "sqlite3/build/jswasm/speedtest1.js",
+            ],
+        ),
+        emscripten_case(
+            name = "argon2-wasm",
+            binary = _CLASSIC + "wasm/argon2/build/argon2.wasm.z",
+            exit_status = None,
+            note = "hash and verify all nine passwords",
+            scripts = [
+                _CLASSIC + "wasm/argon2/build/argon2.js",
+                _CLASSIC + "wasm/argon2/benchmark.js",
+            ],
+        ),
+        emscripten_case(
+            name = "zlib-wasm",
+            binary = _CLASSIC + "wasm/zlib/build/zlib.wasm",
+            exit_status = None,
+            note = "ten compression cycles and bytewise roundtrip check",
+            scripts = [
+                _CLASSIC + "wasm/zlib/build/zlib.js",
+                _CLASSIC + "wasm/zlib/benchmark.js",
+            ],
+        ),
+        managed_case(
+            name = "Dart-flute-todomvc-wasm",
+            check = "Dart-flute-todomvc-wasm/check.raw.js",
+            driver = _MANAGED + "Dart/benchmark.js",
+            note = "100 frames with local Dart module, all five final reports required",
+            preloads = {
+                "jsModule": _MANAGED + "Dart/build/flute.todomvc.dart2wasm.mjs",
+                "wasmBinary": _MANAGED + "Dart/build/flute.todomvc.dart2wasm.wasm",
+            },
+        ),
+        managed_case(
+            name = "Kotlin-compose-wasm",
+            check = "Kotlin-compose-wasm/check.raw.js",
+            driver = _MANAGED + "Kotlin-compose/benchmark.js",
+            note = "local Compose and Skiko modules, all seven workloads and frame counts checked",
+            preloads = {
+                "skikoJsModule": _MANAGED + "Kotlin-compose/build/skiko.mjs",
+                "skikoWasmBinary": _MANAGED + "Kotlin-compose/build/skiko.wasm",
+                "composeJsModule": _MANAGED + "Kotlin-compose/build/compose-benchmarks-benchmarks.uninstantiated.mjs",
+                "composeWasmBinary": _MANAGED + "Kotlin-compose/build/compose-benchmarks-benchmarks.wasm",
+                "inputImageCompose": _MANAGED + "Kotlin-compose/build/compose-multiplatform.png",
+                "inputImageCat": _MANAGED + "Kotlin-compose/build/example1_cat.jpg",
+                "inputImageComposeCommunity": _MANAGED + "Kotlin-compose/build/example1_compose-community-primary.png",
+                "inputFontItalic": _MANAGED + "Kotlin-compose/build/jetbrainsmono_italic.ttf",
+                "inputFontRegular": _MANAGED + "Kotlin-compose/build/jetbrainsmono_regular.ttf",
+            },
+        ),
+        dotnet_case(
+            name = "dotnet-interp-wasm",
+            framework = _MANAGED + "wasm/dotnet/build-interp/wwwroot/_framework/",
+            setup = _MANAGED + "wasm/dotnet/interp.js",
+        ),
+        dotnet_case(
+            name = "dotnet-aot-wasm",
+            framework = _MANAGED + "wasm/dotnet/build-aot/wwwroot/_framework/",
+            setup = _MANAGED + "wasm/dotnet/aot.js",
+        ),
+        model_case(
+            name = "8bitbench-wasm",
+            check = "8bitbench-wasm/check.js",
+            note = "120 ticks and upstream frame checksum on the validation tick",
+            resources = {
+                "wasmBinary": _MODELS + "8bitbench/build/rust/pkg/emu_bench_bg.wasm",
+                "romBinary": _MODELS + "8bitbench/build/assets/program.bin",
+            },
+            scripts = [
+                _TEXT_ENCODING,
+                _MODELS + "8bitbench/build/rust/pkg/emu_bench.js",
+                _MODELS + "8bitbench/benchmark.js",
+            ],
+        ),
+        model_case(
+            name = "j2cl-box2d-wasm",
+            check = "j2cl-box2d-wasm/check.js",
+            note = "upstream runFixedCount(5) completed without trapping (no result exported)",
+            resources = {
+                "wasmBinary": _MODELS + "wasm/j2cl-box2d/build/Box2dBenchmark_j2wasm_binary.wasm",
+            },
+            scripts = [
+                _MODELS + "wasm/j2cl-box2d/benchmark.js",
+                _MODELS + "wasm/j2cl-box2d/build/Box2dBenchmark_j2wasm_entry.js",
+            ],
+        ),
+        model_case(
+            name = "transformersjs-bert-wasm",
+            check = "transformersjs-bert-wasm/check.js",
+            modules = {
+                "transformersJsModule": (
+                    _MODELS + "transformersjs/build/transformers.js",
+                    "export {",
+                ),
+                "onnxJsModule": (
+                    _MODELS + "transformersjs/build/onnxruntime-web/ort-wasm-simd-threaded.mjs",
+                    "export default ortWasmThreaded;",
+                ),
+            },
+            note = "local module loaders, one single-threaded inference and upstream sentiment checks",
+            resources = {
+                "onnxWasmBinary": _MODELS + "transformersjs/build/onnxruntime-web/ort-wasm-simd-threaded.wasm",
+                "modelWeights": _BERT + "onnx/model_uint8.onnx",
+                "modelConfig": _BERT + "config.json",
+                "modelTokenizer": _BERT + "tokenizer.json",
+                "modelTokenizerConfig": _BERT + "tokenizer_config.json",
+            },
+            scripts = [
+                _TEXT_ENCODING,
+                _MODELS + "transformersjs/benchmark.js",
+                _MODELS + "transformersjs/task-bert.js",
+            ],
+            shim = "transformersjs-bert-wasm/modules.js.in",
+        ),
+    ],
+    defaults = ["j2cl-box2d-wasm"],
+    suite = "jetstream3-wasm",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/jetstream3/wasm:__pkg__"],
+)

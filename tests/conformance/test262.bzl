@@ -1,7 +1,7 @@
 """Schedule one action per Test262 execution. Storage pages are not scheduling units."""
 
 load(":resources.bzl", "shard_resources")
-load(":test262_times.bzl", "SLOW_MS", "TIMED_INVENTORY")
+load(":test262_times.bzl", "SLOW_MS")
 
 # Bound the working set of the input writer without one copy of every helper
 # per test. Change this independently of the number of Bazel jobs.
@@ -75,9 +75,9 @@ def _cases(ctx):
 
     # Bazel 9.3 visits ready inputs from both ends. Offer slow cases at
     # both ends, but never require a scheduling order for correctness.
-    ranked = sorted([(ms, i) for i, ms in SLOW_MS.items()], reverse = True) if ctx.attr.inventory == TIMED_INVENTORY else []
-    priority = [replies[i] for _, i in ranked]
-    remaining = [r for i, r in enumerate(replies) if not ranked or i not in SLOW_MS]
+    ranked = sorted([(ms, i) for i, ms in SLOW_MS.items()], reverse = True)
+    priority = [replies[i] for _, i in ranked if i >= 0 and i < plan.count]
+    remaining = [r for i, r in enumerate(replies) if i not in SLOW_MS]
     ordered = priority[::2] + remaining + reversed(priority[1::2])
 
     out = ctx.actions.declare_file(ctx.label.name + ".tsv")
@@ -104,7 +104,6 @@ def _cases(ctx):
 case_results = rule(
     implementation = _cases,
     attrs = {
-        "inventory": attr.string(mandatory = True),
         "plan": attr.label(providers = [_Plan], mandatory = True),
         "_runner": attr.label(default = "//tests/conformance/report:case_runner", executable = True, cfg = "target"),
         "_embedder": attr.label(default = "//tests/conformance/embedder", executable = True, cfg = "target"),

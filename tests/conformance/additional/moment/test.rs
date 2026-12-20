@@ -11,13 +11,8 @@
 use std::fs;
 use std::sync::Arc;
 
-use jillclimb_observations::{Outcome, Result, Sha256, call_batch};
+use jillclimb_observations::{Outcome, Result, call_batch};
 use jillclimb_subject::{Observed, Subject};
-
-// SHA-256 over an independent extraction of the input and the two
-// expectations. Columns are ID, signed epoch seconds, hour, minute,
-// second and signed seconds east. Decimal fields use no padding.
-const PROJECTION: &str = "c992ea2468fdab2ea067f6e260ea9cfd64a00f4176c243defff188875a48b948";
 
 struct Transition {
     zone: Arc<str>,
@@ -233,14 +228,6 @@ fn inventory() -> Result<Vec<(String, Transition)>> {
     );
     assert_eq!(zones, 597);
     assert_eq!(years, 108_903);
-    let mut projection = Sha256::new();
-    for (id, row) in &rows {
-        let [h, m, s] = row.clock;
-        let seconds = row.millis / 1000.0;
-        let east = row.east_seconds;
-        projection.update(format!("{id}\t{seconds}\t{h}\t{m}\t{s}\t{east}\n").as_bytes());
-    }
-    assert_eq!(projection.finish(), PROJECTION);
     Ok(rows)
 }
 

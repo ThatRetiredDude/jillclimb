@@ -19,6 +19,8 @@ host_library(
         "//host/lib/local_storage",
         "//host/lib/script_grant",
         "//jillclimb",
-        "//tests/conformance/additional/sha256",
+        "//tests/benchmarks/benchmark_source",
+        "@crates//base16ct",
+        "@crates//sha2",
     ],
 )

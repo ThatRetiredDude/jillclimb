@@ -1,32 +1,8 @@
-load("//tests/benchmarks:defs.bzl", "benchmark_test")
+load("//tests/benchmarks:defs.bzl", "script_suite")
 
-benchmark_test(
+script_suite(
     name = "jetstream3",
     size = "enormous",
-    src = "test.rs",
-    args = ["--nocapture"],
-    compile_data = ["cases.tsv"] + glob([
-        "cases/*.js",
-        "cases/*.js.in",
-    ]),
-    data = [
-        "@benchmark_jetstream3//:files",
-        "@benchmark_jetstream3//:manifest.tsv",
-        "@benchmark_jetstream3_assets//:files",
-        "@benchmark_jetstream3_assets//:manifest.tsv",
-    ],
-    env = {
-        "MANIFEST": "$(rootpath @benchmark_jetstream3//:manifest.tsv)",
-        "ASSETS": "$(rootpath @benchmark_jetstream3_assets//:manifest.tsv)",
-    },
+    inputs = "//tests/benchmarks/jetstream3/jetstream_cases",
     shard_count = 37,
-    tags = [
-        "benchmark",
-        "manual",
-    ],
-    visibility = ["//tests/benchmarks:__pkg__"],
-    deps = [
-        "//tests/benchmarks",
-        "//tests/benchmarks/jetstream3/asset_loader",
-    ],
 )

@@ -23,6 +23,15 @@ fn runner(cases: &str) -> Command {
     cmd
 }
 
+fn smoke() -> Command {
+    let mut cmd = Command::new(env::var_os("SMOKE_PLAN").unwrap());
+    cmd.arg(env::var_os("DIVAN_RUNNER").unwrap())
+        .arg("--bench")
+        .env_remove("BENCH_CASE")
+        .env_remove("DIVAN_SORT");
+    cmd
+}
+
 /// Filters isolate one phase. A sample-size override cannot batch live realms.
 #[test]
 fn phases() {
@@ -53,12 +62,66 @@ fn phases() {
     }
 }
 
-/// Neither a partial case selection, an empty phase nor a damaged pin can pass.
+/// A direct invocation can still use native Divan sorting and replay it
+/// from the log when no benchmark order is requested.
+#[test]
+fn native_sort() {
+    let output = runner("rows-0,rows-100")
+        .env_remove("JILLCLIMB_BENCH_PLAN")
+        .env_remove("DIVAN_SORT")
+        .args(["parse_json", "--sortr", "name", "--sample-count=1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.find("rows-100").unwrap() < table.find("rows-0").unwrap(),
+        "{table}"
+    );
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("--sortr=name"), "{log}");
+}
+
+/// Each phase shards its own three cases in pinned order. Sharding JSON and
+/// modules together would shift every module to the wrong shard.
+#[test]
+fn phase_local_order() {
+    let tmp = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
+    let output = smoke()
+        .env("BENCH_DRY_RUN", "1")
+        .env("TEST_SHARD_STATUS_FILE", tmp.join("ack"))
+        .env("TEST_SHARD_INDEX", "0")
+        .env("TEST_TOTAL_SHARDS", "2")
+        .env("INPUTS", tmp.join("missing"))
+        .env("NEXTEST", "1")
+        .args(["--list", "--format=terse"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let listing = String::from_utf8(output.stdout).unwrap();
+    for phase in PHASES {
+        let expected = if phase == "parse_json" {
+            ["rows-1000", "rows-0"]
+        } else {
+            ["emit-only", "status"]
+        };
+        let prefix = format!("::{phase}::");
+        let names = listing
+            .lines()
+            .filter_map(|row| row.split_once(&prefix)?.1.strip_suffix(": benchmark"));
+        assert!(names.eq(expected), "{phase} {listing}");
+    }
+}
+
+/// Reject conflicting or partial selections, empty phases and damaged pins.
 #[test]
 fn incomplete() {
     let tmp = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
     std::fs::write(tmp.join("rows-100"), b"{}").unwrap();
+    let mut conflict = smoke();
+    conflict.env("BENCH_CASE", "status");
     for (mut cmd, reason) in [
+        (conflict, "plan already selects cases"),
         (runner("rows-100,missing"), "unknown benchmark cases"),
         (runner("settled-2"), "no benchmark samples validated"),
         (runner("rows-100"), "wrong fixture digest"),
@@ -79,8 +142,8 @@ fn image_mismatch() {
     let right = Module::new("2;\0\0").unwrap();
     let original = profile_compile(&left).unwrap();
     let changed = profile_compile(&right).unwrap();
-    assert!(left.check_code(&changed, &original).is_err());
-    assert!(left.import(&mut export_cache(&changed)).is_err());
+    assert!(!left.source().identical(&changed, &original));
+    assert!(left.source().import(&mut export_cache(&changed)).is_err());
 }
 
 /// The detached job compiles both strings during execution. Reusing its

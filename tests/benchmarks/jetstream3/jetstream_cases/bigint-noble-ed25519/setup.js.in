@@ -1,0 +1,4 @@
+{{prefix}}
+const self = globalThis;
+{{shim}}
+const nobleModules = {{bundle}}

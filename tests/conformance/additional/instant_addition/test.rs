@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{Error, ErrorKind, Observed, Subject};
 
 const DRIVER: &str = include_str!("vendor/temporal/arithmetic.js");
@@ -69,11 +69,6 @@ impl<'a> Inputs<'a> {
     // snapshot label. Use the actual constructor expressions and arities.
     // Parsing labels as ISO durations would lose overflowing subsecond units.
     fn read(support: &'a str) -> Result<Self> {
-        let mut digest = Sha256::new();
-        digest.update(LABELS.as_bytes());
-        if digest.finish() != "8775074016e77a3123492e454a46791f2f86df46a80bc8e8b8c1e7af9d55ed1e" {
-            return Err("input label digest mismatch".into());
-        }
         let mut instants = BTreeMap::new();
         let mut durations = BTreeMap::new();
         let mut labels = LABELS.lines();

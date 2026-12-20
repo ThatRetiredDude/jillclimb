@@ -116,9 +116,9 @@ new [pin](../../../tests/conformance/upstreams.MODULE.bazel). The
 used to classify proposals. Stage 4 features count as standard even if Test262's
 labels lag.
 
-The runner checks counts and ID digests for its full inventory and for
-proposals, including those in staging. Only the aggregate report checks
-`staging_count`. A pin that includes a fix such as the
+The runner checks the total case and proposal counts. The proposal count
+includes proposals in staging. Only the aggregate report checks `staging_count`.
+A pin that includes a fix such as the
 [block function correction](https://github.com/tc39/test262/pull/5112) no longer
 needs that exception, its merged commit entry or its paired control.
 

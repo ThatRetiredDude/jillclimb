@@ -6,7 +6,6 @@ additional_suite(
     src = "test.rs",
     compile_data = glob(["cases/*.js"]),
     count = 127,
-    digest = "a95728e4e2d90df1d8fbb1154b555981d88d5f90e82b43985cf6f2e4e69078af",
     fixtures = "@additional_ryu",
     known_failures = [],
     title = "Ryū d2s",

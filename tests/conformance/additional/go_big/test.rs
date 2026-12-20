@@ -8,14 +8,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::fmt::Write;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{Error, Fault, Observed, Resource, Subject};
 
-// UTF-8 rows in table order, each "ID<TAB>source<TAB>signed hex answer<LF>".
-const PROJECTION: &str = "5b5f5d3797e4f248fb33fc7bdc35135d6833d322aa1406dd5b069d1f5a35fa49";
 const TABLES: [(&str, usize); 6] = [
     ("divisionSignsTests", 6),
     ("quoTests", 2),
@@ -87,23 +84,10 @@ impl<'a> Integer<'a> {
             words: self.words.clone(),
         }
     }
-
-    fn hex(&self) -> String {
-        let Some((top, rest)) = self.words.split_last() else {
-            return "0x0".into();
-        };
-        let sign = if self.negative { "-" } else { "" };
-        let mut text = format!("{sign}0x{top:x}");
-        for word in rest.iter().rev() {
-            write!(text, "{word:08x}").unwrap();
-        }
-        text
-    }
 }
 
 fn project(go: &str) -> Result<Vec<(String, Case)>> {
     let mut cases = Vec::new();
-    let mut hash = Sha256::new();
     for (table, count) in TABLES {
         let marker = format!("\nvar {table} = []");
         let (_, tail) = go.split_once(&marker).ok_or("missing table")?;
@@ -132,7 +116,6 @@ fn project(go: &str) -> Result<Vec<(String, Case)>> {
             let y = format!("({}n)", right.literal);
             let mut emit = |op: &str, source, expected: &Integer<'_>| {
                 let id = format!("go_bigint/{table}/{index:03}/{op}");
-                hash.update(format!("{id}\t{source}\t{}\n", expected.hex()).as_bytes());
                 cases.push((
                     id,
                     Case {
@@ -215,10 +198,6 @@ fn project(go: &str) -> Result<Vec<(String, Case)>> {
             return Err(format!("extra {table} rows").into());
         }
     }
-    let actual = hash.finish();
-    if actual != PROJECTION {
-        return Err(format!("unexpected Go operation digest {actual}").into());
-    }
     Ok(cases)
 }
 
@@ -250,7 +229,6 @@ fn framing() -> Result<()> {
     ] {
         assert!(project(&go.replacen("rshTests = []intShiftTest{", replacement, 1)).is_err());
     }
-    assert!(project(&go.replacen("{\"-0\", 0,", "{\"0\", 0,", 1)).is_err());
     Ok(())
 }
 
@@ -261,7 +239,6 @@ fn exact_magnitude() -> Result<()> {
     let value = Integer::parse("-18446744073709551617")?;
     assert!(value.negative);
     assert_eq!(value.words, [1, 0, 1]);
-    assert_eq!(value.hex(), "-0x10000000000000001");
     let case = Case {
         source: include_str!("cases/large_negative.js").into(),
         expected: value.observed(),

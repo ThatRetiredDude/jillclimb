@@ -1,0 +1,4 @@
+{instance}
+if (globalThis.seen) throw "realm reused";
+globalThis.seen = true;
+Promise.resolve().then(() => guest.exports.answer() === 42);

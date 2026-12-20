@@ -15,7 +15,8 @@ host_library(
     ],
     deps = [
         "//jillclimb",
-        "//tests/conformance/additional/sha256",
         "//tests/suites/compatibility/fixture_packed",
+        "@crates//base16ct",
+        "@crates//sha2",
     ],
 )

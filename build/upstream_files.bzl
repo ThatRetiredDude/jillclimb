@@ -78,6 +78,14 @@ def _upstream_files_impl(ctx):
     # Keep consumer labels independent of versioned upstream directories.
     sources = {_output(path, ctx.attr.flatten): path for path in files}
     paths = sorted(sources)
+    groups = {"files": paths}
+    for name, directory in ctx.attr.filegroups.items():
+        if not _path(name) or "/" in name or name.lower() in _RESERVED or name in sources:
+            fail("invalid fixture group name: " + name)
+        members = [p for p in paths if p.startswith(directory + "/")]
+        if not members:
+            fail("no pinned files under " + directory)
+        groups[name] = members
     for offset in range(0, len(paths), 8):
         pending = []
         for path in paths[offset:offset + 8]:
@@ -94,10 +102,10 @@ def _upstream_files_impl(ctx):
             request.wait()
 
     ctx.file("manifest.tsv", "".join(["%s\t%s\n" % (p, files[sources[p]]) for p in paths]), executable = False)
-    ctx.file("BUILD.bazel", """
-exports_files(["manifest.tsv"] + {paths})
-filegroup(name = "files", srcs = {paths}, visibility = ["//visibility:public"])
-""".format(paths = repr(paths)), executable = False)
+    build = ["exports_files(%r)" % (["manifest.tsv"] + paths)]
+    for name, members in groups.items():
+        build.append('filegroup(name = %r, srcs = %r, visibility = ["//visibility:public"])' % (name, members))
+    ctx.file("BUILD.bazel", "\n".join(build) + "\n", executable = False)
     return ctx.repo_metadata(reproducible = True)
 
 upstream_files = repository_rule(
@@ -106,6 +114,7 @@ upstream_files = repository_rule(
         "project": attr.string(mandatory = True),
         "revision": attr.string(mandatory = True),
         "files": attr.string_dict(mandatory = True),
+        "filegroups": attr.string_dict(doc = "Map a target name to a directory of pinned files."),
         "flatten": attr.bool(),
     },
 )

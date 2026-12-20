@@ -1,1 +1,0 @@
-{reset} new Benchmark().runIteration(); SplayTearDown(); true

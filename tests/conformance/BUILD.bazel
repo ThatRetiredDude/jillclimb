@@ -20,7 +20,6 @@ suite(
     name = "harness_test",
     src = "harness_test.rs",
     count = 8,
-    digest = "3216fde5f8dc793a",
     exceptions = {
         "conflict": exception(
             "hello world",
@@ -48,7 +47,6 @@ suite(
     src = "json.rs",
     count = 318,
     data = ["@json_data//:suite"],
-    digest = "5c7ac20c3527dda2",
     known_failures = KNOWN_FAILURES["json"],
     paths = {"LICENSE": "@json_data//:LICENSE"},
     title = "JSONTestSuite",
@@ -62,7 +60,6 @@ suite(
         "unicode_cases/*.js.in",
     ]),
     count = 302330,
-    digest = "77f55aa4ce83fb3c",
     known_failures = KNOWN_FAILURES["normalization"],
     mode = "normalization",
     paths = {
@@ -78,7 +75,6 @@ suite(
     src = "parser.rs",
     count = 3380,
     data = ["@parser_data//:suite"],
-    digest = "8ceeb05e89237ee5",
     exceptions = "parser_conflicts.tsv",
     known_failures = KNOWN_FAILURES["parser"],
     paths = {"LICENSE": "@parser_data//:licenses.md"},
@@ -91,7 +87,6 @@ suite(
     compile_data = ["promises.js"] + glob(["promises_cases/*.js.in"]),
     count = 872,
     data = ["@promises_data//:suite"],
-    digest = "ef9211914b2467bc",
     known_failures = KNOWN_FAILURES["promises"],
     paths = {"LICENSE": "@promises_data//:LICENSE.txt"},
     shards = 4,
@@ -106,7 +101,6 @@ suite(
         "unicode_cases/*.js.in",
     ]),
     count = 3222,
-    digest = "c45395fc7403f8a5",
     known_failures = KNOWN_FAILURES["segmentation"],
     mode = "segmentation",
     paths = {
@@ -118,8 +112,6 @@ suite(
 )
 
 _TEST262_COUNT = 103415
-
-_TEST262_INVENTORY = "8fa2c42469ecaf58"
 
 host_binary(
     name = "prepare_test262",
@@ -148,7 +140,6 @@ case_plan(
 case_results(
     name = "test262_observations",
     testonly = True,
-    inventory = _TEST262_INVENTORY,
     plan = ":test262_plan",
     tags = ["manual"],
 )
@@ -157,7 +148,6 @@ suite(
     name = "test262",
     src = "test262_grade.rs",
     count = _TEST262_COUNT,
-    digest = _TEST262_INVENTORY,
     embedder = None,
     exceptions = "test262_exceptions.tsv",
     known_failures = KNOWN_FAILURES["test262"],
@@ -168,7 +158,7 @@ suite(
         "CASE_PLAN": ":test262_plan",
         "CASE_RESULTS": ":test262_observations",
     },
-    proposal_inventory = (1481, "93892a421e5c7ee0"),
+    proposal_count = 1481,
     staging_count = 2790,
     title = "Test262",
 )

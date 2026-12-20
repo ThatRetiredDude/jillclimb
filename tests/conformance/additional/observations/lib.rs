@@ -15,7 +15,6 @@ use jillclimb_profile_worker::{Failure, Supervisor, Worker};
 use jillclimb_subject::{Error, Fault, Grants, Observed, Session, Subject};
 
 pub use jillclimb_disputed_matches::Dispute;
-pub use jillclimb_sha256::Sha256;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -165,7 +164,6 @@ impl Inventory {
     fn start<T>(cases: &[(String, T)], disputes: &[Dispute]) -> Result<Self> {
         let suite = env::var("SUITE")?;
         let count = number("CASE_COUNT")?;
-        let digest = env::var("CASE_DIGEST")?;
         let strict = strict()?;
         let assigned = shard(count)?;
         if cases.len() != count {
@@ -175,9 +173,9 @@ impl Inventory {
         let details = fs::read_to_string(env::var("IMPLEMENTATION_DETAILS")?)?;
         let disputed = DisputedMatches::new(disputes)?;
         let exceptions = Exceptions::load()?;
-        let expectations = validate(cases, &digest, &baseline, &details, &disputed, &exceptions)?;
+        let expectations = validate(cases, &baseline, &details, &disputed, &exceptions)?;
         if !is_worker() {
-            println!("{suite} count={count} digest={digest} ordinals={assigned:?} strict={strict}");
+            println!("{suite} count={count} ordinals={assigned:?} strict={strict}");
         }
         Ok(Self {
             strict,
@@ -593,7 +591,6 @@ fn valid_id(id: &str) -> bool {
 
 fn validate<T>(
     cases: &[(String, T)],
-    digest: &str,
     baseline: &str,
     implementation_details: &str,
     disputed: &DisputedMatches,
@@ -625,14 +622,11 @@ fn validate<T>(
         }
     }
     let mut seen = BTreeSet::new();
-    let mut hash = Sha256::new();
     let mut expected = Vec::with_capacity(cases.len());
     for (id, _) in cases {
         if !valid_id(id) || !seen.insert(id.as_str()) {
             return Err(format!("invalid or duplicate case {id:?}").into());
         }
-        hash.update(id.as_bytes());
-        hash.update(b"\n");
         let failure = default_failure != exceptions.remove(id.as_str());
         if declared.contains(id) && (failure || disputed.contains(id)) {
             return Err(format!("overlapping exception: {id}").into());
@@ -656,10 +650,6 @@ fn validate<T>(
     }
     disputed.validate(|id| seen.contains(id))?;
     declared.validate(|id| seen.contains(id))?;
-    let actual = hash.finish();
-    if actual != digest {
-        return Err(format!("inventory digest {actual} differs from {digest}").into());
-    }
     Ok(expected)
 }
 

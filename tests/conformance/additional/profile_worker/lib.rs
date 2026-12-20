@@ -253,7 +253,7 @@ impl Read for Window {
     }
 }
 
-/// Child endpoint. The child's full frozen inventory supplies its inputs.
+/// The parent selects from the child's full inventory by ordinal.
 pub struct Worker {
     first: usize,
     channel: BufWriter<UnixStream>,

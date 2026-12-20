@@ -1,0 +1,38 @@
+load("//build:rust.bzl", "host_library")
+load(":plan.bzl", "benchmark_plan")
+
+benchmark_plan(
+    name = "inventory",
+    visibility = ["//visibility:public"],
+)
+
+benchmark_plan(
+    name = "reverse",
+    order = "reverse",
+    visibility = ["//visibility:public"],
+)
+
+benchmark_plan(
+    name = "selection",
+    order = "selection",
+    visibility = ["//visibility:public"],
+)
+
+benchmark_plan(
+    name = "shuffle42",
+    order = "shuffle",
+    seed = 42,
+    visibility = ["//visibility:public"],
+)
+
+host_library(
+    name = "benchmark_plan",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "@crates//serde",
+        "@crates//serde_json",
+        "@crates//sha2",
+    ],
+)

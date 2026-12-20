@@ -5,7 +5,6 @@ additional_suite(
     src = "test.rs",
     compile_data = glob(["cases/*.js"]),
     count = 4,
-    digest = "97f56f02337803c0800f18404a27a14a339392d5fd2193eb4c0b5f92742fbdc0",
     fixtures = "@additional_non262",
     known_failures = [],
     title = "SpiderMonkey non262",

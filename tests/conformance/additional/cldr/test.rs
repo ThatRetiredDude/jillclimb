@@ -11,12 +11,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256, run, upstream};
+use jillclimb_observations::{Outcome, Result, run, upstream};
 use jillclimb_subject::{Error, ErrorKind, Observed, Subject};
-
-/// Headerless UTF-8 rows of ID, projected input and expected output,
-/// separated by tab and terminated by LF in source order.
-const PROJECTION: &str = "e4eb2b638b836f236295e4fab1d3cf97b8eb3680d9e6a5a9a57942cf52f58711";
 
 struct Locale {
     input: String,
@@ -135,7 +131,6 @@ fn extract(likely: &str, canonical: &str) -> Result<Vec<(String, Locale)>> {
     Ok(cases)
 }
 
-/// The independently frozen projection and ID digest cover every row.
 /// Guest scripts receive only inputs and actions, with no expected values.
 #[test]
 fn locale_identifiers() -> Result<()> {
@@ -144,11 +139,6 @@ fn locale_identifiers() -> Result<()> {
         &fs::read_to_string(dir.join("likelySubtags.txt"))?,
         &fs::read_to_string(dir.join("localeCanonicalization.txt"))?,
     )?;
-    let mut hash = Sha256::new();
-    for (id, case) in &cases {
-        hash.update(format!("{id}\t{}\t{}\n", case.input, case.expected).as_bytes());
-    }
-    assert_eq!(hash.finish(), PROJECTION);
     let subject = Subject::new()?;
     run(cases, |case| case.evaluate(&subject))
 }

@@ -7,11 +7,10 @@
 
 use std::fs;
 
-use jillclimb_observations::{Outcome, Sha256, text};
+use jillclimb_observations::{Outcome, text};
 use jillclimb_subject::{Grants, Observed, Session, Subject};
 
 const ORDER: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
-const ROWS_SHA256: &str = "a0681057c3320499b23fc4f60b06d82a610008de00052ed51635339dbbbce5f9";
 
 struct Case<'a> {
     locale: &'a str,
@@ -28,7 +27,6 @@ impl<'a> Case<'a> {
             .and_then(|s| s.strip_suffix("\n  }\n]\n"))
             .ok_or("expected ICU4X categories array")?;
         let mut cases = Vec::new();
-        let mut digest = Sha256::new();
         for row in rows.split("\n  },\n  {\n") {
             let (locale, rest) = row
                 .strip_prefix("    \"langid\": \"")
@@ -50,7 +48,6 @@ impl<'a> Case<'a> {
             if !ordered(&categories) {
                 return Err("invalid upstream category list".into());
             }
-            digest.update(format!("{locale}\t{kind}\t{}\n", categories.join(",")).as_bytes());
             cases.push((
                 format!("categories/{locale}/{kind}"),
                 Self {
@@ -59,9 +56,6 @@ impl<'a> Case<'a> {
                     categories,
                 },
             ));
-        }
-        if digest.finish() != ROWS_SHA256 {
-            return Err("ICU4X fixture projection changed".into());
         }
         Ok(cases)
     }

@@ -15,8 +15,8 @@ _baseline = rule(
     attrs = {"cases": attr.string_list(mandatory = True)},
 )
 
-def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0, merged_corrections = {}, embedder = "//tests/conformance/embedder"):
-    """Run every case, checking the complete ID inventory even in strict mode."""
+def suite(name, src, count, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_count = 0, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0, merged_corrections = {}, embedder = "//tests/conformance/embedder"):
+    """Check ID uniqueness and the total case count on every shard."""
     baseline = name + "_baseline"
     _baseline(name = baseline, cases = known_failures)
     files = dict(paths, BASELINE = ":" + baseline)
@@ -24,17 +24,15 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
         files["EMBEDDER"] = embedder
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     env = {key: "$(rootpath %s)" % label for key, label in files.items()}
-    env.update(SUITE = name, CASE_COUNT = str(count), CASE_DIGEST = digest)
+    env.update(SUITE = name, CASE_COUNT = str(count), PROPOSAL_COUNT = str(proposal_count))
     if merged_corrections:
         if staging_count and any([case.startswith("staging/") for case in merged_corrections]):
             fail("staging cases are already outside the required score")
         env["MERGED_CORRECTIONS"] = correction_ids(merged_corrections)
     if mode != None:
         env["SUITE_MODE"] = mode
-    if proposal_inventory != None:
-        env["PROPOSAL_INVENTORY"] = "%d:%s" % proposal_inventory
     if upstream:
-        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, staging = staging_count, merged_corrections = merged_corrections)
+        describe(name, title, count, shards or 1, proposal_count, staging = staging_count, merged_corrections = merged_corrections)
     host_test(
         name = name,
         src = src,

@@ -1,8 +1,0 @@
-(async function() {{
-            const b = new Benchmark({{iterationCount: 1}});
-            await b.prepareForNextIteration();
-            {reset}
-            await b.runIteration(0);
-            await b.validate(1);
-            return true;
-        }})()

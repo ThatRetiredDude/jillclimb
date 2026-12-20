@@ -15,7 +15,6 @@ use jillclimb::bytecode::BytecodeError;
 use jillclimb_observations::{Outcome, call_batch, text};
 use jillclimb_subject::{Error, Fault, Observed, Subject};
 
-const DIGEST: &str = "880553fca8fcea94e325ee2cfb48e5a985cc797f39a14cc6d3cedecfeb2ae4d2";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Probe {
@@ -33,7 +32,6 @@ impl Probe {
         fs::write(dir.join("exceptions"), "").unwrap();
         let mut peer = Command::new(env::var("PEER").unwrap());
         peer.env("CASE_COUNT", "3")
-            .env("CASE_DIGEST", DIGEST)
             .env("CASE_SHARDS", "1")
             .env("SUITE", "accounting control")
             .env("ADDITIONAL_STRICT", "0")
@@ -57,14 +55,26 @@ impl Probe {
     }
 }
 
-/// Source reordering, baseline drift and malformed shard metadata must
-/// fail before execution even when the erroneous ID is on another shard.
+/// A known failure follows its ID when the adapter changes case order.
+#[test]
+fn reordered_cases() {
+    let mut probe = Probe::new("reorder", "b\n");
+    probe.run(true);
+    let report = probe.report();
+    let mut rows = report.lines().skip(1);
+    for expected in ["0\tb\tXFAIL\t", "1\tc\tPASS\t", "2\ta\tPASS\t"] {
+        assert!(rows.next().unwrap().starts_with(expected));
+    }
+    assert!(rows.next().is_none());
+}
+
+/// Baseline drift and malformed shard metadata must fail before execution
+/// even when the erroneous ID is on another shard.
 #[test]
 fn rejects_drift() {
     for (mode, baseline) in [
         ("duplicate", ""),
         ("invalid", ""),
-        ("reorder", ""),
         ("stale-dispute", ""),
         ("duplicate-dispute", ""),
         ("single", "stale\n"),

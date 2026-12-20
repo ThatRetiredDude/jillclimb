@@ -12,8 +12,8 @@ use jillclimb_case_worker::Worker;
 use jillclimb_harness::{Ordered, Result, Suite};
 use jillclimb_worker_limits::WorkerLimits;
 
-const SMALL: (usize, usize, &str) = (4, 33, "564f36ba39a54150");
-const LARGE: (usize, usize, &str) = (16, 129, "fc314ba62e714f24");
+const SMALL: (usize, usize) = (4, 33);
+const LARGE: (usize, usize) = (16, 129);
 
 /// Ordered and manual requests must agree. Transport failures preserve
 /// the recorded prefix and close the request stream.
@@ -173,9 +173,7 @@ fn interrupted_workers() -> Result<()> {
         .output()?;
     assert!(!single.status.success());
     assert_eq!(fs::read_to_string(dir.join("results.tsv"))?, original);
-    let output = probe(&dir, 0, (1, 9, "7fb4d19c6e34b88a"))?
-        .arg("paired")
-        .output()?;
+    let output = probe(&dir, 0, (1, 9))?.arg("paired").output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stdout)?.contains("PASS=6 XFAIL=0 XPASS=0 FAIL=3"));
     let rows = fs::read_to_string(dir.join("results.tsv"))?;
@@ -190,11 +188,7 @@ fn interrupted_workers() -> Result<()> {
     Ok(())
 }
 
-fn probe(
-    dir: &Path,
-    index: usize,
-    (total, count, digest): (usize, usize, &str),
-) -> Result<Command> {
+fn probe(dir: &Path, index: usize, (total, count): (usize, usize)) -> Result<Command> {
     let mut child = Command::new(env::current_dir()?.join(env::var("EMBEDDER")?));
     child
         .arg("--probe-shard")
@@ -203,8 +197,7 @@ fn probe(
         .env("TEST_TOTAL_SHARDS", total.to_string())
         .env("TEST_SHARD_INDEX", index.to_string())
         .env("TEST_SHARD_STATUS_FILE", dir.join("status"))
-        .env("CASE_COUNT", count.to_string())
-        .env("CASE_DIGEST", digest);
+        .env("CASE_COUNT", count.to_string());
     Ok(child)
 }
 
@@ -351,7 +344,7 @@ fn witnessed_exceptions() -> Result<()> {
 fn complete_shards() -> Result<()> {
     let dir = Path::new(&env::var("TEST_TMPDIR")?).join("complete");
     fs::create_dir(&dir)?;
-    for config @ (total, size, digest) in [SMALL, LARGE] {
+    for config @ (total, size) in [SMALL, LARGE] {
         let mut seen = vec![false; size];
         for index in 0..total {
             let output = probe(&dir, index, config)?.output()?;
@@ -371,7 +364,7 @@ fn complete_shards() -> Result<()> {
             assert_eq!(
                 String::from_utf8(output.stdout)?,
                 format!(
-                    "unsupported matches=0\ntransport_test: shard {index}/{total}, inventory={size} ({digest}), assigned={count} recorded={count} PASS={count} XFAIL=0 XPASS=0 FAIL=0 unsupported=0\n"
+                    "unsupported matches=0\ntransport_test: shard {index}/{total}, inventory={size}, assigned={count} recorded={count} PASS={count} XFAIL=0 XPASS=0 FAIL=0 unsupported=0\n"
                 )
             );
         }
@@ -391,7 +384,7 @@ fn proposal_results_and_scope() -> Result<()> {
         command
             .arg(control)
             .env("JILLCLIMB_STRICT", "1")
-            .env("PROPOSAL_INVENTORY", "2:7a3b4ff1c765aecd");
+            .env("PROPOSAL_COUNT", "2");
         Ok(command)
     };
     let output = run(0, "proposals")?.output()?;
@@ -410,8 +403,7 @@ fn proposal_results_and_scope() -> Result<()> {
     fs::write(&stale, "5\n")?;
     for (key, value) in [
         ("BASELINE", stale.to_str().ok_or("bad path")?),
-        ("PROPOSAL_INVENTORY", "2:7a3b4ff1c765aece"),
-        ("PROPOSAL_INVENTORY", "1:7a3b4ff1c765aecd"),
+        ("PROPOSAL_COUNT", "1"),
     ] {
         // Shard 1 owns neither proposal. It still audits both IDs.
         let bad = run(1, "proposals")?.env(key, value).output()?;
@@ -554,7 +546,6 @@ fn invalid_shards() -> Result<()> {
         ("TEST_SHARD_INDEX", "01"),
         ("TEST_SHARD_STATUS_FILE", ""),
         ("CASE_COUNT", "32"),
-        ("CASE_DIGEST", "0000000000000000"),
     ] {
         assert!(
             !probe(&dir, 0, SMALL)?
@@ -583,7 +574,6 @@ fn invalid_shards() -> Result<()> {
         let empty = probe(&dir, 1, config)?
             .arg("tiny")
             .env("CASE_COUNT", "1")
-            .env("CASE_DIGEST", "07f8bc07b4ba5002")
             .output()?;
         assert!(!empty.status.success());
         assert!(String::from_utf8(empty.stderr)?.contains("incomplete report for assigned cases"));

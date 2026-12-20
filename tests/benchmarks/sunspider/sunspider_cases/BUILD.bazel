@@ -1,0 +1,6 @@
+load("//tests/benchmarks:defs.bzl", "script_cases")
+
+script_cases(
+    name = "sunspider_cases",
+    compile_data = ["complete.js"],
+)

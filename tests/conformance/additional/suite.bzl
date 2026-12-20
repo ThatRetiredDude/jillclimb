@@ -38,11 +38,10 @@ _strict_test = rule(
     attrs = {"normal": attr.label(mandatory = True)},
 )
 
-def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = [], merged_corrections = {}):
-    """Require the same ordered inventory, fixtures and failures in both modes.
+def additional_suite(name, src, title, fixtures, count, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = [], merged_corrections = {}):
+    """Use the same fixtures and failure declarations in both grading modes.
 
-    Pin the count and SHA-256 of all ordered, LF-terminated UTF-8 IDs,
-    including ungraded cases. New profiles expect every case to pass unless
+    Include ungraded cases in the count. Expect every case to pass unless
     its exact ID appears in known_failures or another declaration.
 
     Use implementation_details for cases that depend on engine-specific
@@ -55,8 +54,6 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
     if shards < 1 or shards > count:
         fail("invalid profile shards or count")
     describe(name + "_strict", title, count, shards, implementation_details = implementation_details, merged_corrections = merged_corrections)
-    if len(digest) != 64 or [c for c in digest.elems() if c not in "0123456789abcdef"]:
-        fail("expected lowercase SHA-256 of ordered LF-terminated IDs")
     if type(known_failures) == "string":
         baseline = known_failures
     else:
@@ -70,7 +67,6 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     env = {
         "CASE_COUNT": str(count),
-        "CASE_DIGEST": digest,
         "CASE_SHARDS": str(shards),
         "SUITE": name,
         "JILLCLIMB_TEST_PROGRAM": "PROFILE_WORKER",

@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     match mode.as_str() {
         "duplicate" => cases[1].0 = "a".into(),
         "invalid" => cases[2].0 = "c\td".into(),
-        "reorder" => cases.reverse(),
+        "reorder" => cases.rotate_left(1),
         _ => {}
     }
     let check = |source: &str| {

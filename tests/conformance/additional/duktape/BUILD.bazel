@@ -8,7 +8,6 @@ additional_suite(
     src = "test.rs",
     compile_data = glob(["cases/*.js"]),
     count = 42,
-    digest = "7ebc5dfffdf6de2f265143634e57def941b1ebf13f311013bb5636f1a63845e2",
     exceptions = {
         "tests/ecmascript/bi-json/test-bi-json-enc-escaping.js": exception(
             kind = "CONFLICT",
@@ -29,4 +28,8 @@ additional_suite(
     ],
     known_failures = [],
     title = "Duktape",
+    deps = [
+        "@crates//base16ct",
+        "@crates//sha2",
+    ],
 )

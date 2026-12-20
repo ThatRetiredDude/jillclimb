@@ -4,12 +4,13 @@ additional_suite(
     name = "uca",
     src = "test.rs",
     count = 437928,
-    digest = "1c2cdf7b5bee45ef5481d474b2994d64dd2416df44f208f6848f9c16fa0f2f73",
     fixtures = "@additional_uca",
     known_failures = [],
     title = "Unicode Collation Algorithm",
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
+        "@crates//base16ct",
+        "@crates//sha2",
     ],
 )

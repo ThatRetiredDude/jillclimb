@@ -1,1 +1,0 @@
-if (key === '{key}') return (() => {{ const moduleMeta = {{url: './{path}'}};

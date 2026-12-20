@@ -1,0 +1,6 @@
+;(async function() {
+            const b = new Benchmark();
+            await b.init();
+            const result = await b.WTBenchmark.runTest(b.files);
+            return {{check}};
+        })()

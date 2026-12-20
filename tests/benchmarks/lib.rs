@@ -12,42 +12,43 @@
 //! realm and the Wasm store.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use jillclimb::{
-    CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
-    Realm, Resource, ValueHandle, compile,
+    CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Realm,
+    Resource, ValueHandle,
 };
+use jillclimb_benchmark_corpus::{Corpus, Script};
+use jillclimb_benchmark_plan::{PLAN, dry_run};
+use jillclimb_benchmark_source::{Code, Source};
 use jillclimb_callgrind::Profiler;
 use jillclimb_immediate_executor::run;
 use jillclimb_tick_clock::TickClock;
 use jillclimb_wasm_js_host::{ASSET, Error, Javascript, SERVICE, Wasm};
 
+type Completion<'h, 'w> = (Realm<'h, Javascript<'w>>, ValueHandle);
+
 pub struct Suite {
     name: String,
     count: usize,
-    fixtures: BTreeMap<String, PathBuf>,
     cases: BTreeSet<String>,
-    selected: Option<BTreeSet<String>>,
     output: File,
     limits: File,
     policy: Policy,
     profiler: Option<Profiler>,
     validated: usize,
-    required: usize,
-    shard: usize,
-    shards: usize,
 }
 
 impl Suite {
-    /// Create the per-case reports and read the primary fixture inventory.
+    /// Create the per-case reports.
     ///
     /// # Panics
-    /// The Bazel environment, primary manifest or output directory is invalid.
+    /// The Bazel environment or output directory is invalid.
     pub fn new(name: &str, count: usize) -> Self {
         let output_dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
         let mut output = File::create(output_dir.join("metrics.tsv")).unwrap();
@@ -62,150 +63,16 @@ impl Suite {
             write!(limits, "\t{}", resource.name()).unwrap();
         }
         writeln!(limits).unwrap();
-        let (shard, shards) = match std::env::var_os("TEST_SHARD_STATUS_FILE") {
-            Some(path) => {
-                let index = std::env::var("TEST_SHARD_INDEX").unwrap().parse().unwrap();
-                let total = std::env::var("TEST_TOTAL_SHARDS").unwrap().parse().unwrap();
-                assert!(index < total && total <= count);
-                File::create(path).unwrap();
-                (index, total)
-            }
-            None => (0, 1),
-        };
-        let mut suite = Self {
+        Self {
             name: name.to_owned(),
             count,
-            fixtures: BTreeMap::new(),
             cases: BTreeSet::new(),
-            selected: std::env::var_os("BENCH_CASE").map(|value| {
-                value
-                    .to_str()
-                    .unwrap()
-                    .split(',')
-                    .map(str::to_owned)
-                    .collect()
-            }),
             output,
             limits,
             policy: Policy::permissive(),
             profiler: Profiler::from_env(&output_dir).expect("Callgrind setup failed"),
             validated: 0,
-            required: 0,
-            shard,
-            shards,
-        };
-        suite.add_manifest(std::env::var_os("MANIFEST").unwrap());
-        suite
-    }
-
-    /// Register a pinned fixture set.
-    ///
-    /// # Panics
-    /// The manifest is unreadable, malformed or repeats an existing path.
-    pub fn add_manifest(&mut self, manifest: impl AsRef<Path>) {
-        let manifest = manifest.as_ref();
-        let root = manifest.parent().unwrap();
-        for row in std::fs::read_to_string(manifest).unwrap().lines() {
-            let (path, _) = row.split_once('\t').unwrap();
-            assert!(
-                self.fixtures
-                    .insert(path.to_owned(), root.join(path))
-                    .is_none(),
-                "duplicate {path}"
-            );
         }
-    }
-
-    /// Read an inert UTF-8 fixture selected from a pinned manifest.
-    ///
-    /// # Panics
-    /// The file is absent, unreadable or not in the inventory.
-    pub fn read(&self, path: &str) -> String {
-        std::fs::read_to_string(&self.fixtures[path]).expect("could not read fixture")
-    }
-
-    /// Read a binary asset from a pinned manifest.
-    ///
-    /// # Panics
-    /// The file is absent, unreadable or not in the inventory.
-    pub fn read_bytes(&self, path: &str) -> Vec<u8> {
-        std::fs::read(&self.fixtures[path]).expect("could not read fixture")
-    }
-
-    pub fn is_selected(&self, case: &str) -> bool {
-        self.cases.len() % self.shards == self.shard
-            && self
-                .selected
-                .as_ref()
-                .is_none_or(|names| names.contains(case))
-    }
-
-    /// Record measurements or a failure for one fixed workload.
-    ///
-    /// # Panics
-    /// Case names repeat or host storage or file I/O fails.
-    pub fn run(&mut self, name: &str, files: &[&str], prefix: &str, suffix: &str) {
-        self.run_with_note(name, files, prefix, suffix, "");
-    }
-
-    /// Record a measurement and identify an adaptation in the results.
-    ///
-    /// # Panics
-    /// Case names repeat or host storage or file I/O fails.
-    pub fn run_with_note(
-        &mut self,
-        name: &str,
-        files: &[&str],
-        prefix: &str,
-        suffix: &str,
-        note: &str,
-    ) {
-        if !self.select(name) {
-            return;
-        }
-        let mut source = String::from(prefix);
-        for path in files {
-            source.push('\n');
-            source.push_str(&self.read(path));
-        }
-        source.push('\n');
-        source.push_str(suffix);
-
-        self.record(name, &source, &[], note);
-    }
-
-    /// Run a script with the Wasm extension and named, pinned byte buffers.
-    ///
-    /// # Panics
-    /// A fixture is missing, malformed or cannot be loaded.
-    pub fn run_wasm(&mut self, name: &str, script: &str, files: &[(&str, &str)], note: &str) {
-        use std::fmt::Write as _;
-        if !self.select(name) {
-            return;
-        }
-        assert!(!files.is_empty());
-        let mut assets = Vec::new();
-        let mut source = String::from(include_str!("lib_cases/assets.raw.js"));
-        for &(key, path) in files {
-            let bytes = self.read_bytes(path);
-            let bytes = if path.ends_with(".z") {
-                miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).expect("invalid deflate asset")
-            } else {
-                bytes
-            };
-            writeln!(
-                source,
-                include_str!("lib_cases/asset.js.in"),
-                bytes.len(),
-                assets.len(),
-                key = key
-            )
-            .unwrap();
-            assets.push(bytes);
-        }
-        source.push_str(include_str!("lib_cases/unknown_asset.raw.js"));
-        source.push_str(script);
-        self.record(name, &source, &assets, note);
     }
 
     /// Measure a generated fixture in a dedicated worker. An oracle can
@@ -219,23 +86,24 @@ impl Suite {
         size: usize,
         note: &str,
         measure: impl FnOnce(
-            &Path,
             Option<&mut Profiler>,
             &mut Timing,
         ) -> Result<Option<(usize, usize)>, String>,
     ) {
-        if !self.select(name) {
-            return;
-        }
         let mut timing = Timing::default();
-        let result = measure(&self.fixtures[name], self.profiler.as_mut(), &mut timing);
+        let result = measure(self.profiler.as_mut(), &mut timing);
         if matches!(result, Ok(Some(_))) {
             self.record_limits(name);
         }
         self.publish(name, size, note, timing, result);
     }
 
-    fn record(&mut self, name: &str, source: &str, assets: &[Vec<u8>], note: &str) {
+    pub fn run_script(&mut self, name: &str, script: &Script) {
+        let Script {
+            source,
+            assets,
+            note,
+        } = script;
         self.record_limits(name);
         let suite = &self.name;
         let size = source.len();
@@ -258,6 +126,7 @@ impl Suite {
         result: Result<Option<(usize, usize)>, String>,
     ) {
         let suite = &self.name;
+        assert!(self.cases.insert(name.to_owned()), "duplicate {name}");
         let elapsed = timing.compile_ns.map(|n| n.to_string()).unwrap_or_default();
         let row = match result {
             Ok(usage) => {
@@ -281,39 +150,14 @@ impl Suite {
     /// Check coverage against the declared inventory and verdicts.
     ///
     /// # Panics
-    /// The inventory or selection is invalid, or the required results are missing.
+    /// Measurements are missing or did not pass.
     pub fn finish(self) {
         assert_eq!(self.cases.len(), self.count, "incomplete inventory");
-        if let Some(selected) = self.selected {
-            for name in &selected {
-                assert!(self.cases.contains(name), "unknown case {name}");
-            }
-        } else {
-            assert!(self.required > 0, "empty benchmark shard");
-        }
         println!(
             "{}: {} of {} validated",
-            self.name, self.validated, self.required
+            self.name, self.validated, self.count
         );
-        assert_eq!(
-            self.validated, self.required,
-            "missing results in metrics.tsv"
-        );
-    }
-
-    fn select(&mut self, name: &str) -> bool {
-        let in_shard = self.cases.len() % self.shards == self.shard;
-        let selected = self.is_selected(name);
-        assert!(self.cases.insert(name.to_owned()), "duplicate {name}");
-        if !in_shard {
-            return false;
-        }
-        if !selected {
-            writeln!(self.output, "{}\t{name}\tFILTERED\t\t\t\t\t\t", self.name).unwrap();
-            return false;
-        }
-        self.required += 1;
-        true
+        assert_eq!(self.validated, self.count, "missing results in metrics.tsv");
     }
 
     fn record_limits(&mut self, name: &str) {
@@ -335,6 +179,154 @@ pub struct Timing {
     pub execute_ns: Option<u128>,
 }
 
+/// The module arena belongs to one sample. It must outlive both the bridge
+/// that borrows it and the JavaScript realm that uses the bridge.
+pub struct Arena(Wasm);
+
+impl Arena {
+    pub fn host<'a>(&'a self, assets: &'a [Vec<u8>], policy: &'a Policy) -> ScriptHost<'a> {
+        // Date comparisons in validator.js require a contemporary reference time.
+        const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
+        ScriptHost {
+            js: Javascript::for_sample(&self.0, TickClock::new(JAN_1_2020_UTC), assets),
+            policy,
+            wasm: !assets.is_empty(),
+        }
+    }
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        let mut wasm = Wasm::default();
+        wasm.local.capacity_bytes = usize::MAX;
+        Self(wasm)
+    }
+}
+
+pub struct ScriptHost<'w> {
+    js: Javascript<'w>,
+    policy: &'w Policy,
+    wasm: bool,
+}
+
+pub struct Outcome<'h, 'w> {
+    host: &'h ScriptHost<'w>,
+    completion: Completion<'h, 'w>,
+}
+
+impl<'w> ScriptHost<'w> {
+    pub fn source<'a>(&'a self, text: &'a str) -> Source<'a, Javascript<'w>> {
+        Source {
+            host: &self.js,
+            text,
+            options: CompileOptions::default(),
+            policy: self.policy,
+        }
+    }
+
+    /// # Errors
+    /// If realm setup, execution or job drain fails.
+    pub fn execute(&self, program: &Code) -> Result<Outcome<'_, 'w>, String> {
+        let completion = if self.wasm {
+            profile_execute_wasm(&self.js, self.policy, program)?
+        } else {
+            profile_execute(&self.js, self.policy, program)?
+        };
+        Ok(Outcome {
+            host: self,
+            completion,
+        })
+    }
+}
+
+impl Outcome<'_, '_> {
+    /// # Errors
+    /// If the guest's check didn't pass, a rejection went unhandled or a
+    /// Wasm workload completed without running any Wasm.
+    pub fn check(self) -> Result<(usize, usize), String> {
+        let (realm, value) = self.completion;
+        let (fuel, live) = checked(&realm, value)?;
+        if !self.host.wasm {
+            return Ok((fuel, live));
+        }
+        let guard = self
+            .host
+            .js
+            .bridge
+            .lock()
+            .map_err(|_| "poisoned Wasm bridge")?;
+        let (wasm_fuel, wasm_live) = guard
+            .as_ref()
+            .and_then(jillclimb_extension_wasm::Bridge::usage)
+            .ok_or("no Wasm execution")?;
+        Ok((fuel + wasm_fuel, live + wasm_live))
+    }
+}
+
+pub fn run_suite() {
+    let corpus = Corpus::open();
+    run_fixed(
+        &corpus.name,
+        corpus.cases.iter(),
+        |entry| &entry.name,
+        |suite, entry| {
+            suite.run_script(&entry.name, &entry.load());
+        },
+    );
+}
+
+/// Record a shard's exact schedule before opening a worker or loading case
+/// bytes. A dry run stops here, without creating any score files.
+///
+/// # Panics
+/// If the schedule is invalid, a case doesn't pass, or reporting fails.
+pub fn run_fixed<T>(
+    label: &str,
+    cases: impl ExactSizeIterator<Item = T>,
+    name: impl Fn(&T) -> &str,
+    mut measure: impl FnMut(&mut Suite, T),
+) {
+    let directory = PathBuf::from(env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
+    let order = PLAN.order.unwrap_or_default();
+    let rows = PLAN.fixed(cases, &name);
+    let dry = dry_run();
+    let selection = PLAN.selection().unwrap_or_else(|| "*".into());
+    println!("{label} order={order} cases={selection}");
+    fs::write(directory.join("order.txt"), order.to_string()).unwrap();
+    let mut plan = File::create(directory.join("plan.tsv")).unwrap();
+    writeln!(plan, "step\tcase").unwrap();
+    let mut count = 0;
+    for (entry, selected) in &rows {
+        if *selected {
+            count += 1;
+            writeln!(plan, "{count}\t{}", name(entry)).unwrap();
+            if dry {
+                println!("{count}\t{}", name(entry));
+            }
+        }
+    }
+    if dry {
+        println!("dry run, {count} cases planned");
+        return;
+    }
+    let mut suite = Suite::new(label, count);
+    for (case, selected) in rows {
+        if selected {
+            measure(&mut suite, case);
+        } else {
+            writeln!(
+                suite.output,
+                "{label}\t{}\tFILTERED\t\t\t\t\t\t",
+                name(&case)
+            )
+            .unwrap();
+        }
+    }
+    suite.finish();
+    // The runtime report requires this final marker to reject incomplete runs.
+    fs::write(directory.join("selection.txt"), selection).unwrap();
+}
+
 /// Run the same checked sample in the profiler's worker without reading the wall clock.
 ///
 /// # Errors
@@ -349,13 +341,10 @@ fn measure(
     policy: &Policy,
     mut timing: Option<&mut Timing>,
 ) -> Result<(usize, usize), String> {
-    // Date comparisons in validator.js require a contemporary reference time.
-    const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
-    let mut wasm = Wasm::default();
-    wasm.local.capacity_bytes = usize::MAX;
-    let host = Javascript::for_sample(&wasm, TickClock::new(JAN_1_2020_UTC), assets);
+    let arena = Arena::default();
+    let host = arena.host(assets, policy);
     let start = timing.as_ref().map(|_| Instant::now());
-    let program = profile_compile(&host, source, policy).map_err(|e| {
+    let program = profile_compile(&host.source(source)).map_err(|e| {
         assert!(!matches!(e, CompileError::Fault(Fault::Host(_))), "{e}");
         format!("compile: {e}")
     })?;
@@ -364,24 +353,11 @@ fn measure(
     }
 
     let start = timing.as_ref().map(|_| Instant::now());
-    let (realm, value) = if assets.is_empty() {
-        profile_execute(&host, policy, &program)?
-    } else {
-        profile_execute_wasm(&host, policy, &program)?
-    };
+    let outcome = host.execute(&program)?;
     if let Some(t) = timing {
         t.execute_ns = start.map(|s| s.elapsed().as_nanos());
     }
-    let (fuel, live) = checked(&realm, value)?;
-    if assets.is_empty() {
-        return Ok((fuel, live));
-    }
-    let guard = host.bridge.lock().unwrap();
-    let (wasm_fuel, wasm_live) = guard
-        .as_ref()
-        .and_then(jillclimb_extension_wasm::Bridge::usage)
-        .ok_or("no Wasm execution")?;
-    Ok((fuel + wasm_fuel, live + wasm_live))
+    outcome.check()
 }
 
 fn checked(
@@ -412,20 +388,16 @@ fn checked(
 // synchronous so their call trees include every poll, through verification
 // and the last ready job, but exclude final observation and teardown.
 #[inline(never)]
-fn profile_compile(
-    host: &Javascript<'_>,
-    source: &str,
-    policy: &Policy,
-) -> Result<Program<Vec<u8>>, CompileError<Error>> {
-    run(compile(host, source, CompileOptions::default(), policy))
+fn profile_compile(source: &Source<'_, Javascript<'_>>) -> Result<Code, CompileError<Error>> {
+    source.compile()
 }
 
 #[inline(never)]
 fn profile_execute<'h, 'w>(
     host: &'h Javascript<'w>,
     policy: &Policy,
-    program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
+    program: &Code,
+) -> Result<Completion<'h, 'w>, String> {
     execute(Realm::new(host, policy), program)
 }
 
@@ -433,8 +405,8 @@ fn profile_execute<'h, 'w>(
 fn profile_execute_wasm<'h, 'w>(
     host: &'h Javascript<'w>,
     policy: &Policy,
-    program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
+    program: &Code,
+) -> Result<Completion<'h, 'w>, String> {
     let realm = run(jillclimb_extension_wasm::realm(host, policy, SERVICE))
         .map_err(|e| format!("Wasm setup: {e:?}"))?;
     run(realm.install(
@@ -451,8 +423,8 @@ fn profile_execute_wasm<'h, 'w>(
 
 fn execute<'h, 'w>(
     realm: Realm<'h, Javascript<'w>>,
-    program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Javascript<'w>>, ValueHandle), String> {
+    program: &Code,
+) -> Result<Completion<'h, 'w>, String> {
     let value = run(realm.execute_value(program)).map_err(|e| describe(&realm, e))?;
     let result = realm.retain(value).map_err(execution_error)?;
     while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}

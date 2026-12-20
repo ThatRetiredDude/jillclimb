@@ -12,20 +12,17 @@ exports_files([
 # glibc 2.41, and the 8086-SSE SoftFloat specialization. The upstream
 # rand() implementation and C expression evaluation order can affect
 # the inputs. Detect changes before treating any output as a reproduction.
-# SHA-256 by operation (46,464 LF-terminated lines of 54 bytes each):
-# f64_add 312d8d46059207de2a71f713087732b93d3e3e31efdbb824d89cc43dba2d923c
-# f64_mul 1e5c1372022c918347915eddcadd25df332a4bbf494ab3a6d803d76fe42a2678
-# f64_div d5beddee2343aa39de67e9351347eb2e7384b831bb16e9cdfef5d89f5e279f26
 genrule(
     name = "regenerate",
     testonly = True,
+    srcs = ["//tests/conformance/additional/testfloat:vectors"],
     outs = ["generated.txt"],
     cmd = """
         for op in f64_add f64_mul f64_div; do
             $(location @berkeley_testfloat//:testfloat_gen) \\
                 -seed 1 -level 1 -rnear_even -tininessafter "$$op"
         done > $@
-        echo "1719460320b19efc6f06191ecbbcc52991340ad6c5943c894f0d21a3208386c4  $@" | sha256sum -c -
+        cmp $< $@
     """,
     exec_compatible_with = [
         "@platforms//os:linux",

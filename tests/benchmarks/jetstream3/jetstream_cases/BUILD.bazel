@@ -1,0 +1,597 @@
+load("//build:rust.bzl", "host_binary")
+load("//tests/benchmarks:fixtures.bzl", "case_suite")
+load(":cases.bzl", "js_case", "preloaded_case", "web_tooling_case", "wsl_case")
+
+_JS = "@benchmark_jetstream3//:"
+
+_ASSETS = "@benchmark_jetstream3_assets//:"
+
+host_binary(
+    name = "generate",
+    testonly = True,
+    src = "generate.rs",
+    tags = ["manual"],
+    deps = [
+        "//tests/benchmarks/benchmark_inputs",
+        "@crates//serde",
+        "@crates//serde_json",
+    ],
+)
+
+# JetStream has 77 defaults. One runs twelve SunSpider cases, giving 88
+# workloads. Twelve use Wasm and two need browser workers. These are the
+# remaining 74, in driver order. Local checks cover results the driver discards.
+case_suite(
+    name = "jetstream_cases",
+    testonly = True,
+    cases = [
+        js_case(
+            name = "Air",
+            scripts = [
+                _JS + "ARES-6/Air/symbols.js",
+                _JS + "ARES-6/Air/tmp_base.js",
+                _JS + "ARES-6/Air/arg.js",
+                _JS + "ARES-6/Air/basic_block.js",
+                _JS + "ARES-6/Air/code.js",
+                _JS + "ARES-6/Air/frequented_block.js",
+                _JS + "ARES-6/Air/inst.js",
+                _JS + "ARES-6/Air/opcode.js",
+                _JS + "ARES-6/Air/reg.js",
+                _JS + "ARES-6/Air/stack_slot.js",
+                _JS + "ARES-6/Air/tmp.js",
+                _JS + "ARES-6/Air/util.js",
+                _JS + "ARES-6/Air/custom.js",
+                _JS + "ARES-6/Air/liveness.js",
+                _JS + "ARES-6/Air/insertion_set.js",
+                _JS + "ARES-6/Air/allocate_stack.js",
+                _JS + "ARES-6/Air/payload-gbemu-executeIteration.js",
+                _JS + "ARES-6/Air/payload-imaging-gaussian-blur-gaussianBlur.js",
+                _JS + "ARES-6/Air/payload-airjs-ACLj8C.js",
+                _JS + "ARES-6/Air/payload-typescript-scanIdentifier.js",
+                _JS + "ARES-6/Air/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "Basic",
+            scripts = [
+                _JS + "ARES-6/Basic/ast.js",
+                _JS + "ARES-6/Basic/basic.js",
+                _JS + "ARES-6/Basic/caseless_map.js",
+                _JS + "ARES-6/Basic/lexer.js",
+                _JS + "ARES-6/Basic/number.js",
+                _JS + "ARES-6/Basic/parser.js",
+                _JS + "ARES-6/Basic/random.js",
+                _JS + "ARES-6/Basic/state.js",
+                _JS + "ARES-6/Basic/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "ML",
+            scripts = [
+                _JS + "ARES-6/ml/index.js",
+                _JS + "ARES-6/ml/benchmark.js",
+            ],
+        ),
+        preloaded_case(
+            name = "Babylon",
+            check = "Babylon/check.js",
+            iteration = "Babylon/iteration.js",
+            preload = {
+                "airBlob": _JS + "ARES-6/Babylon/air-blob.js",
+                "basicBlob": _JS + "ARES-6/Babylon/basic-blob.js",
+                "inspectorBlob": _JS + "ARES-6/Babylon/inspector-blob.js",
+                "babylonBlob": _JS + "ARES-6/Babylon/babylon-blob.js",
+            },
+            scripts = [
+                _JS + "ARES-6/Babylon/index.js",
+                _JS + "ARES-6/Babylon/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "cdjs",
+            scripts = [
+                _JS + "cdjs/constants.js",
+                _JS + "cdjs/util.js",
+                _JS + "cdjs/red_black_tree.js",
+                _JS + "cdjs/call_sign.js",
+                _JS + "cdjs/vector_2d.js",
+                _JS + "cdjs/vector_3d.js",
+                _JS + "cdjs/motion.js",
+                _JS + "cdjs/reduce_collision_set.js",
+                _JS + "cdjs/simulator.js",
+                _JS + "cdjs/collision.js",
+                _JS + "cdjs/collision_detector.js",
+                _JS + "cdjs/benchmark.js",
+            ],
+            setup = "shared/timer.js",
+        ),
+        preloaded_case(
+            name = "first-inspector-code-load",
+            check = "first-inspector-code-load/check.js",
+            preload = {
+                "inspectorPayloadBlob": _JS + "code-load/inspector-payload-minified.js",
+            },
+            scripts = [_JS + "code-load/code-first-load.js"],
+        ),
+        preloaded_case(
+            name = "multi-inspector-code-load",
+            check = "multi-inspector-code-load/check.js",
+            preload = {
+                "inspectorPayloadBlob": _JS + "code-load/inspector-payload-minified.js",
+            },
+            scripts = [_JS + "code-load/code-multi-load.js"],
+        ),
+        js_case(
+            name = "Box2D",
+            run = "Box2D/run.js.in",
+            scripts = [_JS + "Octane/box2d.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "octane-code-load",
+            scripts = [_JS + "Octane/code-first-load.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "crypto",
+            scripts = [_JS + "Octane/crypto.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "delta-blue",
+            scripts = [_JS + "Octane/deltablue.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "earley-boyer",
+            scripts = [_JS + "Octane/earley-boyer.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "gbemu",
+            scripts = [
+                _JS + "Octane/gbemu-part1.js",
+                _JS + "Octane/gbemu-part2.js",
+            ],
+            seed = True,
+        ),
+        js_case(
+            name = "mandreel",
+            scripts = [_JS + "Octane/mandreel.js"],
+            seed = True,
+            setup = "shared/timer.js",
+        ),
+        # Upstream checks the fluid solver on frame 15.
+        js_case(
+            name = "navier-stokes",
+            iterations = 15,
+            scripts = [_JS + "Octane/navier-stokes.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "pdfjs",
+            scripts = [_JS + "Octane/pdfjs.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "raytrace",
+            scripts = [_JS + "Octane/raytrace.js"],
+        ),
+        js_case(
+            name = "regexp-octane",
+            scripts = [_JS + "Octane/regexp.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "richards",
+            scripts = [_JS + "Octane/richards.js"],
+            seed = True,
+        ),
+        js_case(
+            name = "splay",
+            run = "splay/run.js.in",
+            scripts = [_JS + "Octane/splay.js"],
+            seed = True,
+            setup = "shared/timer.js",
+        ),
+        js_case(
+            name = "FlightPlanner",
+            scripts = [
+                _JS + "RexBench/FlightPlanner/airways.js",
+                _ASSETS + "RexBench/FlightPlanner/waypoints.js",
+                _JS + "RexBench/FlightPlanner/flight_planner.js",
+                _JS + "RexBench/FlightPlanner/expectations.js",
+                _JS + "RexBench/FlightPlanner/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "OfflineAssembler",
+            scripts = [
+                _JS + "RexBench/OfflineAssembler/registers.js",
+                _JS + "RexBench/OfflineAssembler/instructions.js",
+                _JS + "RexBench/OfflineAssembler/ast.js",
+                _JS + "RexBench/OfflineAssembler/parser.js",
+                _JS + "RexBench/OfflineAssembler/file.js",
+                _JS + "RexBench/OfflineAssembler/LowLevelInterpreter.js",
+                _JS + "RexBench/OfflineAssembler/LowLevelInterpreter32_64.js",
+                _JS + "RexBench/OfflineAssembler/LowLevelInterpreter64.js",
+                _JS + "RexBench/OfflineAssembler/InitBytecodes.js",
+                _JS + "RexBench/OfflineAssembler/expected.js",
+                _JS + "RexBench/OfflineAssembler/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "UniPoker",
+            scripts = [
+                _JS + "RexBench/UniPoker/poker.js",
+                _JS + "RexBench/UniPoker/expected.js",
+                _JS + "RexBench/UniPoker/benchmark.js",
+            ],
+            seed_template = "shared/seed.js.in",
+        ),
+        js_case(
+            name = "validatorjs",
+            scripts = [
+                _JS + "validatorjs/dist/bundle.es6.min.js",
+                _JS + "validatorjs/benchmark.js",
+            ],
+            setup = "validatorjs/setup.js",
+        ),
+        js_case(
+            name = "hash-map",
+            scripts = [_JS + "simple/hash-map.js"],
+        ),
+        js_case(
+            name = "doxbee-promise",
+            run = "shared/doxbee.js",
+            scripts = [_JS + "simple/doxbee-promise.js"],
+        ),
+        js_case(
+            name = "doxbee-async",
+            run = "shared/doxbee.js",
+            scripts = [_JS + "simple/doxbee-async.js"],
+        ),
+        # Breadth-first search on the four-neighbour grid gives distance 446.
+        js_case(
+            name = "ai-astar",
+            run = "ai-astar/run.js",
+            scripts = [_JS + "SeaMonster/ai-astar.js"],
+        ),
+        # Expected pixels come from scalar per-channel convolution with binary32
+        # coefficients and scratch.
+        js_case(
+            name = "gaussian-blur",
+            run = "gaussian-blur/run.js",
+            scripts = [_JS + "SeaMonster/gaussian-blur.js"],
+        ),
+        js_case(
+            name = "stanford-crypto-aes",
+            scripts = [
+                _JS + "SeaMonster/sjlc.js",
+                _JS + "SeaMonster/stanford-crypto-aes.js",
+            ],
+        ),
+        js_case(
+            name = "stanford-crypto-pbkdf2",
+            scripts = [
+                _JS + "SeaMonster/sjlc.js",
+                _JS + "SeaMonster/stanford-crypto-pbkdf2.js",
+            ],
+        ),
+        js_case(
+            name = "stanford-crypto-sha256",
+            scripts = [
+                _JS + "SeaMonster/sjlc.js",
+                _JS + "SeaMonster/stanford-crypto-sha256.js",
+            ],
+        ),
+        js_case(
+            name = "json-stringify-inspector",
+            run = "json-stringify-inspector/run.js",
+            scripts = [
+                _ASSETS + "SeaMonster/inspector-json-payload.js",
+                _JS + "SeaMonster/json-stringify-inspector.js",
+            ],
+        ),
+        js_case(
+            name = "json-parse-inspector",
+            run = "json-parse-inspector/run.js",
+            scripts = [
+                _ASSETS + "SeaMonster/inspector-json-payload.js",
+                _JS + "SeaMonster/json-parse-inspector.js",
+            ],
+        ),
+        # Retain Browserify's module handle to inspect each signature. Signing the
+        # 32-byte message with the fixture's key in Python's cryptography library
+        # gives the expected signature.
+        js_case(
+            name = "bigint-noble-ed25519",
+            run = "bigint-noble-ed25519/run.js.in",
+            scripts = [
+                _JS + "bigint/noble-ed25519-bundle.js",
+                _JS + "bigint/noble-benchmark.js",
+            ],
+            seed = True,
+            shim = _JS + "bigint/web-crypto-sham.js",
+            wrapper = "bigint-noble-ed25519/setup.js.in",
+        ),
+        js_case(
+            name = "proxy-mobx",
+            run = "shared/proxy.js",
+            scripts = [
+                _JS + "proxy/common.js",
+                _JS + "proxy/mobx-bundle.js",
+                _JS + "proxy/mobx-benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "proxy-vue",
+            run = "shared/proxy.js",
+            scripts = [
+                _JS + "proxy/common.js",
+                _JS + "proxy/vue-bundle.js",
+                _JS + "proxy/vue-benchmark.js",
+            ],
+        ),
+        preloaded_case(
+            name = "mobx-startup",
+            check = "shared/validate.js",
+            preload = {
+                "BUNDLE": _JS + "mobx/dist/bundle.es6.min.js",
+            },
+            scripts = [
+                _JS + "utils/StartupBenchmark.js",
+                _JS + "mobx/benchmark.js",
+            ],
+        ),
+        preloaded_case(
+            name = "jsdom-d3-startup",
+            check = "shared/validate.js",
+            preload = {
+                "BUNDLE": _JS + "jsdom-d3-startup/dist/bundle.min.js",
+                "US_DATA": _JS + "jsdom-d3-startup/data/counties-albers-10m.json",
+                "AIRPORTS": _JS + "jsdom-d3-startup/data/airports.csv",
+            },
+            scheduling = "shared/scheduling.js",
+            scripts = [
+                _JS + "utils/StartupBenchmark.js",
+                _JS + "jsdom-d3-startup/benchmark.js",
+            ],
+        ),
+        preloaded_case(
+            name = "web-ssr",
+            check = "shared/validate.js",
+            preload = {
+                "BUNDLE": _JS + "web-ssr/dist/bundle.min.js",
+            },
+            scripts = [
+                _JS + "utils/StartupBenchmark.js",
+                _JS + "web-ssr/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "raytrace-public-class-fields",
+            scripts = [_JS + "class-fields/raytrace-public-class-fields.js"],
+        ),
+        js_case(
+            name = "raytrace-private-class-fields",
+            scripts = [_JS + "class-fields/raytrace-private-class-fields.js"],
+        ),
+        # The noEmit fixture combines DOM and Web Worker declarations, omits Node's
+        # process and imports immerClass from a table keyed by immerclass. Compiling
+        # its 118 files separately with TypeScript 5.9.3 reproduced the bundled
+        # 5.9.2 diagnostic count and hash, including positions.
+        preloaded_case(
+            name = "typescript-lib",
+            check = "typescript-lib/check.js",
+            iteration = "typescript-lib/iteration.js",
+            preload = {
+                "tsconfig": _JS + "TypeScript/src/gen/immer-tiny/actually-a-type-script-config-please-dont-firewall-me.json",
+                "files": _JS + "TypeScript/src/gen/immer-tiny/files.json",
+            },
+            scripts = [
+                _JS + "TypeScript/src/mock/sys.js",
+                _JS + "TypeScript/dist/bundle.js",
+                _JS + "TypeScript/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "async-fs",
+            run = "async-fs/run.js.in",
+            scripts = [_JS + "generators/async-file-system.js"],
+            seed_template = "shared/seed.js.in",
+        ),
+        js_case(
+            name = "sync-fs",
+            scripts = [_JS + "generators/sync-file-system.js"],
+            seed_template = "shared/seed.js.in",
+        ),
+        js_case(
+            name = "lazy-collections",
+            scripts = [_JS + "generators/lazy-collections.js"],
+        ),
+        js_case(
+            name = "js-tokens",
+            scripts = [_JS + "generators/js-tokens.js"],
+        ),
+        js_case(
+            name = "threejs",
+            run = "threejs/run.js.in",
+            scripts = [
+                _JS + "threejs/three.js",
+                _JS + "threejs/benchmark.js",
+            ],
+            seed = True,
+        ),
+        # Upstream checks the result in runIteration.
+        preloaded_case(
+            name = "babylonjs-startup-es6",
+            check = "shared/complete.js",
+            preload = {
+                "BUNDLE": _JS + "babylonjs/dist/bundle.es6.min.js",
+            },
+            scheduling = "shared/scheduling.js",
+            scripts = [
+                _JS + "utils/StartupBenchmark.js",
+                _JS + "babylonjs/benchmark/startup.js",
+            ],
+        ),
+        # Upstream checks the result in runIteration.
+        preloaded_case(
+            name = "babylonjs-scene-es6",
+            check = "shared/complete.js",
+            preload = {
+                "PARTICLES_BLOB": _JS + "babylonjs/data/particles.json",
+                "PIRATE_FORT_BLOB": _JS + "babylonjs/data/pirateFort.glb",
+                "CANNON_BLOB": _JS + "babylonjs/data/cannon.glb",
+            },
+            scheduling = "shared/scheduling.js",
+            scripts = [
+                _JS + "babylonjs/dist/bundle.es6.min.js",
+                _JS + "babylonjs/benchmark/scene.js",
+            ],
+        ),
+        wsl_case(
+            name = "WSL",
+            run = "WSL/run.js",
+        ),
+        preloaded_case(
+            name = "prismjs-startup-es6",
+            check = "shared/validate.js",
+            preload = {
+                "BUNDLE": _JS + "prismjs/dist/bundle.es6.min.js",
+                "SAMPLE_CPP": _JS + "prismjs/data/sample.cpp",
+                "SAMPLE_CSS": _JS + "prismjs/data/sample.css",
+                "SAMPLE_HTML": _JS + "prismjs/data/sample.html",
+                "SAMPLE_JS": _JS + "prismjs/data/sample.js",
+                "SAMPLE_JSON": _JS + "prismjs/data/sample.json",
+                "SAMPLE_MD": _JS + "prismjs/data/sample.md",
+                "SAMPLE_PY": _JS + "prismjs/data/sample.py",
+                "SAMPLE_SQL": _JS + "prismjs/data/sample.sql",
+                "SAMPLE_TS": _JS + "prismjs/data/sample.ts",
+            },
+            scripts = [
+                _JS + "utils/StartupBenchmark.js",
+                _JS + "prismjs/benchmark.js",
+            ],
+        ),
+        js_case(
+            name = "3d-cube-SP",
+            scripts = [_JS + "SunSpider/3d-cube.js"],
+        ),
+        js_case(
+            name = "3d-raytrace-SP",
+            scripts = [_JS + "SunSpider/3d-raytrace.js"],
+        ),
+        js_case(
+            name = "base64-SP",
+            scripts = [_JS + "SunSpider/base64.js"],
+        ),
+        js_case(
+            name = "crypto-aes-SP",
+            scripts = [_JS + "SunSpider/crypto-aes.js"],
+        ),
+        js_case(
+            name = "crypto-md5-SP",
+            scripts = [_JS + "SunSpider/crypto-md5.js"],
+        ),
+        js_case(
+            name = "crypto-sha1-SP",
+            scripts = [_JS + "SunSpider/crypto-sha1.js"],
+        ),
+        # Upstream XORs eight identical UTC hashes. Check each hash before it
+        # cancels.
+        js_case(
+            name = "date-format-tofte-SP",
+            date_hash = 319437896,
+            scripts = [_JS + "SunSpider/date-format-tofte.js"],
+        ),
+        # Upstream XORs eight identical UTC hashes. Check each hash before it
+        # cancels.
+        js_case(
+            name = "date-format-xparb-SP",
+            date_hash = 895433800,
+            scripts = [_JS + "SunSpider/date-format-xparb.js"],
+        ),
+        js_case(
+            name = "n-body-SP",
+            scripts = [_JS + "SunSpider/n-body.js"],
+        ),
+        js_case(
+            name = "regex-dna-SP",
+            scripts = [_JS + "SunSpider/regex-dna.js"],
+        ),
+        js_case(
+            name = "string-unpack-code-SP",
+            scripts = [_JS + "SunSpider/string-unpack-code.js"],
+        ),
+        js_case(
+            name = "tagcloud-SP",
+            scripts = [_JS + "SunSpider/tagcloud.js"],
+        ),
+        web_tooling_case(
+            name = "acorn-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/acorn.bundle.js",
+            check = "acorn-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "babel-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/babel.bundle.js",
+            check = "babel-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "babel-minify-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/babel-minify.bundle.js",
+            check = "babel-minify-wtb/check.js",
+        ),
+        # The bundle discards the AST. Retain it so the check can observe the parsed
+        # length and body.
+        web_tooling_case(
+            name = "babylon-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/babylon.bundle.js",
+            check = "babylon-wtb/check.js",
+            match = "babylon-wtb/match.raw.js",
+            replacement = "babylon-wtb/replacement.raw.js",
+        ),
+        web_tooling_case(
+            name = "chai-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/chai.bundle.js",
+            check = "chai-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "espree-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/espree.bundle.js",
+            check = "espree-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "esprima-next-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/esprima-next.bundle.js",
+            check = "esprima-next-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "postcss-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/postcss.bundle.js",
+            check = "postcss-wtb/check.js",
+        ),
+        web_tooling_case(
+            name = "prettier-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/prettier.bundle.js",
+            check = "prettier-wtb/check.js",
+        ),
+        # The bundled consumer requires Wasm. The workload ships an earlier
+        # JavaScript implementation in one of its fixture maps.
+        web_tooling_case(
+            name = "source-map-wtb",
+            bundle = _JS + "web-tooling-benchmark/dist/source-map.bundle.js",
+            check = "source-map-wtb/check.js",
+            match = "source-map-wtb/match.raw.js",
+            note = "source-map 0.5.7 JS consumer",
+            replacement = "source-map-wtb/replacement.raw.js",
+            setup = "source-map-wtb/setup.js",
+        ),
+    ],
+    defaults = ["richards"],
+    suite = "jetstream3",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/jetstream3:__pkg__"],
+)

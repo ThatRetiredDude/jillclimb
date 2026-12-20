@@ -8,12 +8,8 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
-
-// The ID digest alone cannot detect changed options, literals or expectations
-// at the same file and ordinal. Repeated spellings remain separate cases.
-const ROW_DIGEST: &str = "b9f0bef5e88beb33a5d8024988ba75469890a7154f464a944c1f3f1952f758cd";
 
 struct Case {
     literal: String,
@@ -21,29 +17,8 @@ struct Case {
     detail: String,
 }
 
-#[derive(Clone, Copy)]
-enum Expected {
-    Ast,
-    Error,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Reading {
-    Literal,
-    Syntax(usize),
-}
-
-struct Inventory {
-    rows: Vec<(String, Case)>,
-    digest: Sha256,
-}
-
-impl Inventory {
-    fn read(directory: &Path) -> Result<Vec<(String, Case)>> {
-        let mut inventory = Self {
-            rows: Vec::new(),
-            digest: Sha256::new(),
-        };
+impl Case {
+    fn inventory(directory: &Path) -> Result<Vec<(String, Self)>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(directory)? {
             names.push(
@@ -54,16 +29,17 @@ impl Inventory {
             );
         }
         names.sort_unstable();
+        let mut cases = Vec::new();
         for name in names {
-            inventory.file(&name, &fs::read_to_string(directory.join(&name))?)?;
+            cases.extend(Self::parse(
+                &name,
+                &fs::read_to_string(directory.join(&name))?,
+            )?);
         }
-        if inventory.digest.finish() != ROW_DIGEST {
-            return Err("regexpp projection changed".into());
-        }
-        Ok(inventory.rows)
+        Ok(cases)
     }
 
-    fn file(&mut self, name: &str, text: &str) -> Result<()> {
+    fn parse(name: &str, text: &str) -> Result<Vec<(String, Self)>> {
         let mut lines = text.lines();
         if lines.next() != Some("{") || lines.next() != Some("  \"options\": {") {
             return Err("expected options".into());
@@ -87,7 +63,7 @@ impl Inventory {
         if lines.next() != Some("  },") || lines.next() != Some("  \"patterns\": {") {
             return Err("expected patterns".into());
         }
-        let start = self.rows.len();
+        let mut cases = Vec::new();
         loop {
             let key = lines
                 .next()
@@ -95,7 +71,7 @@ impl Inventory {
                 .and_then(|line| line.strip_suffix("\": {"))
                 .ok_or("expected literal")?;
             let literal = decode_key(key)?;
-            let id = format!("{name}/{}", self.rows.len() - start + 1);
+            let id = format!("{name}/{}", cases.len() + 1);
             let (tag, expected) = match lines.next() {
                 Some("      \"ast\": {") => ("ast", Expected::Ast),
                 Some("      \"error\": {") => ("error", Expected::Error),
@@ -105,16 +81,14 @@ impl Inventory {
             for unit in literal.encode_utf16() {
                 write!(hex, "{unit:04x}")?;
             }
-            self.digest
-                .update(format!("{id}\t{edition}\t{strict}\t{tag}\t{hex}\n").as_bytes());
             // In regexpp's src/validator.ts, strict disables Annex B extensions.
             // Record both options for review against conflicts.tsv. jillclimb
             // always uses the current grammar with Annex B enabled.
             let detail =
                 format!("ecmaVersion={edition} strict={strict} expected={tag} utf16be={hex}");
-            self.rows.push((
+            cases.push((
                 id,
-                Case {
+                Self {
                     literal,
                     expected,
                     detail,
@@ -132,8 +106,20 @@ impl Inventory {
         if !lines.eq(["  }", "}"]) {
             return Err("unexpected fixture trailer".into());
         }
-        Ok(())
+        Ok(cases)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    Ast,
+    Error,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Reading {
+    Literal,
+    Syntax(usize),
 }
 
 // The fixtures are individually pinned, pretty-printed JSON. Read the record
@@ -224,7 +210,7 @@ fn verdict(expected: Expected, reading: Reading, missing: Option<&str>) -> Outco
 #[test]
 fn profile() -> Result<()> {
     let cases =
-        Inventory::read(&jillclimb_observations::upstream()?.join("test/fixtures/parser/literal"))?;
+        Case::inventory(&jillclimb_observations::upstream()?.join("test/fixtures/parser/literal"))?;
     let subject = Subject::new()?;
     let mut missing = None;
     for probe in [

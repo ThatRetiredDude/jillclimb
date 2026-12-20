@@ -1,0 +1,8 @@
+JetStream.dynamicImport = async function(key) { 'use strict';
+if (key === 'transformersJsModule') return (() => { const moduleMeta = {url: './@transformersJsModule.path@'};
+@transformersJsModule.body@
+return {env: __webpack_exports__env, pipeline: __webpack_exports__pipeline}; })();
+if (key === 'onnxJsModule') return (() => { const moduleMeta = {url: './@onnxJsModule.path@'};
+@onnxJsModule.body@
+return {default: ortWasmThreaded}; })();
+throw Error('Unexpected module: ' + key); };

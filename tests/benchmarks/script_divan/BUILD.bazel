@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "script_divan",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "//jillclimb",
+        "//tests/benchmarks",
+        "//tests/benchmarks/benchmark_corpus",
+        "//tests/benchmarks/benchmark_plan",
+        "//tests/benchmarks/checked_divan",
+        "@crates//divan",
+    ],
+)

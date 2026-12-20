@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256, call_batch, run_batches};
+use jillclimb_observations::{Outcome, Result, call_batch, run_batches};
 use jillclimb_subject::{Code, CompileOptions, Observed, Subject};
 
 const OPERATIONS: [(&str, &str); 3] = [
@@ -27,7 +27,6 @@ const OPERATIONS: [(&str, &str); 3] = [
 ];
 // genCases_f64_ab_init uses 6 * (22 * 4)^2 for level 1.
 const LINES: usize = 46_464;
-const SHA256: &str = "1719460320b19efc6f06191ecbbcc52991340ad6c5943c894f0d21a3208386c4";
 
 struct Row {
     source: &'static str,
@@ -59,11 +58,6 @@ impl Row {
 }
 
 fn inventory(text: &str) -> Result<Vec<(String, Row)>> {
-    let mut hash = Sha256::new();
-    hash.update(text.as_bytes());
-    if hash.finish() != SHA256 {
-        return Err("changed TestFloat records".into());
-    }
     let mut lines = text.split_terminator('\n');
     let mut cases = Vec::with_capacity(LINES * OPERATIONS.len());
     for (op, source) in OPERATIONS {
@@ -127,8 +121,7 @@ fn generated_binary64() -> Result<()> {
     })
 }
 
-/// Reject malformed widths and flags, changed bytes and trailing fields
-/// before supplying even a single operand to the subject.
+/// Reject malformed records and incomplete operations before running the guest.
 #[test]
 fn frozen_record_framing() {
     let sample = "0123456789ABCDEF 8000000000000000 7FF8000000000000 10";

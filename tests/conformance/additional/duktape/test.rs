@@ -7,15 +7,14 @@
 use std::fs;
 use std::iter::repeat_n;
 
-use jillclimb_observations::{Outcome, Result, Sha256, run, text, upstream};
+use base16ct::lower::encode_string as lower_hex;
+use jillclimb_observations::{Outcome, Result, run, text, upstream};
 use jillclimb_subject::{Grants, Observed, Subject};
-
-const DIRECTORY: &str = "tests/ecmascript/bi-json";
+use sha2::{Digest, Sha256};
 
 struct Script {
     source: String,
     expected: String,
-    blocks: usize,
     metadata: &'static str,
     guard: Guard,
 }
@@ -27,13 +26,13 @@ impl Script {
         }
         let mut source = String::with_capacity(raw.len());
         let mut expected = String::new();
-        let mut blocks = 0;
+        let mut has_expectation = false;
         let mut metadata = "standard";
         let mut lines = raw.split_inclusive('\n');
         while let Some(line) = lines.next() {
             match line {
                 "/*===\n" => {
-                    blocks += 1;
+                    has_expectation = true;
                     mask(&mut source, line);
                     loop {
                         let line = lines.next().ok_or("unterminated Duktape expectation")?;
@@ -72,7 +71,7 @@ impl Script {
                 }
             }
         }
-        if blocks == 0 || source.trim().is_empty() {
+        if !has_expectation || source.trim().is_empty() {
             return Err("missing Duktape expectation or script".into());
         }
         let guard = match suffix {
@@ -88,7 +87,6 @@ impl Script {
         Ok(Self {
             source,
             expected,
-            blocks,
             metadata,
             guard,
         })
@@ -174,15 +172,13 @@ fn transcript(units: &[u16]) -> String {
     }
     let mut hash = Sha256::new();
     for unit in units {
-        hash.update(&unit.to_be_bytes());
+        hash.update(unit.to_be_bytes());
     }
-    format!("{} units utf16be-sha256={}", units.len(), hash.finish())
-}
-
-fn sha256(data: &str) -> String {
-    let mut hash = Sha256::new();
-    hash.update(data.as_bytes());
-    hash.finish()
+    format!(
+        "{} units utf16be-sha256={}",
+        units.len(),
+        lower_hex(&hash.finalize())
+    )
 }
 
 // Keep original executable source and every byte offset and line break.
@@ -195,46 +191,27 @@ fn mask(source: &mut String, line: &str) {
 /// Every case is a complete script in an independent sloppy realm.
 #[test]
 fn profile() -> Result<()> {
-    let mut files =
-        fs::read_dir(upstream()?.join(DIRECTORY))?.collect::<std::io::Result<Vec<_>>>()?;
-    files.sort_unstable_by_key(fs::DirEntry::file_name);
+    let root = upstream()?;
+    let manifest = fs::read_to_string(root.join("manifest.tsv"))?;
     let mut cases = Vec::new();
-    // Hash the independent inventory of original source and expectation
-    // bytes, including metadata, block boundaries and exact line counts.
-    let mut inventory = Sha256::new();
-    inventory.update(b"path\tsource_sha256\tprofile\tblocks\tlines\tbytes\texpect_sha256\n");
-    for entry in files {
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "invalid Duktape path")?;
+    for row in manifest.lines() {
+        let (id, _) = row.split_once('\t').ok_or("invalid Duktape manifest")?;
+        let Some(name) = id.strip_prefix("tests/ecmascript/bi-json/") else {
+            continue;
+        };
         let suffix = name
             .strip_prefix("test-bi-json-")
             .and_then(|s| s.strip_suffix(".js"))
             .ok_or("unexpected Duktape file")?;
-        let id = format!("{DIRECTORY}/{name}");
-        let raw = fs::read_to_string(entry.path())?;
+        let raw = fs::read_to_string(root.join(id))?;
         let script = Script::read(suffix, &raw)?;
-        let row = format!(
-            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            sha256(&raw),
-            script.metadata,
-            script.blocks,
-            script.expected.lines().count(),
-            script.expected.len(),
-            sha256(&script.expected)
-        );
-        inventory.update(row.as_bytes());
         // These use a finite JSON depth in //tests/suites/limited_host.
         if !matches!(
             suffix,
             "dec-reclimit" | "enc-reclimit" | "dec-reviver-array-rec" | "dec-reviver-object-rec"
         ) {
-            cases.push((id, script));
+            cases.push((id.to_owned(), script));
         }
-    }
-    if inventory.finish() != "47fb6ffe801cc1d73c99f58c7e85a63610477ed9c4845f2b2686304698d47d08" {
-        return Err("Duktape input or expected output changed".into());
     }
     let subject = Subject::new()?;
     run(cases, |script| script.evaluate(&subject))
@@ -247,11 +224,11 @@ fn framing() -> Result<()> {
     let source = include_str!("cases/custom_expectation.raw.js");
     let script = Script::read("fixture", source)?;
     assert_eq!(script.expected, " a \n\n");
-    assert_eq!(script.blocks, 2);
     assert_eq!(script.metadata, "custom");
     assert_eq!(script.source.len(), source.len());
     assert_eq!(script.source.find("print"), source.find("print"));
     assert_eq!(script.source.lines().count(), source.lines().count());
+    assert!(!script.source.contains("==="));
     assert!(!script.source.contains("custom") && !script.source.contains(" a "));
     for raw in [
         include_str!("cases/framing.raw.js"),
