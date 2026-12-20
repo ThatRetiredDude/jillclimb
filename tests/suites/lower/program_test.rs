@@ -4,7 +4,7 @@
 
 use jillclimb::{
     Budget, CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource,
-    Value, compile, parse,
+    SourceSite, Value, compile, compile_with_sites, parse,
 };
 use jillclimb_bytecode::{
     Condition, Constant, ConstantId, Declaration, FunctionId, FunctionKind, Instruction, Register,
@@ -904,6 +904,39 @@ fn checked_emission_keeps_the_full_work_boundary() {
         assert!(expected.identical(&Local, &mut budget, &actual).unwrap());
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&actual)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// For `new f()`, counting the site costs one unit. Recording its location
+/// also pays for the scan from the end of the callee to the end of the call.
+#[test]
+fn mapped_emission_charges_only_for_work_performed() {
+    let source = include_str!("program_cases/mismatched_syntax_roles_3.raw.js");
+    let options = CompileOptions::default();
+    let mut policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    {
+        let mut parsed = run(jillclimb_parsed::parse(
+            &Local,
+            &mut budget,
+            source,
+            options,
+        ))
+        .unwrap();
+        run(parsed.input().unwrap().lower()).unwrap();
+    }
+    let count_only = budget.used(Resource::CompileWork) + 1;
+    let mut slots = [SourceSite::default()];
+    for (capacity, work) in [(0, count_only), (1, count_only + "()".len())] {
+        let sites = &mut slots[..capacity];
+        policy.set(Resource::CompileWork, Limit::Finite(work - 1));
+        assert!(matches!(
+            run(compile_with_sites(&Local, source, options, &policy, sites)),
+            Err(CompileError::Fault(Fault::Exhausted(Resource::CompileWork)))
+        ));
+        policy.set(Resource::CompileWork, Limit::Finite(work));
+        let mapped = run(compile_with_sites(&Local, source, options, &policy, sites)).unwrap();
+        assert_eq!(mapped.sites_needed(), 1);
     }
 }
 

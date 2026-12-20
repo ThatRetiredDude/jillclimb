@@ -1,11 +1,7 @@
 //! Compile once and asynchronously execute verified instructions in isolated realms.
 #![no_std]
 
-use core::error::Error;
-use core::fmt;
 use core::pin::pin;
-
-use jillclimb_parser::ParseError;
 
 pub use climb_fuel_pump::{FuelLock, FuelPump, FuelTicket, GrantError};
 pub use jillclimb_bigint_store::BigIntHost;
@@ -59,7 +55,7 @@ pub use jillclimb_module_graph::{
     ModuleResolution, ModuleSlot, ReferrerId, module_specifier,
 };
 pub use jillclimb_module_state::{ModuleStateHost, ModuleStateSlot};
-pub use jillclimb_parsed::{LowerAccess, LowerFrame, LowerHost};
+pub use jillclimb_parsed::{CompileError, LowerAccess, LowerFrame, LowerHost};
 pub use jillclimb_parser::{
     GrammarAccess, GrammarSyntax, Kind, LiteralSyntax, Node, NodeHost, ParseFrame, ParseFrameHost,
     ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, SyntaxCause, Tree,
@@ -81,6 +77,7 @@ pub use jillclimb_snapshot::{
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, SuspensionHost};
 pub use jillclimb_text_module::TextModule;
+pub use jillclimb_trace_display::{MappedProgram, SourceSite, TraceDisplay, compile_with_sites};
 pub use jillclimb_value::{BigIntId, ModuleIdentity, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
     BigIntHandle, ErrorLabel, ExceptionTrace, ExecutionError, GlobalBinding, GuestFrame, Lock,
@@ -88,75 +85,6 @@ pub use jillclimb_vm::{
     StringHandle, SymbolHandle, Timeout, UnhandledRejections, ValueHandle,
 };
 pub use jillclimb_vm_call::Activation;
-
-#[derive(Debug)]
-pub enum CompileError<E> {
-    /// UTF-8 byte offset of a syntax or early error. For a rejected
-    /// literal token, this identifies its opening delimiter.
-    Syntax {
-        offset: usize,
-        /// The cause reported by the rejecting scanner or grammar.
-        cause: Option<SyntaxCause>,
-    },
-    Fault(Fault<E>),
-}
-
-impl<E> From<Fault<E>> for CompileError<E> {
-    fn from(error: Fault<E>) -> Self {
-        Self::Fault(error)
-    }
-}
-
-impl<E> From<ParseError<E>> for CompileError<E> {
-    fn from(error: ParseError<E>) -> Self {
-        match error {
-            ParseError::Syntax(offset) => Self::Syntax {
-                offset,
-                cause: None,
-            },
-            ParseError::Grammar { offset, cause } => Self::Syntax {
-                offset,
-                cause: Some(SyntaxCause::Grammar(cause)),
-            },
-            ParseError::Literal { offset, cause } => Self::Syntax {
-                offset,
-                cause: Some(SyntaxCause::Literal(cause)),
-            },
-            ParseError::RegExp { offset, cause } => Self::Syntax {
-                offset,
-                cause: Some(SyntaxCause::RegExp(cause)),
-            },
-            ParseError::Fault(error) => Self::Fault(error),
-        }
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for CompileError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Syntax { offset, cause } => {
-                write!(f, "JavaScript syntax error at byte {offset}")?;
-                if let Some(reason) = cause {
-                    write!(f, ": {reason}")?;
-                }
-                Ok(())
-            }
-            Self::Fault(error) => error.fmt(f),
-        }
-    }
-}
-
-impl<E: Error + 'static> Error for CompileError<E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Fault(error) => Some(error),
-            Self::Syntax { cause: None, .. } => None,
-            Self::Syntax {
-                cause: Some(cause), ..
-            } => Some(cause.error()),
-        }
-    }
-}
 
 /// Compile under fresh per-compilation limits. The result owns its storage
 /// and does not borrow the source, host, or compilation budget.
@@ -169,13 +97,11 @@ pub async fn compile<H>(
 where
     H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
 {
-    let mut budget = Budget::new(policy);
-    let mut tree = pin!(jillclimb_parsed::parse(host, &mut budget, source, options)).await?;
-    let input = tree.input().map_err(Fault::widen)?;
-    let program = pin!(input.lower()).await?;
-    drop(tree);
-    budget.poll(host).map_err(Stop::fault)?;
-    Ok(program.into_top_level().ok_or(Fault::InvalidState)?)
+    let (program, _) = pin!(jillclimb_parsed::compile(
+        host, source, options, policy, None
+    ))
+    .await?;
+    Ok(program)
 }
 
 /// Parse and check early errors for tools that inspect syntax without execution.

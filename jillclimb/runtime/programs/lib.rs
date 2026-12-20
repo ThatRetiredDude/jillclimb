@@ -307,7 +307,15 @@ impl<H: ProgramHost> Programs<H> {
     /// Host-installed adapter frames forward the active script or module.
     /// Detached guest code instead ends the lookup with no referrer.
     pub fn is_adapter(&self, id: CodeId) -> Result<bool, Fault<H::Error>> {
-        Ok(matches!(self.slot(id)?.record.origin(), Origin::Adapter))
+        Ok(self.guest_serial(id)?.is_none())
+    }
+
+    /// Identify the exact guest program within this realm. The serial
+    /// survives compaction and distinguishes eval code from its referrer.
+    /// Host-installed adapters have no guest serial.
+    pub fn guest_serial(&self, id: CodeId) -> Result<Option<u64>, Fault<H::Error>> {
+        let slot = self.slot(id)?;
+        Ok((!matches!(slot.record.origin(), Origin::Adapter)).then_some(slot.serial))
     }
 
     /// Resolve a defining program to the only identity a job may retain.

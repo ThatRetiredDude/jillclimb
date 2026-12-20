@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__pkg__",
         "//jillclimb/runtime/dynamic:__pkg__",
+        "//jillclimb/runtime/trace_display:__pkg__",
         "//tests/suites/lower:__pkg__",
     ],
     deps = [

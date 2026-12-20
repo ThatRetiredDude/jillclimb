@@ -16,6 +16,8 @@ use jillclimb_policy::{Budget, Fault};
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
 use jillclimb_utf16::SourceText;
 
+pub use jillclimb_lower_core::SourceSite;
+
 /// Each lowering crate owns its steps. Store the destination in the same
 /// variant so wide aligned steps do not add padding to every frame.
 macro_rules! steps {
@@ -126,6 +128,22 @@ pub async fn lower<'s, H>(
 where
     H: LowerAccess,
 {
+    let (program, _) = pin!(lower_with_sites(host, budget, source, options, nodes, None)).await?;
+    Ok(program)
+}
+
+/// Return the number of sites visited, including sites that did not fit in the buffer.
+pub async fn lower_with_sites<'s, H>(
+    host: &H,
+    budget: &mut Budget,
+    source: impl Into<SourceText<'s>> + Send,
+    options: CompileOptions,
+    nodes: &[Node],
+    sites: Option<&mut [SourceSite]>,
+) -> Result<(Program<H::BytecodeBuffer>, usize), Fault<H::CodeError>>
+where
+    H: LowerAccess,
+{
     let tree = pin!(jillclimb_lower_core::Postorder::read(
         host,
         budget,
@@ -152,6 +170,7 @@ where
     let mut sizing = Pass::<Builder<H, &mut [u8]>, _>::new(host, &mut memory, tree, frames, None);
     start(&mut sizing).map_err(Fault::widen)?;
     let (layout, sections) = pin!(sizing.run(resume)).await.map_err(Fault::widen)?;
+    let mut needed = 0;
     let staged = pin!(Builder::assemble(
         host,
         AssemblyLayout::current(&mut memory, layout),
@@ -159,7 +178,8 @@ where
         tree.options(),
         sections,
         async |budget, builder| {
-            let mut emission = Pass::new(host, budget, tree, frames, Some(builder));
+            let mut emission =
+                Pass::new(host, budget, tree, frames, Some(builder)).with_sites(sites, &mut needed);
             start(&mut emission).map_err(Fault::widen)?;
             pin!(emission.run(resume)).await.map_err(Fault::widen)?;
             Ok::<_, Fault<H::CodeError>>(())
@@ -168,7 +188,7 @@ where
     .await?;
     // Host destructors may unwind or cancel after successful verification.
     drop(storage);
-    staged.finish()
+    Ok((staged.finish()?, needed))
 }
 
 /// Both passes operate on reserved storage. Widen their faults at the
@@ -282,6 +302,7 @@ where
         Task::Pattern(id, mode) => jillclimb_lower_pattern::start(pass, dst, id, mode)?,
         Task::Return => jillclimb_lower_stmt::return_value(pass, dst)?,
         Task::Leave(exit) => exit.emit(pass)?,
+        Task::Throw(child) => pass.emit_at(child, Instruction::Throw { src: dst })?,
         Task::Emit(instruction) => {
             pass.emit(instruction)?;
         }
@@ -405,7 +426,7 @@ where
     if matches!(node.kind, Kind::ExpressionStatement | Kind::Throw) {
         let child = node.first_child.ok_or(Fault::InvalidState)?;
         if node.kind == Kind::Throw {
-            pass.push(dst, Task::Emit(Instruction::Throw { src: dst }))?;
+            pass.push(dst, Task::Throw(child))?;
         } else if pass.in_function() {
             return pass.push(dst, Task::Discard(child));
         }

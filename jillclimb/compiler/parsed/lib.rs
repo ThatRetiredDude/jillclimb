@@ -3,15 +3,17 @@
 #![forbid(unsafe_code)]
 
 use core::convert::Infallible;
+use core::error::Error;
+use core::fmt;
 use core::future::Future;
 use core::pin::pin;
 
-use jillclimb_bytecode::{CompileOptions, Goal, Program, TopLevelGoal, TopLevelOptions};
-use jillclimb_parser::{EvalScope, Node, ParseError, ParseHost, Tree};
-use jillclimb_policy::{Budget, Fault, Reservation, Resource, Stop};
+use jillclimb_bytecode::{CompileOptions, Goal, Program, TopLevel, TopLevelGoal, TopLevelOptions};
+use jillclimb_parser::{EvalScope, GrammarAccess, Node, ParseError, ParseHost, SyntaxCause, Tree};
+use jillclimb_policy::{Budget, Fault, Policy, Reservation, Resource, Stop};
 use jillclimb_utf16::SourceText;
 
-pub use jillclimb_lower::{LowerAccess, LowerFrame, LowerHost};
+pub use jillclimb_lower::{LowerAccess, LowerFrame, LowerHost, SourceSite};
 
 /// Until detachment, only the issuing task can borrow syntax for lowering.
 /// Its live syntax charge must contribute to the peak of both passes.
@@ -85,11 +87,120 @@ impl<H> Input<'_, H> {
             self.nodes,
         )
     }
+
+    fn lower_with_sites(
+        self,
+        sites: Option<&mut [SourceSite]>,
+    ) -> impl Future<Output = Result<ProgramAndSiteCount<H::BytecodeBuffer>, Fault<H::CodeError>>> + Send
+    where
+        H: LowerAccess,
+    {
+        jillclimb_lower::lower_with_sites(
+            self.host,
+            self.budget,
+            self.source,
+            self.options,
+            self.nodes,
+            sites,
+        )
+    }
 }
+
+type ProgramAndSiteCount<B> = (Program<B>, usize);
 
 pub enum Generated {
     Script,
     Eval { strict: bool, scope: EvalScope },
+}
+
+#[derive(Debug)]
+pub enum CompileError<E> {
+    /// UTF-8 byte offset of a syntax or early error. For a rejected
+    /// literal token, this identifies its opening delimiter.
+    Syntax {
+        offset: usize,
+        /// The cause reported by the rejecting scanner or grammar.
+        cause: Option<SyntaxCause>,
+    },
+    Fault(Fault<E>),
+}
+
+impl<E> From<Fault<E>> for CompileError<E> {
+    fn from(error: Fault<E>) -> Self {
+        Self::Fault(error)
+    }
+}
+
+impl<E> From<ParseError<E>> for CompileError<E> {
+    fn from(error: ParseError<E>) -> Self {
+        match error {
+            ParseError::Syntax(offset) => Self::Syntax {
+                offset,
+                cause: None,
+            },
+            ParseError::Grammar { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(SyntaxCause::Grammar(cause)),
+            },
+            ParseError::Literal { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(SyntaxCause::Literal(cause)),
+            },
+            ParseError::RegExp { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(SyntaxCause::RegExp(cause)),
+            },
+            ParseError::Fault(error) => Self::Fault(error),
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for CompileError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax { offset, cause } => {
+                write!(f, "JavaScript syntax error at byte {offset}")?;
+                if let Some(reason) = cause {
+                    write!(f, ": {reason}")?;
+                }
+                Ok(())
+            }
+            Self::Fault(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for CompileError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fault(error) => Some(error),
+            Self::Syntax { cause: None, .. } => None,
+            Self::Syntax {
+                cause: Some(cause), ..
+            } => Some(cause.error()),
+        }
+    }
+}
+
+/// Compile a top-level program, optionally recording sites in instruction order.
+pub async fn compile<H>(
+    host: &H,
+    source: &str,
+    options: TopLevelOptions,
+    policy: &Policy,
+    sites: Option<&mut [SourceSite]>,
+) -> Result<(TopLevel<H::BytecodeBuffer>, usize), CompileError<H::GrammarError>>
+where
+    H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
+{
+    let mut budget = Budget::new(policy);
+    let mut tree = pin!(parse(host, &mut budget, source, options)).await?;
+    let input = tree.input().map_err(Fault::widen)?;
+    let (program, needed) = pin!(input.lower_with_sites(sites)).await?;
+    drop(tree);
+    budget.poll(host).map_err(Stop::fault)?;
+    let program = program.into_top_level().ok_or(Fault::InvalidState)?;
+    Ok((program, needed))
 }
 
 pub async fn parse<'a, 's, H>(

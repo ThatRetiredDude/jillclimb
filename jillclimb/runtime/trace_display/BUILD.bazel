@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "trace_display",
+    src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
+    visibility = ["//jillclimb:__pkg__"],
+    deps = [
+        "//jillclimb/compiler/parsed",
+        "//jillclimb/compiler/parser",
+        "//jillclimb/runtime/builtins/decimal",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/vm",
+    ],
+)

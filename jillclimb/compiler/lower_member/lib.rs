@@ -19,7 +19,7 @@ enum Operation {
     Suffix(Id, Role, Option<Target>),
     Property(Id, Role, Option<Target>),
     Arguments(Arguments),
-    List(Option<Id>, Cursor, CallKind, Register),
+    List(Option<Id>, Cursor, CallKind, Register, Id),
     Spread(Cursor),
     Template(Id, Register),
 }
@@ -33,6 +33,7 @@ enum Role {
 
 #[derive(Clone, Copy)]
 struct Arguments {
+    call: Id,
     invocation: Invocation,
     tagged: bool,
     guard: Option<Target>,
@@ -72,7 +73,10 @@ impl Arguments {
                 value: previous,
             })?;
         }
-        pass.push(dst, Step(Operation::List(self.next, list, kind, value)))
+        pass.push(
+            dst,
+            Step(Operation::List(self.next, list, kind, value, self.call)),
+        )
     }
 
     /// Store interleaved cooked and raw constants before lowering substitutions.
@@ -257,18 +261,24 @@ where
             }
             Ok(())
         }
-        Operation::List(next, list, kind, value) => {
+        Operation::List(next, list, kind, value, call) => {
             let Some(id) = next else {
-                pass.emit(Instruction::CallList {
-                    dst,
-                    callee: dst,
-                    list,
-                    kind,
-                })?;
+                pass.emit_at(
+                    call,
+                    Instruction::CallList {
+                        dst,
+                        callee: dst,
+                        list,
+                        kind,
+                    },
+                )?;
                 return pass.end_cursor();
             };
             let node = pass.node(id)?;
-            pass.push(dst, Step(Operation::List(node.next, list, kind, value)))?;
+            pass.push(
+                dst,
+                Step(Operation::List(node.next, list, kind, value, call)),
+            )?;
             if node.kind == Kind::Spread {
                 let operand = pass.take(id)?.first_child.ok_or(Fault::InvalidState)?;
                 pass.push(value, Step(Operation::Spread(list)))?;
@@ -308,7 +318,7 @@ where
                 return pass.push(args.last, Task::Node(id));
             }
             let count = args.count;
-            pass.emit(match args.invocation {
+            let instruction = match args.invocation {
                 Invocation::Construct => Instruction::Construct {
                     dst,
                     callee: dst,
@@ -330,8 +340,8 @@ where
                     callee: dst,
                     count,
                 },
-            })?;
-            Ok(())
+            };
+            pass.emit_at(args.call, instruction)
         }
     }
 }
@@ -375,9 +385,10 @@ where
     } else {
         None
     };
-    let next = pass.node(first)?.next;
+    let operand = pass.node(first)?;
+    let next = operand.next;
     if matches!(node.kind, Kind::Member | Kind::OptionalMember) {
-        if pass.node(first)?.kind == Kind::Super {
+        if operand.kind == Kind::Super {
             let receiver = if role == Role::Receiver {
                 pass.after(dst)?
             } else {
@@ -434,6 +445,7 @@ where
         (Invocation::Function, Role::Value, pass.after(dst)?)
     };
     let args = Arguments {
+        call: operand.parent.ok_or(Fault::InvalidState)?,
         invocation,
         tagged: node.kind == Kind::TaggedTemplate,
         guard,

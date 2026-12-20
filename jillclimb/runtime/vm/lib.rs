@@ -108,6 +108,7 @@ pub trait Runtime:
 /// snapshot or another operation that could compact the heap.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
+    name: Option<&'h str>,
     imports: Option<ImportGrant>,
     agent: Option<Agent<'h>>,
     template: Option<&'h Pristine<H>>,
@@ -301,6 +302,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.execution.budget.start_execution();
         Self {
             host,
+            name: None,
             imports,
             template: None,
             agent: None,
@@ -309,6 +311,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
             epochs: Epochs::new(),
             state: H::Lock::occupied(Slot::new(state)),
         }
+    }
+
+    /// Label top-level backtrace frames. Only the host can read this label.
+    /// Snapshots omit it so the restoring host can name each new instance.
+    pub const fn with_name(mut self, name: &'h str) -> Self {
+        self.name = Some(name);
+        self
+    }
+
+    /// The label set by [`Self::with_name`].
+    pub const fn name(&self) -> Option<&'h str> {
+        self.name
     }
 
     /// Export an idle realm. Store the returned checkpoint separately from
@@ -4234,17 +4248,21 @@ impl<'a> ExceptionTrace<'a> {
             return Ok(());
         }
         pin!(budget.charge_fuel(host, 1)).await?;
-        if let Some(code) = cursor.code
-            && programs.is_adapter(code)?
-        {
-            return Ok(());
-        }
+        let program = if let Some(code) = cursor.code {
+            let Some(serial) = programs.guest_serial(code)? else {
+                return Ok(());
+            };
+            Some(serial)
+        } else {
+            None
+        };
         let Some(frame) = self.frames.get_mut(self.count) else {
             self.omitted = true;
             return Ok(());
         };
         *frame = GuestFrame {
             instruction: cursor.pc.0,
+            program,
             function: cursor.function.map(|id| id.0),
             ..GuestFrame::default()
         };
@@ -4282,6 +4300,9 @@ impl<'a> ExceptionTrace<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct GuestFrame {
     pub instruction: u32,
+    /// Defining program within this unwind, absent for an unretained script.
+    /// A restore may reuse a serial, so compare only within one trace.
+    pub program: Option<u64>,
     /// Function table index, absent at top level.
     pub function: Option<u32>,
     pub source: Option<core::ops::Range<u32>>,

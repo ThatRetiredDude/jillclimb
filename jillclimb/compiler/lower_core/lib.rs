@@ -2,6 +2,7 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::slice::IterMut;
 
 use jillclimb_bigint::Error as BigIntError;
 use jillclimb_errors::BytecodeError;
@@ -9,7 +10,7 @@ use jillclimb_patches::{PendingWrites, RecordWrites, Site};
 use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{Limbs, Text};
 use jillclimb_sections::{CompileOptions, Goal, Layout, Sections};
-use jillclimb_syntax::{Id, Kind, Node};
+use jillclimb_syntax::{Id, Kind, Node, Span};
 use jillclimb_utf16::SourceText;
 
 pub use jillclimb_patches::Forward;
@@ -132,6 +133,20 @@ impl<'a> Postorder<'a> {
     }
 }
 
+/// Location of one explicit call, construction or throw in a compiled program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceSite {
+    /// Ordinal in the program's instruction stream.
+    pub instruction: u32,
+    /// Zero-based UTF-8 byte offset in the original source.
+    pub offset: u32,
+}
+
+struct Sites<'a> {
+    slots: IterMut<'a, SourceSite>,
+    needed: &'a mut usize,
+}
+
 /// The sizing pass performs the same traversal as emission, without a builder.
 pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
     host: &'a W::Host,
@@ -147,6 +162,7 @@ pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
     active_cursors: u32,
     reserved_cursors: u32,
     builder: Option<&'a mut W>,
+    sites: Option<Sites<'a>>,
 }
 
 impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
@@ -174,7 +190,20 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
                 ..Layout::default()
             },
             builder,
+            sites: None,
         }
+    }
+
+    pub fn with_sites(
+        mut self,
+        slots: Option<&'a mut [SourceSite]>,
+        needed: &'a mut usize,
+    ) -> Self {
+        self.sites = slots.map(|slots| Sites {
+            slots: slots.iter_mut(),
+            needed,
+        });
+        self
     }
 
     const fn finish(self) -> Result<(Layout, Sections), Fault<Infallible>> {
@@ -482,6 +511,62 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         site && !self.tree.options.strict && !matches!(self.tree.options.goal, Goal::Module)
     }
 
+    /// Append in instruction order so an embedder can look up a PC by binary
+    /// search. Once the buffer fills, counting sites needs no syntax reads.
+    pub fn emit_at(&mut self, id: Id, instruction: Instruction) -> Result<(), Fault<Infallible>> {
+        let pc = self.emit(instruction)?;
+        if let Some(sites) = &mut self.sites {
+            *sites.needed = sites.needed.checked_add(1).ok_or(Fault::Overflow)?;
+            let slot = sites.slots.next();
+            self.charge(1)?;
+            if let Some(slot) = slot {
+                *slot = SourceSite {
+                    instruction: pc.0,
+                    offset: self.expression_site(id)?,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn expression_site(&mut self, id: Id) -> Result<u32, Fault<Infallible>> {
+        let node = self.node(id)?;
+        if matches!(node.kind, Kind::Call | Kind::OptionalCall) {
+            return Ok(node.token.start);
+        }
+        if !matches!(node.kind, Kind::TaggedTemplate | Kind::New) {
+            return Ok(node.span.start);
+        }
+        let callee = self.node(node.first_child.ok_or(Fault::InvalidState)?)?;
+        if node.kind == Kind::TaggedTemplate {
+            let template = self.node(callee.next.ok_or(Fault::InvalidState)?)?;
+            return Ok(template.span.start);
+        }
+
+        // A New node's token is the keyword. Its argument list, if present,
+        // starts at the first token after the callee, past any comments.
+        let start = callee.span.end;
+        if start == node.span.end {
+            return Ok(node.token.start);
+        }
+        let end = match callee.next {
+            Some(arg) => self.node(arg)?.span.start,
+            None => node.span.end,
+        };
+        let Some(gap) = (Span { start, end }).text(self.tree.source.spelling) else {
+            return Ok(node.token.start);
+        };
+        self.charge(gap.len())?;
+        if let Ok(token) = jillclimb_lexer::Lexer::new(gap, false).scan(jillclimb_lexer::Goal::Div)
+            && token.raw == "("
+            && let Ok(delta) = u32::try_from(token.start)
+            && let Some(offset) = start.checked_add(delta)
+        {
+            return Ok(offset);
+        }
+        Ok(node.token.start)
+    }
+
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
         if let Instruction::PutResolved { reference, .. } = instruction {
             self.end_reference(reference)?;
@@ -753,6 +838,7 @@ pub enum Task {
     /// Current item and the first resource declaration still to be reached.
     Statements(Id, Option<Id>),
     Leave(ScopeExit),
+    Throw(Id),
     Emit(Instruction),
     Patch(Pending),
 }

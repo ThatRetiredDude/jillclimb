@@ -356,6 +356,11 @@ pub fn compiler_root(
 ) {
     expose(drive, js::parse(host, source, options, policy));
     expose(drive, js::compile(host, source, options, policy));
+    let mut sites = [js::SourceSite::default()];
+    expose(
+        drive,
+        js::compile_with_sites(host, source, options, policy, &mut sites),
+    );
     expose(drive, js::TextModule::new(source).compile(host, policy));
     expose(
         drive,

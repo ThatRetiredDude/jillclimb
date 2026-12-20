@@ -50,6 +50,7 @@ interpreter_library(
         "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/suspension",
+        "//jillclimb/runtime/trace_display",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/vm",
         "//jillclimb/runtime/vm_call",

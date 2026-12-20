@@ -184,3 +184,232 @@ fn deferred_native_unwind() {
         }
     }
 }
+
+/// The same bytecode can report different host instance names. Coordinates
+/// come from call and throw instructions, never the span of the function.
+#[test]
+fn named_backtrace() {
+    use jillclimb::{
+        CacheReader, ExceptionTrace, Goal, GuestFrame, SourceSite, compile_with_sites, export_cache,
+    };
+
+    let policy = Policy::default();
+    let source = include_str!("cases/rows.js");
+    let mut slots: [GuestFrame; 3] = Default::default();
+    let mut names = [0; 16];
+    let mut trace = ExceptionTrace::new(&mut slots, &mut names);
+    let mut sites = [SourceSite::default(); 8];
+    for goal in [Goal::Script, Goal::Module] {
+        let options = CompileOptions {
+            goal,
+            strict: false,
+        };
+        let compiled = run(compile_with_sites(
+            &Local, source, options, &policy, &mut sites,
+        ))
+        .unwrap();
+        // Opting in cannot change a cache record or its verification cost.
+        let ordinary = run(compile(&Local, source, options, &policy)).unwrap();
+        assert_eq!(ordinary.verify_work(), compiled.program().verify_work());
+        let mut expected = export_cache(&ordinary);
+        let mut actual = export_cache(compiled.program());
+        loop {
+            let record = expected.next_record().unwrap();
+            assert_eq!(record, actual.next_record().unwrap());
+            if record.is_none() {
+                break;
+            }
+        }
+        for name in ["worker", "batch-2"] {
+            let realm = Realm::new(&Local, &policy).with_name(name);
+            assert!(matches!(
+                run(realm.execute_with_trace(compiled.program(), &mut trace)),
+                Err(ExecutionError::Exception(thrown)) if thrown.object().is_some()
+            ));
+            let display = compiled.display_trace(&realm, "rows.js", &trace);
+            let output = format!("{display}");
+            assert_eq!(
+                output,
+                format!("parseRow@rows.js:2:18\nreadRows@rows.js:5:11\n{name}@rows.js:7:9")
+            );
+        }
+    }
+}
+
+/// A rethrow starts a fresh unwind. A thrown primitive still has a site.
+/// Positions count UTF-16 units and JS line terminators, not UTF-8 bytes.
+#[test]
+fn precise_sites() {
+    use jillclimb::{ExceptionTrace, GuestFrame, SourceSite, compile_with_sites};
+
+    let policy = Policy::default();
+    let columns = include_str!("cases/trace_columns.js.in")
+        .replace("CRLF", "\r\n")
+        .replace("LS", "\u{2028}")
+        .replace("PS", "\u{2029}");
+    let mut slots: [GuestFrame; 3] = Default::default();
+    let mut names = [0; 16];
+    let mut trace = ExceptionTrace::new(&mut slots, &mut names);
+    let mut sites = [SourceSite::default(); 32];
+    for (source, expected) in [
+        // Both .stack and .name have guest getters that throw.
+        (
+            include_str!("cases/trace.js"),
+            "parseRow@rows.js:8:9\nreadRows@rows.js:12:14\nworker@rows.js:27:9",
+        ),
+        (
+            include_str!("cases/rethrow.js"),
+            "readRows@rows.js:8:11\nworker@rows.js:11:9",
+        ),
+        (
+            include_str!("cases/number.js"),
+            "parseRow@rows.js:2:9\nreadRows@rows.js:5:11\nworker@rows.js:7:9",
+        ),
+        (
+            columns.as_str(),
+            "parseRow@rows.js:2:34\nworker@rows.js:4:9",
+        ),
+        (
+            include_str!("cases/trace_group.raw.js"),
+            "worker@rows.js:1:18",
+        ),
+        (
+            include_str!("cases/trace_bare.raw.js"),
+            "worker@rows.js:1:7",
+        ),
+        (
+            include_str!("cases/trace_comment.raw.js"),
+            "worker@rows.js:1:27",
+        ),
+        // The second tag calls a number. Point to its own opening backtick.
+        (
+            include_str!("cases/trace_tagged.raw.js"),
+            "worker@rows.js:4:3",
+        ),
+        // Direct eval shares its caller's referrer but has its own instructions.
+        (
+            include_str!("cases/trace_eval.js"),
+            "<anonymous>@<unknown>\nworker@rows.js:1:5",
+        ),
+    ] {
+        let compiled = run(compile_with_sites(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &policy,
+            &mut sites,
+        ))
+        .unwrap();
+        let realm = Realm::new(&Local, &policy).with_name("worker");
+        assert!(matches!(
+            run(realm.execute_with_trace(compiled.program(), &mut trace)),
+            Err(ExecutionError::Exception(_))
+        ));
+        let fuel = realm.used(Resource::Fuel).unwrap();
+        let output = compiled
+            .display_trace(&realm, "rows.js", &trace)
+            .to_string();
+        assert_eq!(output, expected);
+        assert_eq!(realm.used(Resource::Fuel).unwrap(), fuel);
+    }
+}
+
+/// Missing map entries never borrow a nearby position. A short frame buffer
+/// cannot turn its last function into the instance name.
+#[test]
+fn short_diagnostic_buffers() {
+    use jillclimb::{ExceptionTrace, GuestFrame, SourceSite, compile_with_sites};
+
+    let source = include_str!("cases/rows.js");
+    let policy = Policy::default();
+    let mut sites = [SourceSite::default(); 4];
+    let mut frames: [GuestFrame; 3] = Default::default();
+    let mut names = [0; 16];
+    for (site_count, frame_count, name_units, expected) in [
+        (
+            0,
+            3,
+            16,
+            "parseRow@rows.js\nreadRows@rows.js\nw\\@1\\n@rows.js",
+        ),
+        (
+            1,
+            3,
+            16,
+            "parseRow@rows.js\nreadRows@rows.js\nw\\@1\\n@rows.js:7:9",
+        ),
+        (4, 2, 11, "parseRow@<unknown>\nrea…@<unknown>"),
+        (4, 0, 0, ""),
+    ] {
+        let compiled = run(compile_with_sites(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &policy,
+            &mut sites[..site_count],
+        ))
+        .unwrap();
+        assert_eq!(compiled.sites_needed(), 4);
+        let realm = Realm::new(&Local, &policy).with_name("w@1\n");
+        let mut trace = ExceptionTrace::new(&mut frames[..frame_count], &mut names[..name_units]);
+        assert!(matches!(
+            run(realm.execute_with_trace(compiled.program(), &mut trace)),
+            Err(ExecutionError::Exception(thrown)) if thrown.object().is_some()
+        ));
+        assert_eq!(trace.truncated(), frame_count < 3);
+        let output = compiled
+            .display_trace(&realm, "rows.js", &trace)
+            .to_string();
+        assert_eq!(output, expected);
+    }
+}
+
+/// An older closure can use the very same function index and instruction.
+/// Its caller's source table and instance label must not leak into that frame.
+#[test]
+fn retained_closure_uses_its_own_origin() {
+    use jillclimb::{ExceptionTrace, GuestFrame, SourceSite, compile_with_sites};
+
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    let prior = run(compile(
+        &Local,
+        include_str!("cases/trace_old.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
+    let mut sites = [SourceSite::default(); 4];
+    let current = run(compile_with_sites(
+        &Local,
+        include_str!("cases/trace_current.js"),
+        options,
+        &policy,
+        &mut sites,
+    ))
+    .unwrap();
+    let original = Realm::new(&Local, &policy).with_name("first");
+    run(original.execute(&prior)).unwrap();
+    let mut saved = Output::new(Encoding::Varint);
+    let checkpoint = original.snapshot(&mut saved).unwrap();
+    let restored = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut saved.input(),
+    ))
+    .unwrap();
+    assert!(restored.name().is_none());
+    let restored = restored.with_name("second");
+    for (realm, name) in [(&original, "first"), (&restored, "second")] {
+        let mut frames: [GuestFrame; 2] = Default::default();
+        let mut names = [0; 8];
+        let mut trace = ExceptionTrace::new(&mut frames, &mut names);
+        assert!(matches!(
+            run(realm.execute_with_trace(current.program(), &mut trace)),
+            Err(ExecutionError::Exception(thrown)) if thrown.object().is_some()
+        ));
+        let output = current.display_trace(realm, "new.js", &trace).to_string();
+        assert_eq!(output, format!("prior@<unknown>\n{name}@new.js:4:6"));
+    }
+}
