@@ -351,9 +351,17 @@ fn literal_causes() {
                     };
                     assert_eq!(offset, prefix.len());
                     assert_eq!(cause, expected.map(SyntaxCause::Literal));
+                    let detail = match expected {
+                        None => "",
+                        Some(LiteralSyntax::Escape) => ": invalid string escape",
+                        Some(LiteralSyntax::Unterminated) => ": unterminated string or template",
+                        Some(LiteralSyntax::Delimiter) => {
+                            ": expected a string or template delimiter"
+                        }
+                    };
                     assert_eq!(
                         err.to_string(),
-                        format!("JavaScript syntax error at byte {offset}")
+                        format!("JavaScript syntax error at byte {offset}{detail}")
                     );
                     assert!(!format!("{err:?}").contains("private"));
                     if let Some(cause) = cause {

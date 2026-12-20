@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::env;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::iter::Peekable;
@@ -67,7 +68,6 @@ impl Plan {
                 self.parts.insert(part.to_vec(), start);
                 start
             };
-            use std::fmt::Write;
             write!(row, " {start}:{}", part.len())?;
         }
         self.offsets.push(self.data.len().try_into()?);

@@ -377,7 +377,9 @@ fn observe(sources: &[String], cached: bool) -> Observation {
     let loader = Loader(u32::try_from(programs.len()).unwrap());
     let (phase, result) = match run(realm.execute_module(ModuleKey(0), &programs, &loader)) {
         Ok(Value::Undefined) => ("normal", "normal".to_owned()),
-        Err(ModuleError::Link(ErrorKind::Syntax)) => ("link", "error:SyntaxError".to_owned()),
+        Err(ModuleError::Link(failure)) if failure.kind() == ErrorKind::Syntax => {
+            ("link", "error:SyntaxError".to_owned())
+        }
         Err(ModuleError::Execution(ExecutionError::Exception(value))) => {
             let kind = realm.error_kind(value).unwrap().unwrap();
             assert_ne!(kind, ErrorKind::Syntax);
