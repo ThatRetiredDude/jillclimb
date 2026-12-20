@@ -2,7 +2,7 @@ load("//build:rust.bzl", "host_library")
 
 exports_files(
     ["mock.js"],
-    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    visibility = ["//tests/benchmarks/code_mode:__pkg__"],
 )
 
 host_library(
@@ -12,7 +12,7 @@ host_library(
     compile_data = ["mock.js"],
     visibility = [
         "//tests/benchmarks:__pkg__",
-        "//tests/benchmarks/runtime:__pkg__",
+        "//tests/benchmarks/code_mode:__pkg__",
     ],
     deps = [
         "//host/lib/immediate_executor",

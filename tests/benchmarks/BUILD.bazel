@@ -69,12 +69,12 @@ host_binary(
 )
 
 host_binary(
-    name = "runtime_sample",
+    name = "code_mode_sample",
     testonly = True,
-    src = "runtime_sample.rs",
+    src = "code_mode_sample.rs",
     tags = ["manual"],
-    visibility = ["//tests/benchmarks/runtime:__pkg__"],
-    deps = ["//tests/benchmarks/runtime/workload"],
+    visibility = ["//tests/benchmarks/code_mode:__pkg__"],
+    deps = ["//tests/benchmarks/code_mode/workload"],
 )
 
 host_library(
@@ -100,9 +100,9 @@ test_suite(
     tags = ["manual"],
     tests = [
         "//tests/benchmarks/boa",
+        "//tests/benchmarks/code_mode",
         "//tests/benchmarks/jetstream3",
         "//tests/benchmarks/jetstream3/wasm",
-        "//tests/benchmarks/runtime",
         "//tests/benchmarks/sunspider",
     ],
 )

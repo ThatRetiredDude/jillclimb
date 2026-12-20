@@ -49,11 +49,15 @@ impl Invocation {
         let Actions { layout, outputs } = Actions::find(root, expected)?;
         ensure!(layout.shards <= Case::all().len(), "more shards than cases");
         let mut settings_seen = None;
+        let mut tag = SuiteTag {
+            suite,
+            expected: None,
+        };
         let mut samples: BTreeMap<_, Costs<Vec<_>>> = BTreeMap::new();
         for ((shard, _), path) in outputs {
             let assigned = Case::all().skip(shard - 1).step_by(layout.shards);
-            let action =
-                Action::read(&path, suite, assigned).with_context(|| path.display().to_string())?;
+            let action = Action::read(&path, &mut tag, assigned)
+                .with_context(|| path.display().to_string())?;
             let settings = (action.profile, action.selected);
             if let Some(first) = &settings_seen {
                 ensure!(
@@ -141,13 +145,6 @@ pub enum Suite {
 }
 
 impl Suite {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Jillclimb => "runtime",
-            Self::V8 => "runtime-v8-no-lazy",
-        }
-    }
-
     #[must_use]
     pub fn reference(self) -> &'static str {
         match self {
@@ -162,6 +159,29 @@ impl Suite {
             Self::Jillclimb => &Metric::ALL,
             Self::V8 => Metric::phases(),
         }
+    }
+}
+
+/// The first TSV row sets the suite name for all samples in one invocation.
+struct SuiteTag {
+    suite: Suite,
+    expected: Option<&'static str>,
+}
+
+impl SuiteTag {
+    fn check(&mut self, tag: &str, case: &str) -> Result<()> {
+        let expected = *self.expected.get_or_insert_with(|| {
+            let (current, old) = match self.suite {
+                Suite::Jillclimb => ("code_mode", "runtime"),
+                Suite::V8 => ("code_mode-v8-no-lazy", "runtime-v8-no-lazy"),
+            };
+            if tag == old { old } else { current }
+        });
+        ensure!(
+            tag == expected,
+            "expected suite {expected}, got {tag} for {case}"
+        );
+        Ok(())
     }
 }
 
@@ -239,7 +259,7 @@ struct Action {
 impl Action {
     fn read(
         out: &Path,
-        suite: Suite,
+        tag: &mut SuiteTag,
         assigned: impl Iterator<Item = &'static Case>,
     ) -> Result<Self> {
         // The worker writes this marker only after every selected case passes.
@@ -259,11 +279,7 @@ impl Action {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("cannot read callgrind.tsv"),
         };
-        let mut profiles = Profiles::parse(dump.as_deref())?;
-        ensure!(
-            profiles.mode.is_none() || suite == Suite::Jillclimb,
-            "unexpected oracle profile"
-        );
+        let mut profiles = Profiles::parse(dump.as_deref(), tag)?;
 
         let mut remaining: BTreeMap<_, _> = assigned.map(|c| (c.name, c)).collect();
         let mut cases = BTreeMap::new();
@@ -272,11 +288,7 @@ impl Action {
             fs::read_to_string(out.join("metrics.tsv")).context("cannot read metrics.tsv")?;
         for row in rows(&metrics, METRICS)? {
             let [engine, name, status, measurements @ ..] = row?;
-            ensure!(
-                engine == suite.name(),
-                "expected suite {}, got {engine} for {name}",
-                suite.name()
-            );
+            tag.check(engine, name)?;
             let case = remaining
                 .remove(name)
                 .with_context(|| format!("wrong shard or duplicate case {name}"))?;
@@ -308,7 +320,7 @@ impl Action {
                     .context("cold cost overflow")?;
                 cost.insert(Metric::Cold, cold);
             }
-            match suite {
+            match tag.suite {
                 Suite::Jillclimb => {
                     cost.insert(Metric::Fuel, positive(fuel)?);
                     cost.insert(Metric::Live, positive(live)?);
@@ -352,10 +364,11 @@ struct Profiles<'a> {
 }
 
 impl<'a> Profiles<'a> {
-    fn parse(dump: Option<&'a str>) -> Result<Self> {
+    fn parse(dump: Option<&'a str>, tag: &mut SuiteTag) -> Result<Self> {
         let Some(dump) = dump else {
             return Ok(Self::default());
         };
+        ensure!(tag.suite == Suite::Jillclimb, "unexpected oracle profile");
         let mut lines = dump.lines();
         let events = lines
             .next()
@@ -371,8 +384,9 @@ impl<'a> Profiles<'a> {
             let &[engine, name, phase, ir, ref extra @ ..] = fields.as_slice() else {
                 bail!("incomplete Callgrind row");
             };
+            tag.check(engine, name)?;
             ensure!(
-                engine == Suite::Jillclimb.name() && 1 + extra.len() == mode.events().len(),
+                1 + extra.len() == mode.events().len(),
                 "invalid profile for {name}"
             );
             for n in extra {

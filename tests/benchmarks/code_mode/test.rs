@@ -17,12 +17,12 @@ use jillclimb_cases::Case;
 
 /// Each selected fixture must complete and validate in a fresh worker.
 #[test]
-fn runtime() {
+fn code_mode() {
     let oracle = env::var_os("V8_SCRIPT").is_some();
     let label = if oracle {
-        "runtime-v8-no-lazy"
+        "code_mode-v8-no-lazy"
     } else {
-        "runtime"
+        "code_mode"
     };
     let fixtures = inputs();
     run_fixed(
@@ -40,7 +40,7 @@ fn runtime() {
                     if let Some(profiler) = profile {
                         assert!(!oracle);
                         return profiler
-                            .runtime(label, case.name, &input, case.is_json())
+                            .code_mode(label, case.name, &input, case.is_json())
                             .map(Some)
                             .map_err(|e| e.to_string());
                     }
@@ -61,7 +61,7 @@ fn sample(
     let mut cmd = if oracle {
         v8_command::worker()?
     } else {
-        Command::new(env::var("RUNTIME_SAMPLE")?)
+        Command::new(env::var("CODE_MODE_SAMPLE")?)
     };
     let result = cmd
         .arg(if json { "json" } else { "module" })

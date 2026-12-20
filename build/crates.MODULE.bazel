@@ -38,8 +38,8 @@ crate.annotation(
 crate.annotation(
     crate = "base16ct",
     visibility = [
-        "//tests/benchmarks/runtime/cases:__pkg__",
-        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/benchmarks/code_mode/cases:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
         "//tests/conformance/additional/duktape:__pkg__",
         "//tests/conformance/additional/uca:__pkg__",
         "//tests/suites/compatibility/fixture_text:__pkg__",
@@ -47,7 +47,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "base64",
-    visibility = ["//tests/benchmarks/runtime/cases:__pkg__"],
+    visibility = ["//tests/benchmarks/code_mode/cases:__pkg__"],
 )
 crate.annotation(
     crate = "divan",
@@ -59,14 +59,14 @@ crate.annotation(
 )
 crate.annotation(
     crate = "rand_mt",
-    visibility = ["//tests/benchmarks/runtime/cases:__pkg__"],
+    visibility = ["//tests/benchmarks/code_mode/cases:__pkg__"],
 )
 crate.annotation(
     crate = "serde",
     visibility = [
         "//tests/benchmarks/benchmark_plan:__pkg__",
+        "//tests/benchmarks/code_mode/cases:__pkg__",
         "//tests/benchmarks/jetstream3:__subpackages__",
-        "//tests/benchmarks/runtime/cases:__pkg__",
     ],
 )
 crate.annotation(
@@ -74,8 +74,8 @@ crate.annotation(
     visibility = [
         "//bin/web:__pkg__",
         "//tests/benchmarks/benchmark_plan:__pkg__",
+        "//tests/benchmarks/code_mode:__subpackages__",
         "//tests/benchmarks/jetstream3:__subpackages__",
-        "//tests/benchmarks/runtime:__subpackages__",
         "//tests/conformance/report:__subpackages__",
     ],
 )
@@ -83,8 +83,8 @@ crate.annotation(
     crate = "sha2",
     visibility = [
         "//tests/benchmarks/benchmark_plan:__pkg__",
-        "//tests/benchmarks/runtime/cases:__pkg__",
-        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/benchmarks/code_mode/cases:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
         "//tests/conformance/additional/duktape:__pkg__",
         "//tests/conformance/additional/uca:__pkg__",
         "//tests/suites/compatibility/fixture_text:__pkg__",

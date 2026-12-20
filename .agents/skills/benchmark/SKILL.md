@@ -52,22 +52,22 @@ least one sample.
 | `compile_verify`      | Parsing through bytecode verification                                                                           |
 | `import_cache_verify` | Reading and verifying resident cache records                                                                    |
 | `execute`             | Precompiled program in a fresh realm through job drain, including guest `eval`, `Function` and Wasm compilation |
-| `parse_json`          | JSON parsing for the runtime suite's JSON inputs                                                                |
+| `parse_json`          | JSON parsing for the `code_mode` suite's JSON inputs                                                            |
 
 Fixture loading, host checks and realm destruction stay untimed. For upstream
 scripts, execution includes realm creation, Wasm bridge installation, one poll
 of the execution future and any guest setup and assertions in the pinned
-program. The runtime suite prepares its realm and synthetic tool bindings before
-execution timing starts.
+program. The `code_mode` suite prepares its realm and synthetic tool bindings
+before execution timing starts.
 
 ## Repeat a run in a known order
 
 Use the same plan target for fixed runs and Divan. Run the
-[runtime smoke plan](../../../tests/benchmarks/runtime/BUILD.bazel) on its own
-to see the JSON Bazel generated. Then preview both engines.
+[`code_mode` smoke plan](../../../tests/benchmarks/code_mode/BUILD.bazel) on its
+own to see the JSON Bazel generated. Then preview both engines.
 
 ```sh
-t=//tests/benchmarks/runtime
+t=//tests/benchmarks/code_mode
 plan=${t}:smoke
 bazel run "$plan"
 bazel test --config=benchmark --run_under="$plan" --test_output=all \
@@ -147,10 +147,10 @@ Boa and SunSpider take IDs and order from upstream. Only cases with local files
 need a directory. Require any local check in the adapter and update the expected
 count when adding a case.
 
-For the [runtime suite](../../../tests/benchmarks/runtime/cases/lib.rs), follow
-[`settled`](../../../tests/benchmarks/runtime/cases/modules/settled/) to group a
-program template, input recipe and expected outputs. Preserve existing ordinals
-in `pins.tsv` and update the corpus totals.
+For the [`code_mode` suite](../../../tests/benchmarks/code_mode/cases/lib.rs),
+follow [`settled`](../../../tests/benchmarks/code_mode/cases/modules/settled/)
+to group a program template, input recipe and expected outputs. Preserve
+existing ordinals in `pins.tsv` and update the corpus totals.
 
 ## Compare revisions
 
@@ -184,7 +184,7 @@ bazel test --config=callgrind --test_env=BENCH_CASE=j2cl-box2d-wasm \
 ```
 
 Each validated JavaScript program contributes `compile` and `execute` rows to
-`callgrind.tsv`. Runtime JSON inputs contribute one `execute` row. The timing
+`callgrind.tsv`. Each `code_mode` JSON load adds one `execute` row. The timing
 fields in `metrics.tsv` stay blank. Compare `Ir` on the same architecture,
 toolchain and event mode. Guest fuel includes logical work such as memory
 transfers. Only `Ir` counts native instructions. Check wall time before claiming

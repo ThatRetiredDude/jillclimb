@@ -7,7 +7,7 @@ load("//tests/oracles:engines.bzl", "ENGINES")
 alias(
     name = "generate",
     testonly = True,
-    actual = "//tests/benchmarks/runtime/cases:generate",
+    actual = "//tests/benchmarks/code_mode/cases:generate",
     tags = ["manual"],
 )
 
@@ -29,13 +29,13 @@ alias(
     tags = ["manual"],
 )
 
-_WORKER = "//tests/benchmarks:runtime_sample"
+_WORKER = "//tests/benchmarks:code_mode_sample"
 
 _V8_DATA = [
     "v8.js",
     ":inputs",
     ":node",
-    "//tests/benchmarks/runtime/workload:mock.js",
+    "//tests/benchmarks/code_mode/workload:mock.js",
 ]
 
 _V8_ENV = {
@@ -46,7 +46,7 @@ _V8_ENV = {
 
 _BOTH_WORKERS_ENV = dict(
     _V8_ENV,
-    RUNTIME_SAMPLE = "$(rootpath %s)" % _WORKER,
+    CODE_MODE_SAMPLE = "$(rootpath %s)" % _WORKER,
 )
 
 divan_test(
@@ -59,8 +59,8 @@ divan_test(
         "//tests/benchmarks/benchmark_corpus",
         "//tests/benchmarks/benchmark_plan",
         "//tests/benchmarks/checked_divan",
-        "//tests/benchmarks/runtime/cases",
-        "//tests/benchmarks/runtime/workload",
+        "//tests/benchmarks/code_mode/cases",
+        "//tests/benchmarks/code_mode/workload",
         "@crates//divan",
     ],
 )
@@ -96,12 +96,12 @@ host_test(
     tags = ["manual"],
     deps = [
         "//jillclimb",
-        "//tests/benchmarks/runtime/workload",
+        "//tests/benchmarks/code_mode/workload",
     ],
 )
 
 benchmark_test(
-    name = "runtime",
+    name = "code_mode",
     size = "enormous",
     src = "test.rs",
     args = ["--nocapture"],
@@ -112,7 +112,7 @@ benchmark_test(
     ],
     env = {
         "INPUTS": "$(rootpath :inputs)",
-        "RUNTIME_SAMPLE": "$(rootpath %s)" % _WORKER,
+        "CODE_MODE_SAMPLE": "$(rootpath %s)" % _WORKER,
     },
     sample = _WORKER,
     tags = [
@@ -123,7 +123,7 @@ benchmark_test(
     deps = [
         "//tests/benchmarks",
         "//tests/benchmarks/benchmark_corpus",
-        "//tests/benchmarks/runtime/cases",
+        "//tests/benchmarks/code_mode/cases",
     ],
 )
 
@@ -146,7 +146,7 @@ host_test(
     deps = [
         "//tests/benchmarks",
         "//tests/benchmarks/benchmark_corpus",
-        "//tests/benchmarks/runtime/cases",
+        "//tests/benchmarks/code_mode/cases",
     ],
 )
 
@@ -156,7 +156,7 @@ host_binary(
     src = "report.rs",
     tags = ["manual"],
     deps = [
-        "//tests/benchmarks/runtime/reporting",
+        "//tests/benchmarks/code_mode/reporting",
         "@crates//anyhow",
         "@crates//clap",
     ],
@@ -168,7 +168,7 @@ host_test(
     src = "report_test.rs",
     data = [":report"],
     env = {"REPORT": "$(rootpath :report)"},
-    deps = ["//tests/benchmarks/runtime/cases"],
+    deps = ["//tests/benchmarks/code_mode/cases"],
 )
 
 host_test(
@@ -176,16 +176,16 @@ host_test(
     size = "medium",
     src = "order_test.rs",
     data = _V8_DATA + [
+        ":code_mode",
         ":report",
-        ":runtime",
         ":smoke",
         ":v8",
         _WORKER,
     ],
     env = dict(
         _BOTH_WORKERS_ENV,
+        CODE_MODE_RUNNER = "$(rootpath :code_mode)",
         REPORT = "$(rootpath :report)",
-        RUNTIME_RUNNER = "$(rootpath :runtime)",
         SMOKE_PLAN = "$(rootpath :smoke)",
         V8_RUNNER = "$(rootpath :v8)",
     ),
@@ -195,7 +195,7 @@ host_test(
 alias(
     name = "stress_test",
     testonly = True,
-    actual = "//tests/benchmarks/runtime/cases:stress_test",
+    actual = "//tests/benchmarks/code_mode/cases:stress_test",
 )
 
 host_test(

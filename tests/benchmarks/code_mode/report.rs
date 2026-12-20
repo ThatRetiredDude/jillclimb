@@ -15,17 +15,17 @@ const GUIDE: &str = "Compare completed Bazel benchmark invocations on the same m
 
 Run both targets on an idle machine, for example
 
-    bazel test --config=benchmark --runs_per_test=3 //tests/benchmarks/runtime //tests/benchmarks/runtime:v8
+    bazel test --config=benchmark --runs_per_test=3 //tests/benchmarks/code_mode //tests/benchmarks/code_mode:v8
 
 Select exact case IDs with --test_env=BENCH_CASE=rows-100,status.
 Each family's pins.tsv lists its case IDs in the second column.
 Use --test_sharding_strategy=forced=N for N shards. Save each target's
-directory under bazel-testlogs/tests/benchmarks/runtime before rerunning.
+directory under bazel-testlogs/tests/benchmarks/code_mode before rerunning.
 Keep the shard and run directory names. Use the same selection on each side.
 If Bazel left directories from an earlier layout, specify --runs and --shards
 to select a single layout explicitly. Never combine runs across invocations.
 
-    bazel run //tests/benchmarks/runtime:report -- current --baseline previous --v8 peer --out results
+    bazel run //tests/benchmarks/code_mode:report -- current --baseline previous --v8 peer --out results
 
 Each sample starts in a fresh process and JS realm. For module cases, both
 engines install the mock before timing. Node initializes its module machinery

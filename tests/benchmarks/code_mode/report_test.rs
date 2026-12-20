@@ -5,7 +5,7 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use jillclimb_cases::Case;
@@ -39,13 +39,13 @@ impl Invocation {
                 for case in Case::all().skip(shard).step_by(shards) {
                     let name = case.name;
                     if selection != "*" && !selection.split(',').any(|s| s == name) {
-                        writeln!(metrics, "runtime\t{name}\tFILTERED\t\t\t\t\t\t").unwrap();
+                        writeln!(metrics, "code_mode\t{name}\tFILTERED\t\t\t\t\t\t").unwrap();
                         continue;
                     }
                     let compile = if case.is_json() { "" } else { compile };
                     writeln!(
                         metrics,
-                        "runtime\t{name}\tPASS\t{}\t{compile}\t{execute}\t12\t34\t{}",
+                        "code_mode\t{name}\tPASS\t{}\t{compile}\t{execute}\t12\t34\t{}",
                         case.source_bytes,
                         case.detail()
                     )
@@ -70,6 +70,13 @@ fn accepts(cmd: &mut Command) -> String {
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+fn use_old_tag(path: &Path) {
+    let saved = fs::read_to_string(path)
+        .unwrap()
+        .replace("code_mode\t", "runtime\t");
+    fs::write(path, saved).unwrap();
 }
 
 fn rejects(cmd: &mut Command, reason: &str) {
@@ -229,6 +236,20 @@ fn scores() {
     );
 }
 
+/// A baseline can predate the rename. All its repeats must use the same tag.
+#[test]
+fn saved_baseline() {
+    let current = Invocation::new("renamed", 1, 1, "status");
+    let saved = Invocation::new("saved", 1, 2, "status");
+    let mut cmd = current.report();
+    cmd.arg("--baseline").arg(&saved.0);
+    let table = accepts(&mut cmd);
+    use_old_tag(&saved.0.join("run_1_of_2/test.outputs/metrics.tsv"));
+    rejects(&mut cmd, "expected suite");
+    use_old_tag(&saved.0.join("run_2_of_2/test.outputs/metrics.tsv"));
+    assert_eq!(accepts(&mut cmd), table);
+}
+
 /// An eager V8 peer has timings without guest counters. Stale measurements
 /// from the lazy worker cannot establish a compile or execution ratio.
 #[test]
@@ -239,7 +260,7 @@ fn v8_reference() {
     let path = out.join("metrics.tsv");
     let metrics = fs::read_to_string(&path)
         .unwrap()
-        .replace("runtime\t", "runtime-v8-no-lazy\t");
+        .replace("code_mode\t", "code_mode-v8-no-lazy\t");
     fs::write(&path, &metrics).unwrap();
     let mut cmd = data.report();
     cmd.arg("--v8").arg(&peer.0);
@@ -253,8 +274,12 @@ fn v8_reference() {
     assert!(
         table.contains("typical\tv8\tcold_ns\t2\t0.019801980198\tread-large\t0.019801980198\n")
     );
+    fs::write(&path, timings.replacen("code_mode-v8", "runtime-v8", 1)).unwrap();
+    rejects(&mut cmd, "expected suite");
+    fs::write(&path, timings.replace("code_mode-v8", "runtime-v8")).unwrap();
+    assert_eq!(accepts(&mut cmd), table);
     fs::write(path, timings.replace("-no-lazy", "")).unwrap();
-    rejects(&mut cmd, "expected suite runtime-v8-no-lazy");
+    rejects(&mut cmd, "expected suite code_mode-v8-no-lazy");
 }
 
 /// A profile needs every phase and cannot be compared with wall time.
@@ -265,7 +290,7 @@ fn profiles() {
     let out = data.0.join("run_1_of_1/test.outputs");
     let path = out.join("callgrind.tsv");
     let partial =
-        "suite\tcase\tphase\tIr\nruntime\trows-0\texecute\t10\nruntime\tstatus\texecute\t42\n";
+        "suite\tcase\tphase\tIr\ncode_mode\trows-0\texecute\t10\ncode_mode\tstatus\texecute\t42\n";
     fs::write(&path, partial).unwrap();
     rejects(&mut data.report(), "unexpected timing in profile");
     let metrics = out.join("metrics.tsv");
@@ -273,12 +298,16 @@ fn profiles() {
         .unwrap()
         .replace("\t1\t1\t12\t", "\t\t\t12\t")
         .replace("\t1\t12\t", "\t\t12\t");
-    fs::write(metrics, rows).unwrap();
+    fs::write(&metrics, rows).unwrap();
     rejects(&mut data.report(), "missing compile profile");
-    fs::write(&path, format!("{partial}runtime\tstatus\tcompile\t8\n")).unwrap();
+    fs::write(&path, format!("{partial}code_mode\tstatus\tcompile\t8\n")).unwrap();
     let medians = accepts(&mut data.report());
     assert!(medians.contains("compile_Ir\texecute_Ir\tcold_Ir"));
     assert!(medians.ends_with("\t8\t42\t50\t12\t34\n"));
+    use_old_tag(&path);
+    rejects(&mut data.report(), "expected suite");
+    use_old_tag(&metrics);
+    assert_eq!(accepts(&mut data.report()), medians);
     let timed = Invocation::new("timed", 1, 1, selection);
     rejects(data.report().arg("--baseline").arg(timed.0), "event mode");
 }

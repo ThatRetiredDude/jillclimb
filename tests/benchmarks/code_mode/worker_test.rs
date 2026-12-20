@@ -70,7 +70,7 @@ fn check(kind: &str, bytes: &[u8], expect: Verdict) {
     let file =
         PathBuf::from(env::var_os("TEST_TMPDIR").unwrap()).join(thread::current().name().unwrap());
     fs::write(&file, bytes).unwrap();
-    let native = Command::new(env::var_os("RUNTIME_SAMPLE").unwrap());
+    let native = Command::new(env::var_os("CODE_MODE_SAMPLE").unwrap());
     for mut worker in [native, v8_command::worker().unwrap()] {
         let output = worker.arg(kind).arg(&file).output().unwrap();
         let valid = matches!(expect, Verdict::Sample);

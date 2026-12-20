@@ -6,7 +6,7 @@ host_library(
     visibility = [
         "//tests/benchmarks:__pkg__",
         "//tests/benchmarks/benchmark_source:__pkg__",
-        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
         "//tests/conformance/host:__pkg__",
     ],
 )

@@ -1,7 +1,7 @@
 """Embed checked-in case directories, keeping upstream assets in runfiles."""
 
 def case_directories(srcs):
-    """Group the srcs by case for both the script and runtime registries.
+    """Group the srcs by case for both the script and code_mode registries.
 
     Args:
       srcs: Text files from the case glob.

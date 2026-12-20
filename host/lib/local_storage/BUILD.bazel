@@ -6,7 +6,7 @@ host_library(
     visibility = [
         "//bin:__pkg__",
         "//bin/web:__pkg__",
-        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
         "//tests/conformance/host:__pkg__",
     ],
     deps = ["//jillclimb"],

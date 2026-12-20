@@ -25,9 +25,9 @@ host_library(
     src = "lib.rs",
     compile_data = ["index.rs"] + [f for f in _FILES if not f.endswith(".rs")],
     visibility = [
-        "//tests/benchmarks/runtime:__pkg__",
-        "//tests/benchmarks/runtime/reporting:__pkg__",
-        "//tests/benchmarks/runtime/samples:__pkg__",
+        "//tests/benchmarks/code_mode:__pkg__",
+        "//tests/benchmarks/code_mode/reporting:__pkg__",
+        "//tests/benchmarks/code_mode/samples:__pkg__",
     ],
     deps = [
         "@crates//base16ct",
@@ -62,7 +62,7 @@ host_binary(
     src = "generate.rs",
     compile_data = _GENERATOR_FILES,
     tags = ["manual"],
-    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    visibility = ["//tests/benchmarks/code_mode:__pkg__"],
     deps = _GENERATOR_DEPS,
 )
 
@@ -70,7 +70,7 @@ host_test(
     name = "stress_test",
     src = "stress_test.rs",
     compile_data = _GENERATOR_FILES,
-    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    visibility = ["//tests/benchmarks/code_mode:__pkg__"],
     deps = _GENERATOR_DEPS,
 )
 

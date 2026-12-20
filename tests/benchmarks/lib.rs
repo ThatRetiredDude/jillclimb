@@ -323,7 +323,7 @@ pub fn run_fixed<T>(
         }
     }
     suite.finish();
-    // The runtime report requires this final marker to reject incomplete runs.
+    // The code_mode report requires this final marker to reject incomplete runs.
     fs::write(directory.join("selection.txt"), selection).unwrap();
 }
 

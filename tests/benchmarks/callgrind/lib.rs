@@ -129,7 +129,7 @@ impl Profiler {
 
     /// A byte load has one measured phase. A module has two, with setup
     /// and observation outside both of the worker's collection boundaries.
-    pub fn runtime(
+    pub fn code_mode(
         &mut self,
         suite: &str,
         name: &str,

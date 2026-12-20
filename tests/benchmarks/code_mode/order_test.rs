@@ -39,7 +39,7 @@ impl Invocation {
         ));
         let mut cmd = Command::new(env::var_os("SMOKE_PLAN").unwrap());
         cmd.arg(env::var_os(self.runner).unwrap());
-        if self.runner == "RUNTIME_RUNNER" {
+        if self.runner == "CODE_MODE_RUNNER" {
             cmd.env_remove("V8_SCRIPT");
         }
         cmd.env_remove("BENCH_CASE")
@@ -64,7 +64,7 @@ fn ordered_repeats() {
     let tmp = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
     let native = Invocation {
         root: tmp.join("native"),
-        runner: "RUNTIME_RUNNER",
+        runner: "CODE_MODE_RUNNER",
         runs: 3,
     };
     let peer = Invocation {
@@ -114,7 +114,7 @@ fn ordered_repeats() {
     run(dry
         .env("BENCH_DRY_RUN", "1")
         .env("INPUTS", out.join("missing"))
-        .env_remove("RUNTIME_SAMPLE"));
+        .env_remove("CODE_MODE_SAMPLE"));
     assert_eq!(fs::read_to_string(out.join("plan.tsv")).unwrap(), PLANS[0]);
     assert_eq!(
         fs::read_to_string(out.join("order.txt")).unwrap(),
