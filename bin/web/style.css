@@ -765,14 +765,14 @@ kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); b
   #reset svg { display: none; }
 }
 @media (width < 420px) {
+  .header-links { flex-wrap: wrap; row-gap: 0; }
+  #views { flex-basis: 100%; }
   #window-toggle svg:first-child, #demo-toggle svg, #window-help span { display: none; }
   #demo-toggle, #blank { padding-inline: 6px; }
 }
 @media (width < 360px) {
   #branch-toggle svg:first-child { display: none; }
   .transport button { padding-inline: 5px; }
-  .header-links { flex-wrap: wrap; row-gap: 0; }
-  #views { flex-basis: 100%; }
 }
 @media (height < 580px) {
   #stage { margin-bottom: 4px; }

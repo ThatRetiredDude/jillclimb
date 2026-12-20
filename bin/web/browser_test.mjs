@@ -57,6 +57,7 @@ for (const scenario of [
   clickTargets,
   toggleClicks,
   timeline,
+  repositoryLink,
   diagnostics,
   atlas,
   recovery,
@@ -84,6 +85,28 @@ for (const scenario of [
       throw error;
     }
   });
+}
+
+// Opening GitHub keeps the draft and gives the new tab no opener or referrer.
+async function repositoryLink(page) {
+  await page.setViewportSize({ width: 360, height: 740 });
+  const repository = "https://github.com/openai/jillclimb";
+  const link = page.getByRole("link", { name: /GitHub/ });
+  assert.ok(await link.isVisible());
+  const box = await link.boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= 360);
+  assert.equal(await link.getAttribute("href"), repository);
+  await page.context().route("https://github.com/**", route => route.fulfill());
+  const input = page.getByRole("textbox", { name: "JavaScript input" });
+  await input.fill("6 * 7");
+  const [tab] = await Promise.all([
+    page.waitForEvent("popup"),
+    link.press("Enter"),
+  ]);
+  assert.equal(tab.url(), repository);
+  assert.equal(await tab.evaluate(() => window.opener), null);
+  assert.equal(await tab.evaluate(() => document.referrer), "");
+  assert.equal(await input.inputValue(), "6 * 7");
 }
 
 // The packaged worker and transcript keep the scanner cause across turns.
