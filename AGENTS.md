@@ -5,6 +5,20 @@ Spell `jillclimb` and `willclimb` in lowercase, even at the start of a sentence.
 Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0 in full. Include
 TC39 proposals once they reach Stage 4.
 
+## Public and private information
+
+From the first commit, include only material safe to publish. Private context
+may guide decisions. Readers must be able to verify the rationale, examples and
+test expectations from public evidence alone.
+
+Keep internal telemetry, nonpublic product plans, private links, internal names
+and other proprietary material out of code, fixtures, Git history, PRs, issues,
+logs and artifacts. If in doubt, ask a maintainer privately before posting.
+
+Verify the provenance and licenses of any material you add. Before pushing,
+check the target repository and commit metadata. Keep private development
+history out of releases.
+
 ## Documentation
 
 Keep lasting project constraints here, external requirements beside the code
