@@ -3,7 +3,9 @@
 
 use core::convert::Infallible;
 use core::future::{Future, ready};
+use core::ops::ControlFlow;
 use core::pin::pin;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_buffers::{
@@ -11,13 +13,14 @@ use jillclimb_buffers::{
     MirrorId, SharedId, SharedPrefix,
 };
 use jillclimb_call::{Arguments, ErrorKind, Source};
+use jillclimb_coerce::PropertyName;
 use jillclimb_collection::{CollectionAccess, CollectionId, Collections, Kind as CollectionKind};
 use jillclimb_heap::{
-    Batch, Generate, Heap, HeapHost, HostCallable, Integrity, ObjectKind, ProxyKind, ProxySlots,
-    Strings, UnitWriter,
+    Batch, Generate, Heap, HeapHost, HostCallable, Integrity, Keys, ObjectKind, ProxyKind,
+    ProxySlots, Strings, UnitWriter, snapshot_keys,
 };
 use jillclimb_host_roots::{OwnedValue, PendingService, Publication, Retain};
-use jillclimb_host_value::{ObjectHandle, ValueHandle};
+use jillclimb_host_value::{ObjectHandle, ValueHandle, issue, local, property_key, resolve};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
@@ -28,7 +31,7 @@ use jillclimb_value::{BigIntId, ObjectId, PropertyKey, RealmId, StringId, Value}
 pub use jillclimb_bigint::BigInt;
 pub use jillclimb_frame_slots::ArgumentSlots;
 pub use jillclimb_heap::{ExtensionOwner, ExtensionOwners};
-pub use jillclimb_host_value::Epoch;
+pub use jillclimb_host_value::{Epoch, PropertyKeyHandle};
 pub use jillclimb_object_kind::{ExtensionId, HostFunctionKey};
 
 // A function, its name, two metadata keys and two descriptors.
@@ -545,6 +548,7 @@ pub struct HostStores<'a, H: ExtensionHost> {
     pub buffers: &'a mut Buffers<H>,
     pub collections: &'a mut Collections<H>,
     pub roots: Option<&'a dyn Retain<H::Error>>,
+    /// Use a separate epoch for each heap and renew it before moving slots.
     pub epoch: Epoch,
 }
 
@@ -586,6 +590,7 @@ impl<H: ExtensionHost> HostStores<'_, H> {
         }
         let origin = OutputOrigin {
             first_slot: heap.slot_count()?,
+            walking_keys: AtomicBool::new(false),
         };
         // Only an admitted dispatch may choose the first root table.
         if let Some(roots) = self.roots {
@@ -674,6 +679,30 @@ impl PromiseKeys {
 
 /// Scoped access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
+///
+/// This callback finds the first own key of `this.items` without running getters.
+///
+/// ```
+/// # use core::ops::ControlFlow;
+/// # use jillclimb_extension::{ExtensionHost, HostCall, HostInput, OwnValue, PropertyKeyHandle};
+/// # use jillclimb_host_value::ValueHandle;
+/// # use jillclimb_policy::Fault;
+/// # async fn first<H: ExtensionHost>(call: &mut HostCall<'_, H>)
+/// #     -> Result<Option<PropertyKeyHandle>, Fault<H::Error>> {
+/// if let Some(root) = call.handle(HostInput::Receiver)?.object()
+///     && let OwnValue::Data(ValueHandle::Object(items)) =
+///         call.get_own_property(root, &b"items".map(u16::from)).await?
+/// {
+///     return Ok(call.own_keys(items, ControlFlow::Break).await?.break_value());
+/// }
+/// Ok(None)
+/// # }
+/// ```
+///
+/// Slot handles preserve aliases and cycles until collection. To keep a
+/// property value or key across collection, pass its value handle to
+/// [`Self::persist`] as [`HostInput::Handle`]. On a later call, use
+/// [`Self::resolve_handle`] to get a fresh handle.
 pub struct HostCall<'a, H: ExtensionHost> {
     callee: ObjectId,
     epoch: Epoch,
@@ -783,16 +812,16 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
     pub fn values(&self) -> impl ExactSizeIterator<Item = ValueHandle> + '_ {
         self.arguments()
             .iter()
-            .map(|&value| jillclimb_host_value::issue(self.epoch, value))
+            .map(|&value| issue(self.epoch, value))
     }
 
     /// Return a temporary handle. Compaction invalidates slot handles.
     /// Use `persist` to keep a movable value across calls.
     pub fn handle(&self, input: HostInput) -> Result<ValueHandle, Fault<H::Error>> {
-        Ok(jillclimb_host_value::issue(self.epoch, self.input(input)?))
+        Ok(issue(self.epoch, self.input(input)?))
     }
 
-    /// Retain one operand or the callee. Persist it to hold it past this
+    /// Retain a selected value. Persist it to hold it past this
     /// call, then claim it on the issuing realm or [release](Self::release)
     /// it from a subsequent callback.
     pub fn retain(&mut self, input: HostInput) -> Result<RetainedInput<'_>, Fault<H::Error>> {
@@ -891,6 +920,12 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         self.roots.ok_or(Fault::InvalidState)?.resolve(key)
     }
 
+    /// Borrow a persisted value in the current epoch without consuming its root.
+    pub fn resolve_handle(&mut self, key: RootKey) -> Result<ValueHandle, Fault<H::Error>> {
+        let value = resolve_root(self.shared.host, self.budget, self.roots, key)?;
+        Ok(issue(self.epoch, value))
+    }
+
     /// Select a live root on this call, and resolve it again during publication.
     pub fn return_root(self, key: RootKey) -> Result<HostResult<'a, H>, Fault<H::Error>> {
         self.resolve(key)?;
@@ -899,6 +934,11 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
 
     fn input(&self, from: HostInput) -> Result<Value, Fault<H::Error>> {
         match from {
+            HostInput::Handle(handle) => {
+                let value = resolve(self.epoch, handle).ok_or(Fault::InvalidState)?;
+                check_value(self.shared.heap(), self.integers, value)?;
+                Ok(value)
+            }
             HostInput::Argument(i) => self.arguments().get(i).copied().ok_or(Fault::InvalidState),
             HostInput::Receiver => Ok(self.receiver()),
             HostInput::Callee => Ok(Value::Object(self.callee)),
@@ -1141,6 +1181,83 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         self.shared.shared_buffer(self.budget, index)
     }
 
+    /// Read an own property of an ordinary object or array. Pass exact
+    /// UTF-16 units or a live [`PropertyKeyHandle`]. Missing names are never
+    /// interned. A hole is absent even if the prototype has that index.
+    /// Accessors are reported without exposing or calling them.
+    /// Other object kinds, including proxies, return `Fault::Unsupported`.
+    /// Foreign or expired handles return `Fault::InvalidState` before charging fuel.
+    pub async fn get_own_property<'k>(
+        &mut self,
+        object: ObjectHandle,
+        key: impl Into<HostPropertyName<'k>> + Send,
+    ) -> Result<OwnValue, Fault<H::Error>> {
+        let key = key.into().local(self.epoch).ok_or(Fault::InvalidState)?;
+        let object = self.check_object(object).await?;
+        let host = self.shared.host;
+        let heap = self.shared.heap();
+        let descriptor = match key {
+            PropertyName::Unstored(units) => heap.own_units(host, self.budget, object, units)?,
+            PropertyName::Existing(key) => heap.own(host, self.budget, object, key)?,
+        };
+        let value = own_value(heap, self.integers, self.epoch, descriptor)?;
+        self.budget.charge_fuel(host, 0).await?;
+        Ok(value)
+    }
+
+    /// Visit all own keys of the same kinds as `get_own_property`, including
+    /// non-enumerables. Array indices come first in numeric order, then
+    /// other strings in creation order (starting with `length` on arrays),
+    /// then symbols in creation order. No guest code runs.
+    ///
+    /// The snapshot uses the active fuel and storage quotas. Return
+    /// `Break` to stop delivery early. A fault may follow completed visits.
+    /// After enumeration, pass collected keys to [`Self::get_own_property`]
+    /// or, for string keys, pass `HostInput::Handle(key.value())` to [`Self::string`].
+    pub async fn own_keys<B>(
+        &mut self,
+        object: ObjectHandle,
+        mut visit: impl FnMut(PropertyKeyHandle) -> ControlFlow<B> + Send,
+    ) -> Result<ControlFlow<B>, Fault<H::Error>> {
+        let _walk = self.origin.begin_key_walk()?;
+        let object = self.check_object(object).await?;
+        let host = self.shared.host;
+        let heap = &mut *self.shared.heap;
+        let keys = pin!(snapshot_keys(host, self.budget, heap, object, &[])).await?;
+        let result = {
+            let mut snapshot = KeySnapshot {
+                keys,
+                budget: self.budget,
+                heap,
+            };
+            let KeySnapshot { keys, budget, heap } = &mut snapshot;
+            loop {
+                let Some(key) = keys.next_funded(host, budget, heap).await? else {
+                    break ControlFlow::Continue(());
+                };
+                heap.check_value(key.value())?;
+                budget.check(host)?;
+                if let ControlFlow::Break(reason) = visit(property_key(self.epoch, key)) {
+                    break ControlFlow::Break(reason);
+                }
+            }
+        };
+        drop(visit);
+        self.budget.check(host)?;
+        Ok(result)
+    }
+
+    async fn check_object(&mut self, object: ObjectHandle) -> Result<ObjectId, Fault<H::Error>> {
+        let id = local(self.epoch, object).ok_or(Fault::InvalidState)?;
+        self.budget.charge_fuel(self.shared.host, 1).await?;
+        let kind = self.shared.heap.kind(id)?;
+        self.budget.check(self.shared.host)?;
+        if !matches!(kind, ObjectKind::Ordinary | ObjectKind::Array { .. }) {
+            return Err(Fault::Unsupported);
+        }
+        Ok(id)
+    }
+
     /// Read exact UTF-16 units, including any unpaired surrogate.
     pub fn string(&self, from: HostInput) -> Result<&[u16], Fault<H::Error>> {
         let Value::String(id) = self.input(from)? else {
@@ -1159,6 +1276,56 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
     }
 }
 
+// A service may drop the enumeration future during a fuel wait and
+// continue using the call. Always restore the enclosing key frame.
+struct KeySnapshot<'a, H: HeapHost> {
+    keys: Keys,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+}
+
+impl<H: HeapHost> Drop for KeySnapshot<'_, H> {
+    fn drop(&mut self) {
+        if self.keys.release(self.budget, self.heap).is_err() {
+            self.budget.invalidate();
+        }
+    }
+}
+
+/// An exact UTF-16 spelling or an issued string or symbol.
+#[derive(Clone, Copy, Debug)]
+pub enum HostPropertyName<'a> {
+    Units(&'a [u16]),
+    Key(PropertyKeyHandle),
+}
+
+impl<'a> HostPropertyName<'a> {
+    fn local(self, epoch: Epoch) -> Option<PropertyName<'a>> {
+        match self {
+            Self::Units(units) => Some(PropertyName::Unstored(units)),
+            Self::Key(key) => Some(PropertyName::Existing(local(epoch, key)?)),
+        }
+    }
+}
+
+impl<'a> From<&'a [u16]> for HostPropertyName<'a> {
+    fn from(units: &'a [u16]) -> Self {
+        Self::Units(units)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u16; N]> for HostPropertyName<'a> {
+    fn from(units: &'a [u16; N]) -> Self {
+        Self::Units(units)
+    }
+}
+
+impl From<PropertyKeyHandle> for HostPropertyName<'_> {
+    fn from(key: PropertyKeyHandle) -> Self {
+        Self::Key(key)
+    }
+}
+
 /// Built-ins selected in the host function's realm without guest lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostBuiltin {
@@ -1171,6 +1338,8 @@ pub enum HostBuiltin {
 /// A value selected on this call without a raw heap index.
 #[derive(Clone, Copy, PartialEq)]
 pub enum HostInput {
+    /// Collection expires slot handles, even if it reuses the same slot.
+    Handle(ValueHandle),
     Immediate(Immediate),
     /// Value returned or thrown by the resumed guest operation.
     Completion,
@@ -1207,6 +1376,26 @@ enum Projection<'a> {
 
 struct OutputOrigin {
     first_slot: u32,
+    walking_keys: AtomicBool,
+}
+
+impl OutputOrigin {
+    fn begin_key_walk<E>(&self) -> Result<KeyWalk<'_>, Fault<E>> {
+        if self.walking_keys.swap(true, Relaxed) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(KeyWalk(&self.walking_keys))
+    }
+}
+
+// A forgotten future skips cleanup even while building the snapshot.
+// Dispatch must reject its reply before resuming an enclosing guest walk.
+struct KeyWalk<'a>(&'a AtomicBool);
+
+impl Drop for KeyWalk<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed);
+    }
 }
 
 /// A fresh array under construction. Each invocation lends its own
@@ -3090,23 +3279,33 @@ where
     if let Some(id) = prototype {
         heap.kind(id)?;
     }
-    let value = match heap.own_units(host, budget, object, key)? {
-        Some(Descriptor {
-            kind: Kind::Data { value, .. },
-            ..
-        }) => {
-            check_value(heap, integers, value)?;
-            OwnValue::Data(jillclimb_host_value::issue(epoch, value))
-        }
-        Some(_) => OwnValue::Accessor,
-        None => OwnValue::Absent,
-    };
+    let descriptor = heap.own_units(host, budget, object, key)?;
+    let value = own_value(heap, integers, epoch, descriptor)?;
     budget.check(host)?;
     Ok(Some(OrdinaryProperty {
         prototype: prototype.map(|id| jillclimb_host_value::object(epoch, id)),
         function,
         value,
     }))
+}
+
+fn own_value<H>(
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    epoch: Epoch,
+    descriptor: Option<Descriptor>,
+) -> Result<OwnValue, Fault<H::Error>>
+where
+    H: ExtensionHost,
+{
+    Ok(match descriptor.map(|d| d.kind) {
+        Some(Kind::Data { value, .. }) => {
+            check_value(heap, integers, value)?;
+            OwnValue::Data(issue(epoch, value))
+        }
+        Some(Kind::Accessor { .. }) => OwnValue::Accessor,
+        None => OwnValue::Absent,
+    })
 }
 
 /// Check inputs on entry to the realm and again before calling a host
@@ -3276,6 +3475,7 @@ where
     let response = pin!(signal.poll_request(|| H::extension(HostDispatch(view)))).await;
     let response = match response {
         Err(error) => Err(error),
+        Ok(_) if origin.walking_keys.load(Relaxed) => Err(Fault::InvalidState),
         Ok(None) => Ok(None),
         Ok(Some(result)) => Ok(Some(match result {
             HostResult::Return(value) => Reply::Complete(Completion::Return(value.into())),
@@ -3342,7 +3542,7 @@ where
     let completion = match result {
         Reply::Complete(completion) => completion,
         Reply::Builtin | Reply::Native => return Err(Fault::InvalidState),
-        Reply::Root(key) => Completion::Return(returned_root(host, budget, roots, key)?),
+        Reply::Root(key) => Completion::Return(resolve_root(host, budget, roots, key)?),
         Reply::Intrinsic(function, intrinsic) => {
             if !heap.kind(function)?.is_callable() {
                 return Ok(Response(Completion::Error(ErrorKind::Type)));
@@ -3367,7 +3567,7 @@ where
 
 /// Recheck the selected key after host cleanup. Unlocking the table can
 /// signal cancellation even when the key became stale during the request.
-fn returned_root<H>(
+fn resolve_root<H>(
     host: &H,
     budget: &mut Budget,
     roots: Option<&dyn Retain<H::Error>>,

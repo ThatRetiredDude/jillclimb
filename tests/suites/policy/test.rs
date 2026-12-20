@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, pending, poll_fn, ready};
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::str::ParseBoolError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -11,7 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_clock::{Clock, NoClock};
 use jillclimb_entropy::{Entropy, NoEntropy};
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop, live};
+use jillclimb_policy::{
+    Budget, Cancellation, Fault, Host, Limit, Policy, PumpError, Request, Resource, Stop, live,
+};
 
 struct Signal(AtomicBool);
 
@@ -38,6 +41,21 @@ impl Host for Cancellable {
 
     fn cancelled(&self) -> bool {
         self.0.load(Relaxed)
+    }
+}
+
+struct RefuseFuel(PumpError);
+
+impl Host for RefuseFuel {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    async fn refill(&self, request: Request) -> Result<NonZeroUsize, PumpError> {
+        assert_eq!(request.resource(), Resource::Fuel);
+        Err(self.0)
     }
 }
 
@@ -571,6 +589,31 @@ fn no_ambient_services() {
             finish(budget.host_call(&host, || NoEntropy::<Infallible>::DENIED.random_bits())),
             Ok(None)
         );
+    }
+}
+
+/// A failed refill for synchronous guest work stops the budget before a
+/// host service can start, even if starting it would immediately succeed.
+#[test]
+fn settle_fuel_before_starting_service() {
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    for (cause, expected) in [
+        (PumpError::Busy, Fault::InvalidState),
+        (PumpError::Overflow, Fault::Overflow),
+    ] {
+        let host = RefuseFuel(cause);
+        let mut budget = Budget::new(&policy);
+        budget.start_execution();
+        budget.charge(&host, Resource::Fuel, 1).unwrap();
+        let mut started = false;
+        let result = finish(budget.host_call(&host, || {
+            started = true;
+            ready(Ok::<_, Infallible>(()))
+        }));
+        assert!(!started);
+        assert_eq!(result, Err(expected));
+        assert_eq!(budget.status(), result);
     }
 }
 

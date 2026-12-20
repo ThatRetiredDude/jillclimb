@@ -15,6 +15,17 @@ host_test(
     ],
 )
 
+host_test(
+    name = "properties",
+    src = "properties.rs",
+    compile_data = glob(["properties_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
 compile_fail_test(
     name = "call_clients",
     src = "clients.rs",

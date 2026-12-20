@@ -4,7 +4,7 @@
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
 
 /// One slot namespace between collections. The payer stays the same as
 /// slots move, so it cannot identify the namespace.
@@ -87,6 +87,20 @@ impl ValueHandle {
             None
         }
     }
+
+    /// Select a string or symbol without coercion or a change of issuer.
+    pub const fn key(self) -> Option<PropertyKeyHandle> {
+        match self {
+            Self::String(s) => Some(property_key(s.owner, PropertyKey::String(s.id))),
+            Self::Symbol(s) => Some(property_key(s.owner, PropertyKey::Symbol(s.id))),
+            Self::Undefined
+            | Self::Null
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::Object(_)
+            | Self::BigInt(_) => None,
+        }
+    }
 }
 
 /// Only the interpreter can issue a slot in a live instance.
@@ -105,6 +119,7 @@ impl<I: Copy> Handle<I> {
 }
 
 pub type ObjectHandle = Handle<ObjectId>;
+pub type PropertyKeyHandle = Handle<PropertyKey>;
 pub type StringHandle = Handle<StringId>;
 pub type SymbolHandle = Handle<SymbolId>;
 pub type BigIntHandle = Handle<BigIntId>;
@@ -112,6 +127,12 @@ pub type BigIntHandle = Handle<BigIntId>;
 impl ObjectHandle {
     pub const fn value(self) -> ValueHandle {
         ValueHandle::Object(self)
+    }
+}
+
+impl PropertyKeyHandle {
+    pub const fn value(self) -> ValueHandle {
+        issue(self.owner, self.id.value())
     }
 }
 
@@ -152,6 +173,10 @@ pub const fn issue(owner: Epoch, value: Value) -> ValueHandle {
 
 pub const fn object(owner: Epoch, id: ObjectId) -> ObjectHandle {
     ObjectHandle { owner, id }
+}
+
+pub const fn property_key(owner: Epoch, id: PropertyKey) -> PropertyKeyHandle {
+    PropertyKeyHandle { owner, id }
 }
 
 pub fn local<I>(owner: Epoch, slot: Handle<I>) -> Option<I> {

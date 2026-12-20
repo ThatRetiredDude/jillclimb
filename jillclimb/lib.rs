@@ -35,11 +35,11 @@ pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentS
 pub use jillclimb_extension::{
     BigInt, BufferDetachment, ExtensionHost, ExtensionId, ExtensionOwner, ExtensionOwners,
     Forwarded, HostArguments, HostAttributes, HostBinding, HostBuiltin, HostCall, HostDispatch,
-    HostFunctionKey, HostInput, HostKey, HostResult, HostResume, Immediate, IntrinsicRequest,
-    IsolatedShared, LocalAlias, MirrorRetirement, NativeCall, NativeInstallation, NativeResult,
-    OrdinaryProperty, OutputArray, OutputError, OwnValue, PendingMirror, PendingPromise,
-    PromiseKeys, RealmIntrinsic, RealmSetup, RetainedInput, ScriptEvaluation, SharedArgument,
-    SharedRequest,
+    HostFunctionKey, HostInput, HostKey, HostPropertyName, HostResult, HostResume, Immediate,
+    IntrinsicRequest, IsolatedShared, LocalAlias, MirrorRetirement, NativeCall, NativeInstallation,
+    NativeResult, OrdinaryProperty, OutputArray, OutputError, OwnValue, PendingMirror,
+    PendingPromise, PromiseKeys, PropertyKeyHandle, RealmIntrinsic, RealmSetup, RetainedInput,
+    ScriptEvaluation, SharedArgument, SharedRequest,
 };
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
