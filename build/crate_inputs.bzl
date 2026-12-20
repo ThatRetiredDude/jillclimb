@@ -8,8 +8,12 @@ def _pin(version, features):
 
 _DEPS = {
     "anyhow": _pin("1.0.105", ["std"]),
+    "base64": _pin("0.22.1", ["alloc"]),
     "clap": _pin("4.6.10", ["error-context", "help", "std", "string", "suggestions", "usage"]),
+    "divan": _pin("0.1.21", ["help"]),
     "miniz_oxide": _pin("0.8.9", ["with-alloc"]),
+    "rand_mt": _pin("6.1.0", []),
+    "serde": _pin("1.0.228", ["derive", "std"]),
     "serde_json": _pin("1.0.157", ["std"]),
     "spdx": _pin("0.13.8", []),
     "tokio": _pin("1.54.1", ["fs", "io-std", "io-util", "rt"]),

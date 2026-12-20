@@ -13,6 +13,7 @@ use jillclimb::{
     Policy, Realm, Resource, StringHandle, ValueHandle, compile,
 };
 use jillclimb_local_storage::implement_storage;
+use jillclimb_script_grant::ScriptGrant;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 macro_rules! shell_storage {
@@ -386,16 +387,10 @@ impl Host for Shell {
 }
 
 impl jillclimb::StringCompilationHost for Shell {
-    type Compilation = Self;
+    type Compilation = ScriptGrant;
 
-    fn string_compilation(&self) -> &Self {
-        self
-    }
-}
-
-impl jillclimb::StringCompilationPermission for Shell {
-    fn granted(&self) -> bool {
-        self.allow_eval
+    fn string_compilation(&self) -> &Self::Compilation {
+        ScriptGrant::select(self.allow_eval)
     }
 }
 

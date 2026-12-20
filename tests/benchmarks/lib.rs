@@ -1,9 +1,10 @@
 //! Measure fixed workloads in fresh realms with deterministic time and entropy.
 //!
 //! Wall time and Callgrind counts cover JS compilation through verification.
-//! The source size includes adapter code and embedded literals. Execution
-//! includes realm setup, guest checks and teardown, and all ready jobs.
+//! For scripts the source size includes adapter code and embedded literals.
+//! Execution includes realm setup, guest checks and teardown, and all ready jobs.
 //! Fixture I/O, final host checks and realm destruction fall outside both phases.
+//! Generated fixtures use their own workers and measurement boundaries.
 //!
 //! Wasm binaries are decompressed before measurement. Installing the API,
 //! copying assets, validating and instantiating modules, and calling across
@@ -22,7 +23,8 @@ use jillclimb::{
     Realm, Resource, ValueHandle, compile,
 };
 use jillclimb_callgrind::Profiler;
-use jillclimb_host::{TickClock, run};
+use jillclimb_immediate_executor::run;
+use jillclimb_tick_clock::TickClock;
 use jillclimb_wasm_js_host::{ASSET, Error, Javascript, SERVICE, Wasm};
 
 pub struct Suite {
@@ -206,6 +208,33 @@ impl Suite {
         self.record(name, &source, &assets, note);
     }
 
+    /// Measure a generated fixture in a dedicated worker. An oracle can
+    /// return times without claiming interpreter resource counters.
+    ///
+    /// # Panics
+    /// A case is duplicated, a fixture is missing or output fails.
+    pub fn run_fixture(
+        &mut self,
+        name: &str,
+        size: usize,
+        note: &str,
+        measure: impl FnOnce(
+            &Path,
+            Option<&mut Profiler>,
+            &mut Timing,
+        ) -> Result<Option<(usize, usize)>, String>,
+    ) {
+        if !self.select(name) {
+            return;
+        }
+        let mut timing = Timing::default();
+        let result = measure(&self.fixtures[name], self.profiler.as_mut(), &mut timing);
+        if matches!(result, Ok(Some(_))) {
+            self.record_limits(name);
+        }
+        self.publish(name, size, note, timing, result);
+    }
+
     fn record(&mut self, name: &str, source: &str, assets: &[Vec<u8>], note: &str) {
         self.record_limits(name);
         let suite = &self.name;
@@ -214,19 +243,34 @@ impl Suite {
         let result = match &mut self.profiler {
             Some(profiler) => profiler
                 .run(suite, name, source, assets)
-                .map_err(|e| format!("profile: {e}").replace(['\n', '\r', '\t'], " ")),
+                .map_err(|e| format!("profile: {e}")),
             None => measure(source, assets, &self.policy, Some(&mut timing)),
         };
+        self.publish(name, size, note, timing, result.map(Some));
+    }
+
+    fn publish(
+        &mut self,
+        name: &str,
+        size: usize,
+        note: &str,
+        timing: Timing,
+        result: Result<Option<(usize, usize)>, String>,
+    ) {
+        let suite = &self.name;
         let elapsed = timing.compile_ns.map(|n| n.to_string()).unwrap_or_default();
         let row = match result {
-            Ok((fuel, live_bytes)) => {
+            Ok(usage) => {
+                let counters = match usage {
+                    Some((fuel, live)) => format!("{fuel}\t{live}"),
+                    None => "\t".to_owned(),
+                };
                 self.validated += 1;
                 let execution = timing.execute_ns.map(|n| n.to_string()).unwrap_or_default();
-                format!(
-                    "{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{execution}\t{fuel}\t{live_bytes}\t{note}"
-                )
+                format!("{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{execution}\t{counters}\t{note}")
             }
             Err(reason) => {
+                let reason = reason.replace(['\n', '\r', '\t'], " ");
                 format!("{suite}\t{name}\tFAIL\t{size}\t{elapsed}\t\t\t\t{reason}")
             }
         };
@@ -286,9 +330,9 @@ impl Suite {
 }
 
 #[derive(Default)]
-struct Timing {
-    compile_ns: Option<u128>,
-    execute_ns: Option<u128>,
+pub struct Timing {
+    pub compile_ns: Option<u128>,
+    pub execute_ns: Option<u128>,
 }
 
 /// Run the same checked sample in the profiler's worker without reading the wall clock.

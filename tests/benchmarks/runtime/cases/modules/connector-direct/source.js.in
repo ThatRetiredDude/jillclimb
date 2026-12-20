@@ -1,0 +1,1 @@
+text((await tools.mcp__library__search(@arg@)).content[0].text)

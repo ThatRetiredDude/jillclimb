@@ -1,0 +1,2 @@
+const r=await tools.mcp__library__get_note(@arg@);
+text(r.structuredContent ?? r.content);

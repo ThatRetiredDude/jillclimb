@@ -1,0 +1,1 @@
+try { text((await tools.exec_command(@arg@)).output) } catch (err) { text({failed:true,reason:err.message}) }

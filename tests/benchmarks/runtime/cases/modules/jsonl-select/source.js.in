@@ -1,0 +1,5 @@
+const r = await tools.exec_command(@arg@);
+const entries = r.output.trim().split("\n").map(line => JSON.parse(line));
+const fresh = entries.filter(row => row.active && row.rank >= 75);
+const owners = [...new Set(fresh.map(row=>row.owner))].sort();
+text({total:entries.length,owners,top:fresh.sort((a,b)=>b.rank-a.rank).slice(0,5)});

@@ -1,0 +1,94 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+load(":registry.bzl", "registry")
+
+_FILES = glob([
+    "json/**",
+    "modules/**",
+    "stress/**",
+])
+
+_CATALOGS = glob(["generator/catalogs/*.txt"])
+
+registry(
+    name = "registry",
+    testonly = True,
+    srcs = _FILES,
+    catalogs = _CATALOGS,
+    index = "index.rs",
+    recipes = "recipes.rs",
+)
+
+host_library(
+    name = "cases",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = ["index.rs"] + [f for f in _FILES if not f.endswith(".rs")],
+    visibility = [
+        "//tests/benchmarks/runtime:__pkg__",
+        "//tests/benchmarks/runtime/reporting:__pkg__",
+        "//tests/benchmarks/runtime/samples:__pkg__",
+    ],
+    deps = ["//tests/conformance/additional/sha256"],
+)
+
+_RECIPES = [f for f in _FILES if f.endswith(".rs")] + [
+    "generator.rs",
+    "generator/catalogs.rs",
+    "generator/cell.rs",
+    "generator/json.rs",
+    "generator/data.rs",
+    "generator/data/library.rs",
+    "generator/data/shell.rs",
+]
+
+_GENERATOR_FILES = _RECIPES + _CATALOGS + ["recipes.rs"]
+
+_GENERATOR_DEPS = [
+    ":cases",
+    "@crates//anyhow",
+    "@crates//base64",
+    "@crates//rand_mt",
+    "@crates//serde",
+    "@crates//serde_json",
+]
+
+host_binary(
+    name = "generate",
+    testonly = True,
+    src = "generate.rs",
+    compile_data = _GENERATOR_FILES,
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    deps = _GENERATOR_DEPS,
+)
+
+host_test(
+    name = "stress_test",
+    src = "stress_test.rs",
+    compile_data = _GENERATOR_FILES,
+    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    deps = _GENERATOR_DEPS,
+)
+
+# The crate rustfmt test covers generate.rs. Also check the recipes it includes.
+filegroup(
+    name = "recipe_sources",
+    srcs = _RECIPES,
+)
+
+sh_test(
+    name = "recipes_fmt",
+    size = "small",
+    srcs = ["check_format.sh"],
+    args = [
+        "$(rootpath @rules_rust//tools/upstream_wrapper:rustfmt)",
+        "$(rootpath //:rustfmt.toml)",
+        "$(rootpaths :recipe_sources)",
+    ],
+    data = [
+        ":recipe_sources",
+        "//:rustfmt.toml",
+        "@rules_rust//tools/upstream_wrapper:rustfmt",
+    ],
+)

@@ -1,0 +1,2 @@
+const result = await tools.exec_command(@arg@);
+text(result.output);

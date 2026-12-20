@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+35	process-open	typical	235	192	1	1	2	74	121	a156da2dd7ac5fc890889c706ea45515587d9b92c41c88c204bca7a353d1a5fc	0378fc8b2dfb8e933c20ea77fe45745b8e35af8f9b57310b747616391e5477b8

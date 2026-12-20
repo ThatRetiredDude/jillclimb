@@ -1,0 +1,2 @@
+const checked=await tools.validate_plan(@arg@);
+text({ok:checked.accepted,rejected:checked.conflicts.map(c=>c.group)});

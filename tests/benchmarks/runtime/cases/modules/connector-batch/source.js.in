@@ -1,0 +1,4 @@
+const results = await Promise.all([
+@calls@
+]);
+text(results.map(r=>r.structuredContent).sort((a,b)=>b.rank-a.rank).map(x=>[x.id,x.title,x.rank]));

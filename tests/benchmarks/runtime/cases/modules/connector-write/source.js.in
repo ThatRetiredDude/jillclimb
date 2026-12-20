@@ -1,0 +1,2 @@
+const result = await tools.mcp__sheets__update_cells(@arg@);
+text(result.structuredContent.written);

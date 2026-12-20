@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+37	poll-tail	typical	194	192	1	1	2	50	6209	2529a2e52601960e3be666a917c04303c6f63d5b42804b35621b1f33360aaff4	3eedf920b65a112b48ec8dd751e1f64716f102edd49bc7c122c149eda8f5d318

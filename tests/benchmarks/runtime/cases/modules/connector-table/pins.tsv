@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+55	connector-table	typical	341	192	1	1	2	35	21760	f091d958115ca18c5c7ac31536fcd52ba3f99848302efaa9a22db1bcb1ccd419	ca766d3c1131b93f954239486819ab9a82d5ae4617cc59e9246d4ab8c75944e4

@@ -1,0 +1,10 @@
+const rows = JSON.parse((await tools.exec_command(@arg@)).output);
+const rules = [
+@rules@
+];
+const failures = [];
+for (const {id,...fields} of rows) {
+  const bad = rules.filter(({key,min,max}) => fields[key]<min || fields[key]>max);
+  if (bad.length) failures.push({id,fields:bad.map(x=>x.key)});
+}
+text({total:failures.length,sample:failures.slice(0,6)});

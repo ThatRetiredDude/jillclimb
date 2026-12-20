@@ -1,0 +1,12 @@
+const files = await Promise.all([
+@calls@
+]);
+const refs = files.flatMap(({output})=>output.split("\n").flatMap(line=>{
+  const match=/^([^:]+):(\d+): (.*)$/.exec(line);
+  if (!match) return [];
+  const [,path,num,source]=match;
+  return [{path,line:Number(num),source:source.trim()}];
+}));
+const unique=[...new Map(refs.map(x=>[x.path+":"+x.line,x])).values()];
+store("refs",unique);
+text(unique.filter(x=>x.source.includes("local")).slice(0,12));

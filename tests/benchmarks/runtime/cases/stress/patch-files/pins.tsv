@@ -1,0 +1,4 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+183	patch-files-1	stress	46	192	1	1	4122	4112	2	ae497c39edf22a9987ea8bf19684fb0508bce7fc1be1c8d94d0f8c69e849cdad	8b5ac8bd1db0545cc0b1c678a41b2c7d75ae0e171e5e423e6a3991d19afdc40f
+184	patch-files-2	stress	46	192	1	1	4122	4112	2	6bbab152a00fcb886da9d3f9fcf57ed9c1105d93c689ffed40b2a3399d8e6637	8b5ac8bd1db0545cc0b1c678a41b2c7d75ae0e171e5e423e6a3991d19afdc40f
+185	patch-files-6	stress	46	192	1	1	4122	4112	2	541f90338a3cd6693257058133fc626c93b2643ca16088f6e35061a0567915a8	8b5ac8bd1db0545cc0b1c678a41b2c7d75ae0e171e5e423e6a3991d19afdc40f

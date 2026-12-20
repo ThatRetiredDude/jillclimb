@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+51	connector-cards	typical	328	192	1	1	2	95	9856	d99bf43c48695610c4ff64182f0056064713ad08e703aa729c7954a32cdeaeca	ea544d2261a6e3292693b29f079bc077b78eb10c8d7689d669d393aa34880236

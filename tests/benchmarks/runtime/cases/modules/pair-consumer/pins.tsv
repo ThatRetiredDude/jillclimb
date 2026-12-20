@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+158	pair-consumer	control	97	32	0	0	1462	0	0	16b025aae2fab7e217420aba043b933fade54f768b597db242f84085227de62b	8f8ce67397eda110d26cc2051de603f2fe0b6f7acec73a81568e34d771189608

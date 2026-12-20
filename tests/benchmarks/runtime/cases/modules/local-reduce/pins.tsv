@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+66	local-reduce	typical	168	32	0	0	16406	0	0	4564f2fd341b6c89fde4ae6a81b96cca0c698fff20998ae3a79cfc7283eb45a9	dc35e0a332a37193fca6d7b708c6acad89b34348a5285e8fc3cf868052f2f3ad

@@ -2,38 +2,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::TryReserveError;
-use std::future::Future;
-use std::pin::pin;
-use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst,
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Wake;
 use std::time::{Duration, Instant};
 
 use jillclimb::{Host, Policy};
 
+pub use jillclimb_immediate_executor::{poll, run};
 pub use jillclimb_local_storage::{RealmFuel, RealmSlot, implement_storage, storage};
-
-// Keep immutable choices and distinct provider types. A check must select
-// the live provider even if a previously selected provider still grants.
-macro_rules! grant {
-    ($name:ident, $permission:ident) => {
-        pub struct $name(bool);
-
-        impl $name {
-            pub const fn select(allowed: bool) -> &'static Self {
-                if allowed { &Self(true) } else { &Self(false) }
-            }
-        }
-
-        impl jillclimb::$permission for $name {
-            fn granted(&self) -> bool {
-                self.0
-            }
-        }
-    };
-}
+pub use jillclimb_script_grant::ScriptGrant;
+pub use jillclimb_tick_clock::TickClock;
 
 /// Scored JavaScript allows string compilation and uses the interpreter's
 /// representation bounds for calls, generated code, JSON and `BigInt` results.
@@ -84,29 +63,18 @@ impl jillclimb::ImportPermission for AllowImports {
     }
 }
 
-grant!(ChildGrant, SecondaryRealmPermission);
-grant!(ScriptGrant, StringCompilationPermission);
+/// Select the live permission even if a previous provider still grants it.
+pub struct ChildGrant(bool);
 
-/// Each ordinary request advances one virtual millisecond per read.
-#[derive(Default)]
-pub struct TickClock(AtomicI64);
-
-impl TickClock {
-    pub fn new(millis: i64) -> Self {
-        Self(AtomicI64::new(millis))
+impl ChildGrant {
+    pub const fn select(allowed: bool) -> &'static Self {
+        if allowed { &Self(true) } else { &Self(false) }
     }
 }
 
-impl jillclimb::Clock for TickClock {
-    type Error = TryReserveError;
-
-    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(self
-            .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
-                millis.checked_add(1)
-            })
-            .ok())
+impl jillclimb::SecondaryRealmPermission for ChildGrant {
+    fn granted(&self) -> bool {
+        self.0
     }
 }
 
@@ -236,27 +204,4 @@ impl Wake for Wakes {
 /// externally and grant each realm only the services it needs.
 pub fn conformance_policy() -> Policy {
     Policy::permissive()
-}
-
-/// Drive a computation whose host services promise immediate completion.
-///
-/// # Panics
-/// Panics if the immediate-completion contract is violated.
-pub fn run<F>(future: F) -> F::Output
-where
-    F: Future,
-{
-    match poll(pin!(future)) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("unexpected suspension with local host"),
-    }
-}
-
-/// Poll once with the local executor. Pass a pinned borrow to retain
-/// a parked task, or transfer ownership to cancel it on suspension.
-pub fn poll<F>(future: F) -> Poll<F::Output>
-where
-    F: Future,
-{
-    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }

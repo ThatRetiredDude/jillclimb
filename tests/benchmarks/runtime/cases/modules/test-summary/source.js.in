@@ -1,0 +1,7 @@
+const run = await tools.exec_command(@arg@);
+const lines = run.output.split("\n");
+const failed = lines.filter(x => x.startsWith("FAIL"));
+const durations = lines.map(l=>Number(l.match(/\((\d+) ms\)/)?.[1] || 0));
+const summary = {status:run.exit_code, failures:failed, slow:Math.max(...durations)};
+store("run",summary);
+text(summary);

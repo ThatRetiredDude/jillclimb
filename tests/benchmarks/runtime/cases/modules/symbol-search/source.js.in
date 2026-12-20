@@ -1,0 +1,2 @@
+const info=await tools.lookup_symbol(@arg@);
+text(info.symbols.filter(s=>s.kind==="value").map(s=>s.name));

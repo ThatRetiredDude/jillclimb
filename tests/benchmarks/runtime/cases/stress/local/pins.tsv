@@ -1,0 +1,3 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+181	local-literal	stress	6275	192	0	0	2	0	0	167dec4b31b50db76a77b11d0cbfcc10a97c11f44f3fd7fe53bd30d933c12860	4f34091921d35de445a93eea84c0691dc95217a07b516cd6da44e8bf0662357c
+182	local-load	stress	256	192	0	0	6040	0	0	394b0a5f83f12a792f1a5c6a76a6b816eae11bc07d26835213774afb391a3375	4f34091921d35de445a93eea84c0691dc95217a07b516cd6da44e8bf0662357c

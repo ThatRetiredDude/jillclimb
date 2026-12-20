@@ -1,4 +1,4 @@
-//! Profile one checked script per process with the pinned Linux loader and Callgrind.
+//! Profile one checked workload per process with the pinned Linux loader and Callgrind.
 #![forbid(unsafe_code)]
 
 use std::env;
@@ -107,13 +107,6 @@ impl Profiler {
         source: &str,
         assets: &[Vec<u8>],
     ) -> Result<(usize, usize), Box<dyn Error>> {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        {
-            return Err("invalid profile name".into());
-        }
         let phases = [
             Phase::Compile,
             if assets.is_empty() {
@@ -125,7 +118,48 @@ impl Profiler {
         for (index, bytes) in assets.iter().enumerate() {
             fs::write(self.work.join(format!("asset-{index}")), bytes)?;
         }
-        fs::write(self.work.join("source.js"), source)?;
+        self.collect(
+            suite,
+            name,
+            source.as_bytes(),
+            &assets.len().to_string(),
+            &phases,
+        )
+    }
+
+    /// A byte load has one measured phase. A module has two, with setup
+    /// and observation outside both of the worker's collection boundaries.
+    pub fn runtime(
+        &mut self,
+        suite: &str,
+        name: &str,
+        input: &[u8],
+        json: bool,
+    ) -> Result<(usize, usize), Box<dyn Error>> {
+        let (arg, phases): (_, &[_]) = if json {
+            ("json", &[Phase::Json])
+        } else {
+            ("module", &[Phase::ModuleCompile, Phase::ModuleExecute])
+        };
+        self.collect(suite, name, input, arg, phases)
+    }
+
+    fn collect(
+        &mut self,
+        suite: &str,
+        name: &str,
+        input: &[u8],
+        arg: &str,
+        phases: &[Phase],
+    ) -> Result<(usize, usize), Box<dyn Error>> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        {
+            return Err("invalid profile name".into());
+        }
+        fs::write(self.work.join("source.js"), input)?;
         let mut cmd = self.command();
         cmd.args([
             LAUNCHER,
@@ -136,12 +170,17 @@ impl Profiler {
             "--quiet",
             "--callgrind-out-file=out",
             "--collect-atstart=no",
-            // A shared wildcard avoids overwriting the per-symbol dump settings.
-            "--toggle-collect=jillclimb_benchmarks::profile_*",
         ]);
+        // A shared wildcard avoids overwriting the per-symbol dump settings.
+        let (worker, _) = phases[0].symbol().rsplit_once("::").unwrap();
+        cmd.arg(format!("--toggle-collect={worker}::profile_*"));
         for phase in phases {
             cmd.arg(format!("--dump-after={}", phase.symbol()));
-            let file = self.dump(phase);
+        }
+        // A one-phase sample can follow a two-phase sample or a failed run.
+        let extra = phases.len() + 1;
+        for part in 1..=extra {
+            let file = self.work.join(format!("out.{part}"));
             if file.try_exists()? {
                 fs::remove_file(file)?;
             }
@@ -159,7 +198,7 @@ impl Profiler {
             .arg(&self.loader)
             .args(SEARCH)
             .arg(SAMPLE)
-            .arg(assets.len().to_string())
+            .arg(arg)
             .output()?;
         if !result.status.success() {
             return Err(format!(
@@ -175,11 +214,11 @@ impl Profiler {
             .split_once(' ')
             .ok_or("missing sample result")?;
         let usage = (fuel.parse()?, bytes.parse()?);
-        if self.work.join("out.3").try_exists()? {
-            return Err("unexpected third phase".into());
+        if self.work.join(format!("out.{extra}")).try_exists()? {
+            return Err("unexpected extra phase".into());
         }
         let mut rows = String::new();
-        for phase in phases {
+        for &phase in phases {
             use std::fmt::Write as _;
             let counts = self
                 .mode
@@ -191,7 +230,7 @@ impl Profiler {
             }
             rows.push('\n');
         }
-        for phase in phases {
+        for &phase in phases {
             fs::copy(
                 self.dump(phase),
                 self.profiles.join(format!("{name}.{}.out", phase.name())),

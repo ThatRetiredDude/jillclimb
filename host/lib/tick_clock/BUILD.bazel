@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "tick_clock",
+    src = "lib.rs",
+    visibility = [
+        "//tests/benchmarks:__pkg__",
+        "//tests/conformance/host:__pkg__",
+    ],
+    deps = ["//jillclimb"],
+)

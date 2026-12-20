@@ -1,0 +1,10 @@
+const result = await tools.exec_command(@arg@);
+const rows = result.output.trimEnd().split("\n");
+const byFile = new Map();
+for (const line of rows) {
+  const m = /^([^:]+):(\d+): (.*)$/.exec(line);
+  if (!m || !m[3].includes("remote")) continue;
+  if (!byFile.has(m[1])) byFile.set(m[1], []);
+  byFile.get(m[1]).push(Number(m[2]));
+}
+text([...byFile].sort((a,b)=>b[1].length-a[1].length).slice(0,10));

@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "script_grant",
+    src = "lib.rs",
+    visibility = [
+        "//bin:__pkg__",
+        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/conformance/host:__pkg__",
+    ],
+    deps = ["//jillclimb"],
+)

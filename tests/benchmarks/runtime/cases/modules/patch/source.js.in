@@ -1,0 +1,1 @@
+text(await tools.apply_patch(`@patch@`));

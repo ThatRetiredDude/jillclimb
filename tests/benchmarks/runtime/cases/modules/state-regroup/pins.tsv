@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+63	state-regroup	typical	290	32	0	0	27497	0	0	79e9442b9231c673399ea5188b67864d1079448d95bb50527d93a9786d536d58	ca0e41512f9dfc5278a5745d01c7be356063581c8ae95a5b3f0a1484828ebb40

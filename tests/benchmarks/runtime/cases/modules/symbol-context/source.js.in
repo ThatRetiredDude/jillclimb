@@ -1,0 +1,4 @@
+const defs=await tools.lookup_symbol(@arg@);
+const cmds=@args@;
+const blocks=await Promise.all(cmds.map(async c=>(await tools.exec_command(c)).output));
+text({names:defs.symbols.slice(0,4),context:blocks.join("\n").slice(0,2600)});

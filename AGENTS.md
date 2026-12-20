@@ -141,6 +141,8 @@ tests and fuzzing for large input spaces. Exercise recovery.
 - Run both interpreters' benchmarks and conformance suites without guest quotas,
   optional language limits or host-imposed request deadlines. Keep bounds
   required by the specification. Supervise processes externally.
+- Benchmark and profile compilation and execution separately. Count compilation
+  triggered by `eval`, `Function` and similar calls as execution.
 - Run exhaustion cases, including pinned upstream cases, in `//tests/suites`
   with explicit limits. Keep them out of conformance scores. Test quotas at
   zero, intermediate values and the maximum. Cover suspension, replenishment and

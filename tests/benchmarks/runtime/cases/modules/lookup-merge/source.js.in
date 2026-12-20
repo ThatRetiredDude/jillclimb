@@ -1,0 +1,25 @@
+const pages = await Promise.all([
+@calls@
+]);
+const counts = new Map();
+const byId = new Map();
+for(const page of pages) {
+  const rows = page.structuredContent?.hits ?? JSON.parse(page.content[0].text).hits;
+  for(const note of rows){
+    if(!note.active) continue;
+    counts.set(note.id,(counts.get(note.id)??0)+1);
+    byId.set(note.id,note);
+  }
+}
+const ranked = Array.from(byId.values(),note=>({
+  id:note.id,title:note.title.trim(),rank:note.rank,
+  matches:counts.get(note.id),owner:note.owner
+})).sort((a,b)=>b.matches-a.matches||b.rank-a.rank);
+const summary = {};
+for(const note of ranked){
+  const group=summary[note.owner]??={count:0,first:note.id,maxRank:0};
+  group.count++;
+  group.maxRank=Math.max(group.maxRank,note.rank);
+}
+store("candidates",ranked);
+text({unique:ranked.length,groups:summary,leaders:ranked.slice(0,5)});

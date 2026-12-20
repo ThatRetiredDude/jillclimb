@@ -1,0 +1,3 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+57	connector-write-28	typical	2024	192	1	1	2	1928	106	d2eec2d1157932c67404392779e6da67e10fc6eb20fdeaf225fc5ce454255715	66bb2d0b91e0d95f55eff2d23b57421ff46d900c73a2b479c34cdf790a12fb11
+58	connector-write-160	typical	11031	192	1	1	2	10935	108	a8bfac73faaa526cd1fe945e0dae5fa8f2a8922333cef0ed72d9b2a04d616617	db13f99fb39bff8f2fb046573be5809ffc7cdf8c6e39d0177e3f90bc15c4bb55

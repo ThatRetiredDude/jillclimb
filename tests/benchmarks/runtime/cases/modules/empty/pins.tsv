@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+144	empty	control	19	32	0	0	2	0	0	3eca92b4a4486c6e80e69edf3409264ec0839bb9bed2e1138b1e6aebbf3f5058	cfb9ee177ab713843d22e7bfff8143555c37edecdff12dc03577cb23f0f0614b

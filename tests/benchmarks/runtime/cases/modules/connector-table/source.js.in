@@ -1,0 +1,7 @@
+const r = await tools.mcp__sheets__read_range(@arg@);
+const groups = Object.create(null);
+for (const [,zone,qty,price] of r.structuredContent.values) {
+  const row = groups[zone] ??= {zone,count:0,value:0};
+  row.count += qty; row.value += qty*price;
+}
+text(Object.values(groups).sort((a,b)=>b.value-a.value));

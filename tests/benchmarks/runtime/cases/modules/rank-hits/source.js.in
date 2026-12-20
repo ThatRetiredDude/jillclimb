@@ -1,0 +1,11 @@
+const result = await tools.mcp__library__search(@arg@);
+const rows = result.structuredContent?.hits ?? JSON.parse(result.content[0].text).hits;
+const owners = new Map();
+for (const hit of rows) {
+  if (!hit.active || hit.rank < 40) continue;
+  const best = owners.get(hit.owner);
+  if (!best || hit.rank>best.rank) owners.set(hit.owner,hit);
+}
+const picks = [...owners.values()].sort((a,b)=>b.rank-a.rank);
+store("selection", picks.map(x=>x.id));
+text(picks.map(({title,tags,rank})=>({title,tags,rank})));

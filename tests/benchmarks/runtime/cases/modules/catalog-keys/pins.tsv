@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+62	catalog-keys	typical	91	192	0	0	2	0	0	051754ab949e33810f99e5cbc2b0a91c8ba62412257d5bcc93965ab3e39dbd6d	e5598a99133d0f1609995d28ccabaaab5a3e8a99e13f8a83c62c206bc8a0e2c4

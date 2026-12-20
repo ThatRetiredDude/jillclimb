@@ -1,0 +1,3 @@
+const r = await tools.mcp__library__search(@arg@);
+if(r.isError) text({warning:r.content[0]?.text,items:[]});
+else text(r.structuredContent?.hits);

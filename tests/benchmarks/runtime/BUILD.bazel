@@ -1,0 +1,180 @@
+load("//build:rust.bzl", "host_binary", "host_test")
+load("//tests/benchmarks:defs.bzl", "benchmark_test")
+load("//tests/oracles:engines.bzl", "ENGINES")
+load(":fixtures.bzl", "fixtures")
+
+alias(
+    name = "generate",
+    testonly = True,
+    actual = "//tests/benchmarks/runtime/cases:generate",
+    tags = ["manual"],
+)
+
+fixtures(
+    name = "inputs",
+    testonly = True,
+    generator = ":generate",
+    tags = ["manual"],
+)
+
+alias(
+    name = "node",
+    actual = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": "@node_darwin_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": "@node_darwin_x64//:bin/node",
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": "@node_linux_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ENGINES["NODE"],
+    }),
+    tags = ["manual"],
+)
+
+_WORKER = "//tests/benchmarks:runtime_sample"
+
+host_test(
+    name = "divan",
+    size = "enormous",
+    src = "divan.rs",
+    args = ["--bench"],
+    data = [":inputs"],
+    env = {"INPUTS": "$(rootpath :inputs)"},
+    tags = [
+        "benchmark",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//tests/benchmarks:profile": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    use_libtest_harness = False,
+    deps = [
+        "//jillclimb",
+        "//tests/benchmarks/runtime/cases",
+        "//tests/benchmarks/runtime/workload",
+        "@crates//divan",
+    ],
+)
+
+host_test(
+    name = "divan_test",
+    src = "divan_test.rs",
+    compile_data = ["worker_cases/guest-compilation.js"],
+    data = [
+        ":divan",
+        ":inputs",
+    ],
+    env = {
+        "DIVAN_RUNNER": "$(rootpath :divan)",
+        "INPUTS": "$(rootpath :inputs)",
+    },
+    tags = ["manual"],
+    deps = [
+        "//jillclimb",
+        "//tests/benchmarks/runtime/workload",
+    ],
+)
+
+benchmark_test(
+    name = "runtime",
+    size = "enormous",
+    src = "test.rs",
+    args = ["--nocapture"],
+    compile_data = ["v8_command.rs"],
+    data = [
+        ":inputs",
+        _WORKER,
+    ],
+    env = {
+        "MANIFEST": "$(rootpath :inputs)/manifest.tsv",
+        "RUNTIME_SAMPLE": "$(rootpath %s)" % _WORKER,
+    },
+    sample = _WORKER,
+    tags = [
+        "benchmark",
+        "manual",
+    ],
+    visibility = ["//tests/benchmarks:__pkg__"],
+    deps = [
+        "//tests/benchmarks",
+        "//tests/benchmarks/runtime/cases",
+    ],
+)
+
+host_test(
+    name = "v8",
+    size = "large",
+    src = "test.rs",
+    args = ["--nocapture"],
+    compile_data = ["v8_command.rs"],
+    data = [
+        "v8.js",
+        ":inputs",
+        ":node",
+        "//tests/benchmarks/runtime/workload:mock.js",
+    ],
+    env = {
+        "MANIFEST": "$(rootpath :inputs)/manifest.tsv",
+        "NODE": "$(rootpath :node)",
+        "V8_SCRIPT": "$(rootpath v8.js)",
+    },
+    tags = [
+        "benchmark",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//tests/benchmarks:profile": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//tests/benchmarks",
+        "//tests/benchmarks/runtime/cases",
+    ],
+)
+
+host_binary(
+    name = "report",
+    testonly = True,
+    src = "report.rs",
+    tags = ["manual"],
+    deps = [
+        "//tests/benchmarks/runtime/reporting",
+        "@crates//anyhow",
+        "@crates//clap",
+    ],
+)
+
+host_test(
+    name = "report_test",
+    size = "small",
+    src = "report_test.rs",
+    data = [":report"],
+    env = {"REPORT": "$(rootpath :report)"},
+    deps = ["//tests/benchmarks/runtime/cases"],
+)
+
+alias(
+    name = "stress_test",
+    testonly = True,
+    actual = "//tests/benchmarks/runtime/cases:stress_test",
+)
+
+host_test(
+    name = "worker_test",
+    size = "large",
+    src = "worker_test.rs",
+    compile_data = ["v8_command.rs"] + glob(["worker_cases/*.js"]),
+    data = [
+        "v8.js",
+        ":inputs",
+        ":node",
+        "//tests/benchmarks/runtime/workload:mock.js",
+        _WORKER,
+    ],
+    env = {
+        "INPUTS": "$(rootpath :inputs)",
+        "NODE": "$(rootpath :node)",
+        "RUNTIME_SAMPLE": "$(rootpath %s)" % _WORKER,
+        "V8_SCRIPT": "$(rootpath v8.js)",
+    },
+    tags = ["manual"],
+    deps = ["@crates//serde_json"],
+)

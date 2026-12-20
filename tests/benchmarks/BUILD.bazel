@@ -16,6 +16,15 @@ host_binary(
     deps = [":benchmarks"],
 )
 
+host_binary(
+    name = "runtime_sample",
+    testonly = True,
+    src = "runtime_sample.rs",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+    deps = ["//tests/benchmarks/runtime/workload"],
+)
+
 host_library(
     name = "benchmarks",
     testonly = True,
@@ -27,9 +36,10 @@ host_library(
     visibility = ["//tests/benchmarks:__subpackages__"],
     deps = [
         "//extensions/wasm",
+        "//host/lib/immediate_executor",
+        "//host/lib/tick_clock",
         "//jillclimb",
         "//tests/benchmarks/callgrind",
-        "//tests/conformance/host",
         "//tests/suites/wasm_js_host",
         "@crates//miniz_oxide",
     ],
@@ -42,6 +52,7 @@ test_suite(
         "//tests/benchmarks/boa",
         "//tests/benchmarks/jetstream3",
         "//tests/benchmarks/jetstream3/wasm",
+        "//tests/benchmarks/runtime",
         "//tests/benchmarks/sunspider",
     ],
 )

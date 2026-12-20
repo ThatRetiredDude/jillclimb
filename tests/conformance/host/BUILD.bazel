@@ -10,14 +10,16 @@ host_library(
     testonly = True,
     src = "lib.rs",
     visibility = [
-        "//tests/benchmarks:__pkg__",
         "//tests/conformance:__subpackages__",
         "//tests/conformance/additional/subject:__pkg__",
         "//tests/oracles:__subpackages__",
         "//tests/suites:__subpackages__",
     ],
     deps = [
-        "//bin/local_storage",
+        "//host/lib/immediate_executor",
+        "//host/lib/local_storage",
+        "//host/lib/script_grant",
+        "//host/lib/tick_clock",
         "//jillclimb",
     ],
 )

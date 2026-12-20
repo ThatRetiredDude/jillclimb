@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "host_library")
+
+exports_files(
+    ["mock.js"],
+    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+)
+
+host_library(
+    name = "workload",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = ["mock.js"],
+    visibility = [
+        "//tests/benchmarks:__pkg__",
+        "//tests/benchmarks/runtime:__pkg__",
+    ],
+    deps = [
+        "//host/lib/immediate_executor",
+        "//host/lib/local_storage",
+        "//host/lib/script_grant",
+        "//jillclimb",
+        "//tests/conformance/additional/sha256",
+    ],
+)

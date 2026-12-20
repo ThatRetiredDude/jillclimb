@@ -1,0 +1,4 @@
+const results = await Promise.all([
+@calls@
+]);
+text([...new Set(results.flatMap(r=>r.symbols.map(s=>s.name)))].sort());

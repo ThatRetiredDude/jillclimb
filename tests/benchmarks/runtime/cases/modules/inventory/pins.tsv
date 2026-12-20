@@ -1,0 +1,4 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+146	inventory-32	control	125	32	0	0	2	0	0	9344c4c6e2ca829a18c7d9b27b812fe34d09ab5fd5ac1d0c27568ae1621fce6a	70351cc31bd86d623e3bafee4d7c9b3dbd8ed1621bc444d4cf92e3baee7c1043
+147	inventory-192	control	125	192	0	0	2	0	0	d7b67ac6dd9ed701fc73efaa310d6f4a0d46bd5ac603f607d8dfd696d926dc12	1bb6ff44afc83ba28fc2abbe4e419ef53857a217b78b9ebebe807a17c050c173
+148	inventory-768	control	125	768	0	0	2	0	0	b13340b88fdf8c00b7232d9577a990175d515195cb2823326b2472c02dcddb06	05167915d3988be8c8596b8d58ad4c899384248b6bfa65c557624ed7b33c88b7

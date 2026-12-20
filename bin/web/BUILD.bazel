@@ -10,8 +10,8 @@ host_library(
     src = "host.rs",
     compile_data = [":window"],
     deps = [
-        "//bin/local_storage",
         "//bin/snapshot_codec",
+        "//host/lib/local_storage",
         "//jillclimb",
         "@crates//serde_json",
     ],

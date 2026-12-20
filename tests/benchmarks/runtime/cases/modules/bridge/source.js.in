@@ -1,0 +1,2 @@
+const r=await tools.exec_command(@arg@);
+text([r.output.length,r.output.slice(-40)]);

@@ -10,20 +10,23 @@ pub enum Phase {
     Compile,
     Execute,
     Wasm,
+    Json,
+    ModuleCompile,
+    ModuleExecute,
 }
 
 impl Phase {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Compile => "compile",
-            Self::Execute | Self::Wasm => "execute",
+            Self::Compile | Self::ModuleCompile => "compile",
+            Self::Execute | Self::Wasm | Self::Json | Self::ModuleExecute => "execute",
         }
     }
 
     pub const fn part(self) -> u8 {
         match self {
-            Self::Compile => 1,
-            Self::Execute | Self::Wasm => 2,
+            Self::Compile | Self::ModuleCompile | Self::Json => 1,
+            Self::Execute | Self::Wasm | Self::ModuleExecute => 2,
         }
     }
 
@@ -32,6 +35,9 @@ impl Phase {
             Self::Compile => "jillclimb_benchmarks::profile_compile",
             Self::Execute => "jillclimb_benchmarks::profile_execute",
             Self::Wasm => "jillclimb_benchmarks::profile_execute_wasm",
+            Self::Json => "jillclimb_workload::profile_json",
+            Self::ModuleCompile => "jillclimb_workload::profile_compile",
+            Self::ModuleExecute => "jillclimb_workload::profile_execute",
         }
     }
 }

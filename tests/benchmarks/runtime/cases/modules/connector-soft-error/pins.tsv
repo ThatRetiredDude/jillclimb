@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+54	connector-soft-error	typical	171	192	1	1	2	28	72	54115950e562028d8b9ea492c4f4598beb41f37519a271e359542b3567c9c2e3	c7caef11c5de7589586008a77889c11a8d333d9e0799bc37500e4e3e8dc3c8e7

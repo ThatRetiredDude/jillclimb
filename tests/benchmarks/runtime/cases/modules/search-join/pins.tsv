@@ -1,0 +1,4 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+132	search-join-2	typical	656	192	2	1	2	168	1407	9621a772e708b9813d907ae0ba33c5e2ca1995e6d777676f8200a592ddb32fc9	14d04348d28fa970bac6dceae73baac3696abb29c7941b66c197768673ced90e
+133	search-join-3	typical	764	192	3	2	2	252	2230	2c56399aa7f9946c37c7954b7af81f0ef6b012312342846ce3b4f5d466f9fcff	fc2c45b13b9980c6f8afa30f02a0592c66215f6dc22f35794163014ea382f9b6
+134	search-join-4	typical	872	192	4	3	2	336	3127	166261424c9fc6adc62e284a01bb7306ef6fd74ae5ed0ae6259a2e3a0d8ce9a7	86e23c188b1d1e396f2fbce605be8d11cae4592b8ad6dba76ed2ea8cfe7dfb00

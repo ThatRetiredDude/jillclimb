@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+67	symbol-search	typical	144	192	1	1	2	41	675	e69d93ca25cf85eac9b9539f27b4acd867c9e45dda5acd3da73bc4ecca36bd23	2112773560290805ed15aa90ffbda5d60bc02be0ce492eedad2521f3285e7b74

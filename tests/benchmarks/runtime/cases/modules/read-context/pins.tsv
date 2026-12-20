@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+32	read-context	typical	266	192	1	1	2	132	1234	d048afd4a83fa8164aa23f1f5a2ab964d11abaefa59eea7b9061a8c31bdebb73	dd8cf4f07212e1fef571db20963fd37e0088b731b5d5ab3f1431ee6a295964aa

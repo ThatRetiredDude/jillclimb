@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+145	emit-only	control	15	32	0	0	2	0	0	3cf196bd356fd847add7b0bbc2137adddb3e4b1ca8cdfb69fa0d4fd1c9fd7289	e874a02d3c7c5dccdc043b9bfc9c5b83312a0ffdce3a232ccaa1eaa84fd27c5d

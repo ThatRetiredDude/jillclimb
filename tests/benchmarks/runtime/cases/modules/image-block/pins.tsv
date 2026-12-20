@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+69	image-block	typical	83	192	1	1	2	28	155	9822565f61754d07ca5f8c357467c0bdeafa6d2a24c222628c44ce9bb4386d9d	e1fb64344ae53d8cdd29288fdb656314d7df8f5e97437839048e24befacb86db

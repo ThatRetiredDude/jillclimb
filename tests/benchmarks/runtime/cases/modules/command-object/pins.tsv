@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+34	command-object	typical	145	192	1	1	2	112	174	88269ee48e903b6a6b53916e2fafbe908e6a963c67d6be174e1620b8b5ef8a66	dea00757c6110ffafb3eeea4482f9e3bcfb2f1a583d67f773f21eac769a68e45

@@ -1,0 +1,2 @@
+const r=await tools.view_image(@arg@);
+image(r.content[0]);

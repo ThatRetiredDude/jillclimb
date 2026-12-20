@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+64	state-copy	typical	160	32	0	0	1805	0	0	409d12613582c2b6b400ffad583923570d7a0e9f3fe6aef6de6f1060f83bf7b0	1d52988bf846520058824bb7b9cefb7859580af78bfd631f951764c0f766d03e

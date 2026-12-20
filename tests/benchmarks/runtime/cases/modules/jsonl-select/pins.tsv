@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+40	jsonl-select	typical	385	192	1	1	2	57	23180	5b358689cd887c8dc19880e3df776b7d05eac50be957fa823f46acb56e03cb87	388cf07fa3f5062683055a2a6a1af598632caed671c9f71dc06897f60b220a3c

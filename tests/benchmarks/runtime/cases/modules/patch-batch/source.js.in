@@ -1,0 +1,2 @@
+const patches=@args@;
+for (const p of patches) text(await tools.apply_patch(p));

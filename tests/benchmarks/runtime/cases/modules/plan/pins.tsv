@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+68	plan	typical	176	192	1	1	2	144	2	f355d795c91891b91ffd4affee893982db934a3ad3fb4501ce5ec1855168e949	de12645b987b0d1f59ef3d1c3ca4e9b6384befd5ed7ab5073c30595fb1581c90

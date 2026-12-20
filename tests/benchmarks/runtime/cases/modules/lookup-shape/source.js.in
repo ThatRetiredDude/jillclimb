@@ -1,0 +1,6 @@
+const pages = await Promise.all([
+@calls@
+]);
+const hits = pages.flatMap(p=>p.structuredContent.hits);
+const distinct = [...new Map(hits.map(row=>[row.id,row])).values()];
+text(distinct.filter(r=>r.active).slice(0,12).map(v=>[v.id,v.title,v.rank]));

@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "immediate_executor",
+    src = "lib.rs",
+    visibility = [
+        "//tests/benchmarks:__pkg__",
+        "//tests/benchmarks/runtime/workload:__pkg__",
+        "//tests/conformance/host:__pkg__",
+    ],
+)

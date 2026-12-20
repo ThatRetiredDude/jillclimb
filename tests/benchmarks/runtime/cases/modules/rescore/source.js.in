@@ -1,0 +1,7 @@
+const boosts = @boosts@;
+const weights=new Map(boosts.map(r=>[r.tag,r.weight+r.boost]));
+const scored=load("entries").map(row=>({
+  id:row.id,score:row.rank+row.tags.reduce((s,t)=>s+(weights.get(t)||0),0)
+}));
+scored.sort((a,b)=>b.score-a.score);
+text(scored.slice(0,8));

@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+52	connector-parse	typical	257	192	1	1	2	29	12587	181b88927fb48a591035aee73331b32e16a7a4c21f45430179acec2b5408e347	498f541b52dcc0fa7f1cb7eeb762366e2eb1b378f1900feb15c6be7f87a01e92

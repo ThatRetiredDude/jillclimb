@@ -1,0 +1,2 @@
+const found = await tools.mcp__library__search(@arg@);
+for(const part of found.content) if(part.type==="text") text(part.text);

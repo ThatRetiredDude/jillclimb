@@ -1,0 +1,3 @@
+const r = await tools.exec_command(@arg@);
+if (r.exit_code !== 0) text({exit:r.exit_code,tail:r.output.slice(-400)});
+else text(r.output);

@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+44	command-rejection	typical	137	192	1	1	2	32	31	67af4a8a89ba99f9c553d1b592d6a31ad64b8223bf671882395020a8de06a26e	ae5965efede18adcc2c1a5fba1865afe572c3f35a7f419aed88c3297c2fe137e

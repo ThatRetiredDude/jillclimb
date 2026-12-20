@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+38	grep-groups	typical	471	192	1	1	2	73	10873	958e472f0a03e4475ee469722490b3e8b025fefb69f8811e92744c8d0cf1c6d0	1e61d3f8bb507288bfa78113711b96245625e3fcb38234b834ea0a6e04c03b77

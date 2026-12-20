@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "samples",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks/runtime/reporting:__pkg__"],
+    deps = [
+        "//tests/benchmarks/callgrind/events",
+        "//tests/benchmarks/runtime/cases",
+        "@crates//anyhow",
+    ],
+)

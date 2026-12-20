@@ -1,0 +1,5 @@
+await tools.apply_patch(@arg@);
+const checks=await Promise.all([
+@calls@
+]);
+text(checks.map(r=>({status:r.exit_code,summary:r.output.slice(0,180)})));

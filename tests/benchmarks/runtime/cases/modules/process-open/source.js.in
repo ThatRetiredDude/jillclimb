@@ -1,0 +1,4 @@
+// Open a synthetic test process.
+const r = await tools.exec_command(@arg@);
+if (r.session_id) store("job", r.session_id);
+text({session:r.session_id,log:r.output});

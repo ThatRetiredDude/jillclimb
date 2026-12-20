@@ -1,0 +1,4 @@
+const r = await tools.mcp__library__search(@arg@);
+const items = r.structuredContent?.hits ?? JSON.parse(r.content[0].text).hits;
+store("hits",items);
+text(items.filter(x=>x.active).map(({id,title,rank})=>({id,title,rank})).slice(0,12));

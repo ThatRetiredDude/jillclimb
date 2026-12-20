@@ -1,0 +1,6 @@
+const rows = @rows@;
+const totals = new Map();
+for (const [region, quantity, label] of rows) {
+  if (label.startsWith("order")) totals.set(region, (totals.get(region) ?? 0) + quantity);
+}
+text([...totals].sort((a, b) => b[1] - a[1] || a[0] - b[0]));

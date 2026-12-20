@@ -1,0 +1,3 @@
+const ids=@ids@;
+const done=await Promise.allSettled(ids.map(id=>tools.mcp__library__get_note({id})));
+text(done.map((r,i)=>r.status==="fulfilled" ? r.value.structuredContent.title : {id:ids[i],error:r.reason.message}));

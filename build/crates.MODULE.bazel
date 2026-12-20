@@ -36,13 +36,30 @@ crate.annotation(
     visibility = ["//tests/suites/wasm_module:__pkg__"],
 )
 crate.annotation(
+    crate = "base64",
+    visibility = ["//tests/benchmarks/runtime/cases:__pkg__"],
+)
+crate.annotation(
+    crate = "divan",
+    visibility = ["//tests/benchmarks/runtime:__pkg__"],
+)
+crate.annotation(
     crate = "miniz_oxide",
     visibility = ["//tests/benchmarks:__pkg__"],
+)
+crate.annotation(
+    crate = "rand_mt",
+    visibility = ["//tests/benchmarks/runtime/cases:__pkg__"],
+)
+crate.annotation(
+    crate = "serde",
+    visibility = ["//tests/benchmarks/runtime/cases:__pkg__"],
 )
 crate.annotation(
     crate = "serde_json",
     visibility = [
         "//bin/web:__pkg__",
+        "//tests/benchmarks/runtime:__subpackages__",
         "//tests/conformance/report:__subpackages__",
     ],
 )

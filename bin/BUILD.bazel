@@ -14,7 +14,8 @@ host_binary(
     src = "main.rs",
     visibility = ["//visibility:public"],
     deps = [
-        "//bin/local_storage",
+        "//host/lib/local_storage",
+        "//host/lib/script_grant",
         "//jillclimb",
         "@crates//anyhow",
         "@crates//clap",

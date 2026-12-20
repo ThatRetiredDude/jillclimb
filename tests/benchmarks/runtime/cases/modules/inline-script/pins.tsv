@@ -1,0 +1,4 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+41	inline-script-short	typical	794	192	1	1	2	619	251	1805c1a6e1ea4191623f646bd171e7ba0bfac115893843ce292435ca2ae60ef6	a5d41e986a013451c2350b32e8d0ac300cd0169bf0b0aeb7c3da2751d86a228e
+42	inline-script-long	typical	2543	192	1	1	2	2368	1041	6ee2ffd9b5d20bf5004be0d713be93cd9fecbbe1333dd01942f4787cb47c934b	b78c16c3723207b80acde50d81c2501f6291de6f84482892285f3e4d64e89cfb
+43	inline-script-tail	typical	6306	192	1	1	2	6131	2741	615d3dcd753f65ea3ac2de7a5450501ca9efd90adf850b8fcb5edc252cf6e5c6	8f616625d327fc4863035e8dcab6b124a6662201d3c9328ec3765323e3d29174

@@ -1,0 +1,2 @@
+ordinal	case	group	source_bytes	bindings	calls	overlap	initial_bytes	arg_bytes	reply_bytes	fixture_sha256	output_sha256
+61	catalog-signature	typical	120	32	0	0	2	0	0	8b6464b94e5734b0e7600b0470150aaba9e2e2e04b3a81574e902ddcbe4651f4	29c28daa4aa767f521423a0c8806b69a32720d1ab8a0968cc9a51bb229c2bfb7
