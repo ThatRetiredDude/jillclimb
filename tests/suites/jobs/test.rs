@@ -21,6 +21,12 @@ const CALLBACKS: Callbacks = Callbacks {
 };
 
 type Store = Service<()>;
+type Ready<const SOURCE: u8> = (
+    OwnedJobs<Service<(), SOURCE>>,
+    jillclimb_policy::OwnedBudget,
+    jillclimb_jobs::QueueOwner,
+    jillclimb_jobs::Dispatch,
+);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Key;
@@ -28,7 +34,7 @@ struct Key;
 impl jillclimb_jobs::StoredRequestKey for Key {}
 
 #[derive(Default)]
-struct Service<K> {
+struct Service<K, const SOURCE: u8 = 0> {
     key: std::marker::PhantomData<fn() -> K>,
     mode: Mutex<Mode>,
     shorten: Arc<AtomicBool>,
@@ -39,7 +45,7 @@ struct Service<K> {
     stop_on_read: Arc<AtomicBool>,
 }
 
-impl<K> Host for Service<K> {
+impl<K, const SOURCE: u8> Host for Service<K, SOURCE> {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
@@ -47,13 +53,24 @@ impl<K> Host for Service<K> {
     }
 }
 
-impl<K> JobHost for Service<K> {
+impl<K, const SOURCE: u8> JobHost for Service<K, SOURCE> {
     type RequestOwner = K;
     type JobBuffer = Slots;
 
     fn request_arenas() -> &'static jillclimb_jobs::RequestArenas {
         static ARENAS: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
-        &ARENAS
+        static LEFT: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        static RIGHT: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        static FIRST_ROWS: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        static SECOND_ROWS: jillclimb_jobs::RequestArenas = jillclimb_jobs::RequestArenas::new();
+        match SOURCE {
+            0 => &ARENAS,
+            1 => &LEFT,
+            2 => &RIGHT,
+            3 => &FIRST_ROWS,
+            4 => &SECOND_ROWS,
+            _ => unreachable!(),
+        }
     }
 
     async fn job_buffer(&self, slots: usize) -> io::Result<Slots> {
@@ -143,9 +160,9 @@ fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
-fn reserve<K>(
-    jobs: &mut Jobs<Service<K>>,
-    host: &Service<K>,
+fn reserve<K, const SOURCE: u8>(
+    jobs: &mut Jobs<Service<K, SOURCE>>,
+    host: &Service<K, SOURCE>,
     budget: &mut Budget,
 ) -> Result<(), Fault<io::Error>> {
     let Poll::Ready(result) = poll(jobs.reserve(host, budget)) else {
@@ -559,7 +576,7 @@ fn completed_promises() {
         assert!(!promise.valid_idle(other, 3));
         assert_eq!(promise.result(), Some(expected));
         assert!(!promise.handled());
-        assert_eq!(promise.dormant_count(), 0);
+        assert_eq!(promise.dormant(&jobs).count().unwrap(), 0);
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let reactions = Reactions::Then {
             fulfilled: None,
@@ -753,7 +770,8 @@ fn mismatched_lists_leave_both_queues_intact() {
         // A ready cell cannot stand in for a dormant head.
         let mut stale = promise.dormant(&queue);
         assert!(matches!(stale.read(), Err(Fault::InvalidState)));
-        assert_eq!(stale.count(), 1);
+        assert!(matches!(stale.count(), Err(Fault::InvalidState)));
+        assert_eq!(promise.dormant(&jobs).count().unwrap(), 1);
         assert_eq!(
             queue.pop(&host, &mut other_budget).unwrap(),
             Some(Job::Reaction {
@@ -1044,7 +1062,7 @@ fn interrupted_realm_selection() {
         host.cancel.store(false, Relaxed);
         assert!(jobs.peek().unwrap().is_none());
         assert_eq!(budget.used(Resource::Jobs), 0);
-        assert_eq!(promise.dormant_count(), 1);
+        assert_eq!(promise.dormant(&jobs).count().unwrap(), 1);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
     }
 }
@@ -1741,60 +1759,52 @@ fn stored_request_values() {
 #[test]
 fn foreign_ready_slot() {
     let host = Store::default();
-    let policy = Policy::default();
-    let ready = |handler| {
-        let mut budget = Budget::new(&policy);
-        let mut jobs = OwnedJobs::new();
-        let mut owner = jillclimb_jobs::QueueOwner::EMPTY;
-        reserve(&mut jobs, &host, &mut budget).unwrap();
-        let (mut promise, pair) = Promise::new(ObjectId::new(1));
-        promise
-            .edit_with(&(), &mut owner)
-            .then(
-                &mut jobs,
-                &host,
-                &mut budget,
-                handlers(handler),
-                RealmId::PRIMARY,
-            )
-            .unwrap();
-        assert!(promise.claim(pair));
-        jobs.prepare_settlement(
-            &host,
-            &mut budget,
-            promise,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-            |_| Ok(RealmId::PRIMARY),
-        )
-        .unwrap()
-        .commit_to(&(), &host, &mut budget, promise.edit_with(&(), &mut owner))
-        .unwrap();
-        let prepared = jobs.peek().unwrap().unwrap().dispatch().unwrap();
-        (jobs, budget, owner, prepared)
+    check_slot_exchange(&host, &host);
+}
+
+/// Two issuers grant identical first row numbers. A displaced slot must
+/// fail even during a new selection, before the caller presents a receipt.
+#[test]
+fn independent_ready_slot() {
+    let first = Service::<(), 3>::default();
+    let second = Service::<(), 4> {
+        replay: Arc::clone(&first.replay),
+        ..Default::default()
     };
-    let mut a = ready(3);
-    let mut b = ready(4);
+    check_slot_exchange(&first, &second);
+}
+
+fn check_slot_exchange<const A: u8, const B: u8>(left: &Service<(), A>, right: &Service<(), B>) {
+    let policy = Policy::default();
+    let mut a = ready_reaction(left, &policy, 3);
+    let mut b = ready_reaction(right, &policy, 4);
     // Displace A's row with empty storage, then displace B's row with A's.
-    for (queue, budget, owner, prepared) in [&mut a, &mut b] {
-        host.swap.store(usize::MAX, Relaxed);
-        assert!(matches!(
-            queue.dispatch(&(), owner, &host, budget, *prepared),
-            Err(Fault::InvalidState)
-        ));
-        let next = queue.peek();
-        assert!(matches!(next, Err(Fault::InvalidState)), "{next:?}");
-        assert_eq!(budget.used(Resource::Jobs), 1);
-    }
+    displace(left, &mut a);
+    displace(right, &mut b);
     // Return both rows. The original preparations still drain once.
-    for (queue, budget, owner, prepared) in [&mut b, &mut a] {
-        host.swap.store(usize::MAX, Relaxed);
-        queue
-            .dispatch(&(), owner, &host, budget, *prepared)
-            .unwrap();
-        assert_eq!(budget.used(Resource::Jobs), 0);
-        assert!(queue.peek().unwrap().is_none());
-    }
+    recover_slot(right, &mut b);
+    recover_slot(left, &mut a);
+}
+
+fn displace<const SOURCE: u8>(host: &Service<(), SOURCE>, ready: &mut Ready<SOURCE>) {
+    let (queue, budget, owner, prepared) = ready;
+    host.swap.store(usize::MAX, Relaxed);
+    assert!(matches!(
+        queue.dispatch(&(), owner, host, budget, *prepared),
+        Err(Fault::InvalidState)
+    ));
+    let next = queue.peek();
+    assert!(matches!(next, Err(Fault::InvalidState)), "{next:?}");
+    assert!(matches!(queue.select(), Err(Fault::InvalidState)));
+    assert_eq!(budget.used(Resource::Jobs), 1);
+}
+
+fn recover_slot<const SOURCE: u8>(host: &Service<(), SOURCE>, ready: &mut Ready<SOURCE>) {
+    let (queue, budget, owner, prepared) = ready;
+    host.swap.store(usize::MAX, Relaxed);
+    queue.dispatch(&(), owner, host, budget, *prepared).unwrap();
+    assert_eq!(budget.used(Resource::Jobs), 0);
+    assert!(queue.peek().unwrap().is_none());
 }
 
 /// Ending a turn before source publication must keep its already charged
@@ -2367,5 +2377,204 @@ fn partially_moved_capture_does_not_spend_publication_fuel() {
         assert_eq!(budget.used(Resource::Jobs), 2);
         assert_eq!(jobs.ready(), 0);
         break;
+    }
+}
+
+fn ready_reaction<const SOURCE: u8>(
+    host: &Service<(), SOURCE>,
+    policy: &Policy,
+    handler: u32,
+) -> Ready<SOURCE> {
+    let mut budget = Budget::new(policy);
+    let mut jobs = OwnedJobs::new();
+    let mut owner = jillclimb_jobs::QueueOwner::EMPTY;
+    reserve(&mut jobs, host, &mut budget).unwrap();
+    let (mut promise, pair) = Promise::new(ObjectId::new(1));
+    promise
+        .edit_with(&(), &mut owner)
+        .then(
+            &mut jobs,
+            host,
+            &mut budget,
+            handlers(handler),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+    assert!(promise.claim(pair));
+    jobs.prepare_settlement(
+        host,
+        &mut budget,
+        promise,
+        pair,
+        Settlement::Fulfilled(Value::Null),
+        |_| Ok(RealmId::PRIMARY),
+    )
+    .unwrap()
+    .commit_to(&(), host, &mut budget, promise.edit_with(&(), &mut owner))
+    .unwrap();
+    let prepared = jobs.select().unwrap().unwrap().dispatch().unwrap();
+    (jobs, budget, owner, prepared)
+}
+
+/// A compaction invalidates a prepared head even when no slot number changes.
+#[test]
+fn issued_selection_expires_on_compaction() {
+    use jillclimb_gc::{Gc, GcSlot};
+    let host = Store::default();
+    let (mut jobs, mut budget, mut owner, receipt) = ready_reaction(&host, &Policy::default(), 3);
+    let head = jobs.peek().unwrap();
+    let count = jobs.capacity();
+    let mut slots = vec![GcSlot::default(); 13 + count];
+    let mut gc = Gc::new(&mut slots, [13, 0, 0, 0, 0, 0, count, 0], &|| false).unwrap();
+    for n in 0..13 {
+        gc.object(ObjectId::new(n)).unwrap();
+    }
+    plan(&mut jobs, &mut gc)
+        .compact(&mut gc, &mut budget)
+        .unwrap();
+    owner.gc(&mut gc).unwrap();
+    assert_eq!(jobs.peek().unwrap(), head);
+    let current = jobs.select().unwrap().unwrap().dispatch().unwrap();
+    assert!(matches!(
+        jobs.dispatch(&(), &owner, &host, &mut budget, receipt),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Jobs), 1);
+    jobs.dispatch(&(), &owner, &host, &mut budget, current)
+        .unwrap();
+    assert_eq!(budget.used(Resource::Jobs), 0);
+}
+
+/// A finished job rewrite and an unfinished heap rewrite are incompatible.
+#[test]
+fn issued_selection_requires_matching_layout() {
+    use jillclimb_gc::{Gc, GcSlot};
+    let host = Store::default();
+    let (mut jobs, mut budget, owner, _) = ready_reaction(&host, &Policy::default(), 3);
+    let before = jobs.peek().unwrap();
+    let count = jobs.capacity();
+    let mut slots = vec![GcSlot::default(); 13 + count];
+    let mut gc = Gc::new(&mut slots, [13, 0, 0, 0, 0, 0, count, 0], &|| false).unwrap();
+    plan(&mut jobs, &mut gc)
+        .compact(&mut gc, &mut budget)
+        .unwrap();
+    assert_ne!(jobs.peek().unwrap(), before);
+    assert!(matches!(
+        owner.check_storage(&jobs, &budget),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::Jobs), 1);
+}
+
+/// Equal first registrations from independent issuers cannot read,
+/// extend or settle each other's dormant list.
+#[test]
+fn dormant_registration_keeps_its_permanent_issuer() {
+    let left = Service::<(), 1>::default();
+    let right = Service::<(), 2>::default();
+    let realm = RealmId::PRIMARY;
+    let id = ObjectId::new(1);
+    let (mut saved, pair) = Promise::new(id);
+    {
+        let mut budget = Budget::new(&Policy::default());
+        let mut jobs = OwnedJobs::new();
+        reserve(&mut jobs, &left, &mut budget).unwrap();
+        jobs.then(&left, &mut budget, &mut saved, handlers(2), realm)
+            .unwrap();
+        assert_eq!(saved.dormant(&jobs).count().unwrap(), 1);
+    }
+    let mut budget = Budget::new(&Policy::default());
+    let mut jobs = OwnedJobs::new();
+    let (mut local, _) = Promise::new(id);
+    reserve(&mut jobs, &right, &mut budget).unwrap();
+    jobs.then(&right, &mut budget, &mut local, handlers(3), realm)
+        .unwrap();
+    assert_ne!(saved, local);
+    assert!(matches!(
+        saved.dormant(&jobs).count(),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        saved.dormant(&jobs).read(),
+        Err(Fault::InvalidState)
+    ));
+    reserve(&mut jobs, &right, &mut budget).unwrap();
+    assert!(matches!(
+        jobs.then(&right, &mut budget, &mut saved, handlers(4), realm),
+        Err(Fault::InvalidState)
+    ));
+    let outcome = Settlement::Fulfilled(Value::Null);
+    assert!(saved.claim(pair));
+    assert!(matches!(
+        jobs.prepare_settlement(&right, &mut budget, saved, pair, outcome, |_| panic!(
+            "foreign callback"
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(jobs.ready(), 0);
+    assert_eq!(budget.used(Resource::Jobs), 0);
+    assert_eq!(local.dormant(&jobs).count().unwrap(), 1);
+    assert!(local.claim(pair));
+    jobs.prepare_settlement(&right, &mut budget, local, pair, outcome, |_| Ok(realm))
+        .unwrap()
+        .commit(&right, &mut budget)
+        .unwrap();
+    let Some(Job::Reaction { reactions, .. }) = jobs.pop(&right, &mut budget).unwrap() else {
+        panic!("missing local job")
+    };
+    assert_eq!(reactions, handlers(3));
+    assert_eq!(budget.used(Resource::Jobs), 0);
+}
+
+/// Handler presence must never consume a coordinate, including at the
+/// endpoints, before or after moving the dormant head into the ready FIFO.
+#[test]
+fn compact_handlers_preserve_presence() {
+    let host = Store::default();
+    let realm = RealmId::PRIMARY;
+    let id = ObjectId::new(1);
+    for fulfilled in [None, Some(ObjectId::new(0))] {
+        for rejected in [None, Some(ObjectId::new(u32::MAX))] {
+            let reactions = Reactions::Then {
+                fulfilled,
+                rejected,
+                capability: CALLBACKS,
+            };
+            let mut jobs = OwnedJobs::new();
+            let mut budget = Budget::new(&Policy::default());
+            let (mut promise, pair) = Promise::new(id);
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(&host, &mut budget, &mut promise, reactions, realm)
+                .unwrap();
+            assert_eq!(
+                promise.dormant(&jobs).read().unwrap(),
+                Some(jillclimb_jobs::Dormant::Reaction {
+                    promise: id,
+                    reactions
+                })
+            );
+            assert!(promise.claim(pair));
+            jobs.prepare_settlement(
+                &host,
+                &mut budget,
+                promise,
+                pair,
+                Settlement::Fulfilled(Value::Null),
+                |_| Ok(realm),
+            )
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+            assert_eq!(
+                jobs.pop(&host, &mut budget).unwrap(),
+                Some(Job::Reaction {
+                    promise: id,
+                    reactions,
+                    realm,
+                    source: None
+                })
+            );
+            assert_eq!(budget.used(Resource::Jobs), 0);
+        }
     }
 }

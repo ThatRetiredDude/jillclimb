@@ -348,6 +348,11 @@ impl Native {
                 origin: NativeOrigin::Call(site, _),
                 resume,
             }) if matches!(site.mode, CallMode::Tail(_) | CallMode::Job) => match resume {
+                Some(Resume::Method(Method::Promise(next)))
+                    if matches!(site.mode, CallMode::Job) && next.settles_element() =>
+                {
+                    site
+                }
                 Some(Resume::Method(Method::ProxyCall(next))) if next.forwards() => site,
                 Some(Resume::Forward(next)) if next.forwards() => site,
                 _ => return None,
@@ -766,13 +771,12 @@ pub enum Async {
 /// A direct call by a Promise job. Consume this before checking the
 /// suspended frame against the live handler pair and settlement.
 pub struct AwaitReaction {
-    handler: ObjectId,
-    sent: Value,
+    delivery: jillclimb_heap::PendingGetter<(ObjectId, Value)>,
 }
 
 impl AwaitReaction {
-    pub const fn into_parts(self) -> (ObjectId, Value) {
-        (self.handler, self.sent)
+    pub const fn into_parts(self) -> jillclimb_heap::PendingGetter<(ObjectId, Value)> {
+        self.delivery
     }
 }
 
@@ -2328,7 +2332,10 @@ where
         builtin!(begin, self, host, stack, view, Builtin::Array(method), call)
     }
 
-    fn resume_await(&self, stack: &mut Stack<'_, H, Activation>) -> Result<Flow, Fault<H::Error>> {
+    fn resume_await(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+    ) -> Result<Flow, Fault<H::Error>> {
         let sent = stack
             .top()?
             .arguments
@@ -2359,8 +2366,7 @@ where
             return Ok(Flow::error(ErrorKind::Type));
         }
         Ok(Flow::Async(Async::Resume(AwaitReaction {
-            handler: target.callee,
-            sent,
+            delivery: self.heap.suspend_getter((target.callee, sent))?,
         })))
     }
 
@@ -2395,13 +2401,8 @@ where
             return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
         }
         self.heap.check_jobs(self.jobs, stack.budget())?;
-        let queued = match NextJob::select(self.jobs) {
-            Ok(Some(queued)) => queued,
-            Ok(None) => return Err(Fault::InvalidState),
-            Err(Fault::MissingCapability(jillclimb_policy::Capability::ModuleLoader)) => {
-                return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
-            }
-            Err(fault) => return Err(fault),
+        let Some(queued) = NextJob::at_checkpoint(self.jobs, self.heap)? else {
+            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
         };
         stack.budget().charge_fuel(self.host, 1).await?;
         let Some(admitted) = SelectedJob::admit(self.host, stack, queued) else {
@@ -2552,7 +2553,9 @@ where
             }
             Resume::Checkpoint => {
                 return match result {
-                    Err(reason) => complete(host, stack, BuiltinStep::Throw(reason)),
+                    // Admission guarantees the job handles guest throws.
+                    // A broken guarantee must never expose a job value here.
+                    Err(_) => Err(Fault::InvalidState),
                     Ok(_) => Ok(Flow::Call(CallAction::Checkpoint)),
                 };
             }

@@ -5190,17 +5190,67 @@ impl<H: HeapHost> Heap<H> {
         )
     }
 
+    /// Capture the heap layout before staging reactions. An empty list
+    /// carries no queue links and still needs a live destination.
+    pub fn prepare_settlement<'q>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        jobs: &'q mut jillclimb_jobs::Jobs<H>,
+        (promise, pair): (jillclimb_jobs::Promise, jillclimb_jobs::Resolver),
+        result: jillclimb_jobs::Settlement,
+        select: impl FnMut(jillclimb_jobs::RealmTarget) -> Result<RealmId, Fault<H::Error>>,
+    ) -> Result<PreparedSettlement<'q, H>, Fault<H::Error>>
+    where
+        H: jillclimb_jobs::JobHost<RequestOwner = RequestOwner>,
+    {
+        self.check_jobs(jobs, budget)?;
+        let owner = self.suspend_getter(())?;
+        let plan = jobs.prepare_settlement(host, budget, promise, pair, result, select)?;
+        Ok(PreparedSettlement { owner, plan })
+    }
+
+    /// Keep the selector on the captured layout while it suspends.
+    pub async fn prepare_settlement_async<'q, 's, S>(
+        &'s mut self,
+        host: &H,
+        budget: &mut Budget,
+        jobs: &'q mut jillclimb_jobs::Jobs<H>,
+        (promise, pair): (jillclimb_jobs::Promise, jillclimb_jobs::Resolver),
+        result: jillclimb_jobs::Settlement,
+        select: impl FnOnce(&'s Self) -> S + Send,
+    ) -> Result<PreparedSettlement<'q, H>, Fault<H::Error>>
+    where
+        H: jillclimb_jobs::JobHost<RequestOwner = RequestOwner>,
+        S: jillclimb_jobs::RealmSelector<H> + Send,
+    {
+        self.check_jobs(jobs, budget)?;
+        let owner = self.suspend_getter(())?;
+        let plan = core::pin::pin!(jobs.prepare_settlement_async(
+            host,
+            budget,
+            promise,
+            pair,
+            result,
+            select(self)
+        ))
+        .await?;
+        Ok(PreparedSettlement { owner, plan })
+    }
+
     /// A settlement plan owns its reactions and selects its own receiver.
     pub fn settle_promise(
         &mut self,
         host: &H,
         budget: &mut Budget,
-        plan: jillclimb_jobs::SettlementPlan<'_, H>,
+        prepared: PreparedSettlement<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: jillclimb_jobs::JobHost<RequestOwner = RequestOwner>,
     {
         // A caller can supply a missing object or a slot of the wrong kind.
+        let PreparedSettlement { owner, plan } = prepared;
+        owner.enter(self)?;
         self.check_value(plan.value())?;
         let destination = self.edit_promise(host, budget, plan.id())?;
         plan.commit_to(
@@ -5478,19 +5528,19 @@ impl<H: HeapHost> Heap<H> {
 
         self.require_published()?;
         self.check_jobs(jobs, budget)?;
-        let Reactions::Dispose(dispose) = job.reactions else {
+        let Reactions::Dispose(dispose) = job.reactions() else {
             return Err(Fault::InvalidState);
         };
-        let ObjectKind::Promise(source) = self.kind(job.promise)? else {
+        let ObjectKind::Promise(source) = self.kind(job.promise())? else {
             return Err(Fault::InvalidState);
         };
         budget.check(host)?;
-        if source.id() != job.promise || job.promise == dispose.output() {
+        if source.id() != job.promise() || job.promise() == dispose.output() {
             return Err(Fault::InvalidState);
         }
         let (to, owner) = self.object_and_queue(dispose.output())?;
         budget.check(host)?;
-        if to.realm != job.context.realm {
+        if to.realm != job.context().realm {
             return Err(Fault::InvalidState);
         }
         let ObjectKind::Promise(output) = &mut to.kind else {
@@ -6811,6 +6861,7 @@ impl<H: HeapHost> Heap<H> {
         };
         let key = gc.bind(Space::Heap, self.cursor.slots)?;
         gc.cursor_owner(owner)?;
+        self.jobs.gc(gc)?;
         // Intercepted iterator reads require these spellings even if no
         // ordinary property holds the name. Restore checks the same set.
         if matches!(
@@ -7075,7 +7126,7 @@ impl<H: HeapHost> Heap<H> {
         self.wait_origin = self.last_wait.saturating_sub(floor);
         self.cursor_owner = owner;
         self.cursor = cursor;
-        Ok(())
+        self.jobs.gc(gc)
     }
 }
 
@@ -9736,6 +9787,12 @@ type Record = jillclimb_heap_record::Record<PendingRequests>;
 /// access to the links accepted by the job arena's mutable operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRequests(jillclimb_jobs::Requests<jillclimb_jobs::Stored<RequestOwner>>);
+
+/// The staged FIFO cannot move and the selected heap layout cannot change.
+pub struct PreparedSettlement<'a, H: jillclimb_jobs::JobHost> {
+    owner: PendingGetter<()>,
+    plan: jillclimb_jobs::SettlementPlan<'a, H>,
+}
 
 /// Heap authority for generator links and live promise queue operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -602,10 +602,15 @@ impl Budget {
             return Err(stop);
         }
         if host.is_cancelled() {
-            self.stopped = Some(Stop::Cancelled);
-            return Err(Stop::Cancelled);
+            return Err(self.cancel());
         }
         Ok(())
+    }
+
+    /// Record an observation made while the meter was borrowed. Preserve
+    /// the first failure even if the host has already cleared its signal.
+    pub fn cancel(&mut self) -> Stop {
+        self.latch(Stop::Cancelled)
     }
 
     /// Return the usage a charge would require without reserving anything.

@@ -279,11 +279,12 @@ where
             return Err(SnapshotError::Invalid);
         }
         let mut dormant = promise.dormant(jobs);
-        if dormant.count() == 0 {
+        let count = dormant.count()?;
+        if count == 0 {
             continue;
         }
         out.begin("queue")?;
-        out.named_u32("reaction_count", dormant.count())?;
+        out.named_u32("reaction_count", count)?;
         while let Some(job) = dormant.read_snapshot()? {
             out.begin("reaction")?;
             match job {

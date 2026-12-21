@@ -154,7 +154,6 @@ host_binary(
     name = "report",
     testonly = True,
     src = "report.rs",
-    tags = ["manual"],
     deps = [
         "//tests/benchmarks/code_mode/reporting",
         "@crates//anyhow",
@@ -167,7 +166,10 @@ host_test(
     size = "small",
     src = "report_test.rs",
     data = [":report"],
-    env = {"REPORT": "$(rootpath :report)"},
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "REPORT",
+        "REPORT": "$(rootpath :report)",
+    },
     deps = ["//tests/benchmarks/code_mode/cases"],
 )
 

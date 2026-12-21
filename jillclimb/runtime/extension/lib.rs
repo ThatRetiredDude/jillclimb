@@ -2605,6 +2605,8 @@ pub enum HostResult<'a, H: ExtensionHost> {
     /// job needs a call slot and none is available, return normally and
     /// leave that job at the front of the queue. A parked body can resume
     /// at the limit. Its attempts to make new calls can throw a `RangeError`.
+    /// Leave reactions with an arbitrary result capability to the outer
+    /// scheduler. Only the embedder may observe that job's abrupt completion.
     /// This never performs an import, polls an agent or re-enters the interpreter.
     /// While async modules are pending, leave all jobs on the queue so
     /// the outer scheduler can advance their parents after each job.

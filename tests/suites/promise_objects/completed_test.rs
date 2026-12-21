@@ -334,8 +334,14 @@ fn invalid_source_rolls_back_the_native_handler() {
             assert_eq!(budget.used(Resource::Jobs), 1);
             let queued = jobs.peek().unwrap().unwrap();
             assert_eq!(queued.realm(), heap.realm());
-            heap.dispatch_job(&Local, &mut budget, &mut jobs, queued.dispatch().unwrap())
-                .unwrap();
+            let selection = jobs.select().unwrap().unwrap();
+            heap.dispatch_job(
+                &Local,
+                &mut budget,
+                &mut jobs,
+                selection.dispatch().unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 queued,
                 Job::Reaction {
@@ -725,7 +731,7 @@ fn disposal_dequeue_and_claim_are_one_edit() {
         Err(Fault::InvalidState)
     ));
     let head = jobs.peek().unwrap().unwrap();
-    let Ok(PromiseJob::Reaction(job)) = head.into_promise() else {
+    let Ok(PromiseJob::Reaction(job)) = jobs.select().unwrap().unwrap().into_promise() else {
         panic!("missing disposal reaction");
     };
     let output = result.promise();
@@ -876,4 +882,46 @@ fn settlement_checks_ownership_before_job_quota() {
     .unwrap();
     assert_eq!(jobs.ready(), 1);
     assert_eq!(budget.used(Resource::Jobs), 1);
+}
+
+/// An identical disposal job must not deliver a different heap's rejection.
+#[test]
+fn issued_selection_cannot_redirect_disposal() {
+    use jillclimb_jobs::PromiseJob;
+
+    let [(_, _, mut peer), (mut budget, mut heap, mut jobs)] = [Value::Null, Value::Boolean(true)]
+        .map(|reason| {
+            let mut budget = Budget::new(&Policy::default());
+            let mut heap = callback_heap(&mut budget);
+            let mut jobs = OwnedJobs::new();
+            let output = ready(DisposalOutput::new(&Local, &mut budget, &mut heap)).unwrap();
+            let source = ready(completed(&Local, &mut budget, &mut heap, Err(reason))).unwrap();
+            ready(jillclimb_promise_objects::await_disposal(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &mut jobs,
+                source,
+                output,
+            ))
+            .unwrap();
+            (budget, heap, jobs)
+        });
+    let head = jobs.peek().unwrap().unwrap();
+    assert_eq!(peer.peek().unwrap(), Some(head));
+    let Ok(PromiseJob::Reaction(own)) = jobs.select().unwrap().unwrap().into_promise() else {
+        panic!()
+    };
+    let Ok(PromiseJob::Reaction(foreign)) = peer.select().unwrap().unwrap().into_promise() else {
+        panic!()
+    };
+    assert!(matches!(
+        heap.dispatch_disposal(&Local, &mut budget, &mut jobs, foreign),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(jobs.peek().unwrap(), Some(head));
+    let (_, _, outcome) = heap
+        .dispatch_disposal(&Local, &mut budget, &mut jobs, own)
+        .unwrap();
+    assert_eq!(outcome, Settlement::Rejected(Value::Boolean(true)));
 }

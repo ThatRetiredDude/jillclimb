@@ -21,8 +21,11 @@ macro_rules! storage {
     (JobBuffer, job_buffer, $element:ty) => {
         storage!(@observed JobBuffer, job_buffer, $element);
     };
-    (@observed $buffer:ident, $request:ident, $element:ty) => {
-        type $buffer = Slots<$element>;
+    (Suspensions, suspensions, $element:ty) => {
+        storage!(@observed Suspensions, suspensions, $element, true);
+    };
+    (@observed $buffer:ident, $request:ident, $element:ty $(, $parked:literal)?) => {
+        type $buffer = Slots<$element $(, $parked)?>;
         async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
             Ok(Slots {
                 data: jillclimb_host::storage(count)?,
@@ -48,6 +51,9 @@ struct Controls {
     short_at: AtomicUsize,
     cancel_at: AtomicUsize,
     cancelled: AtomicBool,
+    cancel_gc: AtomicBool,
+    cancel_scan: AtomicBool,
+    pulse: AtomicBool,
     imports: jillclimb_host::Imports,
 }
 
@@ -56,6 +62,7 @@ impl Host for Probe {
 
     fn cancelled(&self) -> bool {
         self.controls.cancelled.load(Ordering::Relaxed)
+            || self.controls.pulse.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -68,9 +75,51 @@ impl jillclimb::ImportHost for Probe {
     }
 }
 
-jillclimb_host::implement_storage!(Probe => storage; imports);
+jillclimb_host::implement_storage!(Probe => storage; imports, roots, runtime);
 
-struct Slots<T> {
+impl Runtime for Probe {
+    type GcSlots = Vec<jillclimb::GcSlot>;
+
+    fn gc_slots(&self, len: usize) -> Result<Self::GcSlots, Fault<Self::Error>> {
+        if self.controls.cancel_gc.swap(false, Ordering::Relaxed) {
+            self.controls.pulse.store(true, Ordering::Relaxed);
+        }
+        Local.gc_slots(len)
+    }
+}
+
+impl jillclimb::RootHost for Probe {
+    type Lock<T: Send> = MonitorSlot<T>;
+    type RootSlots = Vec<jillclimb::RootSlot>;
+
+    fn root_slots(&self, len: usize) -> Result<Self::RootSlots, Fault<Self::Error>> {
+        Local.root_slots(len)
+    }
+}
+
+thread_local! {
+    static BEFORE_LEASE: std::cell::Cell<Option<Arc<std::sync::Barrier>>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+struct MonitorSlot<T>(jillclimb_host::RealmSlot<T>);
+
+impl<T> jillclimb::Lock<T> for MonitorSlot<T> {
+    fn occupied(value: T) -> Self {
+        Self(jillclimb_host::RealmSlot::occupied(value))
+    }
+
+    fn with(&self, edit: impl FnOnce(&mut T)) {
+        if let Some(gate) = BEFORE_LEASE.take() {
+            gate.wait();
+            gate.wait();
+        }
+        self.0.with(edit);
+    }
+}
+
+struct Slots<T, const PARKED: bool = false> {
     data: Vec<T>,
     controls: Arc<Controls>,
 }
@@ -100,6 +149,21 @@ impl AsMut<[jillclimb::JobSlot]> for Slots<jillclimb::JobSlot> {
             let slot = self.data.first_mut().unwrap();
             core::mem::swap(slot, &mut self.controls.held_job.lock().unwrap());
         }
+        &mut self.data
+    }
+}
+
+impl<T> AsRef<[T]> for Slots<T, true> {
+    fn as_ref(&self) -> &[T] {
+        if self.controls.cancel_scan.swap(false, Ordering::Relaxed) {
+            self.controls.pulse.store(true, Ordering::Relaxed);
+        }
+        &self.data
+    }
+}
+
+impl<T> AsMut<[T]> for Slots<T, true> {
+    fn as_mut(&mut self) -> &mut [T] {
         &mut self.data
     }
 }
@@ -619,4 +683,104 @@ fn reject_foreign_reaction_before_settlement() {
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
+}
+
+/// A rejection and its generation must come from the same leased heap.
+#[test]
+fn monitor_waiting_for_compaction_issues_a_current_promise() {
+    let host = Probe::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    execute(
+        &realm,
+        &program(include_str!(
+            "cases/restored_and_uninterrupted_observations_match.js"
+        )),
+    )
+    .unwrap();
+    let before = realm.unhandled_rejections().unwrap();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let observed = std::thread::scope(|scope| {
+        let monitor = scope.spawn(|| {
+            BEFORE_LEASE.set(Some(Arc::clone(&gate)));
+            realm.unhandled_rejections().unwrap()
+        });
+        gate.wait();
+        let snapshot = realm.snapshot(&mut Output::new(Encoding::Fixed));
+        gate.wait();
+        snapshot.unwrap();
+        monitor.join().unwrap()
+    });
+    let current = realm.unhandled_rejections().unwrap();
+    assert_ne!(current, before);
+    assert_eq!(observed, current);
+    let UnhandledRejections::One(id) = current else {
+        panic!()
+    };
+    assert!(realm.owns_object(id));
+    assert!(advance(&realm).unwrap());
+    assert!(!realm.has_unhandled_rejection().unwrap());
+}
+
+/// Automatic GC stops ready jobs on cancellation during eligibility or tracing.
+#[test]
+fn monitor_jobs_after_gc_cancellation() {
+    enum Phase {
+        Eligibility,
+        Trace,
+    }
+
+    let setup = program(include_str!("cases/gc_pressure.js"));
+    let trigger = program(&format!(
+        include_str!("cases/gc_trigger.js.in"),
+        " ".repeat(1 << 20)
+    ));
+    for phase in [None, Some(Phase::Trace), Some(Phase::Eligibility)] {
+        let host = Probe::default();
+        let policy = Policy::default();
+        let realm = Realm::new(&host, &policy);
+        execute(&realm, &setup).unwrap();
+        assert!(realm.has_ready_job().unwrap());
+        let cancel = phase.map(|phase| match phase {
+            Phase::Eligibility => &host.controls.cancel_scan,
+            Phase::Trace => &host.controls.cancel_gc,
+        });
+        if let Some(flag) = cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let result = execute(&realm, &trigger);
+        if let Some(flag) = cancel {
+            assert!(!flag.load(Ordering::Relaxed));
+            assert!(
+                matches!(result, Err(ExecutionError::Fault(Fault::Cancelled))),
+                "{result:?}"
+            );
+            assert!(!host.controls.pulse.load(Ordering::Relaxed));
+            let next = advance(&realm);
+            assert!(
+                matches!(next, Err(ExecutionError::Fault(Fault::Cancelled))),
+                "{next:?}"
+            );
+        } else {
+            result.unwrap();
+            assert!(advance(&realm).unwrap());
+        }
+    }
+}
+
+/// Cancelling an idle snapshot's scan leaves guest execution available.
+#[test]
+fn cancelled_snapshot_scan_preserves_ready_job() {
+    let setup = program(include_str!("cases/gc_pressure.js"));
+    let host = Probe::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    execute(&realm, &setup).unwrap();
+    host.controls.cancel_scan.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        realm.snapshot(&mut Output::new(Encoding::Fixed)),
+        Err(jillclimb::SnapshotError::Fault(Fault::Cancelled))
+    ));
+    realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    assert!(advance(&realm).unwrap());
 }

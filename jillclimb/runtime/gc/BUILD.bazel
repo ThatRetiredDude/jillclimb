@@ -14,6 +14,7 @@ interpreter_library(
         "//tests/suites/environment:__pkg__",
         "//tests/suites/heap:__pkg__",
         "//tests/suites/iterator_record:__pkg__",
+        "//tests/suites/job_snapshot:__pkg__",
         "//tests/suites/jobs:__pkg__",
         "//tests/suites/module_graph:__pkg__",
         "//tests/suites/module_jobs:__pkg__",

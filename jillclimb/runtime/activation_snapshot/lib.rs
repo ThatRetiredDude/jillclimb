@@ -412,7 +412,7 @@ where
         // the body. Otherwise the result follows both body callbacks.
         if (source.index() <= evaluation.index() && output.reject.index() >= evaluation.index())
             || promise.result().is_some()
-            || dormant.count() != 1
+            || dormant.count()? != 1
         {
             return Err(Fault::InvalidState);
         }

@@ -6,6 +6,7 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/builtins/promise_elements",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/job_snapshot",

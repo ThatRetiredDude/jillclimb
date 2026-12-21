@@ -26,7 +26,7 @@ activation_snapshot::read_context 85f4a64f43bafe61
   55 65:1 66 73:1 77 | Every role must have a known tag and link to its own await handler, module scope or callee.
   91:0 92 | An adapter can replace only a guest caller.
   37:0 46 121:0 130 | The saved role must equal the one derived from the holder, continuation and register count.
-activation_snapshot::module_result 8f89312233566cfa
+activation_snapshot::module_result 00c6a2d0d01729a5
   12:2 32:0 | Evaluation cannot split the body promise from its callbacks. The forwarding pair must follow both body callbacks.
   3:1 4 6:1 7 13:0 14:0 16 18:1 28 33:0 34:0 35:0 37 | The pending body promise must forward exactly once without handlers to the matching evaluation promise through its own callback pair.
 activation_snapshot::function_scope 277ce754ccd80994
@@ -962,56 +962,56 @@ job_snapshot::check_value dc0fd95f9f8569c0
   10:0 12 | Promise groups must have the correct owner, order, pair, reaction capture realm and callable element. BigInt handles must resolve.
 
 jobs::check_snapshot
-jobs::read_snapshot@1 be3edbff20031ec4
+jobs::read_snapshot@1 93677ae6a576ca8d
   23:0 23:2 24 | The queue must fit its saved capacity. The number of ready jobs and generator requests must match the recorded charge after subtracting timers.
   65:0 65:2 66 | The number of ready jobs and generator requests must match the charge after subtracting timers.
 jobs::link_disposal
-jobs::reactions@1 6b2e21a70e3cc6c3
+jobs::reactions@1 d263a9b2aa70c66f
   3 | Relinking and checking a dormant module continuation require an unsettled promise. A settled promise has no list. Preparing disposal has no wire tag and cannot be restored.
-jobs::handled 52a9e9dd97e10a76
+jobs::handled 8630c45020707648
   2 | Preparing disposal has no wire tag. Saving before its handler is published is Busy.
-jobs::reserve_result 4a96c259820cd0b2
-  1:1 5 7:0 7:2 7:4 7:6 8 | An exclusive result promise must be pending, open, in the original round and free of reactions.
-jobs::read_snapshot@2 eb878a7fd7f9da9c
-  17:1 17:3 19:0 20 | Only writers with disposal records can encode a disposal result. Its resolver must be in round zero and its source must be a different promise.
-  13:1 14:1 15:1 16:1 26:0 27 38:1 53 | The promise tag must be known and agree with its resolver round. No promise may fulfill itself.
-jobs::valid_idle c28ac1032587585a
+jobs::reserve_result a6c632b20fd37bb1
+  1:1 8 10:0 11:0 12:0 13:0 15 | An exclusive result promise must be pending, open, in the original round and free of reactions.
+jobs::read_snapshot@2 481b0ec24a7955ea
+  19:1 19:3 21:0 22 | Only writers with disposal records can encode a disposal result. Its resolver must be in round zero and its source must be a different promise.
+  13:1 14:1 15:1 16:1 28:0 29 42:1 57 | The promise tag must be known and agree with its resolver round. No promise may fulfill itself.
+jobs::valid_idle 43ba8cd4ac1c9901
   3:0 4 | Every completed adoption popped a funded job. Only one round can still be queued. An older round count exceeding those charges cannot be restored.
-  6:1 17 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published. Preparing disposal has no wire tag and cannot be restored.
+  6:1 18 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published. Preparing disposal has no wire tag and cannot be restored.
 jobs::unlinked_reaction
-jobs::reactions@2 9997b856d49ad939
+jobs::reactions@2 e9fc2b3009bfff15
   2 | Preparing disposal has no wire tag. Saving before its handler is published is Busy.
 jobs::from_millis 0cf378d50ce3a990
   10 | Conversion to a nonzero biased timestamp cannot fail for a valid time or the beyond-clock marker. i64::MIN would already fail time validation.
 jobs::read_snapshot@3 2595f41745b254cf
   20 33 | Unknown executor capture and promise function tags reject the record.
-jobs::issued 9bb0bfaa0b4dac30
+jobs::issued 912e9c005c51fa07
   1:1 3:1 | An issued resolver belongs to its promise and cannot be from a future round.
 jobs::read_snapshot@4
-jobs::new@3 6e438110ae488b4b
+jobs::new@4 e1c5eab499412d4a
   3:0 4:0 5:0 6:0 7 7:0 18 | The import result, first-round module evaluation and namespace are distinct. An evaluation may be open, fulfilled with undefined or rejected.
 jobs::reaction_source 1f14836d7535fc03
   5 | Only ordinary or import reactions can enter a dormant list.
 jobs::from_job 4b1f1b90ee808c85
   4:1 5:1 12 | Restored heads are ordinary or import reactions of the recorded promise. The activation reader requires its forwarding reaction to belong to the module body.
-jobs::count@2 6f0479d73c6104e0
-  3 | The activation reader checks the count before consuming the forwarding head. Only the writer advances through the remaining links.
+jobs::count@2 4283df60010eeffa
+  2:0 | The only restore caller validates a suspended module body. A missing ticket yields zero reactions and fails the required single forwarding link.
+  10 | The activation reader counts the forwarding head before reading it. It never counts an advanced cursor.
 jobs::read_snapshot@5 86cca1f0328c27ac
   0 1 2 | Records enumerates live dormant jobs for job_snapshot::write_snapshot. The activation reader uses Records::read.
-jobs::advance 9e96e880ab84dcb4
-  10:1 11 | The forwarding head and its ticket were installed together while relinking.
-  6:0 7 16 17 17:0 17:1 18 20 20:0 20:1 21 23 | The activation reader checks the count before reading the one dormant head. The writer alone enumerates this list to the end.
-jobs::new@5
+jobs::advance 6bb89a27353d5db4
+  10:1 13 | The forwarding head and its ticket were installed together while relinking.
+  6:0 7 18 19 19:0 19:1 20 22 22:0 22:1 23 25 | The activation reader checks the count before reading the one dormant head. The writer alone enumerates this list to the end.
+jobs::new@6
 jobs::forwarded
 jobs::resolve 3f623e9779191655
   1:0 2 | The callback realm must match its saved capture when revocation has not erased the target.
-jobs::bind 7949def67167ac4e
+jobs::bind a9a96af06135b780
   5:1 7 | A realm without a heap has no job section. Otherwise check_realm requires interned iterator keys, so the staged heap already has a payer.
   8:0 8:2 9 | The provisional queue binds once to the freshly decoded heap.
-jobs::relink 99c3f4d5a8a57b73
-  8:0 9 28:1 56:1 | Only restored jobs, requests and await handlers can require relinking. Each needs a slot, so a successful realm restore has already bound a nonempty arena here.
-  12:0 13 40:1 42 51:1 53 68:0 69 | Relinking is limited to a bound restore, an incomplete phase or missing reactions, and exactly the change authorized by the wire record.
-  62:0 63 | A linked promise must own the dormant head in the bound job arena.
+jobs::relink e57aea4003b07094
+  8:0 9 29:1 57:1 | Only restored jobs, requests and await handlers can require relinking. Each needs a slot, so a successful realm restore has already bound a nonempty arena here.
+  12:0 13 41:1 43 52:1 54 66:0 67 | Relinking is limited to a bound restore, an incomplete phase or missing reactions, and exactly the change authorized by the wire record.
 jobs::open_result
 jobs::read_requests 1b2f3e13a2d30c6b
   11:0 11:2 12 17:0 18 27 | A nonempty request queue fits the job charge and the free slots. Each completion is next, return or throw.
@@ -1023,7 +1023,7 @@ jobs::import_reaction b312e353849073a0
   22 | The closing ? propagates failure to attach the import reaction.
 jobs::attach@2 7dbf71a0a2f286c0
   6:0 6:2 6:4 7 | Each reaction needs a free slot and a handled promise, settled exactly when the reaction is ready.
-jobs::thenable 90680ec3f8c527f1
+jobs::thenable 3abed8940826ca08
   19:0 20 | A promise cannot assimilate itself.
 jobs::import@2
 jobs::imported@2
@@ -1033,23 +1033,24 @@ jobs::callbacks
 jobs::into_callbacks
 jobs::owner
 jobs::into_owned
-jobs::check@1 5db97fdbcce57796
+jobs::check@1 37b413cc296bf470
   4:0 5 | Only the heap bound to the restored arena may publish its links.
 jobs::list 02555c39adceef63
   6:1 7 | Reconstruction keeps every request list in the same arena and initial slot layout.
 jobs::count@3 590e780119bc4389
   2 | Before installing the reconstructed FIFO, the heap verifies that the decoded generator still has its empty placeholder.
+jobs::eq 08597008d779b66d
+  1:1 | The reader allocates and initializes its own job storage. It never imports an existing row or issuer.
 jobs::check@2 29a1a2e822afecd7
   1:0 2 | Every restored queue row must retain its freshly assigned position.
-jobs::next@1 4d0ffcd90c13c71c
-  2 | Restore scans ready jobs by slot. Its only traversal of a dormant list reads the sole forwarding head of a suspended module.
-jobs::registered_head f9cc4321bd2cc1e6
-  1:1 2 | A dormant chain must start with the head marker.
+jobs::occupied_link 1c52b3f4eaa5e125
+  2 | The reader appends only to an occupied list. A free row cannot be its tail.
+jobs::registered_head 0096f19b063b12dc
+  3:0 4:0 6 | The reader installs the reaction and its ticket in the same arena. A different promise, issuer or registration cannot be relinked.
 jobs::dormant_head
-jobs::register 11332b4f4bd37831
-  22:0 23 | Subsequent reactions in the restored list must belong to the same promise as its first reaction.
-  34 | The closing ? propagates failure to append the reaction.
-  36:1 39 | Appending on the same exclusive slice preserves the marker on the checked head.
+jobs::register 7d23eb0dd43d4e67
+  30 | The closing ? propagates failure to append the reaction.
+  32:1 36 | Appending on the same exclusive slice preserves the marker on the checked head.
 
 migration::from
 
@@ -1441,7 +1442,7 @@ shared jobs interrupt destination | Active and interrupted batches come from liv
 shared jobs slot link request append rest | Enqueue and traverse ordinary promise jobs and async generator requests.
 shared jobs phase waiting@2 | Manage live resolver claims, reaction lists and pending Atomics waits.
 shared jobs claim@1 | Manage live resolver claims, reaction lists and pending Atomics waits.
-shared jobs next@2 | Enqueue and traverse ordinary promise jobs and async generator requests.
+shared jobs next | Enqueue and traverse ordinary promise jobs and async generator requests.
 shared length new | Enforce the safe-integer bound on ECMAScript lengths.
 shared module_state find visit promise | Look up module graph rows, maintain visit order and access evaluation promises during linking.
 shared module_state lookup@1 | Look up module graph rows, maintain visit order and access evaluation promises during linking.

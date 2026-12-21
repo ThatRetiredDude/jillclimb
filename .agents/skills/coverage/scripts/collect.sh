@@ -40,8 +40,10 @@ bazel query "$objects" > "$evidence/targets.txt"
 if [ "$scope" = project ]; then
     sort -u "$evidence/targets.txt" "$evidence/first-party.txt" > "$evidence/selected.txt"
     selection="--target_pattern_file=$evidence/selected.txt"
-    objects="set($(cat "$evidence/targets.txt"))"
 fi
+# Configure only selected artifacts. A wildcard would resolve toolchains for
+# excluded manual targets before cquery can apply the tag filter.
+objects="set($(cat "$evidence/targets.txt"))"
 bazel cquery --config="$config" --output=starlark --starlark:file=build/coverage/inventory.star \
     "$objects" > "$evidence/objects.tsv"
 bazel build --config="$config" //build/toolchains:coverage_tools

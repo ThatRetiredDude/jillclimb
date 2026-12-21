@@ -13282,13 +13282,10 @@ fn import_delivery_checks_writes_before_enqueue() {
                     .unwrap(),
                 owner_id
             );
-            heap.dispatch_job(
-                &host,
-                &mut budget,
-                &mut jobs,
-                Job::Import(request).dispatch().unwrap(),
-            )
-            .unwrap();
+            let selection = jobs.select().unwrap().unwrap();
+            assert_eq!(selection.job(), Job::Import(request));
+            heap.dispatch_job(&host, &mut budget, &mut jobs, selection.dispatch().unwrap())
+                .unwrap();
             let pending = heap.kind(owner_id).unwrap();
             let finished = ObjectKind::Promise(Promise::completed(evaluation_id, Err(Value::Null)));
             heap.create_object(&host, &mut budget, finished, None)
@@ -13374,7 +13371,7 @@ fn import_delivery_checks_writes_before_enqueue() {
                 (jobs.peek().unwrap(), evaluation),
                 (Some(Job::Imported { .. }), None) | (Some(Job::ImportReaction { .. }), Some(_))
             ));
-            let selected = jobs.peek().unwrap().unwrap().prepare_issue().unwrap();
+            let selected = jobs.select().unwrap().unwrap().prepare_issue().unwrap();
             heap.batch()
                 .commit_issue(&host, &mut budget, &mut jobs, selected)
                 .unwrap();

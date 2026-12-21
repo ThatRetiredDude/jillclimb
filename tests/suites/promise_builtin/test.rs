@@ -1701,12 +1701,14 @@ fn import_jobs_require_a_loader_and_issue_once() {
             NextJob::select(&mut i.jobs),
             Err(Fault::MissingCapability(Capability::ModuleLoader))
         ));
+        let selection = i.jobs.select().unwrap().unwrap();
+        assert_eq!(selection.job(), Job::Import(load));
         i.heap
             .dispatch_job(
                 &Local,
                 &mut i.budget,
                 &mut i.jobs,
-                Job::Import(load).dispatch().unwrap(),
+                selection.dispatch().unwrap(),
             )
             .unwrap();
         jillclimb_heap::ImportDelivery::ready(&mut i.heap, &mut i.jobs, id, result)
@@ -1823,4 +1825,164 @@ fn invocation_requires_the_published_callee() {
     assert_eq!(second.budget.used(Resource::Fuel), before);
     undefined(invoke_with(&mut first, function).unwrap());
     assert_eq!(first.result(p), Some(Settlement::Fulfilled(Value::Null)));
+}
+
+/// A suspended finally must create its helpers in the method's realm.
+#[test]
+fn continuation_rejects_a_different_active_realm() {
+    let mut i = Instance::new();
+    let (slots, units) = jillclimb_bootstrap::additional_capacity().unwrap();
+    ready(i.heap.reserve(&Local, &mut i.budget, slots, units)).unwrap();
+    jillclimb_bootstrap::populate(
+        &Local,
+        &mut i.budget,
+        i.heap.batch(),
+        core::num::NonZeroU32::MIN,
+    )
+    .unwrap()
+    .commit();
+    let secondary = i.heap.realm();
+    i.heap.enter_realm(RealmId::PRIMARY).unwrap();
+    let [source, handler, _] = i.deferred();
+    let Step::Call { resume: next, .. } = i.start(
+        PromiseMethod::Finally,
+        Value::Object(source),
+        &[Value::Object(handler)],
+    ) else {
+        panic!("missing species getter");
+    };
+    let result = Ok(Value::Object(i.ctor));
+    i.heap.enter_realm(secondary).unwrap();
+    let count = i.heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            next,
+            result,
+            builtin_constructor
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(i.heap.slot_count().unwrap(), count);
+    i.heap.enter_realm(RealmId::PRIMARY).unwrap();
+    let Step::Call { args, .. } = i.resume(next, result) else {
+        panic!("missing then call");
+    };
+    assert_eq!(args.as_ref().len(), 2);
+    for &arg in args.as_ref() {
+        let Value::Object(helper) = arg else { panic!() };
+        assert_eq!(i.heap.realm_of(helper).unwrap(), RealmId::PRIMARY);
+    }
+}
+
+/// Iterator continuations cannot select callbacks from provisional or foreign slots.
+#[test]
+fn continuation_rejects_uncommitted_or_foreign_iterator_state() {
+    use jillclimb_promise_iterate::{Task, run};
+
+    let mut a = Instance::new();
+    let mut b = Instance::new();
+    let [promise, resolve, reject] = a.deferred();
+    assert_eq!(b.deferred(), [promise, resolve, reject]);
+    let task = Task::Start {
+        capability: jillclimb_promise_objects::Capability {
+            promise,
+            callbacks: Callbacks { resolve, reject },
+        },
+        ctor: a.ctor,
+        iterable: Value::Null,
+        kind: None,
+    };
+    let jillclimb_call::CallStep::Call { resume, callee, .. } =
+        ready(run(&Local, &mut a.budget, &mut a.heap, task)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(callee, reject);
+    let next = Task::Resume(resume, Ok(Value::Undefined));
+    assert!(matches!(
+        ready(run(&Local, &mut b.budget, &mut b.heap, next)),
+        Err(Fault::InvalidState)
+    ));
+    {
+        let mut batch = a.heap.batch();
+        assert!(matches!(
+            ready(run(&Local, &mut a.budget, &mut batch, task)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            ready(run(&Local, &mut a.budget, &mut batch, next)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert!(
+        matches!(ready(run(&Local, &mut a.budget, &mut a.heap, next)).unwrap(),
+        jillclimb_call::CallStep::Complete(BuiltinStep::Return(Value::Object(id))) if id == promise)
+    );
+}
+
+/// Admission examines both callbacks and leaves the queue head intact.
+#[test]
+fn checkpoint_requires_two_normally_returning_callbacks() {
+    let mut i = Instance::new();
+    ready(i.jobs.reserve(&Local, &mut i.budget)).unwrap();
+    let [source, finish, _] = i.deferred();
+    undefined(i.invoke(finish, &[]));
+    let [_, resolve, _] = i.deferred();
+    let [_, _, reject] = i.deferred();
+    ready(i.heap.reserve(&Local, &mut i.budget, 4, 8)).unwrap();
+    let [spent, throwing] = [
+        Settlement::Fulfilled(Value::Undefined),
+        Settlement::Rejected(Value::Null),
+    ]
+    .map(|outcome| {
+        i.heap
+            .create_object(
+                &Local,
+                &mut i.budget,
+                ObjectKind::PromiseFunction(Function::Thunk(outcome)),
+                None,
+            )
+            .unwrap()
+    });
+    for (resolve, reject, admitted) in [
+        (throwing, reject, false),
+        (resolve, throwing, false),
+        (spent, spent, true),
+        (resolve, spent, true),
+        (spent, reject, true),
+        (resolve, reject, true),
+        (reject, resolve, true),
+    ] {
+        i.heap
+            .batch()
+            .commit_reaction(
+                &Local,
+                &mut i.budget,
+                &mut i.jobs,
+                source,
+                Reactions::Then {
+                    fulfilled: None,
+                    rejected: None,
+                    capability: Callbacks { resolve, reject },
+                },
+                RealmId::PRIMARY,
+            )
+            .unwrap();
+        let head = i.jobs.peek().unwrap();
+        assert_eq!(
+            NextJob::at_checkpoint(&mut i.jobs, &i.heap)
+                .unwrap()
+                .is_some(),
+            admitted
+        );
+        assert_eq!(i.jobs.peek().unwrap(), head);
+        let Step::Call { callee, .. } = i.next().unwrap() else {
+            panic!("missing forward call")
+        };
+        assert_eq!(callee, resolve);
+    }
 }

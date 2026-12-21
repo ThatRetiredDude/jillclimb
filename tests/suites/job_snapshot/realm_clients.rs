@@ -495,3 +495,47 @@ fn index_preserves_proxy_targets() {
         include_str!("realm_clients_cases/index_preserves_proxy_targets.fail.rs"),
     );
 }
+
+/// An unbound queue plan can be inspected but cannot authorize a heap edit.
+#[test]
+fn raw_plan_cannot_bind_at_commit() {
+    check(
+        include_str!("realm_clients_cases/raw_plan.pass.rs"),
+        include_str!("realm_clients_cases/raw_plan.fail.rs"),
+    );
+}
+
+/// Inspection of a raw FIFO payload cannot authorize an issue.
+#[test]
+fn payload_cannot_release_callbacks() {
+    check(
+        include_str!("realm_clients_cases/raw_job.pass.rs"),
+        include_str!("realm_clients_cases/raw_job.fail.rs"),
+    );
+}
+
+/// A FIFO receipt keeps the job the queue selected.
+#[test]
+fn selection_keeps_its_job() {
+    check(
+        include_str!("realm_clients_cases/selected_job.pass.rs"),
+        include_str!("realm_clients_cases/selected_job.fail.rs"),
+    );
+}
+
+/// Dispatch keeps the selected promise, handlers and callback context together.
+#[test]
+fn dispatch_keeps_its_reaction() {
+    check(
+        include_str!("realm_clients_cases/reaction_promise.pass.rs"),
+        include_str!("realm_clients_cases/reaction_promise.fail.rs"),
+    );
+    check(
+        include_str!("realm_clients_cases/reaction_handlers.pass.rs"),
+        include_str!("realm_clients_cases/reaction_handlers.fail.rs"),
+    );
+    check(
+        include_str!("realm_clients_cases/reaction_context.pass.rs"),
+        include_str!("realm_clients_cases/reaction_context.fail.rs"),
+    );
+}

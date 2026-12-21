@@ -18,6 +18,7 @@ use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use climb_identity::{CompactStamp, Registration};
 use jillclimb_date::Time;
 use jillclimb_gc::{Gc, RequestIndices, Space};
 use jillclimb_heap_storage::Metered;
@@ -27,9 +28,29 @@ use jillclimb_promise_elements::Element;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ModuleName, ObjectId, RealmId, Value};
 
-pub use climb_identity::Issuer as RequestArenas;
-
 const DISPOSING: u8 = 9;
+
+/// Permanent sources for queue registrations and consecutive storage rows.
+/// Growth spends row numbers without consuming registration stamps.
+pub struct RequestArenas {
+    registrations: climb_identity::Issuer,
+    rows: AtomicU64,
+}
+
+impl RequestArenas {
+    pub const fn new() -> Self {
+        Self {
+            registrations: climb_identity::Issuer::new(),
+            rows: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl Default for RequestArenas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Implement only for a service's private key. Stored links can be
 /// copied, so the service must keep their mutable use at the live owner.
@@ -74,7 +95,8 @@ pub struct Jobs<H: JobHost, Marker: ?Sized = [()]> {
     free: Option<SlotId>,
     ready: List,
     pending: Publication,
-    arena: Option<RequestTable>,
+    selected: Option<(u32, HeadId)>,
+    arena: Option<RequestIndices>,
     _marker: Marker,
 }
 
@@ -89,6 +111,7 @@ impl<H: JobHost> OwnedJobs<H> {
             free: None,
             ready: List::EMPTY,
             pending: Publication::Idle,
+            selected: None,
             arena: None,
             _marker: [],
         })
@@ -139,16 +162,18 @@ impl<H: JobHost> Jobs<H> {
         while list.count != 0 {
             let slot = self.rows.write(slots, index(list.first)?)?;
             budget.charge_fuel(host, 1).await?;
-            let Payload::Job(job, next) = &mut slot.payload else {
-                return Err(Fault::InvalidState);
-            };
-            match job {
-                Job::Reaction { source, .. }
-                | Job::Thenable { source, .. }
-                | Job::ImportReaction { source, .. } => *source = origin,
-                Job::Imported { .. } | Job::Import(_) => return Err(Fault::InvalidState),
+            match &mut slot.payload.work {
+                Work::Reaction(_, _, _, source)
+                | Work::Thenable(_, _, _, source)
+                | Work::ImportReaction(_, source) => *source = origin,
+                Work::Free
+                | Work::Request(..)
+                | Work::Imported(..)
+                | Work::Import(..)
+                | Work::Dormant(..)
+                | Work::DormantImport(..) => return Err(Fault::InvalidState),
             }
-            list = list.rest(*next).ok_or(Fault::InvalidState)?;
+            list = list.rest(slot.payload.next).ok_or(Fault::InvalidState)?;
         }
         budget.check(host)?;
         self.ready.append(self.rows, slots, pending)?;
@@ -211,9 +236,10 @@ impl<H: JobHost> Jobs<H> {
         let (pending, ready) = self.roots(gc)?;
         let mut arena = self.arena;
         if let Some(table) = &mut arena {
-            table.indices = gc.request_links(table.indices)?;
+            *table = gc.request_links(*table)?;
         }
         let slots = self.slots.write_funded(gc.cancellation(), budget)?;
+        self.selected = None;
         // The first in-place rewrite invalidates the old links. Withhold
         // row access until every payload, free link and refund agrees.
         let rows = self.rows;
@@ -233,14 +259,14 @@ impl<H: JobHost> Jobs<H> {
                 rows.write(slots, len)?.payload = payload;
                 self.rows = Rows::EMPTY;
                 len = len.checked_add(1).ok_or(Fault::Overflow)?;
-            } else if matches!(payload, Payload::Request(..)) {
+            } else if matches!(payload.work, Work::Request(..)) {
                 omitted = omitted.checked_add(1).ok_or(Fault::Overflow)?;
             }
         }
         let mut free = None;
         for i in (len..slots.len()).rev() {
             gc.check()?;
-            rows.write(slots, i)?.payload = Payload::Free(free);
+            rows.write(slots, i)?.payload = Payload::free(free);
             self.rows = Rows::EMPTY;
             free = Some(SlotId::new(u32::try_from(i).map_err(|_| Fault::Overflow)?)?);
         }
@@ -268,10 +294,10 @@ impl<H: JobHost> Jobs<H> {
         for (pos, slot) in self.slots.read()?.iter().enumerate() {
             input.check()?;
             self.rows.check(slot, pos)?;
-            match slot.payload {
-                Payload::Job(job, _) => check(input, job)?,
-                Payload::DormantHead(record, realm, ..) => check(input, record.job(realm))?,
-                Payload::Free(_) | Payload::Request(..) => {}
+            if let Some(job) = slot.payload.ready() {
+                check(input, job)?;
+            } else if let Some((record, ..)) = slot.payload.head() {
+                check(input, record.job(RealmId::PRIMARY))?;
             }
         }
         Ok(())
@@ -297,7 +323,7 @@ impl<H: JobHost> Jobs<H> {
             pin!(Metered::reserve(host, budget, count, || host.job_buffer(count))).await?;
         let slots = replacement.write_funded(host, &mut memory)?;
         let previous = self.slots.write_funded(host, &mut memory)?;
-        let rows = Rows::issue(count)?;
+        let rows = Rows::issue(count, self.rows.issuer.unwrap_or_else(H::request_arenas))?;
         for pos in 0..old {
             memory.check(host)?;
             self.rows.read(previous, pos)?;
@@ -343,7 +369,7 @@ impl<H: JobHost> Jobs<H> {
         realm: RealmId,
     ) -> Result<(), Fault<H::Error>> {
         let job = Job::Reaction {
-            promise: promise.pair.promise,
+            promise: promise.id(),
             reactions,
             realm,
             source: None,
@@ -381,19 +407,24 @@ impl<H: JobHost> Jobs<H> {
     ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
         let claimed = promise.claimed(pair).ok_or(Fault::InvalidState)?;
         let list = claimed.reactions;
-        if list.count != 0 {
+        let mut count = 0;
+        let mut realm = RealmId::PRIMARY;
+        if list.ticket.is_some() {
             let slots = self.slots.write_funded(host, budget)?;
             if slots.is_empty() {
                 return Err(Fault::InvalidState);
             }
-            let (mut list, _) = list.dormant_head(self.rows, slots)?;
+            let (mut list, _) = list.dormant_head(self.rows, slots, claimed.pair.promise)?;
+            count = list.count;
             while list.count != 0 {
                 let (selection, target) =
-                    list.selection(self.rows, slots, claimed.pair.promise, result)?;
+                    list.selection(self.rows, slots, claimed.pair.promise, result, &mut realm)?;
                 selection.stage(select(target)?)?;
             }
         }
         Ok(SettlementPlan {
+            count,
+            realm,
             jobs: self,
             claimed,
             result,
@@ -413,19 +444,24 @@ impl<H: JobHost> Jobs<H> {
     ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
         let claimed = promise.claimed(pair).ok_or(Fault::InvalidState)?;
         let list = claimed.reactions;
-        if list.count != 0 {
+        let mut count = 0;
+        let mut realm = RealmId::PRIMARY;
+        if list.ticket.is_some() {
             let slots = self.slots.write_funded(host, budget)?;
             if slots.is_empty() {
                 return Err(Fault::InvalidState);
             }
-            let (mut list, _) = list.dormant_head(self.rows, slots)?;
+            let (mut list, _) = list.dormant_head(self.rows, slots, claimed.pair.promise)?;
+            count = list.count;
             while list.count != 0 {
                 let (selection, target) =
-                    list.selection(self.rows, slots, claimed.pair.promise, result)?;
+                    list.selection(self.rows, slots, claimed.pair.promise, result, &mut realm)?;
                 selection.stage(pin!(selector.select(host, budget, target)).await?)?;
             }
         }
         Ok(SettlementPlan {
+            count,
+            realm,
             jobs: self,
             claimed,
             result,
@@ -482,8 +518,8 @@ impl<H: JobHost> Jobs<H> {
             },
             None,
         )?;
-        promise.pair = resolver;
         promise.state = State::Pending {
+            pair: resolver,
             reactions,
             phase: Phase::Queued(Owner::Thenable),
             handled,
@@ -502,7 +538,7 @@ impl<H: JobHost> Jobs<H> {
         result: Result<ObjectId, Value>,
     ) -> Result<(), Fault<H::Error>> {
         let job = Job::Imported {
-            promise: promise.pair.promise,
+            promise: promise.id(),
             result,
         };
         let phase = promise
@@ -547,6 +583,41 @@ impl<H: JobHost> Jobs<H> {
         self.ready_jobs().read()
     }
 
+    /// A raw job describes work. Only this queue may issue its receipt.
+    /// Invalidate that receipt on removal or relocation, even if the
+    /// next head has identical payload bytes.
+    pub fn select(&mut self) -> Result<Option<SelectedHead>, Fault<H::Error>> {
+        let Some(job) = self.peek()? else {
+            return Ok(None);
+        };
+        let origin = match self.selected_head() {
+            Some(origin) => origin,
+            None => {
+                let origin = HeadId(
+                    H::request_arenas()
+                        .registrations
+                        .issue()
+                        .ok_or(Fault::Overflow)?,
+                );
+                self.selected = Some((self.ready.first, origin));
+                origin
+            }
+        };
+        Ok(Some(SelectedHead { origin, job }))
+    }
+
+    /// The currently eligible cell must still be the one that was selected.
+    fn selected_head(&self) -> Option<HeadId> {
+        let (first, origin) = self.selected?;
+        let head = self.ready;
+        (head.count != 0 && head.first == first).then_some(origin)
+    }
+
+    const fn retire(&mut self, rest: List) {
+        self.selected = None;
+        self.ready = rest;
+    }
+
     /// Dequeue a prepared reaction or module request. Delivery of a
     /// resolving pair goes through `PromiseEdit::issue` instead. Preparation
     /// can suspend, so compare the writable head before releasing job quota.
@@ -571,10 +642,17 @@ impl<H: JobHost> Jobs<H> {
         {
             return Err(Fault::InvalidState);
         }
+        let origin = self.selected_head().ok_or(Fault::InvalidState)?;
         let ((), rest) = self.take(host, budget, self.ready, |payload| {
-            (payload.ready()?.dispatch()? == prepared).then_some(())
+            (SelectedHead {
+                origin,
+                job: payload.ready()?,
+            }
+            .dispatch()?
+                == prepared)
+                .then_some(())
         })?;
-        self.ready = rest;
+        self.retire(rest);
         Ok(())
     }
 
@@ -588,7 +666,7 @@ impl<H: JobHost> Jobs<H> {
             return Ok(None);
         }
         let (job, rest) = self.take(host, budget, self.ready, Payload::ready)?;
-        self.ready = rest;
+        self.retire(rest);
         Ok(Some(job))
     }
 
@@ -612,20 +690,17 @@ impl<H: JobHost> Jobs<H> {
         Ok(())
     }
 
-    fn indices(&self) -> Option<RequestIndices> {
-        self.arena.map(|arena| arena.indices)
+    const fn indices(&self) -> Option<RequestIndices> {
+        self.arena
     }
 
-    fn arena_owner(&self) -> Option<RequestArena> {
-        self.arena.map(|arena| arena.owner)
-    }
-
-    fn request_arena(&self) -> Result<RequestTable, Fault<H::Error>> {
+    fn request_arena(&self) -> Result<RequestIndices, Fault<H::Error>> {
         match self.arena {
             Some(arena) => Ok(arena),
             None => H::request_arenas()
+                .registrations
                 .issue()
-                .map(RequestTable::new)
+                .map(RequestIndices::initial)
                 .ok_or(Fault::Overflow),
         }
     }
@@ -642,7 +717,7 @@ impl<H: JobHost> Jobs<H> {
         let arena = self.request_arena()?;
         self.link(host, budget, Insertion::Request(owner, request, &mut list))?;
         self.arena = Some(arena);
-        requests.0 = Some((arena.indices, list));
+        requests.0 = Some((arena, list));
         Ok(())
     }
 
@@ -701,10 +776,10 @@ impl<H: JobHost> Jobs<H> {
         let slot = self.rows.write(slots, index(head)?)?;
         let position = SlotId::new(head)?;
         let item = decode(slot.payload).ok_or(Fault::InvalidState)?;
-        let rest = list.rest(slot.payload.next()).ok_or(Fault::InvalidState)?;
+        let rest = list.rest(slot.payload.next).ok_or(Fault::InvalidState)?;
         budget.charge(host, Resource::Fuel, 1)?;
         budget.release(live::Jobs, 1)?;
-        slot.payload = Payload::Free(self.free);
+        slot.payload = Payload::free(self.free);
         self.free = Some(position);
         Ok((item, rest))
     }
@@ -759,7 +834,7 @@ impl<H: JobHost> Jobs<H> {
             jobs.slots =
                 pin!(Metered::extend(host, &mut memory, capacity, || host.job_buffer(capacity)))
                     .await?;
-            jobs.rows = Rows::issue(capacity)?;
+            jobs.rows = Rows::issue(capacity, H::request_arenas())?;
             let slots = jobs.0.slots.write_funded(host, &mut memory)?;
             jobs.0.free = initialize_free(host, &mut memory, jobs.0.rows, slots, 0)?;
         }
@@ -809,7 +884,11 @@ impl<H: JobHost> Jobs<H> {
         let slots = self.slots.write_funded(host, budget)?;
         let pos = index(head)?;
         let free = self.rows.read(slots, pos)?;
-        let Payload::Free(next) = free.payload else {
+        let Payload {
+            work: Work::Free,
+            next,
+        } = free.payload
+        else {
             return Err(Fault::InvalidState);
         };
         budget.check(host)?;
@@ -821,7 +900,7 @@ impl<H: JobHost> Jobs<H> {
                         self.pending.destination(&mut self.ready)?
                     }
                 };
-                (Payload::Job(job, None), list)
+                (Payload::job(job, None), list)
             }
             Insertion::Job(job, Some(chain)) => {
                 chain.register(self.rows, slots, head, job)?;
@@ -831,7 +910,7 @@ impl<H: JobHost> Jobs<H> {
             Insertion::Request(owner, request, list) => {
                 if list.count != 0 {
                     let last = self.rows.read(slots, index(list.last)?)?;
-                    if !matches!(last.payload, Payload::Request(id, ..) if id == owner) {
+                    if !matches!(last.payload.work, Work::Request(id, ..) if id == owner) {
                         return Err(Fault::InvalidState);
                     }
                 }
@@ -956,6 +1035,10 @@ impl<H: JobHost> Drop for Capturing<'_, H> {
 pub struct SettlementPlan<'a, H: JobHost> {
     jobs: &'a mut Jobs<H>,
     claimed: Claimed,
+    count: u32,
+    /// The dormant head retains the authoritative list count until commit.
+    /// Keep its selected realm here. Later cells have their own scratch.
+    realm: RealmId,
     result: Settlement,
 }
 
@@ -1010,7 +1093,7 @@ impl<H: JobHost> SettlementPlan<'_, H> {
             reactions,
             handled,
         } = self.claimed;
-        let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
+        let count = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
         self.jobs.slots.check_payer(budget)?;
         let mut quota = budget.reserve(host, live::Jobs, count)?;
         if count != 0 {
@@ -1019,7 +1102,14 @@ impl<H: JobHost> SettlementPlan<'_, H> {
                 return Err(Fault::InvalidState);
             }
             quota.check(host)?;
-            let (reactions, first) = reactions.dormant_head(self.jobs.rows, slots)?;
+            let (reactions, mut first) =
+                reactions.dormant_head(self.jobs.rows, slots, pair.promise)?;
+            if reactions.count != self.count {
+                return Err(Fault::InvalidState);
+            }
+            if let Job::Reaction { realm, .. } = &mut first {
+                *realm = self.realm;
+            }
             let pos = index(reactions.first)?;
             self.jobs
                 .pending
@@ -1027,12 +1117,12 @@ impl<H: JobHost> SettlementPlan<'_, H> {
                 .append(self.jobs.rows, slots, reactions)?;
             // The same exclusive slice already resolved this cell.
             let slot = self.jobs.rows.write(slots, pos)?;
-            slot.payload = Payload::Job(first, slot.payload.next());
+            slot.payload = Payload::job(first, slot.payload.next);
         }
         quota.keep();
         Ok(Promise {
-            pair,
             state: State::Settled {
+                pair,
                 result: self.result,
                 handled,
             },
@@ -1042,7 +1132,6 @@ impl<H: JobHost> SettlementPlan<'_, H> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Promise {
-    pair: Resolver,
     state: State,
 }
 
@@ -1052,17 +1141,15 @@ impl Promise {
             promise: id,
             round: 0,
         };
-        let state = State::pending(Phase::Open, false);
-        (Self { pair, state }, pair)
+        let state = State::pending(pair, Phase::Open, false);
+        (Self { state }, pair)
     }
 
     /// No resolving functions exist while the disposer looks up and
     /// invokes return. The result is not yet visible to guest code.
     pub const fn unpublished_disposal(id: ObjectId) -> Self {
-        let (_, pair) = Self::new(id);
         Self {
-            pair,
-            state: State::PreparingDisposal,
+            state: State::PreparingDisposal(id),
         }
     }
 
@@ -1072,8 +1159,7 @@ impl Promise {
         let Some(state) = State::waiting(id, waiter, false) else {
             return None;
         };
-        let (_, pair) = Self::new(id);
-        Some(Self { pair, state })
+        Some(Self { state })
     }
 
     pub const fn waiter(self) -> Option<Waiter> {
@@ -1093,12 +1179,12 @@ impl Promise {
         else {
             return None;
         };
-        if self.pair != pair {
+        if self.pair() != pair {
             return None;
         }
         Some(Self {
-            pair,
             state: State::Pending {
+                pair,
                 phase: Phase::Open,
                 reactions,
                 handled,
@@ -1109,21 +1195,33 @@ impl Promise {
     /// A fresh, settled intrinsic promise with no reactions. Only undefined
     /// can fulfill it here, so a thenable can never bypass assimilation.
     pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
-        let (mut promise, _) = Self::new(id);
+        let (mut promise, pair) = Self::new(id);
         let result = match result {
             Ok(()) => Settlement::Fulfilled(Value::Undefined),
             Err(reason) => Settlement::Rejected(reason),
         };
         promise.state = State::Settled {
+            pair,
             result,
             handled: false,
         };
         promise
     }
 
+    /// Waiting and unpublished disposal promises are always in round zero.
+    const fn pair(&self) -> Resolver {
+        match self.state {
+            State::PreparingDisposal(id) | State::Waiting { id, .. } => Resolver {
+                promise: id,
+                round: 0,
+            },
+            State::Pending { pair, .. } | State::Settled { pair, .. } => pair,
+        }
+    }
+
     /// Heap identity remains fixed as resolving rounds and queues change.
     pub const fn id(self) -> ObjectId {
-        self.pair.promise
+        self.pair().promise
     }
 
     pub const fn edit(&mut self) -> PromiseEdit<'_> {
@@ -1143,10 +1241,15 @@ impl Promise {
     /// writes the slot back and reloads it after the getter, which may have
     /// attached additional reactions. Duplicate calls are ignored.
     pub fn claim(&mut self, pair: Resolver) -> bool {
-        let State::Pending { phase, .. } = &mut self.state else {
+        let State::Pending {
+            pair: current,
+            phase,
+            ..
+        } = &mut self.state
+        else {
             return false;
         };
-        if *phase != Phase::Open || self.pair != pair {
+        if *phase != Phase::Open || *current != pair {
             return false;
         }
         *phase = Phase::Claimed;
@@ -1156,7 +1259,7 @@ impl Promise {
     /// The new pair cannot be used until the thenable job issues its
     /// resolving functions. No stale pair can reactivate a promise.
     pub fn start_thenable(&mut self, pair: Resolver) -> bool {
-        self.pair == pair && self.release(Owner::Thenable).is_some()
+        self.pair() == pair && self.release(Owner::Thenable).is_some()
     }
 
     /// Issue the first resolving pair only to the import's completion job.
@@ -1170,7 +1273,7 @@ impl Promise {
         if source == output || *self != Self::unpublished_disposal(output) {
             return None;
         }
-        self.state = State::pending(Phase::Queued(Owner::Disposal(source)), false);
+        self.state = State::pending(self.pair(), Phase::Queued(Owner::Disposal(source)), false);
         Some(Reactions::Dispose(Disposal { output }))
     }
 
@@ -1178,14 +1281,12 @@ impl Promise {
     pub fn link_disposal(&mut self, source: ObjectId) -> Option<Reactions> {
         let owner = Owner::Disposal(source);
         *self.phase(Phase::Unlinked(owner))? = Phase::Queued(owner);
-        Some(Reactions::Dispose(Disposal {
-            output: self.pair.promise,
-        }))
+        Some(Reactions::Dispose(Disposal { output: self.id() }))
     }
 
     fn release(&mut self, owner: Owner) -> Option<Resolver> {
         *self.phase(Phase::Queued(owner))? = Phase::Open;
-        Some(self.pair)
+        Some(self.pair())
     }
 
     fn phase(&mut self, expected: Phase) -> Option<&mut Phase> {
@@ -1200,7 +1301,7 @@ impl Promise {
 
     pub const fn result(self) -> Option<Settlement> {
         match self.state {
-            State::PreparingDisposal | State::Pending { .. } | State::Waiting { .. } => None,
+            State::PreparingDisposal(_) | State::Pending { .. } | State::Waiting { .. } => None,
             State::Settled { result, .. } => Some(result),
         }
     }
@@ -1213,18 +1314,14 @@ impl Promise {
                 phase: Phase::Queued(_),
                 ..
             }
-        ) || self.dormant_count() != 0
+        ) || self.reactions().ticket.is_some()
     }
 
     const fn reactions(self) -> Chain {
         match self.state {
             State::Pending { reactions, .. } | State::Waiting { reactions, .. } => reactions,
-            State::PreparingDisposal | State::Settled { .. } => Chain::EMPTY,
+            State::PreparingDisposal(_) | State::Settled { .. } => Chain::EMPTY,
         }
-    }
-
-    pub const fn dormant_count(self) -> u32 {
-        self.reactions().count
     }
 
     pub const fn dormant<H>(self, jobs: &Jobs<H>) -> Records<'_, H>
@@ -1234,7 +1331,7 @@ impl Promise {
         Records {
             jobs,
             cursor: ReactionCursor::Start(self.reactions()),
-            owner: self.pair.promise,
+            owner: self.id(),
         }
     }
 
@@ -1250,7 +1347,7 @@ impl Promise {
 
     pub const fn handled(self) -> bool {
         match self.state {
-            State::PreparingDisposal => false,
+            State::PreparingDisposal(_) => false,
             State::Pending { handled, .. }
             | State::Waiting { handled, .. }
             | State::Settled { handled, .. } => handled,
@@ -1262,12 +1359,19 @@ impl Promise {
     /// possible owners have been checked, before linking dormant jobs.
     pub fn reserve_result(&mut self, pair: Resolver) -> bool {
         let State::Pending {
-            phase, reactions, ..
+            pair: current,
+            phase,
+            reactions,
+            ..
         } = &mut self.state
         else {
             return false;
         };
-        if *phase != Phase::Open || self.pair != pair || pair.round != 0 || reactions.count != 0 {
+        if *phase != Phase::Open
+            || *current != pair
+            || pair.round != 0
+            || reactions.ticket.is_some()
+        {
             return false;
         }
         *phase = Phase::Reserved;
@@ -1277,7 +1381,11 @@ impl Promise {
     pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
         // A stop while visiting the state must keep its original resolver.
         let mut relocated = *self;
-        relocated.pair.promise = gc.object(self.pair.promise)?;
+        let id = match &mut relocated.state {
+            State::PreparingDisposal(id) | State::Waiting { id, .. } => id,
+            State::Pending { pair, .. } | State::Settled { pair, .. } => &mut pair.promise,
+        };
+        *id = gc.object(*id)?;
         match &mut relocated.state {
             State::Waiting {
                 waiter, reactions, ..
@@ -1294,7 +1402,7 @@ impl Promise {
                 }
                 reactions.gc(gc)
             }
-            State::PreparingDisposal => Ok(()),
+            State::PreparingDisposal(_) => Ok(()),
             State::Settled { result, .. } => result.gc(gc),
         }?;
         *self = relocated;
@@ -1312,7 +1420,7 @@ impl Promise {
         W: Writer,
     {
         out.begin("promise")?;
-        self.pair.write_snapshot(out)?;
+        self.pair().write_snapshot(out)?;
         out.named_flag("handled", self.handled())?;
         match self.state {
             State::Pending {
@@ -1348,7 +1456,7 @@ impl Promise {
                 out.named_size("byte_offset", waiter.byte_offset)?;
                 out.named_u32("resolve_id", waiter.resolve.index())
             }
-            State::PreparingDisposal
+            State::PreparingDisposal(_)
             | State::Pending {
                 phase: Phase::Claimed,
                 ..
@@ -1389,17 +1497,19 @@ impl Promise {
         let handled = input.named_flag("handled")?;
         let tag = input.named_u8("state")?;
         let state = match tag {
-            0 => State::pending(Phase::Open, handled),
-            1 if pair.round != 0 => State::pending(Phase::Unlinked(Owner::Thenable), handled),
-            4 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Import), handled),
-            7 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Imported), handled),
-            8 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::ImportReaction), handled),
+            0 => State::pending(pair, Phase::Open, handled),
+            1 if pair.round != 0 => State::pending(pair, Phase::Unlinked(Owner::Thenable), handled),
+            4 if pair.round == 0 => State::pending(pair, Phase::Unlinked(Owner::Import), handled),
+            7 if pair.round == 0 => State::pending(pair, Phase::Unlinked(Owner::Imported), handled),
+            8 if pair.round == 0 => {
+                State::pending(pair, Phase::Unlinked(Owner::ImportReaction), handled)
+            }
             DISPOSING if pair.round == 0 && !input.legacy_disposal() => {
                 let source = ObjectId::new(input.named_u32("disposal_source")?);
                 if source == pair.promise {
                     return Err(SnapshotError::Invalid);
                 }
-                State::pending(Phase::Unlinked(Owner::Disposal(source)), handled)
+                State::pending(pair, Phase::Unlinked(Owner::Disposal(source)), handled)
             }
             2 => {
                 let value = input.named_value("result")?;
@@ -1407,11 +1517,13 @@ impl Promise {
                     return Err(SnapshotError::Invalid);
                 }
                 State::Settled {
+                    pair,
                     result: Settlement::Fulfilled(value),
                     handled,
                 }
             }
             3 => State::Settled {
+                pair,
                 result: Settlement::Rejected(input.named_value("result")?),
                 handled,
             },
@@ -1433,7 +1545,7 @@ impl Promise {
             _ => return Err(SnapshotError::Invalid),
         };
         input.end()?;
-        Ok(Self { pair, state })
+        Ok(Self { state })
     }
 
     /// Every queued pair must have been linked and no getter may
@@ -1441,21 +1553,22 @@ impl Promise {
     pub fn valid_idle(self, id: ObjectId, spent_fuel: usize) -> bool {
         // Retired resolver pairs need not remain on the heap. Each completed
         // round popped one job, and one queued round can still await its pop.
-        if self.pair.round.saturating_sub(1) > u32::try_from(spent_fuel).unwrap_or(u32::MAX) {
+        if self.pair().round.saturating_sub(1) > u32::try_from(spent_fuel).unwrap_or(u32::MAX) {
             return false;
         }
-        self.pair.promise == id
+        self.id() == id
             && match self.state {
                 State::Settled { .. } => true,
                 State::Pending {
                     phase: Phase::Open | Phase::Queued(_),
                     reactions,
                     handled,
+                    ..
                 }
                 | State::Waiting {
                     reactions, handled, ..
-                } => handled == (reactions.count != 0),
-                State::PreparingDisposal | State::Pending { .. } => false,
+                } => handled == (reactions.ticket.is_some()),
+                State::PreparingDisposal(_) | State::Pending { .. } => false,
             }
     }
 
@@ -1472,7 +1585,7 @@ impl Promise {
     }
 
     fn claimed(self, pair: Resolver) -> Option<Claimed> {
-        if self.pair != pair {
+        if self.pair() != pair {
             return None;
         }
         match self.state {
@@ -1480,12 +1593,13 @@ impl Promise {
                 reactions,
                 phase: Phase::Claimed,
                 handled,
+                ..
             } => Some(Claimed {
                 pair,
                 reactions,
                 handled,
             }),
-            State::PreparingDisposal
+            State::PreparingDisposal(_)
             | State::Pending { .. }
             | State::Waiting { .. }
             | State::Settled { .. } => None,
@@ -1530,7 +1644,10 @@ impl<K> PromiseEdit<'_, K> {
         if let Some(owner) = self.1 {
             owner.check(jobs)?;
         }
-        if jobs.ready.count == 0 || prepared.resolver() != self.0.pair {
+        if jobs.selected_head() != Some(prepared.origin)
+            || jobs.ready.count == 0
+            || prepared.resolver() != self.0.pair()
+        {
             return Err(Fault::InvalidState);
         }
         let (updated, rest) = jobs.take(host, budget, jobs.ready, |payload| {
@@ -1539,7 +1656,7 @@ impl<K> PromiseEdit<'_, K> {
             updated.release(owner)?;
             Some(updated)
         })?;
-        jobs.ready = rest;
+        jobs.retire(rest);
         *self.0 = updated;
         Ok(())
     }
@@ -1571,10 +1688,17 @@ impl<K> PromiseEdit<'_, K> {
         let (pair, outcome) = disposal
             .start(&mut updated, &source)
             .ok_or(Fault::InvalidState)?;
+        let origin = jobs.selected_head().ok_or(Fault::InvalidState)?;
         let ((), rest) = jobs.take(host, budget, jobs.ready, |payload| {
-            (payload.ready()?.dispatch()? == Dispatch::Reaction(job)).then_some(())
+            (SelectedHead {
+                origin,
+                job: payload.ready()?,
+            }
+            .dispatch()?
+                == Dispatch::Reaction(job))
+            .then_some(())
         })?;
-        jobs.ready = rest;
+        jobs.retire(rest);
         *self.0 = updated;
         Ok((updated, pair, outcome))
     }
@@ -1603,7 +1727,7 @@ impl<K> PromiseEdit<'_, K> {
         QueueOwner::enqueue(self.1, jobs, |jobs| {
             jobs.insert(host, budget, Job::Import(request), None)
         })?;
-        self.0.state = State::pending(Phase::Queued(Owner::Import), false);
+        self.0.state = State::pending(self.0.pair(), Phase::Queued(Owner::Import), false);
         Ok(())
     }
 
@@ -1677,18 +1801,21 @@ struct Claimed {
 enum State {
     /// The private result has no handler list or handled bit until the
     /// disposer queues it. Attaching earlier would strand its owner.
-    PreparingDisposal,
+    PreparingDisposal(ObjectId),
     Pending {
+        pair: Resolver,
         reactions: Chain,
         phase: Phase,
         handled: bool,
     },
     Waiting {
+        id: ObjectId,
         reactions: Chain,
         waiter: Waiter,
         handled: bool,
     },
     Settled {
+        pair: Resolver,
         result: Settlement,
         handled: bool,
     },
@@ -1703,6 +1830,7 @@ impl State {
             return None;
         }
         Some(Self::Waiting {
+            id,
             reactions: Chain::EMPTY,
             waiter,
             handled,
@@ -1711,7 +1839,7 @@ impl State {
 
     const fn reactions(&mut self) -> Option<(Option<&mut Chain>, &mut bool)> {
         match self {
-            Self::PreparingDisposal => None,
+            Self::PreparingDisposal(_) => None,
             Self::Pending {
                 reactions, handled, ..
             }
@@ -1722,8 +1850,9 @@ impl State {
         }
     }
 
-    const fn pending(phase: Phase, handled: bool) -> Self {
+    const fn pending(pair: Resolver, phase: Phase, handled: bool) -> Self {
         Self::Pending {
+            pair,
             reactions: Chain::EMPTY,
             phase,
             handled,
@@ -1978,12 +2107,12 @@ impl Resolver {
     /// Queued pairs have not issued their callbacks. Earlier rounds
     /// may survive in guest objects, but remain permanently consumed.
     pub fn issued(self, promise: Promise) -> bool {
-        self.promise == promise.pair.promise
-            && (self.round < promise.pair.round
-                || (self.round == promise.pair.round
+        self.promise == promise.id()
+            && (self.round < promise.pair().round
+                || (self.round == promise.pair().round
                     && !matches!(
                         promise.state,
-                        State::PreparingDisposal
+                        State::PreparingDisposal(_)
                             | State::Pending {
                                 phase: Phase::Queued(_) | Phase::Unlinked(_),
                                 ..
@@ -2035,12 +2164,12 @@ pub struct ImportReaction {
 
 impl ImportReaction {
     fn new(promise: &Promise, evaluation: &Promise, namespace: ObjectId) -> Option<Self> {
-        let owner = promise.pair.promise;
-        let source = evaluation.pair.promise;
+        let owner = promise.id();
+        let source = evaluation.id();
         if owner == source
             || owner == namespace
             || source == namespace
-            || evaluation.pair.round != 0
+            || evaluation.pair().round != 0
             || !matches!(
                 evaluation.state,
                 State::Pending {
@@ -2117,16 +2246,37 @@ pub enum Job {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Dispatch {
     Reaction(QueuedReaction),
-    Import(Import),
+    Import(SelectedImport),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedImport {
+    origin: HeadId,
+    request: Import,
 }
 
 /// A reaction issues no new resolving pair. Its original context stays
 /// with the callback selection until the writable queue retires it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueuedReaction {
-    pub promise: ObjectId,
-    pub reactions: Reactions,
-    pub context: JobContext,
+    origin: HeadId,
+    promise: ObjectId,
+    reactions: Reactions,
+    context: JobContext,
+}
+
+impl QueuedReaction {
+    pub const fn promise(&self) -> ObjectId {
+        self.promise
+    }
+
+    pub const fn reactions(&self) -> Reactions {
+        self.reactions
+    }
+
+    pub const fn context(&self) -> JobContext {
+        self.context
+    }
 }
 
 pub enum PromiseJob {
@@ -2198,12 +2348,29 @@ impl Job {
         }
         Ok(())
     }
+}
+
+/// A FIFO receipt. The writable head must still match the description
+/// exactly before the queue will release quota or issue a pair.
+#[derive(Clone, Copy, Debug)]
+pub struct SelectedHead {
+    origin: HeadId,
+    job: Job,
+}
+
+impl SelectedHead {
+    pub const fn job(&self) -> Job {
+        self.job
+    }
 
     pub const fn dispatch(self) -> Option<Dispatch> {
         match self.into_promise() {
             Ok(PromiseJob::Reaction(job)) => Some(Dispatch::Reaction(job)),
             Ok(PromiseJob::Issue(_)) => None,
-            Err(request) => Some(Dispatch::Import(request)),
+            Err(request) => Some(Dispatch::Import(SelectedImport {
+                origin: self.origin,
+                request,
+            })),
         }
     }
 
@@ -2217,44 +2384,48 @@ impl Job {
     /// A module request must go through the loader. All other jobs can
     /// select their reaction or resolving pair before entering a frame.
     pub const fn into_promise(self) -> Result<PromiseJob, Import> {
-        let (pair, target, source) = match self {
-            Self::Reaction {
+        let (pair, target, source) = match self.job {
+            Job::Reaction {
                 promise,
                 reactions,
                 realm,
                 source,
             } => {
                 return Ok(PromiseJob::Reaction(QueuedReaction {
+                    origin: self.origin,
                     promise,
                     reactions,
                     context: JobContext { realm, source },
                 }));
             }
-            Self::Import(request) => return Err(request),
-            Self::Thenable {
+            Job::Import(request) => return Err(request),
+            Job::Thenable {
                 resolver,
                 thenable,
                 then,
                 source,
             } => (resolver, IssueTarget::Thenable(thenable, then), source),
-            Self::Imported { promise, result } => (
+            Job::Imported { promise, result } => (
                 Promise::new(promise).1,
                 IssueTarget::Import(ImportDelivery::Loaded(result)),
                 None,
             ),
-            Self::ImportReaction { reaction, source } => (
+            Job::ImportReaction { reaction, source } => (
                 Promise::new(reaction.promise).1,
                 IssueTarget::Import(ImportDelivery::Reaction(reaction)),
                 source,
             ),
         };
         Ok(PromiseJob::Issue(Issue {
+            origin: self.origin,
             pair,
             target,
             source,
         }))
     }
+}
 
+impl Job {
     /// A recycled arena cell may head another promise's dormant list.
     const fn reaction_source<E>(&self) -> Result<ObjectId, Fault<E>> {
         match self {
@@ -2267,13 +2438,13 @@ impl Job {
     }
 
     pub const fn context(&self) -> JobContext {
-        match self.into_promise() {
-            Ok(job) => job.context(),
-            Err(_) => JobContext {
-                realm: RealmId::PRIMARY,
-                source: None,
-            },
-        }
+        let (realm, source) = match *self {
+            Self::Reaction { realm, source, .. } => (realm, source),
+            Self::Thenable { then, source, .. } => (then.realm, source),
+            Self::ImportReaction { source, .. } => (RealmId::PRIMARY, source),
+            Self::Import(_) | Self::Imported { .. } => (RealmId::PRIMARY, None),
+        };
+        JobContext { realm, source }
     }
 
     /// Ordinary jobs retain their callback realm across proxy revocation.
@@ -2285,6 +2456,7 @@ impl Job {
 /// A resolver paired with the delivery selected before callback allocation.
 /// The writable FIFO can come from a later host view.
 pub struct Issue {
+    origin: HeadId,
     pair: Resolver,
     target: IssueTarget,
     source: Option<ScriptOrModule>,
@@ -2311,7 +2483,11 @@ impl Issue {
     }
 
     fn match_head(self, head: Job) -> Option<Owner> {
-        let actual = head.prepare_issue()?;
+        let actual = SelectedHead {
+            origin: self.origin,
+            job: head,
+        }
+        .prepare_issue()?;
         if self.pair != actual.pair || self.source != actual.source {
             return None;
         }
@@ -2426,16 +2602,16 @@ impl Disposal {
     /// Consume ownership without ever issuing resolving functions. A
     /// successful return always maps to undefined, never to a thenable.
     pub fn start(self, result: &mut Promise, source: &Promise) -> Option<(Resolver, Settlement)> {
-        if result.pair.promise != self.output || !source.handled() {
+        if result.id() != self.output || !source.handled() {
             return None;
         }
         let outcome = match source.result()? {
             Settlement::Fulfilled(_) => Settlement::Fulfilled(Value::Undefined),
             Settlement::Rejected(reason) => Settlement::Rejected(reason),
         };
-        let owner = Owner::Disposal(source.pair.promise);
+        let owner = Owner::Disposal(source.id());
         *result.phase(Phase::Queued(owner))? = Phase::Claimed;
-        Some((result.pair, outcome))
+        Some((result.pair(), outcome))
     }
 }
 
@@ -2635,10 +2811,17 @@ pub struct Records<'a, H: JobHost> {
 }
 
 impl<H: JobHost> Records<'_, H> {
-    pub const fn count(&self) -> u32 {
+    pub fn count(&self) -> Result<u32, Fault<H::Error>> {
         match self.cursor {
-            ReactionCursor::Start(chain) => chain.count,
-            ReactionCursor::Linked(list) => list.count,
+            ReactionCursor::Start(chain) if chain.ticket.is_none() => Ok(0),
+            ReactionCursor::Start(chain) => {
+                let slot = self.jobs.slot(chain.first)?;
+                let (list, _) = chain
+                    .registered_head(self.jobs.rows, slot.payload, self.owner)
+                    .ok_or(Fault::InvalidState)?;
+                Ok(list.count)
+            }
+            ReactionCursor::Linked(list) => Ok(list.count),
         }
     }
 
@@ -2657,21 +2840,23 @@ impl<H: JobHost> Records<'_, H> {
     {
         let (job, list) = match self.cursor {
             ReactionCursor::Start(chain) => {
-                if chain.count == 0 {
+                if chain.ticket.is_none() {
                     return Ok(None);
                 }
                 let slot = self.jobs.slot(chain.first)?;
-                let Some((head, job)) = chain.registered_head(slot.payload) else {
+                let Some((head, job)) =
+                    chain.registered_head(self.jobs.rows, slot.payload, self.owner)
+                else {
                     return Err(invalid);
                 };
-                let rest = head.rest(slot.payload.next()).ok_or(Fault::InvalidState)?;
+                let rest = head.rest(slot.payload.next).ok_or(Fault::InvalidState)?;
                 (job, rest)
             }
             ReactionCursor::Linked(mut list) => {
                 let Some(payload) = list.next(self.jobs, Some)? else {
                     return Ok(None);
                 };
-                let Payload::Job(job, _) = payload else {
+                let Some(job) = payload.ready() else {
                     return Err(invalid);
                 };
                 (job, list)
@@ -2739,7 +2924,7 @@ impl<H: JobHost> Restore<'_, H> {
         if self.bound || owner.bound() {
             return Err(Fault::InvalidState);
         }
-        owner.0 = self.jobs.arena_owner();
+        owner.0 = self.jobs.indices();
         self.bound = true;
         Ok(())
     }
@@ -2769,8 +2954,9 @@ impl<H: JobHost> Restore<'_, H> {
                 phase,
                 handled,
                 reactions,
+                ..
             } => {
-                let missing = *handled && reactions.count == 0;
+                let missing = *handled && reactions.ticket.is_none();
                 match *phase {
                     Phase::Reserved => *phase = Phase::Open,
                     Phase::Unlinked(job) => {
@@ -2797,8 +2983,8 @@ impl<H: JobHost> Restore<'_, H> {
                 handled: true,
                 reactions,
                 ..
-            } if reactions.count == 0 => Some(reactions),
-            State::PreparingDisposal | State::Waiting { .. } | State::Settled { .. } => {
+            } if reactions.ticket.is_none() => Some(reactions),
+            State::PreparingDisposal(_) | State::Waiting { .. } | State::Settled { .. } => {
                 return Err(Fault::InvalidState);
             }
         };
@@ -2806,11 +2992,8 @@ impl<H: JobHost> Restore<'_, H> {
             && let Some(list) = dormant
         {
             let chain = linked.reactions();
-            if chain.count != 0 {
-                let (_, first) = chain.dormant_head(self.jobs.rows, self.jobs.slots.read()?)?;
-                if first.reaction_source()? != linked.pair.promise {
-                    return Err(Fault::InvalidState);
-                }
+            if chain.ticket.is_some() {
+                chain.dormant_head(self.jobs.rows, self.jobs.slots.read()?, linked.id())?;
             }
             *list = chain;
         }
@@ -2898,7 +3081,7 @@ impl<H: JobHost> Restore<'_, H> {
         reactions: Reactions,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let job = Job::Reaction {
-            promise: source.pair.promise,
+            promise: source.id(),
             reactions,
             realm: RealmId::PRIMARY,
             source: None,
@@ -2914,7 +3097,7 @@ impl<H: JobHost> Restore<'_, H> {
         saved: SavedRealm,
         lookup: impl FnOnce(RealmTarget) -> Result<Option<RealmId>, Fault<H::Error>>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
-        let promise = source.pair.promise;
+        let promise = source.id();
         let result = source.result().ok_or(SnapshotError::Invalid)?;
         let target = reactions.selected(result).realm_target(promise);
         let context = saved
@@ -2983,7 +3166,7 @@ impl<H: JobHost> Restore<'_, H> {
         lookup: impl FnOnce(RealmTarget) -> Result<Option<RealmId>, Fault<H::Error>>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let target = RealmTarget::Handler {
-            source: source.pair.promise,
+            source: source.id(),
             function,
         };
         let context = saved
@@ -2993,11 +3176,11 @@ impl<H: JobHost> Restore<'_, H> {
             function,
             realm: context.realm,
         };
-        if source.pair.promise == thenable {
+        if source.id() == thenable {
             return Err(SnapshotError::Invalid);
         }
         let job = Job::Thenable {
-            resolver: source.pair,
+            resolver: source.pair(),
             thenable,
             then,
             source: context.source,
@@ -3012,7 +3195,7 @@ impl<H: JobHost> Restore<'_, H> {
         name: ModuleName,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let job = Job::Import(Import {
-            promise: source.pair.promise,
+            promise: source.id(),
             referrer,
             name,
         });
@@ -3025,7 +3208,7 @@ impl<H: JobHost> Restore<'_, H> {
         result: Result<ObjectId, Value>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let job = Job::Imported {
-            promise: source.pair.promise,
+            promise: source.id(),
             result,
         };
         self.queued(source, Owner::Imported, job)
@@ -3054,7 +3237,7 @@ impl<H: JobHost> Restore<'_, H> {
 /// ends before the next request is read or the arena can be published.
 pub struct RequestResult<'a> {
     callbacks: Callbacks,
-    arena: &'a RequestTable,
+    arena: &'a RequestIndices,
 }
 
 impl RequestResult<'_> {
@@ -3063,7 +3246,7 @@ impl RequestResult<'_> {
     }
 
     pub fn into_callbacks(self, owner: &QueueOwner) -> Option<Callbacks> {
-        (Some(self.arena.owner) == owner.0).then_some(self.callbacks)
+        (Some(*self.arena) == owner.0).then_some(self.callbacks)
     }
 }
 
@@ -3082,7 +3265,7 @@ impl RestoredRequests {
         K: StoredRequestKey,
     {
         let (indices, list) = self.queue.0?;
-        let initial = owner.0.map(|arena| RequestIndices::initial(arena.0));
+        let initial = owner.0;
         (Some(indices) == initial).then_some(Requests(Some((indices, list)), Stored(key)))
     }
 
@@ -3094,9 +3277,18 @@ impl RestoredRequests {
 /// The heap keeps this non-copyable half of its queue identity. Neither
 /// slot numbers nor matching lists distinguish a snapshot from its source.
 #[derive(Default)]
-pub struct QueueOwner(Option<RequestArena>);
+pub struct QueueOwner(Option<RequestIndices>);
 
 impl QueueOwner {
+    /// Both sides of a heap and queue association must finish the
+    /// same moving collection before any callback can be selected.
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        if let Some(indices) = &mut self.0 {
+            *indices = gc.request_links(*indices)?;
+        }
+        Ok(())
+    }
+
     pub const EMPTY: Self = Self(None);
 
     pub const fn bound(&self) -> bool {
@@ -3115,7 +3307,7 @@ impl QueueOwner {
     where
         H: JobHost,
     {
-        if self.0 != jobs.arena_owner() {
+        if self.0 != jobs.indices() {
             return Err(Fault::InvalidState);
         }
         Ok(())
@@ -3136,7 +3328,7 @@ impl QueueOwner {
     {
         self.check(jobs)?;
         jobs.push_request(host, budget, owner, requests, request)?;
-        self.0 = jobs.arena_owner();
+        self.0 = jobs.indices();
         Ok(())
     }
 
@@ -3156,7 +3348,7 @@ impl QueueOwner {
         let arena = jobs.request_arena()?;
         insert(jobs)?;
         jobs.arena = Some(arena);
-        owner.0 = jobs.arena_owner();
+        owner.0 = jobs.indices();
         Ok(())
     }
 
@@ -3184,30 +3376,13 @@ impl QueueOwner {
     }
 }
 
-/// The heap keeps its queue through compaction. Only relocated request
-/// lists may refer to slots in the new layout.
-#[derive(Clone, Copy)]
-struct RequestTable {
-    owner: RequestArena,
-    indices: RequestIndices,
-}
-
-impl RequestTable {
-    const fn new(owner: climb_identity::Identity) -> Self {
-        Self {
-            owner: RequestArena(owner),
-            indices: RequestIndices::initial(owner),
-        }
-    }
-}
-
-/// Never serialize the arena identity. Restore links into a fresh job arena.
+/// This identity is never serialized or transferred to the next FIFO head.
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct RequestArena(climb_identity::Identity);
+struct HeadId(climb_identity::Identity);
 
-impl core::fmt::Debug for RequestArena {
+impl core::fmt::Debug for HeadId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("RequestArena")
+        f.write_str("HeadId")
     }
 }
 
@@ -3319,7 +3494,7 @@ pub enum Resumption {
 
 /// Opaque storage for a reaction, ready job, generator request or free link.
 pub struct JobSlot {
-    row: Option<NonZeroU64>,
+    row: Option<Row>,
     payload: Payload,
 }
 
@@ -3327,40 +3502,71 @@ impl Default for JobSlot {
     fn default() -> Self {
         Self {
             row: None,
-            payload: Payload::Free(None),
+            payload: Payload::free(None),
         }
     }
 }
 
-/// Each admitted buffer owns consecutive row numbers. A single serial
-/// distinguishes both the allocation and the position, including free rows.
+/// Independent issuers may allocate the same numbers. Carry the issuer
+/// even on free rows so substituting an opaque slot cannot redirect a write.
+#[derive(Clone, Copy)]
+struct Row {
+    issuer: &'static RequestArenas,
+    number: NonZeroU64,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.issuer, other.issuer) && self.number == other.number
+    }
+}
+
+/// Each admitted buffer owns consecutive rows of one issuer.
 /// Restore and growth issue fresh numbers. Nothing is serialized.
 #[derive(Clone, Copy)]
-struct Rows(u64);
+struct Rows {
+    top: u64,
+    issuer: Option<&'static RequestArenas>,
+}
 
 impl Rows {
-    const EMPTY: Self = Self(0);
+    const EMPTY: Self = Self {
+        top: 0,
+        issuer: None,
+    };
 
-    fn issue<E>(count: usize) -> Result<Self, Fault<E>> {
-        static LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+    fn issue<E>(count: usize, issuer: &'static RequestArenas) -> Result<Self, Fault<E>> {
         let count = u64::try_from(count).map_err(|_| Fault::Overflow)?;
-        LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(count))
-            .map(Self)
+        issuer
+            .rows
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(count))
+            .map(|top| Self {
+                top,
+                issuer: Some(issuer),
+            })
             .map_err(|_| Fault::Overflow)
     }
 
-    fn row<E>(self, pos: usize) -> Result<NonZeroU64, Fault<E>> {
+    fn row<E>(self, pos: usize) -> Result<Row, Fault<E>> {
+        let issuer = self.issuer.ok_or(Fault::InvalidState)?;
         let offset = u64::try_from(pos).map_err(|_| Fault::Overflow)?;
-        self.0
+        let number = self
+            .top
             .checked_sub(offset)
             .and_then(NonZeroU64::new)
-            .ok_or(Fault::InvalidState)
+            .ok_or(Fault::InvalidState)?;
+        Ok(Row { issuer, number })
+    }
+
+    fn registration<E>(self) -> Result<Registration, Fault<E>> {
+        let issuer = self.issuer.ok_or(Fault::InvalidState)?;
+        Registration::issue(&issuer.registrations).ok_or(Fault::Overflow)
     }
 
     fn empty<E>(self, pos: usize, next: Option<SlotId>) -> Result<JobSlot, Fault<E>> {
         Ok(JobSlot {
             row: Some(self.row(pos)?),
-            payload: Payload::Free(next),
+            payload: Payload::free(next),
         })
     }
 
@@ -3433,60 +3639,205 @@ enum PreviousJob {
     ImportReaction(ImportReaction),
 }
 
-// Keep the next index beside the discriminant so a row number fits
-// without increasing the charged size or repacking guest values.
+// Pack copyable values and handler coordinates. Presence lives in the variant
+// so every ObjectId remains available. A slot can then hold its full issuer
+// and serial without changing the charged size or any saved representation.
 #[derive(Clone, Copy)]
-enum Payload {
-    Free(Option<SlotId>),
-    Job(Job, Option<SlotId>),
-    DormantHead(Dormant, RealmId, Ticket, u32, Option<SlotId>),
-    Request(ObjectId, RequestKind, Callbacks, Value, Option<SlotId>),
+#[repr(C, packed)]
+struct Packed<T: Copy>(T);
+
+#[derive(Clone, Copy)]
+enum Handlers {
+    Both(Packed<(ObjectId, ObjectId, Callbacks)>),
+    Fulfilled(Packed<(ObjectId, Callbacks)>),
+    Rejected(Packed<(ObjectId, Callbacks)>),
+    Neither(Packed<Callbacks>),
+    Dispose(Packed<Disposal>),
+    Await(Packed<(ObjectId, ObjectId)>),
+}
+
+impl Handlers {
+    const fn new(reactions: Reactions) -> Self {
+        match reactions {
+            Reactions::Await {
+                fulfilled,
+                rejected,
+            } => Self::Await(Packed((fulfilled, rejected))),
+            Reactions::Dispose(v) => Self::Dispose(Packed(v)),
+            Reactions::Then {
+                fulfilled,
+                rejected,
+                capability,
+            } => match (fulfilled, rejected) {
+                (Some(a), Some(b)) => Self::Both(Packed((a, b, capability))),
+                (Some(a), None) => Self::Fulfilled(Packed((a, capability))),
+                (None, Some(b)) => Self::Rejected(Packed((b, capability))),
+                (None, None) => Self::Neither(Packed(capability)),
+            },
+        }
+    }
+
+    const fn read(self) -> Reactions {
+        let (fulfilled, rejected, capability) = match self {
+            Self::Await(Packed((fulfilled, rejected))) => {
+                return Reactions::Await {
+                    fulfilled,
+                    rejected,
+                };
+            }
+            Self::Dispose(Packed(v)) => return Reactions::Dispose(v),
+            Self::Both(Packed((a, b, c))) => (Some(a), Some(b), c),
+            Self::Fulfilled(Packed((a, c))) => (Some(a), None, c),
+            Self::Rejected(Packed((b, c))) => (None, Some(b), c),
+            Self::Neither(Packed(c)) => (None, None, c),
+        };
+        Reactions::Then {
+            fulfilled,
+            rejected,
+            capability,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Payload {
+    work: Work,
+    next: Option<SlotId>,
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Free,
+    Request(ObjectId, RequestKind, Callbacks, Packed<Value>),
+    Thenable(Resolver, ObjectId, Callback, Option<ScriptOrModule>),
+    Imported(ObjectId, Packed<Result<ObjectId, Value>>),
+    Import(Import),
+    ImportReaction(ImportReaction, Option<ScriptOrModule>),
+    Reaction(ObjectId, Handlers, RealmId, Option<ScriptOrModule>),
+    Dormant(ObjectId, Handlers, u32, CompactStamp, u32),
+    DormantImport(ImportReaction, u32, CompactStamp, u32),
 }
 
 impl Payload {
-    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
-        let next = match self {
-            Self::Request(.., next) | Self::Job(_, next) | Self::DormantHead(.., next) => next,
-            Self::Free(_) => return Err(Fault::InvalidState),
-        };
-        if let Some(id) = next {
-            *id = SlotId::new(gc.index(Space::Job, id.index())?)?;
-        }
-        match self {
-            Self::Request(owner, _, callbacks, value, _) => {
-                *owner = gc.object(*owner)?;
-                callbacks.gc(gc)?;
-                *value = gc.value(*value)?;
-                Ok(())
-            }
-            Self::Job(job, _) => job.gc(gc),
-            Self::DormantHead(record, realm, _, last, _) => {
-                *last = gc.index(Space::Job, *last)?;
-                let mut job = record.job(*realm);
-                job.gc(gc)?;
-                *record =
-                    Dormant::from_job(job, job.reaction_source()?).ok_or(Fault::InvalidState)?;
-                Ok(())
-            }
-            Self::Free(_) => Err(Fault::InvalidState),
+    const fn free(next: Option<SlotId>) -> Self {
+        Self {
+            work: Work::Free,
+            next,
         }
     }
 
-    const fn next(&self) -> Option<SlotId> {
-        match self {
-            Self::Job(_, next)
-            | Self::DormantHead(.., next)
-            | Self::Request(.., next)
-            | Self::Free(next) => *next,
-        }
+    const fn job(job: Job, next: Option<SlotId>) -> Self {
+        let work = match job {
+            Job::Thenable {
+                resolver,
+                thenable,
+                then,
+                source,
+            } => Work::Thenable(resolver, thenable, then, source),
+            Job::Imported { promise, result } => Work::Imported(promise, Packed(result)),
+            Job::Import(import) => Work::Import(import),
+            Job::ImportReaction { reaction, source } => Work::ImportReaction(reaction, source),
+            Job::Reaction {
+                promise,
+                reactions,
+                realm,
+                source,
+            } => Work::Reaction(promise, Handlers::new(reactions), realm, source),
+        };
+        Self { work, next }
     }
 
     const fn ready(self) -> Option<Job> {
-        if let Self::Job(job, _) = self {
-            Some(job)
-        } else {
-            None
+        Some(match self.work {
+            Work::Thenable(resolver, thenable, then, source) => Job::Thenable {
+                resolver,
+                thenable,
+                then,
+                source,
+            },
+            Work::Imported(promise, Packed(result)) => Job::Imported { promise, result },
+            Work::Import(import) => Job::Import(import),
+            Work::ImportReaction(reaction, source) => Job::ImportReaction { reaction, source },
+            Work::Reaction(promise, reactions, realm, source) => Job::Reaction {
+                promise,
+                reactions: reactions.read(),
+                realm,
+                source,
+            },
+            Work::Free | Work::Request(..) | Work::Dormant(..) | Work::DormantImport(..) => {
+                return None;
+            }
+        })
+    }
+
+    const fn dormant(
+        record: Dormant,
+        count: u32,
+        ticket: CompactStamp,
+        last: u32,
+        next: Option<SlotId>,
+    ) -> Self {
+        let work = match record {
+            Dormant::Reaction { promise, reactions } => {
+                Work::Dormant(promise, Handlers::new(reactions), count, ticket, last)
+            }
+            Dormant::ImportReaction(reaction) => Work::DormantImport(reaction, count, ticket, last),
+        };
+        Self { work, next }
+    }
+
+    const fn head(self) -> Option<(Dormant, u32, CompactStamp, u32)> {
+        match self.work {
+            Work::Dormant(promise, reactions, count, ticket, last) => Some((
+                Dormant::Reaction {
+                    promise,
+                    reactions: reactions.read(),
+                },
+                count,
+                ticket,
+                last,
+            )),
+            Work::DormantImport(reaction, count, ticket, last) => {
+                Some((Dormant::ImportReaction(reaction), count, ticket, last))
+            }
+            Work::Free
+            | Work::Request(..)
+            | Work::Thenable(..)
+            | Work::Imported(..)
+            | Work::Import(..)
+            | Work::ImportReaction(..)
+            | Work::Reaction(..) => None,
         }
+    }
+
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        if let Some(id) = self.occupied_link()? {
+            *id = SlotId::new(gc.index(Space::Job, id.index())?)?;
+        }
+        if let Work::Request(owner, _, callbacks, value) = &mut self.work {
+            *owner = gc.object(*owner)?;
+            callbacks.gc(gc)?;
+            value.0 = gc.value(value.0)?;
+        } else if let Some((record, count, ticket, last)) = self.head() {
+            let last = gc.index(Space::Job, last)?;
+            let mut job = record.job(RealmId::PRIMARY);
+            job.gc(gc)?;
+            let record =
+                Dormant::from_job(job, job.reaction_source()?).ok_or(Fault::InvalidState)?;
+            *self = Self::dormant(record, count, ticket, last, self.next);
+        } else {
+            let mut job = self.ready().ok_or(Fault::InvalidState)?;
+            job.gc(gc)?;
+            *self = Self::job(job, self.next);
+        }
+        Ok(())
+    }
+
+    const fn occupied_link<E>(&mut self) -> Result<&mut Option<SlotId>, Fault<E>> {
+        if matches!(self.work, Work::Free) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(&mut self.next)
     }
 
     const fn queued(owner: ObjectId, request: Request) -> Self {
@@ -3495,11 +3846,14 @@ impl Payload {
             Resumption::Return(v) => (RequestKind::Return, v),
             Resumption::Throw(v) => (RequestKind::Throw, v),
         };
-        Self::Request(owner, method, request.callbacks, value, None)
+        Self {
+            work: Work::Request(owner, method, request.callbacks, Packed(value)),
+            next: None,
+        }
     }
 
     fn request(self, owner: ObjectId) -> Option<Request> {
-        let Self::Request(generator, method, callbacks, value, _) = self else {
+        let Work::Request(generator, method, callbacks, Packed(value)) = self.work else {
             return None;
         };
         if generator != owner {
@@ -3524,63 +3878,53 @@ enum RequestKind {
     Throw,
 }
 
-/// Process-local and never serialized. Six bytes fit the spare space
-/// in an atomic waiter. Exhaustion refuses a registration before linking.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Ticket([u8; 6]);
-
-impl Ticket {
-    fn issue<E>() -> Result<Self, Fault<E>> {
-        const MAX: u64 = (1 << 48) - 1;
-        static LEFT: AtomicU64 = AtomicU64::new(MAX);
-        let n = LEFT
-            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .map_err(|_| Fault::Overflow)?;
-        let bytes = n.to_le_bytes();
-        let compact = bytes.first_chunk().ok_or(Fault::Overflow)?;
-        Ok(Self(*compact))
-    }
-}
-
-/// Copies name one version of a dormant list, never its mutable tail.
+/// The queue stores the ordinal beside its list. Copies carried across
+/// queues need the full identity, including the permanent issuer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, packed(2))]
 struct Chain {
     first: u32,
-    count: u32,
-    ticket: Ticket,
+    ticket: Option<Registration>,
 }
 
 impl Chain {
     const EMPTY: Self = Self {
         first: 0,
-        count: 0,
-        ticket: Ticket([0; 6]),
+        ticket: None,
     };
 
     fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
-        if self.count != 0 {
+        if self.ticket.is_some() {
             self.first = gc.index(Space::Job, self.first)?;
         }
         Ok(())
     }
 
-    fn registered_head(self, payload: Payload) -> Option<(List, Job)> {
-        let Payload::DormantHead(record, realm, ticket, last, _) = payload else {
+    fn registered_head(self, rows: Rows, payload: Payload, owner: ObjectId) -> Option<(List, Job)> {
+        let (record, count, ticket, last) = payload.head()?;
+        let job = record.job(RealmId::PRIMARY);
+        if Dormant::from_job(job, owner).is_none()
+            || !self.ticket?.matches(&rows.issuer?.registrations, ticket)
+        {
             return None;
-        };
-        (self.ticket == ticket).then_some((
+        }
+        Some((
             List {
                 first: self.first,
-                count: self.count,
+                count,
                 last,
             },
-            record.job(realm),
+            job,
         ))
     }
 
-    fn dormant_head<E>(self, rows: Rows, slots: &[JobSlot]) -> Result<(List, Job), Fault<E>> {
-        self.registered_head(rows.read(slots, index(self.first)?)?.payload)
+    fn dormant_head<E>(
+        self,
+        rows: Rows,
+        slots: &[JobSlot],
+        owner: ObjectId,
+    ) -> Result<(List, Job), Fault<E>> {
+        self.registered_head(rows, rows.read(slots, index(self.first)?)?.payload, owner)
             .ok_or(Fault::InvalidState)
     }
 
@@ -3593,23 +3937,19 @@ impl Chain {
     ) -> Result<(), Fault<E>> {
         let owner = job.reaction_source()?;
         let pos = index(head)?;
-        if self.count == 0 {
+        if self.ticket.is_none() {
             let record = Dormant::from_job(job, owner).ok_or(Fault::InvalidState)?;
-            let ticket = Ticket::issue()?;
+            let ticket = rows.registration()?;
             rows.write(slots, pos)?.payload =
-                Payload::DormantHead(record, RealmId::PRIMARY, ticket, head, None);
+                Payload::dormant(record, 1, ticket.stamp(), head, None);
             *self = Self {
                 first: head,
-                count: 1,
-                ticket,
+                ticket: Some(ticket),
             };
             return Ok(());
         }
-        let (mut list, first) = self.dormant_head(rows, slots)?;
-        if first.reaction_source()? != owner {
-            return Err(Fault::InvalidState);
-        }
-        let ticket = Ticket::issue()?;
+        let (mut list, _) = self.dormant_head(rows, slots, owner)?;
+        let ticket = rows.registration()?;
         list.append(
             rows,
             slots,
@@ -3620,16 +3960,17 @@ impl Chain {
             },
         )?;
         // Both rows were checked on this exclusive slice.
-        let Payload::DormantHead(_, _, current, last, _) =
-            &mut rows.write(slots, index(self.first)?)?.payload
+        let (Work::Dormant(_, _, count, current, last)
+        | Work::DormantImport(_, count, current, last)) =
+            &mut rows.write(slots, index(self.first)?)?.payload.work
         else {
             return Err(Fault::InvalidState);
         };
-        *current = ticket;
+        *current = ticket.stamp();
+        *count = list.count;
         *last = head;
-        rows.write(slots, pos)?.payload = Payload::Job(job, None);
-        self.ticket = ticket;
-        self.count = list.count;
+        rows.write(slots, pos)?.payload = Payload::job(job, None);
+        self.ticket = Some(ticket);
         Ok(())
     }
 }
@@ -3672,7 +4013,7 @@ impl List {
         }
         let slot = jobs.slot(self.first)?;
         let value = decode(slot.payload).ok_or(Fault::InvalidState)?;
-        *self = self.rest(slot.payload.next()).ok_or(Fault::InvalidState)?;
+        *self = self.rest(slot.payload.next).ok_or(Fault::InvalidState)?;
         Ok(Some(value))
     }
 
@@ -3688,12 +4029,7 @@ impl List {
         }
         let count = self.count.checked_add(other.count).ok_or(Fault::Overflow)?;
         let last = rows.write(slots, index(self.last)?)?;
-        let next = match &mut last.payload {
-            Payload::Job(_, next) | Payload::DormantHead(.., next) | Payload::Request(.., next) => {
-                next
-            }
-            Payload::Free(_) => return Err(Fault::InvalidState),
-        };
+        let next = last.payload.occupied_link()?;
         if self.last == other.last || next.is_some() {
             return Err(Fault::InvalidState);
         }
@@ -3709,35 +4045,29 @@ impl List {
         slots: &'a mut [JobSlot],
         owner: ObjectId,
         result: Settlement,
+        first_realm: &'a mut RealmId,
     ) -> Result<(Selection<'a>, RealmTarget), Fault<E>> {
         let slot = rows.write(slots, index(self.first)?)?;
-        let next = slot.payload.next();
-        let (source, target, selection) = match &mut slot.payload {
-            Payload::DormantHead(Dormant::Reaction { promise, reactions }, realm, ..)
-            | Payload::Job(
-                Job::Reaction {
-                    promise,
-                    reactions,
-                    realm,
-                    ..
-                },
-                _,
-            ) => (
+        let next = slot.payload.next;
+        let (source, target, selection) = match &mut slot.payload.work {
+            Work::Dormant(promise, r, ..) => (
                 *promise,
-                reactions.selected(result).realm_target(*promise),
+                r.read().selected(result).realm_target(*promise),
+                Selection::Callback(first_realm),
+            ),
+            Work::Reaction(promise, r, realm, ..) => (
+                *promise,
+                r.read().selected(result).realm_target(*promise),
                 Selection::Callback(realm),
             ),
-            Payload::DormantHead(Dormant::ImportReaction(reaction), ..)
-            | Payload::Job(Job::ImportReaction { reaction, .. }, _) => (
-                reaction.evaluation,
-                RealmTarget::Direct(owner),
-                Selection::Import,
-            ),
-            Payload::Free(_)
-            | Payload::Request(..)
-            | Payload::Job(Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. }, _) => {
-                return Err(Fault::InvalidState);
+            Work::DormantImport(r, ..) | Work::ImportReaction(r, ..) => {
+                (r.evaluation, RealmTarget::Direct(owner), Selection::Import)
             }
+            Work::Free
+            | Work::Request(..)
+            | Work::Thenable(..)
+            | Work::Import(..)
+            | Work::Imported(..) => return Err(Fault::InvalidState),
         };
         if source != owner {
             return Err(Fault::InvalidState);

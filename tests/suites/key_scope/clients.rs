@@ -50,6 +50,15 @@ fn stamps_require_their_issuer() {
     );
 }
 
+/// A compact registration stamp also needs its permanent queue issuer.
+#[test]
+fn registrations_require_their_issuer() {
+    check(
+        include_str!("clients_cases/registrations_require_their_issuer.pass.rs"),
+        include_str!("clients_cases/registrations_require_their_issuer.fail.rs"),
+    );
+}
+
 /// A dispatcher takes the cleanup obligation once even if its cursor is Copy.
 #[test]
 fn single_dispatch() {

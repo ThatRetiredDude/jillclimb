@@ -27,11 +27,17 @@ pub type Step = CallStep<Resume>;
 /// Only guest completions can be passed to a suspended builtin.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    owner: PendingGetter<()>,
+    owner: jillclimb_promise_iterate::Origin,
     next: Next,
 }
 
 impl Resume {
+    /// An element has no remaining work once it calls the native
+    /// resolving function. A job may transfer its reserved slot.
+    pub const fn settles_element(&self) -> bool {
+        matches!(self.next, Next::SettleElement)
+    }
+
     /// Await reactions have no user-supplied result capability.
     pub fn is_internal_handler<H>(&self, heap: &Heap<H>) -> Result<bool, Fault<H::Error>>
     where
@@ -45,6 +51,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
+    SettleElement,
     Try(ObjectId),
     Iterate(jillclimb_promise_iterate::Resume),
     Capability {
@@ -296,7 +303,7 @@ enum Key {
 }
 
 struct Context<'a, H: HeapHost + JobHost, C> {
-    owner: PendingGetter<()>,
+    owner: jillclimb_promise_iterate::Origin,
     is_constructor: C,
     host: &'a H,
     budget: &'a mut Budget,
@@ -584,6 +591,7 @@ where
                         returns,
                     )),
                     Next::Forward
+                    | Next::SettleElement
                     | Next::Capability { .. }
                     | Next::Settled(_)
                     | Next::Finally { .. }
@@ -596,7 +604,7 @@ where
             }
         };
         match next {
-            Next::Forward => Ok(Action::returned(value)),
+            Next::Forward | Next::SettleElement => Ok(Action::returned(value)),
             Next::Iterate(resume) => Ok(Action::Iterate(jillclimb_promise_iterate::Task::Resume(
                 resume,
                 Ok(value),
@@ -735,20 +743,25 @@ where
                     }
                 }
                 Action::Element(callee, value) => {
-                    if let Some(delivery) = pin!(jillclimb_promise_aggregate::settle(
+                    let delivery = pin!(jillclimb_promise_aggregate::settle(
                         self.host,
                         self.budget,
                         self.heap,
                         callee,
                         value
                     ))
-                    .await?
-                    {
+                    .await?;
+                    if let Some(delivery) = delivery {
+                        let next = if native_settlement(&self.heap.kind(delivery.callee)?) {
+                            Next::SettleElement
+                        } else {
+                            Next::Forward
+                        };
                         Ok(Action::call(
                             delivery.callee,
                             Value::Undefined,
                             Arguments::One(Value::Object(delivery.argument)),
-                            Next::Forward,
+                            next,
                         ))
                     } else {
                         Ok(Action::returned(Value::Undefined))
@@ -910,13 +923,42 @@ where
     H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
     pub fn select(queue: &'a mut Jobs<H>) -> Result<Option<Self>, Fault<H::Error>> {
-        let Some(head) = queue.peek()? else {
+        let Some(head) = queue.select()? else {
             return Ok(None);
         };
         let job = head
             .into_promise()
             .map_err(|_| Fault::MissingCapability(jillclimb_policy::Capability::ModuleLoader))?;
         Ok(Some(Self { queue, job }))
+    }
+
+    /// `NewPromiseReactionJob` returns the completion of the capability
+    /// callback. Only the outer scheduler can deliver an arbitrary abrupt
+    /// completion to the embedder. Never skip a deferred head.
+    pub fn at_checkpoint(
+        queue: &'a mut Jobs<H>,
+        heap: &Heap<H>,
+    ) -> Result<Option<Self>, Fault<H::Error>> {
+        let queued = match Self::select(queue) {
+            Err(Fault::MissingCapability(jillclimb_policy::Capability::ModuleLoader)) => {
+                return Ok(None);
+            }
+            result => result?.ok_or(Fault::InvalidState)?,
+        };
+        match &queued.job {
+            PromiseJob::Issue(_) => {}
+            PromiseJob::Reaction(job) => match job.reactions() {
+                Reactions::Dispose(_) | Reactions::Await { .. } => {}
+                Reactions::Then { capability, .. } => {
+                    if !native_settlement(&heap.kind(capability.resolve)?)
+                        || !native_settlement(&heap.kind(capability.reject)?)
+                    {
+                        return Ok(None);
+                    }
+                }
+            },
+        }
+        Ok(Some(queued))
     }
 
     pub const fn context(&self) -> JobContext {
@@ -926,7 +968,7 @@ where
     /// These engine reactions resume existing work without pushing a callee.
     pub const fn is_continuation(&self) -> bool {
         matches!(&self.job, PromiseJob::Reaction(job) if matches!(
-            job.reactions, jillclimb_jobs::Reactions::Await { .. } | jillclimb_jobs::Reactions::Dispose(_)
+            job.reactions(), jillclimb_jobs::Reactions::Await { .. } | jillclimb_jobs::Reactions::Dispose(_)
         ))
     }
 
@@ -943,7 +985,7 @@ where
             return Err(Fault::InvalidState);
         }
         // Capture the callback owner before a writable dequeue.
-        let owner = heap.suspend_getter(())?;
+        let owner = jillclimb_promise_iterate::Origin::capture(heap)?;
         let (callee, receiver, args, next) = match self.job {
             PromiseJob::Issue(prepared) => {
                 let resolver = prepared.resolver();
@@ -976,11 +1018,11 @@ where
                 }
             }
             PromiseJob::Reaction(job) => {
-                let ObjectKind::Promise(source) = heap.kind(job.promise)? else {
+                let ObjectKind::Promise(source) = heap.kind(job.promise())? else {
                     return Err(Fault::InvalidState);
                 };
                 let outcome = source.result().ok_or(Fault::InvalidState)?;
-                let (callee, arg, next) = match job.reactions.selected(outcome) {
+                let (callee, arg, next) = match job.reactions().selected(outcome) {
                     Reaction::Handler {
                         function,
                         argument,
@@ -997,7 +1039,7 @@ where
                         // This job finishes before the VM can observe its frame.
                         // Use the captured source even at a reentrant checkpoint.
                         if self.queue.needs_source() {
-                            pin!(self.queue.publish(host, budget, job.context.source)).await?;
+                            pin!(self.queue.publish(host, budget, job.context().source)).await?;
                         }
                         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
                     }
@@ -1031,7 +1073,7 @@ where
     heap.check_jobs(jobs, budget)?;
     budget.check(host)?;
     let mut context = Context {
-        owner: heap.suspend_getter(())?,
+        owner: jillclimb_promise_iterate::Origin::capture(heap)?,
         is_constructor,
         host,
         budget,
@@ -1066,7 +1108,7 @@ where
         return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
     let mut context = Context {
-        owner: heap.suspend_getter(())?,
+        owner: jillclimb_promise_iterate::Origin::capture(heap)?,
         is_constructor,
         host,
         budget,
@@ -1220,6 +1262,20 @@ const fn forward<E>(
         };
     };
     Ok(settlement_call(pair, outcome, Next::Forward))
+}
+
+/// These callbacks return undefined on every guest completion, including
+/// a throwing then getter. A spent resolver can be represented by the
+/// same constant return. Neither callback needs to own the other's target.
+const fn native_settlement(kind: &ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::PromiseFunction(
+            Function::Resolve(_)
+                | Function::Reject(_)
+                | Function::Thunk(Settlement::Fulfilled(Value::Undefined))
+        )
+    )
 }
 
 const fn settlement_call(pair: Callbacks, outcome: Settlement, next: Next) -> Action {

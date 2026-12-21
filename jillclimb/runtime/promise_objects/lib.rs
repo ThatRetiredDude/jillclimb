@@ -321,11 +321,15 @@ where
     H: HeapHost + JobHost<RequestOwner = jillclimb_heap::RequestOwner>,
 {
     heap.check_jobs(jobs, budget)?;
-    let count = usize::try_from(promise.dormant_count()).map_err(|_| Fault::Overflow)?;
+    let count = usize::try_from(promise.dormant(jobs).count()?).map_err(|_| Fault::Overflow)?;
     budget.check_charge(host, Resource::Jobs, count)?;
-    let selector = Selector { heap, last: None };
     let plan =
-        pin!(jobs.prepare_settlement_async(host, budget, promise, pair, result, selector)).await?;
+        pin!(
+            heap.prepare_settlement_async(host, budget, jobs, (promise, pair), result, |heap| {
+                Selector { heap, last: None }
+            })
+        )
+        .await?;
     heap.settle_promise(host, budget, plan)
 }
 

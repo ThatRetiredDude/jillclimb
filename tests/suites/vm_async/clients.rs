@@ -65,3 +65,12 @@ fn work_reply_requires_its_dispatcher() {
         include_str!("clients_cases/work_reply.fail.rs"),
     );
 }
+
+/// An await cannot expose raw coordinates without its issuing heap.
+#[test]
+fn await_arguments_require_the_issuing_heap() {
+    check(
+        include_str!("clients_cases/guarded_dispatch.pass.rs"),
+        include_str!("clients_cases/guarded_dispatch.fail.rs"),
+    );
+}

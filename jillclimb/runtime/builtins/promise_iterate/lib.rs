@@ -28,7 +28,31 @@ pub enum Task {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume(Origin, Next);
+
+/// Promise helpers and capabilities refer to one heap layout and use
+/// the intrinsic constructors of the realm that suspended the call.
+#[derive(Clone, Copy, Debug)]
+pub struct Origin(jillclimb_heap::PendingGetter<jillclimb_value::RealmId>);
+
+impl Origin {
+    pub fn capture<H>(heap: &mut Heap<H>) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.suspend_getter(heap.realm()).map(Self)
+    }
+
+    pub fn enter<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if self.0.enter(heap)? != heap.realm() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
@@ -83,10 +107,9 @@ impl Configuration {
                 config: self,
                 record,
             })),
-            Acquisition::Step(step) => Action::pending(
-                self.capability(),
-                step.map_resume(|r| Resume(Next::Open(self, r))),
-            ),
+            Acquisition::Step(step) => {
+                Action::pending(self.capability(), step.map_resume(|r| Next::Open(self, r)))
+            }
         }
     }
 }
@@ -105,14 +128,14 @@ impl Consumer {
             )),
             Progress::Step(step) => Action::pending(
                 self.config.capability(),
-                step.map_resume(|r| Resume(Next::Iterator(self, r))),
+                step.map_resume(|r| Next::Iterator(self, r)),
             ),
         }
     }
 }
 
 enum Action {
-    Yield(CallStep<Resume>),
+    Yield(CallStep<Next>),
     Open(Configuration, Value),
     Step(Consumer),
     Then(Consumer, Value),
@@ -126,12 +149,9 @@ impl Action {
         capability: Capability,
         step: CallStep<jillclimb_iterator_record::Closing>,
     ) -> Result<Self, Fault<E>> {
-        Self::pending(
-            capability,
-            step.map_resume(|r| Resume(Next::Close(capability, r))),
-        )
+        Self::pending(capability, step.map_resume(|r| Next::Close(capability, r)))
     }
-    const fn pending<E>(capability: Capability, step: CallStep<Resume>) -> Result<Self, Fault<E>> {
+    const fn pending<E>(capability: Capability, step: CallStep<Next>) -> Result<Self, Fault<E>> {
         match step {
             CallStep::Complete(BuiltinStep::Error(kind)) => Ok(Self::Error(capability, kind)),
             CallStep::Complete(BuiltinStep::Throw(reason)) => Ok(Self::reject(capability, reason)),
@@ -151,7 +171,7 @@ impl Action {
             callee,
             receiver,
             args,
-            resume: Resume(next),
+            resume: next,
         })
     }
 
@@ -194,7 +214,7 @@ impl<H: HeapHost> Context<'_, H> {
                     |kind| Action::Error(capability, kind),
                 )
             }
-            Task::Resume(next, result) => self.advance(next.0, result),
+            Task::Resume(next, result) => self.advance(next.1, result),
         }
     }
 
@@ -209,7 +229,7 @@ impl<H: HeapHost> Context<'_, H> {
             CallStep::Complete(BuiltinStep::Throw(reason)) => self.advance(next, Err(reason)),
             CallStep::Complete(BuiltinStep::Error(kind)) => Ok(error(kind)),
             CallStep::Call { .. } | CallStep::Forward { .. } => {
-                Ok(Action::Yield(step.map_resume(|()| Resume(next))))
+                Ok(Action::Yield(step.map_resume(|()| next)))
             }
         }
     }
@@ -327,12 +347,19 @@ pub async fn run<H>(
 where
     H: HeapHost,
 {
+    let origin = match task {
+        Task::Start { .. } => Origin::capture(heap)?,
+        Task::Resume(Resume(origin, _), _) => {
+            origin.enter(heap)?;
+            origin
+        }
+    };
     let mut c = Context { host, budget, heap };
     let mut action = pin!(c.start(task)).await?;
     loop {
         c.budget.charge_fuel(host, 1).await?;
         action = match action {
-            Action::Yield(step) => return Ok(step),
+            Action::Yield(step) => return Ok(step.map_resume(|next| Resume(origin, next))),
             Action::Open(config, iterable) => {
                 let progress = pin!(Record::open(host, c.budget, c.heap, iterable)).await?;
                 config.acquired(progress)

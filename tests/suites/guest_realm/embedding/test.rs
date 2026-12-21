@@ -1269,6 +1269,20 @@ fn nested_resume_at_call_limit() {
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
+/// The last element of an aggregate settles its intrinsic capability
+/// even if the reaction uses the final available language call slot.
+#[test]
+fn aggregate_at_job_limit() {
+    for limit in [8, 9] {
+        let host = Services::with_call_limit(limit);
+        let realm = host.start(&Policy::default());
+        install_drain(&realm);
+        check(&realm, include_str!("cases/aggregate_at_job_limit.js"));
+        assert!(!realm.has_unhandled_rejection().unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
 /// Closing an async iterator in a nested checkpoint must deliver the
 /// result of `return()` and let the enclosing finally block run once.
 #[test]
@@ -1650,5 +1664,42 @@ fn settled_lease_denies_the_host_operation() {
         );
         assert_eq!(refused.unwrap(), Value::Boolean(true));
         assert_eq!(finished.unwrap(), Some(ValueHandle::Undefined));
+    }
+}
+
+/// Collection may release a spent target without changing checkpoint admission.
+#[test]
+fn collection_preserves_spent_capability_progress() {
+    let host = Services::with_call_limit(64);
+    let policy = Policy::default();
+    let driver = program(include_str!("cases/spent_capability_drain.js"));
+    for save in [false, true] {
+        let realm = host.start(&policy);
+        check(&realm, include_str!("cases/spent_capability_queue.js"));
+        if save {
+            let mut out = Output::new(Encoding::Fixed);
+            let checkpoint = realm.snapshot(&mut out).unwrap();
+            let restored = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            install_drain(&restored);
+            assert_eq!(
+                run(restored.execute(&driver)).unwrap(),
+                Value::Boolean(true),
+                "restored"
+            );
+            assert!(!run(restored.run_next_job()).unwrap());
+        }
+        install_drain(&realm);
+        assert_eq!(
+            run(realm.execute(&driver)).unwrap(),
+            Value::Boolean(true),
+            "saved={save}"
+        );
+        assert!(!run(realm.run_next_job()).unwrap());
     }
 }

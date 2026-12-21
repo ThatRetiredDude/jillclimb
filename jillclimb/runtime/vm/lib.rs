@@ -433,6 +433,28 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state: &State<H>,
     ) -> Result<Option<SnapshotBlocker>, Fault<H::Error>> {
         state.execution.budget.status()?;
+        self.collection_blocker(&state.execution.suspensions)
+    }
+
+    /// An executing guest owns cancellation seen during the scan, even
+    /// when it prevents collection from starting.
+    fn can_collect(
+        &self,
+        suspensions: &Suspensions<H, Activation>,
+        budget: &mut Budget,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.status()?;
+        match self.collection_blocker(suspensions) {
+            Ok(blocker) => Ok(blocker.is_none()),
+            Err(Fault::Cancelled) => Err(budget.cancel().fault()),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    fn collection_blocker(
+        &self,
+        suspensions: &Suspensions<H, Activation>,
+    ) -> Result<Option<SnapshotBlocker>, Fault<H::Error>> {
         if self.host.cancelled() {
             return Err(Fault::Cancelled);
         }
@@ -441,11 +463,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if self.agent.as_ref().is_some_and(Agent::occupied) {
             return Ok(Some(SnapshotBlocker::ExternalWait));
         }
-        if state
-            .execution
-            .suspensions
-            .any_context(self.host, Activation::disposing)?
-        {
+        if suspensions.any_context(self.host, Activation::disposing)? {
             return Ok(Some(SnapshotBlocker::Disposal));
         }
         Ok(None)
@@ -1099,11 +1117,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// but continues up to the second rejection or the end of the heap.
     /// Distinct promises can reject with the same reason.
     pub fn unhandled_rejections(&self) -> Result<UnhandledRejections, ExecutionError<H::Error>> {
-        let owner = self.epoch()?;
         let mut result = UnhandledRejections::None;
-        self.visit_rejections(|id| {
+        self.visit_rejections(|promise| {
             if result == UnhandledRejections::None {
-                result = UnhandledRejections::One(jillclimb_host_value::object(owner, id));
+                result = UnhandledRejections::One(promise);
                 ControlFlow::Continue(())
             } else {
                 result = UnhandledRejections::Multiple;
@@ -1115,7 +1132,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
 
     fn visit_rejections(
         &self,
-        visit: impl FnMut(ObjectId) -> ControlFlow<()>,
+        mut visit: impl FnMut(ObjectHandle) -> ControlFlow<()>,
     ) -> Result<(), ExecutionError<H::Error>> {
         let Some(mut lease) = WriteLease::new(self) else {
             return Err(ExecutionError::Busy);
@@ -1123,7 +1140,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let Some((state, _)) = lease.edit() else {
             return Err(ExecutionError::Fault(Fault::InvalidState));
         };
-        match state.visit_rejections(self.host, visit) {
+        let owner = self.epoch()?;
+        match state.visit_rejections(self.host, |id| {
+            visit(jillclimb_host_value::object(owner, id))
+        }) {
             Ok(()) => Ok(()),
             Err(error) => Err(ExecutionError::Fault(error.widen())),
         }
@@ -2100,6 +2120,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
             loader
         ))
         .await?;
+        // The pending request borrows this queue through resolution.
+        // Carry its exact selection across subsequent mutable linking.
+        let selected = state.execution.jobs.select()?.ok_or(Fault::InvalidState)?;
+        if selected.job() != jillclimb_jobs::Job::Import(import) {
+            return Err(Fault::InvalidState.into());
+        }
+        let receipt = selected.dispatch().ok_or(Fault::InvalidState)?;
         let mut storage = Scratch::empty();
         let action = match resolved {
             Dispatch::Cached(result) => Dispatch::Cached(result),
@@ -2128,7 +2155,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 host,
                 &mut state.execution.budget,
                 &mut state.execution.jobs,
-                jillclimb_jobs::Dispatch::Import(import),
+                receipt,
             )?;
         let result = match action {
             Dispatch::Cached(authorized) => authorized.prior(
@@ -2244,7 +2271,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         result: Result<Value, ExecutionError<H::Error>>,
     ) -> Result<Value, ExecutionError<H::Error>> {
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
-        let e = &state.execution;
+        let e = &mut state.execution;
         let mut result = result;
         if matches!(result, Ok(_) | Err(ExecutionError::Exception(_)))
             && gc_pressure(
@@ -2256,7 +2283,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             )
             .map_err(Fault::widen)?
                 >= e.gc_threshold
-            && self.snapshot_blocker(state)?.is_none()
+            && self.can_collect(&e.suspensions, &mut e.budget)?
         {
             let (mut value, thrown) = match result {
                 Ok(value) => (value, false),
@@ -3832,7 +3859,12 @@ impl<H: Runtime> Collector<'_, H> {
         pin!(boundary.budget().memory(realm.host, bytes))
             .await
             .map_err(jillclimb_policy::Stop::fault)?;
-        let work = self.collect(realm, &mut boundary, changes)?;
+        let work = match self.collect(realm, &mut boundary, changes) {
+            // Tracing samples cancellation while scratch borrows the budget.
+            // Preserve that observation before releasing the execution lease.
+            Err(Fault::Cancelled) => return Err(boundary.budget().cancel().fault()),
+            result => result?,
+        };
         pin!(boundary.budget().charge_fuel(realm.host, work)).await
     }
 
@@ -4058,12 +4090,9 @@ impl<H: Runtime> Stores<'_, H> {
     ) -> Result<bool, Fault<H::Error>> {
         // A native caller or pending operation may retain indices outside
         // the guest stack. Retry after the next dispatch in that case.
-        if self.agent.is_some_and(Agent::occupied)
-            || self.json.end() != 0
+        if self.json.end() != 0
             || self.heap.as_deref().is_some_and(Heap::has_work)
-            || self
-                .suspensions
-                .any_context(realm.host, Activation::disposing)?
+            || !realm.can_collect(self.suspensions, stack.budget())?
             || stack
                 .nearest(realm.host, |c| matches!(c, Activation::Native(_)))?
                 .is_some()

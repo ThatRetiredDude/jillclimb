@@ -16,8 +16,8 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, PromiseMethod, WellKnownSymbol};
 use jillclimb_job_snapshot::{read_snapshot, write_snapshot};
 use jillclimb_jobs::{
-    Callback, Callbacks, Function, Import, Job, JobHost, JobSlot, Jobs, OwnedJobs, Promise,
-    Reactions, Request, Requests, Resumption, Settlement,
+    Callback, Callbacks, Function, Import, ImportDelivery, IssueTarget, Job, JobHost, JobSlot,
+    Jobs, OwnedJobs, Promise, Reactions, Request, Requests, Resumption, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_promise_elements::{Element, Kind};
@@ -331,12 +331,12 @@ impl Instance {
         let mut b = promise_at(&this.heap, B);
         assert!(b.claim(second));
         let plan = this
-            .jobs
+            .heap
             .prepare_settlement(
                 host,
                 &mut this.budget,
-                b,
-                second,
+                &mut this.jobs,
+                (b, second),
                 Settlement::Rejected(Value::Object(REASON)),
                 |_| Ok(RealmId::PRIMARY),
             )
@@ -520,13 +520,15 @@ impl Instance {
             } = job
             {
                 assert_eq!(thenable, THENABLE);
+                let selection = self.jobs.select().unwrap().unwrap();
+                assert_eq!(selection.job(), job);
                 self.heap
                     .batch()
                     .commit_issue(
                         host,
                         &mut self.budget,
                         &mut self.jobs,
-                        job.prepare_issue().unwrap(),
+                        selection.prepare_issue().unwrap(),
                     )
                     .unwrap();
                 let ObjectKind::Promise(mut promise) = self.heap.kind(A).unwrap() else {
@@ -535,12 +537,12 @@ impl Instance {
                 assert!(!promise.claim(stale));
                 assert!(promise.claim(resolver));
                 let plan = self
-                    .jobs
+                    .heap
                     .prepare_settlement(
                         host,
                         &mut self.budget,
-                        promise,
-                        resolver,
+                        &mut self.jobs,
+                        (promise, resolver),
                         Settlement::Fulfilled(Value::Number(-0.0)),
                         |_| Ok(RealmId::PRIMARY),
                     )
@@ -1184,21 +1186,26 @@ fn changed_views_during_realm_capture() {
         let outcome = Settlement::Fulfilled(Value::Null);
         *host.mode.lock().unwrap() = Mode::LongWrite;
         assert!(matches!(
-            jobs.prepare_settlement(
+            heap.prepare_settlement(
                 &host,
                 &mut budget,
-                promise,
-                pair,
+                &mut jobs,
+                (promise, pair),
                 outcome,
                 |_| unreachable!()
             ),
             Err(Fault::Capacity)
         ));
         *host.mode.lock().unwrap() = Mode::Exact;
-        let plan = jobs
-            .prepare_settlement(&host, &mut budget, promise, pair, outcome, |_| {
-                Ok(RealmId::new(2))
-            })
+        let plan = heap
+            .prepare_settlement(
+                &host,
+                &mut budget,
+                &mut jobs,
+                (promise, pair),
+                outcome,
+                |_| Ok(RealmId::new(2)),
+            )
             .unwrap();
         *host.mode.lock().unwrap() = Mode::LongWrite;
         assert!(matches!(
@@ -1208,10 +1215,15 @@ fn changed_views_during_realm_capture() {
         assert_eq!(budget.used(Resource::Jobs), 0);
         assert_eq!(jobs.ready(), 0);
         *host.mode.lock().unwrap() = Mode::Exact;
-        let plan = jobs
-            .prepare_settlement(&host, &mut budget, promise, pair, outcome, |_| {
-                Ok(RealmId::PRIMARY)
-            })
+        let plan = heap
+            .prepare_settlement(
+                &host,
+                &mut budget,
+                &mut jobs,
+                (promise, pair),
+                outcome,
+                |_| Ok(RealmId::PRIMARY),
+            )
             .unwrap();
         heap.settle_promise(&host, &mut budget, plan).unwrap();
         let ObjectKind::Promise(promise) = heap.kind(A).unwrap() else {
@@ -1890,8 +1902,10 @@ fn imported_rejections_round_trip() {
         for reason in [
             Value::Undefined,
             Value::Object(THENABLE),
+            Value::Number(0.0),
             Value::Number(-0.0),
             Value::Number(f64::NAN),
+            Value::Number(-f64::NAN),
         ] {
             let mut source = pending_imports(&host, &policy);
             for id in [A, B] {
@@ -1910,43 +1924,31 @@ fn imported_rejections_round_trip() {
             let mut replay = Instance::restore(&host, tape.clone(), &point, &policy).unwrap();
             assert_eq!(replay.write(&host).1, tape);
             for id in [A, B] {
-                let Some(
-                    job @ Job::Imported {
-                        promise,
-                        result: Err(value),
-                    },
-                ) = replay.jobs.peek().unwrap()
+                let Some(Job::Imported {
+                    promise,
+                    result: Err(value),
+                }) = replay.jobs.peek().unwrap()
                 else {
                     panic!("missing rejection")
                 };
                 assert_eq!(promise, id);
                 assert!(reason.same_value(value));
-                if let Value::Number(n) = value {
-                    let wrong = Job::Imported {
-                        promise,
-                        result: Err(Value::Number(-n)),
-                    };
-                    let quota = replay.budget.used(Resource::Jobs);
-                    assert!(matches!(
-                        replay.heap.batch().commit_issue(
-                            &host,
-                            &mut replay.budget,
-                            &mut replay.jobs,
-                            wrong.prepare_issue().unwrap()
-                        ),
-                        Err(Fault::InvalidState)
-                    ));
-                    assert_eq!(replay.budget.used(Resource::Jobs), quota);
+                let selection = replay.jobs.select().unwrap().unwrap();
+                let issue = selection.prepare_issue().unwrap();
+                assert_eq!(issue.resolver().promise(), id);
+                let IssueTarget::Import(ImportDelivery::Loaded(Err(argument))) = issue.target()
+                else {
+                    panic!("missing rejection")
+                };
+                if let (Value::Number(queued), Value::Number(selected)) = (value, argument) {
+                    assert_eq!(queued.to_bits(), selected.to_bits());
+                } else {
+                    assert!(value.same_value(argument));
                 }
                 replay
                     .heap
                     .batch()
-                    .commit_issue(
-                        &host,
-                        &mut replay.budget,
-                        &mut replay.jobs,
-                        job.prepare_issue().unwrap(),
-                    )
+                    .commit_issue(&host, &mut replay.budget, &mut replay.jobs, issue)
                     .unwrap();
             }
             if matches!(reason, Value::Object(_)) {
@@ -2237,9 +2239,14 @@ fn partial_job_restore_releases_the_arena() {
             assert!(!a.claim(resolver));
             assert!(b.claim(producer));
             let result = Settlement::Fulfilled(Value::Undefined);
-            let plan = jobs.prepare_settlement(&host, &mut budget, b, producer, result, |_| {
-                Ok(RealmId::PRIMARY)
-            })?;
+            let plan = receiver.prepare_settlement(
+                &host,
+                &mut budget,
+                &mut jobs,
+                (b, producer),
+                result,
+                |_| Ok(RealmId::PRIMARY),
+            )?;
             receiver.settle_promise(&host, &mut budget, plan)?;
             let ObjectKind::Promise(b) = receiver.kind(B)? else {
                 panic!("missing settlement")
@@ -2252,11 +2259,13 @@ fn partial_job_restore_releases_the_arena() {
                 reaction.start(&mut selected, &b),
                 Some((resolver, Ok(THENABLE)))
             );
+            let selection = jobs.select().unwrap().unwrap();
+            assert_eq!(selection.job(), item);
             receiver.batch().commit_issue(
                 &host,
                 &mut budget,
                 &mut jobs,
-                item.prepare_issue().unwrap(),
+                selection.prepare_issue().unwrap(),
             )?;
             let ObjectKind::Promise(issued) = receiver.kind(A)? else {
                 panic!("missing issued import")
@@ -2370,7 +2379,7 @@ fn reindex_after_revocation() {
     input.finish().unwrap();
 }
 /// An earlier reaction must not be consumed to activate a later job's pair.
-/// Rejected edits preserve the queue, job charge and restorable state.
+/// The pair becomes available once the earlier reaction leaves the FIFO.
 #[test]
 fn only_the_ready_head_may_issue_a_pair() {
     let host = Store::default();
@@ -2383,20 +2392,23 @@ fn only_the_ready_head_may_issue_a_pair() {
     };
     let pending = instance.heap.kind(A).unwrap();
     let jobs = instance.budget.used(Resource::Jobs);
-    assert!(matches!(
-        instance.heap.batch().commit_issue(
-            &host,
-            &mut instance.budget,
-            &mut instance.jobs,
-            job.prepare_issue().unwrap()
-        ),
-        Err(Fault::InvalidState)
-    ));
+    let selection = instance.jobs.select().unwrap().unwrap();
+    assert!(selection.prepare_issue().is_none());
     assert_eq!(instance.heap.kind(A).unwrap(), pending);
     assert_eq!(instance.jobs.peek().unwrap(), head);
     assert_eq!(instance.budget.used(Resource::Jobs), jobs);
     let (point, tape) = instance.write(&host);
-    Instance::restore(&host, tape, &point, &policy).unwrap();
+    let mut replay = Instance::restore(&host, tape, &point, &policy).unwrap();
+    for live in [&mut instance, &mut replay] {
+        dispatch(&live.heap, &mut live.jobs, &host, &mut live.budget).unwrap();
+        let selection = live.jobs.select().unwrap().unwrap();
+        assert_eq!(selection.job(), job);
+        let issue = selection.prepare_issue().unwrap();
+        live.heap
+            .batch()
+            .commit_issue(&host, &mut live.budget, &mut live.jobs, issue)
+            .unwrap();
+    }
 }
 
 /// Linked promises cannot seed a second heap, even at the same slot.
@@ -2429,6 +2441,51 @@ fn linked_promises_require_their_queue() {
     }
 }
 
+/// Even a pending promise with no reaction links has an owning heap.
+#[test]
+fn empty_settlement_plan_rejects_an_identical_peer() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut owner = import_fixture(&host, &policy, &[]);
+    let mut other = import_fixture(&host, &policy, &[]);
+    let pair = Promise::new(A).1;
+    let result = Settlement::Fulfilled(Value::Null);
+    let mut current = promise_at(&owner.heap, A);
+    assert!(current.claim(pair));
+    let plan = owner
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut owner.budget,
+            &mut owner.jobs,
+            (current, pair),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
+        .unwrap();
+    assert!(matches!(
+        other.heap.settle_promise(&host, &mut other.budget, plan),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(promise_at(&other.heap, A).result(), None);
+    let plan = owner
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut owner.budget,
+            &mut owner.jobs,
+            (current, pair),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
+        .unwrap();
+    owner
+        .heap
+        .settle_promise(&host, &mut owner.budget, plan)
+        .unwrap();
+    assert_eq!(promise_at(&owner.heap, A).result(), Some(result));
+}
+
 /// Identical reaction links on a restored heap do not own the original queue.
 #[test]
 fn settlement_requires_the_owning_arena() {
@@ -2444,14 +2501,22 @@ fn settlement_requires_the_owning_arena() {
     let reject = |owner: &mut Instance, other: &mut Instance| {
         let mut current = promise_at(&owner.heap, A);
         let foreign = promise_at(&other.heap, A);
-        assert_eq!(current.dormant_count(), foreign.dormant_count());
+        assert_eq!(
+            current.dormant(&owner.jobs).count().unwrap(),
+            foreign.dormant(&other.jobs).count().unwrap()
+        );
         assert_ne!(current, foreign);
         assert!(current.claim(pair));
         let plan = owner
-            .jobs
-            .prepare_settlement(&host, &mut owner.budget, current, pair, result, |_| {
-                Ok(RealmId::PRIMARY)
-            })
+            .heap
+            .prepare_settlement(
+                &host,
+                &mut owner.budget,
+                &mut owner.jobs,
+                (current, pair),
+                result,
+                |_| Ok(RealmId::PRIMARY),
+            )
             .unwrap();
         assert!(matches!(
             other.heap.settle_promise(&host, &mut owner.budget, plan),
@@ -2466,10 +2531,15 @@ fn settlement_requires_the_owning_arena() {
         let mut current = promise_at(&owner.heap, A);
         assert!(current.claim(pair));
         let plan = owner
-            .jobs
-            .prepare_settlement(&host, &mut owner.budget, current, pair, result, |_| {
-                Ok(RealmId::PRIMARY)
-            })
+            .heap
+            .prepare_settlement(
+                &host,
+                &mut owner.budget,
+                &mut owner.jobs,
+                (current, pair),
+                result,
+                |_| Ok(RealmId::PRIMARY),
+            )
             .unwrap();
         owner
             .heap
@@ -2489,6 +2559,8 @@ fn settlement_requires_a_live_value() {
     let Some(job @ Job::Thenable { resolver, .. }) = source.jobs.peek().unwrap() else {
         panic!("missing thenable")
     };
+    let selection = source.jobs.select().unwrap().unwrap();
+    assert_eq!(selection.job(), job);
     source
         .heap
         .batch()
@@ -2496,7 +2568,7 @@ fn settlement_requires_a_live_value() {
             &host,
             &mut source.budget,
             &mut source.jobs,
-            job.prepare_issue().unwrap(),
+            selection.prepare_issue().unwrap(),
         )
         .unwrap();
     let pending = source.heap.kind(A).unwrap();
@@ -2512,12 +2584,12 @@ fn settlement_requires_a_live_value() {
     ] {
         for outcome in [Settlement::Fulfilled(value), Settlement::Rejected(value)] {
             let plan = source
-                .jobs
+                .heap
                 .prepare_settlement(
                     &host,
                     &mut source.budget,
-                    promise,
-                    resolver,
+                    &mut source.jobs,
+                    (promise, resolver),
                     outcome,
                     |_| Ok(RealmId::PRIMARY),
                 )
@@ -2535,10 +2607,15 @@ fn settlement_requires_a_live_value() {
     }
     let result = Settlement::Rejected(Value::Object(REASON));
     let plan = source
-        .jobs
-        .prepare_settlement(&host, &mut source.budget, promise, resolver, result, |_| {
-            Ok(RealmId::PRIMARY)
-        })
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut source.budget,
+            &mut source.jobs,
+            (promise, resolver),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
         .unwrap();
     source
         .heap
@@ -2563,10 +2640,15 @@ fn settlement_covers_the_current_reactions() {
     source.forward(&host, A);
     let mut current = promise_at(&source.heap, A);
     let plan = source
-        .jobs
-        .prepare_settlement(&host, &mut source.budget, stale, pair, result, |_| {
-            Ok(RealmId::PRIMARY)
-        })
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut source.budget,
+            &mut source.jobs,
+            (stale, pair),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
         .unwrap();
     assert!(matches!(
         source.heap.settle_promise(&host, &mut source.budget, plan),
@@ -2576,10 +2658,15 @@ fn settlement_covers_the_current_reactions() {
     assert_eq!(source.jobs.peek().unwrap(), None);
     assert!(current.claim(pair));
     let plan = source
-        .jobs
-        .prepare_settlement(&host, &mut source.budget, current, pair, result, |_| {
-            Ok(RealmId::PRIMARY)
-        })
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut source.budget,
+            &mut source.jobs,
+            (current, pair),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
         .unwrap();
     source
         .heap
@@ -2587,11 +2674,14 @@ fn settlement_covers_the_current_reactions() {
         .unwrap();
     let first = source.jobs.peek().unwrap();
     assert!(matches!(
-        source
-            .jobs
-            .prepare_settlement(&host, &mut source.budget, current, pair, result, |_| Ok(
-                RealmId::new(3)
-            )),
+        source.heap.prepare_settlement(
+            &host,
+            &mut source.budget,
+            &mut source.jobs,
+            (current, pair),
+            result,
+            |_| Ok(RealmId::new(3))
+        ),
         Err(Fault::InvalidState)
     ));
     assert_eq!(source.jobs.peek().unwrap(), first);
@@ -2624,7 +2714,7 @@ fn settlement_covers_the_current_reactions() {
     ));
     source.forward(&host, B);
     let b = promise_at(&source.heap, B);
-    assert_eq!(b.dormant_count(), 2);
+    assert_eq!(b.dormant(&source.jobs).count().unwrap(), 2);
 }
 
 /// Copying an active generator cannot orphan either FIFO or its job charge.
@@ -2770,7 +2860,10 @@ fn dispatch(
     budget: &mut Budget,
 ) -> Result<Option<Job>, Fault<<Store as jillclimb_policy::Host>::Error>> {
     let current = jobs.peek()?;
-    let prepared = current.and_then(Job::dispatch).ok_or(Fault::InvalidState)?;
+    let prepared = jobs
+        .select()?
+        .and_then(jillclimb_jobs::SelectedHead::dispatch)
+        .ok_or(Fault::InvalidState)?;
     heap.dispatch_job(host, budget, jobs, prepared)?;
     Ok(current)
 }
@@ -2781,14 +2874,14 @@ fn dispatch_checks_the_current_head_before_releasing_quota() {
     let host = Store::default();
     let policy = Policy::default();
     let mut instance = Instance::example(&host, &policy);
-    let prepared = instance.jobs.peek().unwrap().unwrap().dispatch().unwrap();
+    let prepared = instance.jobs.select().unwrap().unwrap().dispatch().unwrap();
     instance
         .heap
         .dispatch_job(&host, &mut instance.budget, &mut instance.jobs, prepared)
         .unwrap();
     let next = instance.jobs.peek().unwrap().unwrap();
     assert!(matches!(next, Job::Thenable { .. }));
-    assert_eq!(next.dispatch(), None);
+    assert_eq!(instance.jobs.select().unwrap().unwrap().dispatch(), None);
     let quota = instance.budget.used(Resource::Jobs);
     assert!(matches!(
         instance
@@ -2970,9 +3063,9 @@ fn empty_arena_reopens_only_the_reserved_result() {
     }
 }
 
-/// A matching pair cannot dequeue a different callback after preparation.
+/// A consumed receipt cannot deliver the same promise's next thenable callback.
 #[test]
-fn issuing_compares_the_selected_callback() {
+fn stale_issue_cannot_consume_next_callback() {
     let host = Store::default();
     let policy = Policy::default();
     let mut instance = Instance::example(&host, &policy);
@@ -2983,35 +3076,46 @@ fn issuing_compares_the_selected_callback() {
         &mut instance.budget,
     )
     .unwrap();
-    let head = instance.jobs.peek().unwrap().unwrap();
-    let Job::Thenable {
-        resolver,
-        thenable,
-        then,
-        source,
-    } = head
-    else {
-        panic!("missing thenable")
+    let selection = instance.jobs.select().unwrap().unwrap();
+    let stale = selection.prepare_issue().unwrap();
+    instance
+        .heap
+        .batch()
+        .commit_issue(
+            &host,
+            &mut instance.budget,
+            &mut instance.jobs,
+            selection.prepare_issue().unwrap(),
+        )
+        .unwrap();
+
+    let callback = Callback {
+        function: RESOLVE,
+        realm: RealmId::PRIMARY,
     };
-    let stale = Job::Thenable {
-        source,
-        resolver,
-        thenable,
-        then: Callback {
-            function: RESOLVE,
-            ..then
-        },
-    };
-    assert_ne!(stale, head);
+    instance
+        .heap
+        .adopt_promise(
+            &host,
+            &mut instance.budget,
+            &mut instance.jobs,
+            stale.resolver(),
+            THENABLE,
+            callback,
+        )
+        .unwrap();
+    let current = instance.jobs.select().unwrap().unwrap();
+    let head = current.job();
+    let target = IssueTarget::Thenable(THENABLE, callback);
+    assert!(stale.target() != target);
+    assert!(current.prepare_issue().unwrap().target() == target);
     let pending = instance.heap.kind(A).unwrap();
     let quota = instance.budget.used(Resource::Jobs);
-    let selected = stale.prepare_issue().unwrap();
-    let result = instance.heap.batch().commit_issue(
-        &host,
-        &mut instance.budget,
-        &mut instance.jobs,
-        selected,
-    );
+    let result =
+        instance
+            .heap
+            .batch()
+            .commit_issue(&host, &mut instance.budget, &mut instance.jobs, stale);
     assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
     assert_eq!(instance.heap.kind(A).unwrap(), pending);
     assert_eq!(instance.jobs.peek().unwrap(), Some(head));
@@ -3032,7 +3136,7 @@ fn dispatch_rejects_foreign_queue_before_spending_quota() {
         let mut a = Instance::restore(&host, tape.clone(), &point, &policy).unwrap();
         let mut b = Instance::restore(&host, tape, &point, &policy).unwrap();
         let head = a.jobs.peek().unwrap().unwrap();
-        let prepared = head.dispatch().unwrap();
+        let prepared = a.jobs.select().unwrap().unwrap().dispatch().unwrap();
         let quota = a.budget.used(Resource::Jobs);
         assert_eq!(b.jobs.peek().unwrap(), Some(head));
         assert!(matches!(
@@ -3130,7 +3234,9 @@ fn staged_resolving_functions() {
     let mut i = Instance::example(&host, &Policy::default());
     dispatch(&i.heap, &mut i.jobs, &host, &mut i.budget).unwrap();
     let job = i.jobs.peek().unwrap().unwrap();
-    let pair = job.prepare_issue().unwrap().resolver();
+    let selection = i.jobs.select().unwrap().unwrap();
+    assert_eq!(selection.job(), job);
+    let pair = selection.prepare_issue().unwrap().resolver();
     for slots in [8, 9] {
         ready(i.heap.reserve(&host, &mut i.budget, slots, 10)).unwrap();
         let before = i.heap.slot_count().unwrap();
@@ -3140,7 +3246,7 @@ fn staged_resolving_functions() {
             &host,
             &mut i.budget,
             &mut i.jobs,
-            job.prepare_issue().unwrap(),
+            selection.prepare_issue().unwrap(),
             None,
         );
         if slots == 8 {
@@ -3315,7 +3421,13 @@ fn first_reaction_cannot_join_a_peer_queue_and_meter() {
     );
     assert!(matches!(result, Err(Fault::InvalidState)));
     assert_eq!(peer.budget.used(Resource::Jobs), 0);
-    assert_eq!(promise_at(&local.heap, A).dormant_count(), 0);
+    assert_eq!(
+        promise_at(&local.heap, A)
+            .dormant(&local.jobs)
+            .count()
+            .unwrap(),
+        0
+    );
     peer.forward(&host, A);
     ready(local.jobs.reserve(&host, &mut local.budget)).unwrap();
     local.forward(&host, A);
@@ -3406,10 +3518,15 @@ fn observe_dependency_after_publication() {
     assert!(pending.claim(pair));
     let result = Settlement::Rejected(Value::Object(REASON));
     let plan = source
-        .jobs
-        .prepare_settlement(&host, &mut source.budget, pending, pair, result, |_| {
-            Ok(RealmId::PRIMARY)
-        })
+        .heap
+        .prepare_settlement(
+            &host,
+            &mut source.budget,
+            &mut source.jobs,
+            (pending, pair),
+            result,
+            |_| Ok(RealmId::PRIMARY),
+        )
         .unwrap();
     source
         .heap
@@ -3767,5 +3884,102 @@ fn reject_unpublished_reaction() {
     assert_eq!(restored.jobs.ready(), state.jobs.ready());
     for &resource in Resource::ALL {
         assert_eq!(state.budget.used(resource), restored.budget.used(resource));
+    }
+}
+
+/// Equivalent thenables do not authorize each other's resolving callbacks.
+#[test]
+fn issued_selection_stays_with_the_selected_queue() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let [mut a, mut b] = [(); 2].map(|()| {
+        let mut i = Instance::example(&host, &policy);
+        dispatch(&i.heap, &mut i.jobs, &host, &mut i.budget).unwrap();
+        i
+    });
+    let head = a.jobs.peek().unwrap().unwrap();
+    assert_eq!(b.jobs.peek().unwrap(), Some(head));
+    let selection = a.jobs.select().unwrap().unwrap();
+    assert_eq!(selection.job(), head);
+    let own = b.jobs.select().unwrap().unwrap().prepare_issue().unwrap();
+    let foreign = selection.prepare_issue().unwrap();
+    let charged = b.budget.used(Resource::Jobs);
+    assert!(matches!(
+        b.heap
+            .batch()
+            .commit_issue(&host, &mut b.budget, &mut b.jobs, foreign),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(b.jobs.peek().unwrap(), Some(head));
+    assert_eq!(b.budget.used(Resource::Jobs), charged);
+    b.heap
+        .batch()
+        .commit_issue(&host, &mut b.budget, &mut b.jobs, own)
+        .unwrap();
+}
+
+/// A moving collection can recycle either the receiver or the prepared value.
+#[test]
+fn empty_settlement_plan_expires_after_compaction() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+    let host = Store::default();
+    for omitted in [REASON, B] {
+        let mut i = import_fixture(&host, &Policy::default(), &[]);
+        let mut prior = promise_at(&i.heap, A);
+        let pair = Promise::new(A).1;
+        assert!(prior.claim(pair));
+        let outcome = Settlement::Fulfilled(Value::Object(RESOLVE));
+        let plan = i
+            .heap
+            .prepare_settlement(
+                &host,
+                &mut i.budget,
+                &mut i.jobs,
+                (prior, pair),
+                outcome,
+                |_| Ok(RealmId::PRIMARY),
+            )
+            .unwrap();
+        let count = i.heap.slot_count().unwrap() as usize;
+        let mut slots = vec![GcSlot::default(); count];
+        let mut gc = Gc::new(&mut slots, [count, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+        let trace = i.heap.gc_roots(&mut gc).unwrap();
+        for id in [REASON, A, B, RESOLVE, REJECT] {
+            if id != omitted {
+                gc.object(id).unwrap();
+            }
+        }
+        while let Some((space, id)) = gc.pop().unwrap() {
+            assert!(space == Space::Heap);
+            trace.visit(id, &mut gc).unwrap();
+        }
+        gc.plan().unwrap();
+        trace.compact(&mut gc, &mut i.budget).unwrap();
+        let current = gc.object(A).unwrap();
+        let value = gc.object(RESOLVE).unwrap();
+        assert_eq!(current == A, omitted == B);
+        assert_ne!(value, RESOLVE);
+        assert!(matches!(
+            i.heap.settle_promise(&host, &mut i.budget, plan),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(promise_at(&i.heap, A).result(), None);
+        let mut target = promise_at(&i.heap, current);
+        let claim = Promise::new(current).1;
+        assert!(target.claim(claim));
+        let outcome = Settlement::Fulfilled(Value::Object(value));
+        let fresh = i
+            .heap
+            .prepare_settlement(
+                &host,
+                &mut i.budget,
+                &mut i.jobs,
+                (target, claim),
+                outcome,
+                |_| Ok(RealmId::PRIMARY),
+            )
+            .unwrap();
+        i.heap.settle_promise(&host, &mut i.budget, fresh).unwrap();
+        assert_eq!(promise_at(&i.heap, current).result(), Some(outcome));
     }
 }

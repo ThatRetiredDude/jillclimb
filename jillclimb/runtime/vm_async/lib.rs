@@ -258,7 +258,7 @@ where
         stack: &mut Stack<'_, H, Activation>,
         reaction: AwaitReaction,
     ) -> Result<Flow, Fault<H::Error>> {
-        let (handler, sent) = reaction.into_parts();
+        let (handler, sent) = reaction.into_parts().enter(self.heap)?;
         let handlers = AwaitHandlers::resume(self.host, stack.budget(), self.heap, handler, sent)?;
         pin!(self.suspensions.resume(self.host, stack, handlers.owner())).await?;
         let view = stack.top()?;

@@ -989,6 +989,54 @@ fn import_during_disposal() {
     );
 }
 
+/// A checkpoint cannot catch another job's arbitrary capability completion.
+#[test]
+fn checkpoint_defers_abrupt_capabilities_in_fifo_order() {
+    let host = Services::new();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let marker = script_value(&realm, include_str!("cases/abrupt_capability.js"));
+    let marker = realm.retain_object(marker.object().unwrap()).unwrap();
+    let mut image = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut image).unwrap();
+    let copy = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    let replay = copy
+        .restored_object(checkpoint.object(marker.key()).unwrap())
+        .unwrap();
+    for (realm, marker) in [(&realm, &marker), (&copy, &replay)] {
+        run(pin!(realm.install(
+            None,
+            "checkpoint",
+            jillclimb::HostBinding::Function {
+                arity: 0,
+                service: DRAIN
+            }
+        )))
+        .unwrap();
+        assert_eq!(
+            script(realm, include_str!("cases/checkpoint_order.js")),
+            Value::Boolean(true)
+        );
+        // Both capability callbacks and direct forwarding deliver to the host.
+        for _ in 0..3 {
+            assert!(
+                matches!(run_job(realm), Err(ExecutionError::Exception(value)) if value == realm.value_handle(marker.as_value()).unwrap())
+            );
+        }
+        assert_eq!(
+            script(realm, include_str!("cases/checkpoint_finished.js")),
+            Value::Boolean(true)
+        );
+        assert!(!run_job(realm).unwrap());
+    }
+}
+
 /// Native jobs run in their own source context, even on another script's stack.
 #[test]
 fn promise_job_cannot_borrow_checkpoint_authority() {
