@@ -96,6 +96,7 @@ register(introDismissal, {
   viewport: { width: 320, height: 568 },
 });
 register(firstVisit, { fresh: true });
+register(tabIconFollowsTheme, { fresh: true, colorScheme: "light" });
 register(climbScenery, { fresh: true });
 register(trailAssets, { fresh: true });
 register(climbSource, { fresh: true });
@@ -360,6 +361,27 @@ async function steadyHistoryControls(page) {
     await button(page, target).click();
     assert.deepEqual(await boxes(steps), initial);
   }
+}
+
+async function tabIconFollowsTheme(page) {
+  // The linked icon must decode under the page's image policy and paint
+  // the header's accent at tab size, including after a theme switch.
+  const paintsAccent = () =>
+    page.locator('link[rel~="icon"]').evaluate(async link => {
+      const icon = new Image();
+      icon.src = link.href;
+      await icon.decode();
+      const ctx = new OffscreenCanvas(16, 16).getContext("2d");
+      ctx.drawImage(icon, 0, 0, 16, 16);
+      const pixels = ctx.getImageData(0, 0, 16, 16);
+      ctx.fillStyle = getComputedStyle(document.querySelector(".mark")).color;
+      ctx.fillRect(0, 0, 1, 1);
+      const [accent] = new Uint32Array(ctx.getImageData(0, 0, 1, 1).data.buffer);
+      return new Uint32Array(pixels.data.buffer).includes(accent);
+    });
+  assert.ok(await paintsAccent(), "light theme favicon");
+  await button(page, "Switch to dark mode").click();
+  assert.ok(await paintsAccent(), "dark theme favicon");
 }
 
 async function firstVisit(page) {

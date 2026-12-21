@@ -1535,8 +1535,27 @@ scrub.onpointermove = event => {
 };
 scrub.onpointerleave = scrub.onpointerdown = () => scrubTip.hidden = true;
 
+const favicon = document.createElement("link");
+favicon.rel = "icon";
+favicon.type = "image/svg+xml";
+
+// The image policy only allows blobs. Give the standalone SVG the colors
+// it inherits from the page so the tab icon matches the header.
+function updateFavicon() {
+  const mark = document.querySelector(".mark");
+  const colors = getComputedStyle(mark);
+  const icon = mark.cloneNode(true);
+  icon.style.color = colors.color;
+  icon.style.setProperty("--surface", colors.getPropertyValue("--surface"));
+  const svg = new XMLSerializer().serializeToString(icon);
+  const previous = favicon.href;
+  favicon.href = URL.createObjectURL(new Blob([svg], { type: favicon.type }));
+  if (previous) URL.revokeObjectURL(previous);
+}
+
 function theme(dark) {
   document.documentElement.classList.toggle("dark", dark);
+  updateFavicon();
   get("theme").ariaLabel = get("theme").title = dark
     ? "Switch to light mode"
     : "Switch to dark mode";
@@ -1552,6 +1571,7 @@ if (savedTheme === "light" || savedTheme === "dark") {
   theme(systemTheme.matches);
   systemTheme.onchange = event => theme(event.matches);
 }
+document.head.append(favicon);
 get("theme").onclick = () => {
   systemTheme.onchange = null;
   const dark = !document.documentElement.classList.contains("dark");
