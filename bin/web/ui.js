@@ -567,7 +567,7 @@ function positionDrawer() {
 new ResizeObserver(() => {
   const root = document.documentElement.style;
   root.setProperty("--sticky-offset", -strip.offsetTop + "px");
-  root.scrollPaddingTop = strip.offsetHeight + "px";
+  root.scrollPaddingTop = appHeader.offsetHeight - strip.offsetTop + "px";
   positionDrawer();
 }).observe(appHeader);
 document.addEventListener("scroll", positionDrawer);
@@ -1030,6 +1030,7 @@ function receive(message) {
     applyHistory(message);
     windows.receive(message);
   } else if (message.request === mainRequest) {
+    const opening = loading === "init";
     loading = pending = saving = null;
     if (message.type === "state") {
       applyHistory(message);
@@ -1039,6 +1040,7 @@ function receive(message) {
         const beside = matchMedia("(width >= 1024px)").matches;
         if (beside || !timeline.hidden) showPane(beside, { focus: false });
       }
+      if (opening) introduce(message.seeded);
     } else if (turns.length) {
       changed(active);
       hint(message.message, true);
@@ -1149,6 +1151,30 @@ for (const button of get("views").children) {
 }
 
 get("shortcuts").onclick = () => get("keys").showModal();
+
+const intro = get("intro"), introKey = "jillclimb.intro";
+function rememberIntro(value) {
+  try {
+    localStorage.setItem(introKey, value);
+  } catch {}
+}
+get("about-demo").onclick = () => intro.showModal();
+intro.onsubmit = intro.oncancel = () => rememberIntro("dismissed");
+
+function introduce(seeded) {
+  let status;
+  try {
+    status = localStorage.getItem(introKey);
+  } catch {}
+  if (status === "dismissed" || (!seeded && status !== "pending")) return;
+  // Reloading restores saved work even if nobody saw the intro yet.
+  rememberIntro("pending");
+  // A direct link to a report should show that report first.
+  const modal = document.querySelector("dialog:modal");
+  if (!modal) intro.showModal();
+  else if (modal !== intro)
+    modal.addEventListener("close", () => introduce(seeded), { once: true });
+}
 
 function noticeEntries(source) {
   // notices.rs prints each distinct text once, below the titles that share

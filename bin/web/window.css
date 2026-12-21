@@ -68,12 +68,15 @@ progress { accent-color: var(--accent); max-width: 100%; }
 /* Keep controls beside the trail when there isn't room below it. */
 :host > div > [part=row]:has(> [part=trail]:first-child + :is([part=column], .climb-controls):last-child) {
   flex-wrap: nowrap;
-  @container (aspect-ratio < 3) and (height >= 148px) {
+  @container ((aspect-ratio < 3) and (height >= 148px))
+      or ((aspect-ratio < 3.6) and (height >= 300px))
+      or ((width <= 400px) and (height >= 100px)) {
     flex-direction: column;
     gap: 6px;
     & > [part=trail] {
       flex: 0 1 100cqw;
       min-height: 0;
+      max-width: 100%;
     }
     & > [part=column] {
       flex: none;

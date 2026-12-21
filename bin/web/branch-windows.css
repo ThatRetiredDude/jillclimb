@@ -74,7 +74,7 @@
   display: grid;
   grid-area: caption;
   /* Keep the thumb still as the tip label changes to a fork origin. */
-  grid-template-columns: clamp(14ch, 20%, 18ch) minmax(0, 1fr) auto auto;
+  grid-template-columns: clamp(16ch, 20%, 18ch) minmax(0, 1fr) auto auto;
   grid-template-areas: "name history fork expand" "point history fork expand";
   align-items: center;
   column-gap: 4px;

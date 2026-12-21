@@ -240,6 +240,7 @@
   <footer class="project-footer">
     <div id="status" role="status">Loading…</div>
     <nav aria-label="Project links">
+      <button id="about-demo" aria-haspopup="dialog" aria-label="About this demo">About</button>
       <a id="compare-link" href="#compare" aria-haspopup="dialog">Engine comparison</a>
       <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
       <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
@@ -247,6 +248,17 @@
          aria-label="GitHub repository for jillclimb (opens in a new tab)">GitHub</a>
     </nav>
   </footer>
+
+  <dialog id="intro" aria-labelledby="intro-title" aria-describedby="intro-summary intro-rewind intro-try intro-example">
+    <h2 id="intro-title">A REPL you can rewind</h2>
+    <p id="intro-summary">This tab runs jillclimb’s JavaScript engine, compiled from Rust to WebAssembly. Its custom React renderer draws this scene from JSX.</p>
+    <p id="intro-rewind">Each command or move saves a snapshot of the engine’s state. Rewinding restores the climber and <code>altitude</code> together without rerunning the component.</p>
+    <h3 id="intro-try">Try making a fork</h3>
+    <p id="intro-example">Climb twice, rewind one step with the top slider, then descend. See both paths in <strong>Branches</strong>, just left of Main.</p>
+    <form method="dialog">
+      <button autofocus>Got it</button>
+    </form>
+  </dialog>
 
   <template id="function-source">
     <dialog class="function-source">
@@ -674,6 +686,7 @@
     <code>// Blank workspace</code>
     <code>var altitude = 0;
 function Climb({
+  label = "Altitude",
   panorama = "ascent.webp",
   climber = "climber.webp",
 }) {
@@ -689,7 +702,7 @@ function Climb({
         &lt;button disabled={!height} onClick={() =&gt; move(-10)}&gt;Descend −10&lt;/button&gt;
         &lt;button className="primary" disabled={height === 100} onClick={() =&gt; move(10)}&gt;Climb +10&lt;/button&gt;
       &lt;/row&gt;
-      &lt;title&gt;{height === 100 ? "Summit" : "Altitude"} · {height}%&lt;/title&gt;
+      &lt;title&gt;{height === 100 ? "Summit" : label} · {height}%&lt;/title&gt;
     &lt;/row&gt;
   &lt;/row&gt;;
 }

@@ -70,11 +70,11 @@
   color: var(--muted);
   font-size: 12px;
 }
-.compare-column > :is(span, .clear-selection) {
+.compare-column > :is(span, .solo-selection) {
   min-width: 54px;
   text-align: center;
 }
-.clear-selection { padding-inline: 4px; color: var(--accent); }
+.solo-selection { padding-inline: 4px; color: var(--accent); }
 .compare-column:not([hidden]) + .overview-scroll .overview-plot { margin-top: 0; }
 .branch-row { display: flex; }
 .branch-pick:not([hidden]) {
@@ -107,7 +107,12 @@
   border-width: 0 0 2px 2px;
   rotate: -45deg;
 }
-.branch-pick:hover { background: var(--inset); }
+.branch-pick:not([aria-disabled=true]):hover { background: var(--inset); }
+.branch-pick[aria-disabled=true] {
+  cursor: not-allowed;
+  &::before { background: var(--inset); border-color: var(--field); }
+  &::after { border-color: var(--muted); }
+}
 .branch-end {
   --track-length: calc((1 - var(--start)) * var(--plot-width));
   position: relative;

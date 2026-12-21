@@ -90,6 +90,11 @@ after(async () => {
   server.close();
 });
 
+register(introDismissal, {
+  fresh: true,
+  leaveIntro: true,
+  viewport: { width: 320, height: 568 },
+});
 register(firstVisit, { fresh: true });
 register(climbScenery, { fresh: true });
 register(trailAssets, { fresh: true });
@@ -134,7 +139,7 @@ for (const scenario of [
   register(scenario, { hasTouch: scenario === singleRepl });
 }
 
-function register(scenario, { fresh = false, ...contextOptions }) {
+function register(scenario, { fresh = false, leaveIntro = false, ...contextOptions }) {
   test(scenario.name, async t => {
     const context = await browser.newContext(contextOptions);
     t.after(() => context.close());
@@ -145,6 +150,7 @@ function register(scenario, { fresh = false, ...contextOptions }) {
       if (!fresh) await twoStepHistory(page);
       await page.goto(url);
       if (!fresh) await saved(page, 0, 2);
+      else if (!leaveIntro) await button(intro(page), "Got it").click();
       await scenario(page);
       assert.deepEqual(errors, []);
     } catch (error) {
@@ -203,6 +209,27 @@ async function twoStepHistory(page) {
   assert.equal(reply.type, "state", reply.message);
   assert.ifError(reply.warning);
   assert.equal(reply.turns.length, 2);
+}
+
+const intro = page => page.getByRole("dialog", { name: "A REPL you can rewind" });
+
+async function introDismissal(page) {
+  // The cabin is already running behind the modal, with Main at zero.
+  const modal = intro(page).and(page.locator(":modal:focus-within"));
+  await reachable(button(modal, "Got it"), "intro on a small screen");
+  await saved(page, 0, 3);
+  const cabin = page.locator('#stage [aria-label="Ascent: 0%"]');
+  await cabin.waitFor();
+
+  // Loading the page doesn't count as reading the intro. Escape does.
+  await page.reload();
+  await modal.waitFor();
+  await page.keyboard.press("Escape");
+  await intro(page).waitFor({ state: "hidden" });
+  await page.reload();
+  await saved(page, 0, 3);
+  assert.ok(await intro(page).isHidden());
+  await fullyVisible(cabin, "cabin after leaving the intro");
 }
 
 async function runtimeDisclosure(page) {
@@ -285,7 +312,7 @@ async function steadyToolbar(page) {
   await saved(page, 0, 4);
   const tip = await click(button(page, "Climb +10"));
   await saved(page, 0, 5);
-  await button(page, "Previous checkpoint").click();
+  await page.getByRole("slider", { name: "Branch checkpoint" }).press("ArrowLeft");
   await saved(page, 0, 4, 5);
   const editor = page.locator("#input");
   await editor.fill("altitude");
@@ -298,6 +325,12 @@ async function steadyToolbar(page) {
   );
   await saved(page, 2, 5);
   assert.equal(await editor.inputValue(), "altitude");
+
+  // The intro's four actions take the fork back to the cabin
+  // while the map still shows the climb to 20 on Main.
+  await page.getByRole("img", { name: "Ascent: 0%" }).waitFor();
+  const main = button(page, /^Inspect Main\./);
+  await main.getByText("altitude 10 → 20").waitFor();
 
   await replBox(page, "Main").check();
   await click(button(repl(page, "Fork 2"), "Climb +10"));
@@ -333,8 +366,10 @@ async function firstVisit(page) {
   const stage = page.locator("#stage");
   const pane = page.getByRole("navigation", { name: "Branches" });
   async function welcome() {
-    // Without clicking or scrolling, a visitor sees both paths beside Main.
+    // Both paths are ready as soon as the visitor closes the intro.
+    // Reset restores the scene without reopening the modal.
     await saved(page, 0, 3);
+    assert.ok(await intro(page).isHidden());
     const scene = stage.getByRole("img", { name: "Ascent: 0%" });
     await fullyVisible(scene, "solo Main");
     await fixedViewport(stage);
@@ -353,8 +388,17 @@ async function firstVisit(page) {
   await welcome();
   await steadyHistoryControls(page);
 
+  // aria-disabled alone wouldn't stop a real pointer click from
+  // leaving Main on screen with an empty checkbox.
+  const mainPick = replBox(page, "Main");
+  assert.ok(await mainPick.isDisabled());
+  await mainPick.click({ force: true });
+  assert.ok(await mainPick.isChecked());
+  await fullyVisible(stage.getByRole("img"), "Main after clicking its last check");
+
   // From the same cabin, Main reads the altitude and Fork 1 starts up.
   await replBox(page, "Fork 1").check();
+  assert.ok(await mainPick.isEnabled());
   await differenceJump(page, 3).click();
   await showsDifferences(
     page,
@@ -575,6 +619,16 @@ async function projectLinks(page) {
   await page.setViewportSize({ width, height: 740 });
   const links = page.getByRole("navigation", { name: "Project links" });
 
+  // Visitors with saved work can read the intro without resetting anything.
+  assert.ok(await intro(page).isHidden());
+  const input = page.getByRole("textbox", { name: "JavaScript input" });
+  await input.fill("6 * 7");
+  await button(page, "About this demo").click();
+  await button(intro(page), "Got it").click();
+  await saved(page, 0, 2);
+  assert.equal(await input.inputValue(), "6 * 7");
+  await variable(page, "altitude", "40");
+
   // The link identifies the engine report and opens it at the original URL.
   const name = "Engine comparison";
   await links.getByRole("link", { name }).click();
@@ -592,8 +646,6 @@ async function projectLinks(page) {
   assert.ok(box.x >= 0 && box.x + box.width <= width);
   assert.equal(await link.getAttribute("href"), repository);
   await page.context().route("https://github.com/**", route => route.fulfill());
-  const input = page.getByRole("textbox", { name: "JavaScript input" });
-  await input.fill("6 * 7");
   const [tab] = await Promise.all([
     page.waitForEvent("popup"),
     link.press("Enter"),

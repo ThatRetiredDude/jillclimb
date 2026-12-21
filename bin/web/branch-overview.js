@@ -65,9 +65,8 @@ export function createBranchOverview(container, options) {
   });
   const trace = svg("g", { class: "route" });
   const caption = element("div", "fork-caption");
-  const pickHint = document.createTextNode("");
   caption.append(
-    pickHint,
+    "Check another branch to compare. At least one must stay checked.",
     element(
       "span",
       "preview-hint",
@@ -85,10 +84,8 @@ export function createBranchOverview(container, options) {
   const column = element("div", "compare-column");
   const heading = element("span", "", "In Tiles");
   heading.ariaHidden = "true";
-  const clear = element("button", "clear-selection", "Uncheck all");
-  clear.ariaLabel = "Uncheck all branches";
-  clear.title = "Uncheck all branches and keep their REPL state";
-  column.append(clear, heading);
+  const solo = element("button", "solo-selection");
+  column.append(solo, heading);
   container.append(column, scroller, caption, preview);
   let picked = new Set([0]);
   const busy = new Set();
@@ -254,6 +251,11 @@ export function createBranchOverview(container, options) {
     box.tabIndex = -1;
     box.dataset.lineage = id;
     box.ariaLabel = "Include " + branchName(id) + " in Tiles";
+    // Cancel native activation (including Space) while keeping this
+    // row reachable by Up and Down in the checkbox column.
+    box.onclick = event => {
+      if (box.ariaDisabled === "true") event.preventDefault();
+    };
     box.onchange = () => {
       if (box.checked) picked.add(id);
       else picked.delete(id);
@@ -270,6 +272,8 @@ export function createBranchOverview(container, options) {
   }
 
   function refreshWindows(openedId) {
+    // Discarding a lone draft returns to Main, even with the map closed.
+    if (!picked.size && !draftFork()) picked.add(0);
     const ids = [...picked];
     const report = ids.length > 1 ? reports.selected(ids) : null;
     showWindows(ids, report?.diff, openedId);
@@ -277,32 +281,34 @@ export function createBranchOverview(container, options) {
   }
 
   function selection(openedId) {
+    const report = refreshWindows(openedId);
     const draft = draftFork();
-    clear.hidden = picked.size < 2;
+    solo.hidden = picked.size < 2;
+    solo.textContent = draft ? "Draft only" : "Main only";
     caption.hidden = !!draft || picked.size > 1 || column.hidden;
-    if (!caption.hidden) {
-      const [first] = picked;
-      const hint = first === undefined
-        ? "Check one branch to see its REPL, two to see them together."
-        : "Check another branch to see it beside " + branchName(first) + ".";
-      if (pickHint.data !== hint) pickHint.data = hint;
+    for (const { tip, name, rows: { box, detail } } of branches) {
+      box.checked = picked.has(tip.branch);
+      const last = box.checked && picked.size === 1 && !draft;
+      box.ariaDisabled = last ? "true" : null;
+      box.title = last
+        ? "Check another branch before unchecking this one."
+        : "";
+      const summary = [name, detail.textContent].filter(Boolean).join(", ");
+      box.ariaDescription = last ? summary + ". " + box.title : summary;
     }
     const origin = draft
       ? "Draft fork from " + branchName(draft.branch) + " · "
         + number(draft.depth)
       : "";
     if (draftOrigin.textContent !== origin) draftOrigin.textContent = origin;
-    const report = refreshWindows(openedId);
     if (expanded != null)
       compareDetails(expanded, picked.has(expanded) ? report?.region : null);
   }
 
-  clear.onclick = () => {
-    const first = branches[picked.values().next().value]?.rows.box;
-    for (const id of picked) branches[id].rows.box.checked = false;
-    picked.clear();
+  solo.onclick = () => {
+    picked = new Set(draftFork() ? [] : [0]);
     selection();
-    if (!dirtyField()) first?.focus();
+    if (!dirtyField()) branches[0].rows.box.focus();
     highlight(true);
   };
 
@@ -352,16 +358,12 @@ export function createBranchOverview(container, options) {
       b.rows = previous[id]?.rows ?? endpoint(id);
       const { button, label, detail, box, entry } = b.rows;
       box.hidden = column.hidden;
-      box.checked = picked.has(id);
       label.textContent = b.name;
       const latest = title(b.tip);
       detail.textContent = latest !== b.name
         ? "Tip · " + latest
         : outcome(b.tip) || (b.tip.output.completion ?? "");
       button.ariaDescription = detail.textContent || null;
-      box.ariaDescription = [b.name, detail.textContent].filter(Boolean).join(
-        ", ",
-      );
       identify(b);
       network.append(b.path = path(id));
       button.ariaExpanded = String(id === expanded);

@@ -35,13 +35,16 @@ async function diverge(page) {
   await page.locator("#input").fill(draft);
 }
 
-async function open(page, ...paths) {
+async function open(page, first, ...rest) {
   // A fork created or restored in solo already has its own tab.
   // Choose these panes in the requested reading order.
   await setMapOpen(page, true);
   const map = page.getByRole("navigation", { name: "Branches" });
-  for (const box of await map.getByRole("checkbox").all()) await box.uncheck();
-  for (const path of paths) await replBox(page, path).check();
+  const firstBox = replBox(page, first);
+  await firstBox.check();
+  for (const box of await map.getByRole("checkbox").all())
+    if (!(await box.and(firstBox).count())) await box.uncheck();
+  for (const path of rest) await replBox(page, path).check();
 }
 
 const input = (page, path) =>
@@ -117,6 +120,20 @@ export async function returnToMain(page) {
     await replStep(page, fork, 2, 3);
     assert.equal(await input(page, fork).inputValue(), forkDraft);
   }
+
+  // "Draft only" brings the draft into view even from solo Main.
+  // Discarding it checks Main again with its cursor and input intact.
+  await button(page, "Fork in new pane from Fork 1").click();
+  await focusRepl(page, main);
+  await saved(page, 0, 2, 3);
+  await button(page, "Draft only").click();
+  for (const path of pair) assert.ok(!(await replBox(page, path).isChecked()));
+  await fullyVisible(repl(page, "New fork"), "last pane");
+  await button(page, "Discard draft fork").click();
+  await saved(page, 0, 2, 3);
+  assert.ok(await replBox(page, main).isChecked());
+  assert.ok(await replBox(page, main).isDisabled());
+  assert.equal(await page.locator("#input").inputValue(), mainDraft);
 }
 
 export async function singleRepl(page) {

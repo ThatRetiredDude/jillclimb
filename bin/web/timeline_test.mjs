@@ -109,6 +109,10 @@ export async function timeline(page) {
   await page.keyboard.press("Tab");
   const pick = replBox(page, "Fork 7");
   assert.ok(await pick.and(page.locator(":focus")).isVisible());
+  // The last pick stays in the keyboard column. Space can't uncheck it.
+  assert.ok(await pick.isDisabled());
+  await page.keyboard.press("Space");
+  assert.ok(await pick.isChecked());
   await page.keyboard.press("Tab");
   assert.ok(!(await pane.locator(":focus").count()));
   await button(page, "Previous checkpoint").press("Tab");
@@ -559,8 +563,9 @@ export async function branchWindows(page) {
   const after = (await bar.boundingBox()).y;
   assert.ok(Math.abs(before - after) < 2, "toolbar moved to " + after);
   await button(page, "Branches").click();
-  await button(pane, "Uncheck all branches").click();
+  await button(pane, "Main only").click();
   assert.ok(await gallery.isHidden());
+  await saved(page, 0, 5, 7);
 }
 
 export async function compareSameResult(page) {
@@ -619,25 +624,28 @@ export async function compareLineages(page) {
   const prompt = path => repl(page, path).locator("textarea");
   await button(page, "Branches").click();
   const box = path => replBox(page, path);
-  const clear = button(pane, "Uncheck all branches");
+  const mainOnly = button(pane, "Main only");
   const readout = report(pane);
   const gallery = page.getByRole("region", { name: "Saved panes" });
   const slider = checkpointSlider(gallery);
   const main = button(pane, /^Inspect Main\./);
 
   // Pick two branches born at different checkpoints, skipping the
-  // branch between them. The map keeps a clear action without a report.
-  await box("Fork 3").uncheck();
+  // branch between them. From the last pick we can still arrow
+  // through the column and add a branch with Space.
   await box("Fork 2").check();
+  await box("Fork 3").uncheck();
+  assert.ok(await box("Fork 2").isDisabled());
   await box("Fork 2").press("ArrowUp");
   assert.ok(await box("Fork 1").and(page.locator(":focus")).isVisible());
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("Space");
   assert.ok(await box("Fork 3").isChecked());
+  assert.ok(await box("Fork 2").isEnabled());
   assert.ok(!(await box("Fork 1").isChecked()));
   await pane.getByRole("heading", { name: "Branches" }).hover();
   await readout.waitFor({ state: "hidden" });
-  assert.ok(await clear.isVisible());
+  assert.ok(await mainOnly.isVisible());
 
   // Hovering an unselected path keeps both picks and leaves the
   // current checkpoint alone. Only the toolbar jump moves the panes.
@@ -760,12 +768,16 @@ export async function compareLineages(page) {
   await showsDifferences(page, end, climb, ["Fork 4", down, "altitude 50 → 40"]);
   assert.equal(await prompt("Fork 4").inputValue(), draft);
 
-  // Clearing also leaves the map open and hover details available.
+  // Main only works even with Main absent from Tiles. Its checked
+  // box takes focus, ready to pick another branch with arrow keys.
   await setMapOpen(page, true);
-  await clear.click();
+  await mainOnly.click();
   assert.ok(await pane.isVisible());
-  assert.equal(await pane.getByRole("checkbox", { checked: true }).count(), 0);
-  assert.ok(await clear.isHidden());
+  assert.equal(await pane.getByRole("checkbox", { checked: true }).count(), 1);
+  assert.ok(await box("Main").isChecked());
+  assert.ok(await box("Main").isDisabled());
+  assert.ok(await box("Main").and(page.locator(":focus")).isVisible());
+  assert.ok(await mainOnly.isHidden());
   await page.setViewportSize(desktop);
   await main.hover();
   await auto.waitFor();

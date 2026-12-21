@@ -749,6 +749,8 @@ export function createBranchWindows(options) {
       const f = session(openedId);
       if (canTile()) compare(f, false);
       else solo(f, false);
+    } else if (changed && candidate && !ids.length) {
+      compare(candidate, false);
     } else if (comparing()) {
       if (!canTile()) solo(panes[0] ?? session(0), false);
       else if (!open.has(active)) compare(panes[0], false);
