@@ -8,7 +8,7 @@ use jillclimb_intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_string_regexp::Resume;
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
     heap: OwnedHeap<Local>,
@@ -432,8 +432,8 @@ fn fallback_reads_only_requested_symbol() {
 #[test]
 fn integer_constructor_arguments() {
     let mut r = Realm::new();
-    let subject = Value::BigInt(BigIntId::new(1));
-    let pattern = Value::BigInt(BigIntId::new(2));
+    let subject = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
+    let pattern = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(2));
     let formatter = r.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
     let args = [pattern];
     let c = call(subject, &args);

@@ -15,7 +15,7 @@ use jillclimb_snapshot::{
     StructureCallback, ValidateSnapshot, Writer,
 };
 use jillclimb_snapshot_derive::Snapshot;
-use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{ObjectId, StringId, SymbolId, Value};
 
 const VERSION: u32 = 1;
 // This experimental writer did not share the v34 storage layout.
@@ -359,7 +359,7 @@ fn round_trip() {
         Value::Object(ObjectId::new(2)),
         Value::Object(ObjectId::new(2)),
         Value::Symbol(SymbolId::new(3)),
-        Value::BigInt(BigIntId::new(4)),
+        Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(4)),
     ];
     let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
     out.u16(0xdfff).unwrap();
@@ -378,6 +378,10 @@ fn round_trip() {
         match (v, actual) {
             (Value::Number(expected), Value::Number(number)) => {
                 assert_eq!(expected.to_bits(), number.to_bits())
+            }
+            (Value::BigInt(old), Value::BigInt(new)) => {
+                assert_eq!(old.index(), new.index());
+                assert_ne!(old, new);
             }
             _ => assert_eq!(actual, v),
         }

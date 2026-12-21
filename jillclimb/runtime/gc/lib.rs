@@ -5,9 +5,13 @@
 use core::convert::Infallible;
 use core::ops::{Deref, DerefMut};
 
-use climb_identity::{Handoff, Identity, Issuer, Stamp};
+use climb_identity::{Handoff, Identity};
 use jillclimb_policy::{Budget, Cancellation, Fault, Stop};
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
+use jillclimb_value::{
+    BigIntId, BigIntSpace, IntegerIssuer, ObjectId, PropertyKey, StringId, SymbolId, Value,
+};
+
+pub use climb_identity::Issuer;
 
 static TRACES: Issuer = Issuer::new();
 
@@ -122,7 +126,7 @@ impl core::fmt::Debug for RequestIndices {
 /// One borrowed arena holds its key through relocation. Only this
 /// issuer can create a key, and a plan admits each arena space once.
 pub struct TraceKey {
-    plan: Stamp,
+    plan: Identity,
     space: Space,
 }
 
@@ -152,18 +156,29 @@ impl TraceKey {
         Ok(())
     }
 
+    /// Only the traced integer table can install the destination numbering.
+    pub fn integer_destination(&self, gc: &Gc<'_>) -> Result<Option<BigIntSpace>> {
+        if self.space != Space::BigInt || !self.planned(gc) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(gc.integer_destination)
+    }
+
     pub fn planned(&self, gc: &Gc<'_>) -> bool {
         !gc.marking && self.matches(gc)
     }
 
     fn matches(&self, gc: &Gc<'_>) -> bool {
-        gc.trace.is_some_and(|key| key.matches(&TRACES, self.plan))
+        gc.trace == Some(self.plan)
     }
 }
 
 /// The owner stores an empty tail. Scanners and frame decoders borrow the
 /// unsized view so they cannot replace an admitted plan during relocation.
 pub struct Gc<'a, Tail: ?Sized = [()]> {
+    integer_issuer: Option<&'static IntegerIssuer>,
+    integer_source: Option<BigIntId>,
+    integer_destination: Option<BigIntSpace>,
     slots: &'a mut [GcSlot],
     lengths: [usize; 8],
     starts: [usize; 8],
@@ -203,6 +218,9 @@ impl<'a> Gc<'a, [(); 0]> {
             slots,
             lengths,
             starts,
+            integer_issuer: None,
+            integer_source: None,
+            integer_destination: None,
             head: None,
             marking: true,
             cursors: None,
@@ -213,6 +231,18 @@ impl<'a> Gc<'a, [(); 0]> {
             work: total,
             _tail: [],
         })
+    }
+
+    /// Use a host-resident issuer for traces crossing interpreter images.
+    pub fn with_issuer(
+        issuer: &'static Issuer,
+        slots: &'a mut [GcSlot],
+        lengths: [usize; 8],
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> Result<Self> {
+        let mut gc = Self::new(slots, lengths, cancelled)?;
+        gc.trace = Some(issuer.issue().ok_or(Fault::Overflow)?);
+        Ok(gc)
     }
 }
 
@@ -273,6 +303,9 @@ impl Gc<'_> {
         if space == Space::Job {
             return self.bind_jobs(len, None);
         }
+        if space == Space::BigInt {
+            return self.bind_integers(len, None);
+        }
         self.bind_space(space, len)
     }
 
@@ -288,10 +321,7 @@ impl Gc<'_> {
         };
         self.trace = Some(key);
         *bound = Binding::Bound;
-        Ok(TraceKey {
-            plan: key.stamp(),
-            space,
-        })
+        Ok(TraceKey { plan: key, space })
     }
 
     /// A generator's request links live outside the job rows. Associate
@@ -489,6 +519,14 @@ impl Gc<'_> {
             // Integer rows have no outgoing edges.
             Binding::Bound if space != Space::BigInt => Visit::NeedsEdges,
             Binding::Bound => Visit::Visited,
+            Binding::Available | Binding::Unbound if space == Space::BigInt => {
+                // Zero has no owner. Leave nonzero rows pending so the
+                // caller can register their table before draining them.
+                if id != BigIntId::ZERO.index() {
+                    return Err(Fault::InvalidState);
+                }
+                Visit::Visited
+            }
             Binding::Available | Binding::Unbound => {
                 *bound = Binding::Unbound;
                 Visit::Visited
@@ -525,6 +563,19 @@ impl Gc<'_> {
                 }
             }
         }
+        if let Some(issuer) = self.integer_issuer {
+            let last = self
+                .lengths
+                .get(Space::BigInt.ordinal())
+                .and_then(|len| len.checked_sub(1))
+                .ok_or(Fault::InvalidState)?;
+            let last = u32::try_from(last).map_err(|_| Fault::Overflow)?;
+            let offset = self.offset(Space::BigInt, last)?;
+            let state = &self.slots.get(offset).ok_or(Fault::Capacity)?.state;
+            if !matches!(state, Visit::Planned(index) if *index == last) {
+                self.integer_destination = Some(issuer.issue().ok_or(Fault::Overflow)?);
+            }
+        }
         self.marking = false;
         Ok(())
     }
@@ -544,8 +595,37 @@ impl Gc<'_> {
         Ok(SymbolId::new(self.index(Space::Heap, id.index())?))
     }
 
+    /// Roots may be visited before the table. Reconcile their numbering
+    /// when the table joins the trace, before publishing any relocation.
+    pub fn bind_integers(&mut self, len: usize, owner: Option<BigIntSpace>) -> Result<TraceKey> {
+        if (len > 1 && owner.is_none())
+            || self.integer_source.is_some_and(|id| !id.belongs_to(owner))
+        {
+            return Err(Fault::InvalidState);
+        }
+        // Reserve the first dense slot for universal zero. A failed
+        // cancellation poll must leave enrollment open for retry.
+        self.check_bind(Space::BigInt, len)?;
+        self.index(Space::BigInt, BigIntId::ZERO.index())?;
+        let key = self.bind_space(Space::BigInt, len)?;
+        self.integer_issuer = owner.map(BigIntSpace::issuer);
+        self.integer_source = owner.map(|owner| owner.id(1));
+        Ok(key)
+    }
+
     pub fn bigint(&mut self, id: BigIntId) -> Result<BigIntId> {
-        Ok(BigIntId::new(self.index(Space::BigInt, id.index())?))
+        if id != BigIntId::ZERO
+            && self
+                .integer_source
+                .is_some_and(|source| !source.same_space(id))
+        {
+            return Err(Fault::InvalidState);
+        }
+        let index = self.index(Space::BigInt, id.index())?;
+        if id != BigIntId::ZERO {
+            self.integer_source = Some(id);
+        }
+        Ok(self.integer_destination.map_or(id, |owner| owner.id(index)))
     }
 
     pub fn key(&mut self, key: PropertyKey) -> Result<PropertyKey> {

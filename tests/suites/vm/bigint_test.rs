@@ -179,7 +179,7 @@ fn cache_integer_ranges_and_provenance() {
         let other = run(import_cache(&Local, expected, options, limits, reader)).unwrap();
         assert_eq!(
             run(realm.execute(&other)).unwrap(),
-            Value::BigInt(BigIntId::new(0))
+            Value::BigInt(BigIntId::ZERO)
         );
     }
     let mut restricted = trusted;

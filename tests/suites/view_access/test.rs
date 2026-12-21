@@ -429,10 +429,9 @@ fn property_callback_keeps_the_integer_table() {
         let mut peer = BigInts::new();
         let mut pair = |value, other| {
             let id = ready(state.integers.intern64(&Local, state.budget, value, true)).unwrap();
-            assert_eq!(
-                ready(peer.intern64(&Local, state.budget, other, true)).unwrap(),
-                id
-            );
+            let peer_id = ready(peer.intern64(&Local, state.budget, other, true)).unwrap();
+            assert_eq!(id.index(), peer_id.index());
+            assert_ne!(id, peer_id);
             Value::BigInt(id)
         };
         let bigint = pair(7, 19);
@@ -487,10 +486,9 @@ fn converted_search_keeps_its_integer_table() {
         let wide = object(&mut state, buffer, ElementType::BigInt64, None);
         let mut peer = BigInts::new();
         let id = ready(state.integers.intern64(&Local, state.budget, 7, true)).unwrap();
-        assert_eq!(
-            ready(peer.intern64(&Local, state.budget, 19, true)).unwrap(),
-            id
-        );
+        let peer_id = ready(peer.intern64(&Local, state.budget, 19, true)).unwrap();
+        assert_eq!(id.index(), peer_id.index());
+        assert_ne!(id, peer_id);
         let wanted = Value::BigInt(id);
         state.set(wide, Index::At(0), wanted).unwrap();
         let call = Call {
@@ -658,4 +656,72 @@ fn virtual_key_allocation_failure_can_retry_the_same_index() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Element equality must not read an integer table funded by another budget.
+#[test]
+fn integer_comparison_requires_its_table_payer() {
+    use jillclimb_binary::Numeric;
+    use jillclimb_policy::Fault;
+
+    let policy = Policy::default();
+    check(&policy, |views, _| {
+        let mut peer = Budget::new(&policy);
+        let mut integers = BigInts::new();
+        let id = ready(integers.intern_i128(&Local, &mut peer, -9)).unwrap();
+        let wrong = Views {
+            host: views.host,
+            budget: views.budget,
+            heap: views.heap,
+            buffers: views.buffers,
+            integers: &mut integers,
+        };
+        for n in [-9, -8] {
+            assert!(matches!(
+                wrong.same_value(Numeric::BigInt64(n), Value::BigInt(id)),
+                Err(Fault::InvalidState)
+            ));
+        }
+        let id = ready(views.integers.intern_i128(&Local, views.budget, -9)).unwrap();
+        for n in [-9, -8] {
+            assert_eq!(
+                views
+                    .same_value(Numeric::BigInt64(n), Value::BigInt(id))
+                    .unwrap(),
+                n == -9
+            );
+        }
+    });
+}
+
+/// A foreign integer must not select a local element or spend local fuel.
+#[test]
+fn integer_index_requires_its_table_payer() {
+    use jillclimb_policy::Fault;
+    use jillclimb_view_reference::index;
+
+    let policy = Policy::default();
+    check(&policy, |mut views, _| {
+        let mut peer = Budget::new(&policy);
+        let mut integers = BigInts::new();
+        let id = ready(integers.intern_i128(&Local, &mut peer, 3)).unwrap();
+        let fuel = views.budget.used(Resource::Fuel);
+        let mut wrong = Views {
+            host: views.host,
+            budget: views.budget,
+            heap: views.heap,
+            buffers: views.buffers,
+            integers: &mut integers,
+        };
+        assert!(matches!(
+            index(&mut wrong, Value::BigInt(id)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(views.budget.used(Resource::Fuel), fuel);
+        let id = ready(views.integers.intern_i128(&Local, views.budget, 3)).unwrap();
+        assert_eq!(
+            index(&mut views, Value::BigInt(id)).unwrap(),
+            Some(Index::At(3))
+        );
+    });
 }

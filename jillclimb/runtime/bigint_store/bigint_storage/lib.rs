@@ -10,12 +10,11 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 use core::ptr;
 
-use climb_identity::{Identity, Issuer, Stamp};
 use jillclimb_bigint::{BigInt, Error, Work};
 use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_policy::{Account, Budget, Fault, Host, Limit, Reservation, Resource, Stop, live};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::BigIntId;
+use jillclimb_value::{BigIntId, BigIntSpace, IntegerIssuer};
 
 /// Maximum total number of retained limbs addressable by packed end offsets.
 const MAX_LIMBS: usize = 0x7fff_ffff;
@@ -29,8 +28,6 @@ const INDEXED: u32 = 1 << 31;
 // tree. IDs occupy at most 31 bits, so each internal node can borrow the
 // high bit of one bucket until the index is complete.
 const FULL: u32 = 1 << 31;
-
-static TABLES: Issuer = Issuer::new();
 
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
@@ -90,8 +87,9 @@ impl<'a, H: BigIntHost> Scratch<'a, H> {
 /// single allocation owns both parts and any lookup index. Offsets address
 /// at most 2³¹−1 limbs.
 pub struct BigInts<H: BigIntHost> {
+    issuer: &'static IntegerIssuer,
     words: Option<Stored<H::BigIntBuffer>>,
-    owner: Option<Identity>,
+    owner: Option<BigIntSpace>,
 }
 
 /// A plan may name an ID that another table can also issue to this
@@ -105,16 +103,22 @@ pub struct IntegerTrace<'a, H: BigIntHost> {
 
 impl<H: BigIntHost> IntegerTrace<'_, H> {
     pub fn compact(self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
-        if !self.key.planned(gc) {
-            return Err(Fault::InvalidState);
-        }
-        self.table.gc_compact(gc, budget)
+        let destination = self.key.integer_destination(gc)?;
+        self.table.gc_compact(gc, budget, destination)
     }
 }
 
 impl<H: BigIntHost> BigInts<H> {
+    /// Keep this interpreter image resident until its last value retires.
     pub const fn new() -> Self {
+        Self::with_issuer(IntegerIssuer::LOCAL)
+    }
+
+    /// A host reloading interpreter code can keep its issuer resident.
+    /// Collection and retries continue to use this same issuer.
+    pub const fn with_issuer(issuer: &'static IntegerIssuer) -> Self {
         Self {
+            issuer,
             words: None,
             owner: None,
         }
@@ -156,14 +160,18 @@ impl<H: BigIntHost> BigInts<H> {
             read?;
             words.lend(|| gc.poll())?;
         }
-        let key = gc.bind(Space::BigInt, self.gc_len()?)?;
-        gc.index(Space::BigInt, 0)?;
+        let key = gc.bind_integers(self.gc_len()?, self.owner)?;
         Ok(IntegerTrace { table: self, key })
     }
 
     /// Move limbs into the live prefix without allocating a second store.
     /// Keep the full reservation until the host replaces the backing buffer.
-    fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+    fn gc_compact(
+        &mut self,
+        gc: &mut Gc<'_>,
+        budget: &mut Budget,
+        destination: Option<BigIntSpace>,
+    ) -> GcResult {
         let mut rewrite = Compaction {
             storage: &mut self.words,
             budget,
@@ -176,9 +184,9 @@ impl<H: BigIntHost> BigInts<H> {
         let old = stored.layout;
         let last = old.last.get();
         let words = stored.lend(|| rewrite.budget.poll(gc.cancellation()).map_err(Stop::fault))?;
-        if gc.mapped(Space::BigInt, last)? == Some(last) {
+        let Some(destination) = destination else {
             return Ok(());
-        }
+        };
         // Detached callback operands name the original IDs. Even a partial
         // rewrite must invalidate those stamps before moving any limbs.
         self.owner = None;
@@ -232,7 +240,7 @@ impl<H: BigIntHost> BigInts<H> {
             // bucket construction as insertion and snapshot import.
             let parts = next.split(words.get_mut(..next.size).ok_or(Fault::Capacity)?)?;
             let mut work = || gc.check_budget(rewrite.budget);
-            let view = View {
+            let view = Slots {
                 ends: parts.ends,
                 limbs: parts.limbs,
             };
@@ -246,13 +254,25 @@ impl<H: BigIntHost> BigInts<H> {
                 }
             }
         }
+        self.owner = Some(destination);
         stored.layout = next;
         rewrite.retiring = None;
         Ok(())
     }
 
-    pub const fn contains(&self, id: BigIntId) -> bool {
-        id.index() <= self.last()
+    /// Enumerate a committed integer in the current numbering.
+    pub fn id_at(&self, index: u32) -> Option<BigIntId> {
+        if index == 0 {
+            Some(BigIntId::ZERO)
+        } else if index <= self.last() {
+            Some(self.owner?.id(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn contains(&self, id: BigIntId) -> bool {
+        self.id_at(id.index()) == Some(id)
     }
 
     /// A host can narrow the arithmetic width of the packed representation.
@@ -274,6 +294,12 @@ impl<H: BigIntHost> BigInts<H> {
             return Ok(BigInt::ZERO);
         }
         self.view()?.get(id)
+    }
+
+    /// Resolve an operand for an operation funded by this budget.
+    pub fn get_for(&self, budget: &Budget, id: BigIntId) -> Result<BigInt<'_>, Fault<H::Error>> {
+        self.check_account(budget)?;
+        self.get(id)
     }
 
     /// The low 64 bits for typed-array and data-view writes.
@@ -347,7 +373,7 @@ impl<H: BigIntHost> BigInts<H> {
     /// different table can use the same payer and the same integer IDs.
     pub fn suspend<T>(&mut self, state: T) -> Result<PendingIntegers<T>, Fault<H::Error>> {
         Ok(PendingIntegers {
-            owner: self.identity()?.stamp(),
+            owner: self.identity()?,
             state,
         })
     }
@@ -361,11 +387,11 @@ impl<H: BigIntHost> BigInts<H> {
         })
     }
 
-    fn identity(&mut self) -> Result<Identity, Fault<H::Error>> {
+    fn identity(&mut self) -> Result<BigIntSpace, Fault<H::Error>> {
         match self.owner {
             Some(identity) => Ok(identity),
             None => {
-                let fresh = TABLES.issue().ok_or(Fault::Overflow)?;
+                let fresh = self.issuer.issue().ok_or(Fault::Overflow)?;
                 self.owner = Some(fresh);
                 Ok(fresh)
             }
@@ -428,8 +454,9 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(Fault::InvalidState);
         }
         Ok(Prepared {
+            id,
             host,
-            pending: Pending::Existing { table: self, id },
+            pending: Pending::Existing { table: self },
             guard: budget.reserve(host, live::MemoryBytes, 0)?,
         })
     }
@@ -445,7 +472,7 @@ impl<H: BigIntHost> BigInts<H> {
         self.check_account(budget)?;
         budget.charge_fuel(host, 1).await?;
         let search = if value.limbs().is_empty() {
-            Search::Found(BigIntId::new(0))
+            Search::Found(0)
         } else {
             let (view, index) = Fuel::new(host, budget).inspect(self.parts())?;
             // Poll in place. Moving the nested search and reindex futures
@@ -455,7 +482,9 @@ impl<H: BigIntHost> BigInts<H> {
                 .map_err(Fault::widen)?
         };
         match search {
-            Search::Found(id) => self.existing(host, budget, id),
+            Search::Found(index) => {
+                self.existing(host, budget, self.id_at(index).ok_or(Fault::InvalidState)?)
+            }
             Search::Vacant(vacant) => pin!(self.insert(host, budget, vacant)).await,
         }
     }
@@ -477,6 +506,7 @@ impl<H: BigIntHost> BigInts<H> {
             .used()
             .checked_add(value.limbs().len())
             .ok_or(Fault::Overflow)?;
+        let id = self.identity()?.id(last.get());
         let word = encode(used, value.negative())?;
         let mut next = Layout::new(last, used, last.get() > u32::BITS)?;
         // Decide before splitting the exclusive borrow. Append owns the
@@ -499,6 +529,7 @@ impl<H: BigIntHost> BigInts<H> {
                     .await
                     .map_err(Fault::widen)?;
                 return Ok(Prepared {
+                    id,
                     host,
                     pending: Pending::Append { buffer, next, slot },
                     guard: budget.reserve(host, live::MemoryBytes, 0)?,
@@ -520,6 +551,7 @@ impl<H: BigIntHost> BigInts<H> {
         let replacement =
             pin!(table.rebuild(host, &mut guard, replacement, next, word, value)).await?;
         Ok(Prepared {
+            id,
             host,
             pending: Pending::Replace {
                 table,
@@ -578,6 +610,7 @@ impl<H: BigIntHost> BigInts<H> {
         W: Writer,
     {
         self.check_account(out.budget())?;
+        out.bind_integers(self.owner)?;
         out.begin("bigints")?;
         let last = self.last();
         let packed = match &self.words {
@@ -601,9 +634,9 @@ impl<H: BigIntHost> BigInts<H> {
             out.named_u32("last_and_index_flag", packed)?;
         }
         out.named_size("used", self.used())?;
-        let view = self.view()?;
+        let (view, _) = self.parts()?;
         for index in 1..=last {
-            let value = view.get(BigIntId::new(index))?;
+            let value = view.get(index)?;
             out.begin("bigint")?;
             out.named_flag("negative", value.negative())?;
             out.named_size("limb_count", value.limbs().len())?;
@@ -618,6 +651,8 @@ impl<H: BigIntHost> BigInts<H> {
     /// Validate lengths, canonical magnitudes and uniqueness before publishing
     /// IDs for cross-references. Large compact tables need one temporary word
     /// per entry since they have no buckets to lend to the uniqueness check.
+    /// The decoder supplies a fresh numbering. Its issuing image must stay
+    /// resident until the restored table and its values have retired.
     pub async fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
@@ -626,6 +661,7 @@ impl<H: BigIntHost> BigInts<H> {
     where
         R: Reader,
     {
+        let owner = input.claim_integers()?;
         input.begin("bigints")?;
         let mut packed = input.named_u32("last_and_index_flag")?;
         let spare = if packed == INDEXED && !input.legacy_gc() {
@@ -698,7 +734,7 @@ impl<H: BigIntHost> BigInts<H> {
             // Small tables never grow an index and may have no spare credit.
             pin!(parts.index(&mut tick)).await
         } else {
-            let view = View {
+            let view = Slots {
                 ends: parts.ends,
                 limbs: parts.limbs,
             };
@@ -720,7 +756,8 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(SnapshotError::Invalid);
         }
         let store = Self {
-            owner: None,
+            issuer: owner.issuer(),
+            owner: Some(owner),
             words: Some(Stored {
                 buffer,
                 account: guard.account().ok_or(Fault::Overflow)?,
@@ -736,14 +773,17 @@ impl<H: BigIntHost> BigInts<H> {
     /// Borrow existing integers without granting storage or interning access.
     pub fn view(&self) -> Result<View<'_>, Fault<H::Error>> {
         let (view, _) = self.parts()?;
-        Ok(view)
+        Ok(View {
+            slots: view,
+            owner: self.owner,
+        })
     }
 
-    fn parts(&self) -> Result<(View<'_>, &[u32]), Fault<H::Error>> {
+    fn parts(&self) -> Result<(Slots<'_>, &[u32]), Fault<H::Error>> {
         match &self.words {
             Some(words) => words.layout.parts(words.read()?),
             None => Ok((
-                View {
+                Slots {
                     ends: &[],
                     limbs: &[],
                 },
@@ -761,7 +801,7 @@ impl<H: BigIntHost> Default for BigInts<H> {
 
 /// A borrowed table that can rejoin suspended readers after reentry.
 pub struct BoundView<'a> {
-    owner: Identity,
+    owner: BigIntSpace,
     view: View<'a>,
 }
 
@@ -772,7 +812,7 @@ impl<'a> BoundView<'a> {
 
     pub const fn suspend<T>(&self, state: T) -> PendingIntegers<T> {
         PendingIntegers {
-            owner: self.owner.stamp(),
+            owner: self.owner,
             state,
         }
     }
@@ -785,7 +825,7 @@ impl<'a> BoundView<'a> {
 /// Only the issuing integer table may interpret these saved operands.
 #[derive(Clone, Copy)]
 pub struct PendingIntegers<T> {
-    owner: Stamp,
+    owner: BigIntSpace,
     state: T,
 }
 
@@ -797,8 +837,8 @@ impl<T> PendingIntegers<T> {
         self.check(integers.owner.ok_or(Fault::InvalidState)?)
     }
 
-    fn check<E>(self, owner: Identity) -> Result<T, Fault<E>> {
-        if !owner.matches(&TABLES, self.owner) {
+    fn check<E>(self, owner: BigIntSpace) -> Result<T, Fault<E>> {
+        if owner != self.owner {
             return Err(Fault::InvalidState);
         }
         Ok(self.state)
@@ -815,6 +855,7 @@ impl<T: fmt::Debug> fmt::Debug for PendingIntegers<T> {
 /// compare-and-exchange releases the replacement and preserves existing IDs.
 #[must_use]
 pub struct Prepared<'a, H: BigIntHost> {
+    id: BigIntId,
     host: &'a H,
     pending: Pending<'a, H>,
     guard: Reservation<'a>,
@@ -822,11 +863,7 @@ pub struct Prepared<'a, H: BigIntHost> {
 
 impl<H: BigIntHost> Prepared<'_, H> {
     const fn id(&self) -> BigIntId {
-        match &self.pending {
-            Pending::Existing { id, .. } => *id,
-            Pending::Append { next, .. } => BigIntId::new(next.last.get()),
-            Pending::Replace { words, .. } => BigIntId::new(words.layout.last.get()),
-        }
+        self.id
     }
 
     /// Retire temporary limbs while the result is still provisional. A
@@ -885,7 +922,9 @@ impl<H: BigIntHost> Prepared<'_, H> {
                 }
             }
             Pending::Append { buffer, next, slot } => {
-                next.parts(payer.inspect(buffer.read())?)?.0.get(id)?;
+                next.parts(payer.inspect(buffer.read())?)?
+                    .0
+                    .get(id.index())?;
                 let parts = next.split(buffer.write(&mut payer)?)?;
                 let entry = parts.slots.get_mut(slot).ok_or(Fault::Capacity)?;
                 if *entry != 0 {
@@ -918,7 +957,6 @@ impl<H: BigIntHost> Prepared<'_, H> {
 enum Pending<'a, H: BigIntHost> {
     Existing {
         table: &'a BigInts<H>,
-        id: BigIntId,
     },
     Append {
         buffer: &'a mut Stored<H::BigIntBuffer>,
@@ -1035,16 +1073,30 @@ impl Location {
 /// Read-only access to a realm's integer table. Each lookup checks its ID,
 /// offsets and canonical magnitude before returning a borrowed integer.
 pub struct View<'a> {
-    ends: &'a [u32],
-    limbs: &'a [u32],
+    owner: Option<BigIntSpace>,
+    slots: Slots<'a>,
 }
 
 impl<'a> View<'a> {
     pub fn get<E>(&self, id: BigIntId) -> Result<BigInt<'a>, Fault<E>> {
-        if id.index() == 0 {
+        if !id.belongs_to(self.owner) {
+            return Err(Fault::InvalidState);
+        }
+        self.slots.get(id.index())
+    }
+}
+
+struct Slots<'a> {
+    ends: &'a [u32],
+    limbs: &'a [u32],
+}
+
+impl<'a> Slots<'a> {
+    fn get<E>(&self, id: u32) -> Result<BigInt<'a>, Fault<E>> {
+        if id == 0 {
             return Ok(BigInt::ZERO);
         }
-        let index = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
+        let index = usize::try_from(id).map_err(|_| Fault::Overflow)?;
         let (&last, prior) = self
             .ends
             .get(..index)
@@ -1068,9 +1120,8 @@ impl<'a> View<'a> {
         if slots.is_empty() {
             let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
             for index in 1..=last {
-                let id = BigIntId::new(index);
-                if pin!(self.get(id)?.compare(value, tick)).await? == Ordering::Equal {
-                    return Ok(Search::Found(id));
+                if pin!(self.get(index)?.compare(value, tick)).await? == Ordering::Equal {
+                    return Ok(Search::Found(index));
                 }
             }
             return Ok(Search::Vacant(Vacant { value, slot: 0 }));
@@ -1083,9 +1134,8 @@ impl<'a> View<'a> {
             if index == 0 {
                 return Ok(Search::Vacant(Vacant { value, slot }));
             }
-            let id = BigIntId::new(index);
-            if pin!(self.get(id)?.compare(value, tick)).await? == Ordering::Equal {
-                return Ok(Search::Found(id));
+            if pin!(self.get(index)?.compare(value, tick)).await? == Ordering::Equal {
+                return Ok(Search::Found(index));
             }
             slot = slot.checked_add(1).ok_or(Fault::Overflow)? & mask;
         }
@@ -1107,7 +1157,7 @@ impl<'a> View<'a> {
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
         }
-        let value = |id| self.get::<Infallible>(BigIntId::new(id));
+        let value = |id| self.get::<Infallible>(id);
         let width = |id| value(id).map(|n| n.limbs().len());
         jillclimb_index_sort::sort(
             order,
@@ -1176,7 +1226,7 @@ impl<'a> View<'a> {
         let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
         let mask = slots.len().checked_sub(1).ok_or(Fault::Capacity)?;
         for index in 1..=last {
-            let value = self.get(BigIntId::new(index))?;
+            let value = self.get(index)?;
             let home = pin!(bucket(value, mask, tick)).await?;
             place(slots, home, index, tick)?;
         }
@@ -1189,7 +1239,7 @@ impl<'a> View<'a> {
 }
 
 enum Search<'a> {
-    Found(BigIntId),
+    Found(u32),
     Vacant(Vacant<'a>),
 }
 
@@ -1246,14 +1296,14 @@ impl Layout {
             .ok_or(Fault::Overflow)
     }
 
-    fn parts<E>(self, words: &[u32]) -> Result<(View<'_>, &[u32]), Fault<E>> {
+    fn parts<E>(self, words: &[u32]) -> Result<(Slots<'_>, &[u32]), Fault<E>> {
         let ends = words.get(..self.count()?).ok_or(Fault::Capacity)?;
         let limbs = words
             .get(self.start..self.slots)
             .and_then(|words| words.get(..self.used))
             .ok_or(Fault::Capacity)?;
         let slots = words.get(self.slots..self.size).ok_or(Fault::Capacity)?;
-        Ok((View { ends, limbs }, slots))
+        Ok((Slots { ends, limbs }, slots))
     }
 
     fn split<E>(self, words: &mut [u32]) -> Result<Parts<'_>, Fault<E>> {
@@ -1313,7 +1363,7 @@ impl Parts<'_> {
             tick.step().await?;
             *dest = 0;
         }
-        let view = View {
+        let view = Slots {
             ends: self.ends,
             limbs: self.limbs,
         };
@@ -1322,8 +1372,8 @@ impl Parts<'_> {
                 .map_err(|_| Fault::Overflow)?
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
-            let value = view.get(BigIntId::new(index))?;
-            let previous = View {
+            let value = view.get(index)?;
+            let previous = Slots {
                 ends: view.ends.get(..prior).ok_or(Fault::Capacity)?,
                 limbs: view.limbs,
             };

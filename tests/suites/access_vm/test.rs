@@ -1051,11 +1051,12 @@ fn assignment_key_keeps_the_receiver() {
     assert!(property.is_none(), "{property:?}");
     assert!(matches!(wrong, Err(Fault::InvalidState)));
     assert_eq!(spent, after);
-    // Equal integer IDs under one payer do not identify the same property.
+    // Equal integer slots under one payer do not identify the same property.
     let first = ready(ints.intern64(&Local, &mut budget, 21, false)).unwrap();
     let mut other_table = BigInts::new();
     let second = ready(other_table.intern64(&Local, &mut budget, 42, false)).unwrap();
-    assert_eq!(first, second);
+    assert_eq!(first.index(), second.index());
+    assert_ne!(first, second);
     let fuel = budget.used(Resource::Fuel);
     let swapped = ready(resume(
         &Local,

@@ -24,7 +24,9 @@ pub const ORDER: ByteOrder = ByteOrder::Little;
 /// together across observable guest conversions. Bounds remain live.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingElement {
-    object: PendingGetter<Target>,
+    heap: PendingGetter<()>,
+    integers: Option<PendingIntegers<()>>,
+    object: ObjectId,
     element: ElementType,
 }
 
@@ -37,14 +39,16 @@ impl PendingElement {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let target = if element.is_bigint() {
+        let integers = if element.is_bigint() {
             state.integers.check_account(state.budget)?;
-            Target::BigInt(state.integers.suspend(object)?)
+            Some(state.integers.suspend(())?)
         } else {
-            Target::Number(object)
+            None
         };
         Ok(Self {
-            object: state.heap.suspend_getter(target)?,
+            heap: state.heap.suspend_getter(())?,
+            integers,
+            object,
             element,
         })
     }
@@ -60,20 +64,13 @@ impl PendingElement {
         // An unallocated replacement has no payer to distinguish it.
         state.heap.check_buffers(state.buffers)?;
         state.buffers.check_payer(state.budget)?;
-        match self.object.enter(state.heap)? {
-            Target::Number(object) => Ok(object),
-            Target::BigInt(pending) => {
-                state.integers.check_account(state.budget)?;
-                pending.enter(state.integers)
-            }
+        self.heap.enter(state.heap)?;
+        if let Some(pending) = self.integers {
+            state.integers.check_account(state.budget)?;
+            pending.enter(state.integers)?;
         }
+        Ok(self.object)
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Target {
-    Number(ObjectId),
-    BigInt(PendingIntegers<ObjectId>),
 }
 
 /// A branded unsigned byte view. Its bounds can change across guest calls.
@@ -401,18 +398,16 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
     /// Compare an element without interning a new integer or narrowing
     /// the comparison operand modulo the element width.
     pub fn same_value(&self, actual: Numeric, wanted: Value) -> Result<bool, Fault<H::Error>> {
-        let (bits, negative) = match actual {
+        let actual = match actual {
             Numeric::Number(n) => return Ok(Value::Number(n).same_value(wanted)),
-            Numeric::BigInt64(n) => (n.cast_unsigned(), n < 0),
-            Numeric::BigUint64(n) => (n, false),
+            Numeric::BigInt64(n) => i128::from(n),
+            Numeric::BigUint64(n) => i128::from(n),
         };
         let Value::BigInt(id) = wanted else {
             return Ok(false);
         };
-        let integer = self.integers.get(id)?;
-        Ok(integer.negative() == negative
-            && integer.limbs().len() <= 2
-            && self.integers.bits64(id)? == bits)
+        let integer = self.integers.get_for(self.budget, id)?;
+        Ok(integer.as_i128() == Some(actual))
     }
 
     /// Coerce directly into one little-endian element. Both input slots

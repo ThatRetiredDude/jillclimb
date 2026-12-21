@@ -322,7 +322,7 @@ fn close_on_consumer_failure() {
 fn bigint_key() {
     let mut t = Test::new();
     let value = Value::Object(t.result);
-    let integer = Value::BigInt(jillclimb_value::BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let format = t.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
     let r = t.begin(ObjectMethod::GroupBy);
     let r = requested(

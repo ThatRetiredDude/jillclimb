@@ -236,7 +236,7 @@ fn temporary_views() {
                 Err(Fault::Capacity)
             );
             *host.next.lock().unwrap() = change;
-            let zero = BigIntId::new(0);
+            let zero = BigIntId::ZERO;
             assert_eq!(
                 ready(compare(
                     &host,
@@ -248,7 +248,7 @@ fn temporary_views() {
                 Err(Fault::Capacity)
             );
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert!(!store.contains(BigIntId::new(1)));
+            assert!(store.id_at(1).is_none());
         }
         let n = ready(from_string(&host, &mut budget, &mut store, &digits))
             .unwrap()
@@ -267,7 +267,7 @@ fn operand_view_survives_scratch_request() {
     let eight = ready(store.intern64(&host, &mut budget, 8, false)).unwrap();
     host.redirect_on_request.store(true, Ordering::Relaxed);
     let truncated = ready(truncate(&host, &mut budget, &mut store, eight, 3, false));
-    assert_eq!(truncated, Ok(Ok(BigIntId::new(0))));
+    assert_eq!(truncated, Ok(Ok(BigIntId::ZERO)));
     assert_eq!(store.bits64(eight), Err(Fault::Capacity));
 }
 
@@ -293,7 +293,7 @@ fn retained_views() {
                     Err(Fault::Capacity)
                 );
                 assert_eq!(store.bits64(id), Ok(7));
-                assert!(!store.contains(BigIntId::new(2)));
+                assert!(store.id_at(2).is_none());
                 assert_eq!(budget.used(Resource::MemoryBytes), used);
                 *host.next.lock().unwrap() = Some((change, delta));
                 let mut copy = stream.clone();
@@ -306,12 +306,14 @@ fn retained_views() {
         }
         assert_eq!(
             ready(store.intern64(&host, &mut budget, 8, false)),
-            Ok(BigIntId::new(2))
+            Ok(store.id_at(2).unwrap())
         );
         let (mut input, mut target) =
             Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
         let restored = ready(BigInts::read_snapshot(&host, &mut target, &mut input)).unwrap();
         input.finish().unwrap();
+        assert!(!restored.contains(id));
+        let id = restored.id_at(id.index()).unwrap();
         assert_eq!(restored.bits64(id), Ok(7));
         assert_eq!(target.used(Resource::MemoryBytes), used);
     }
@@ -334,11 +336,11 @@ fn provisional_views() {
                 Err(Fault::Capacity)
             );
             assert_eq!(store.bits64(id), Ok(7));
-            assert!(!store.contains(BigIntId::new(2)));
+            assert!(store.id_at(2).is_none());
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
         }
         let staged = ready(store.prepare64(&host, &mut budget, 8, false)).unwrap();
-        assert_eq!(staged.commit_if(|| true), Ok(Some(BigIntId::new(2))));
+        assert_eq!(staged.commit_if(|| true), Ok(Some(store.id_at(2).unwrap())));
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
     }
 }
@@ -364,7 +366,7 @@ fn changed_retained_extent_prevents_publication() {
             assert_eq!(retry.commit(|| destination = 8), Ok(id));
             assert_eq!(destination, 8);
             assert_eq!(store.bits64(id), Ok(7));
-            assert!(!store.contains(BigIntId::new(2)));
+            assert!(store.id_at(2).is_none());
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
         }
     }
@@ -383,7 +385,7 @@ fn bind_appended_and_restored_words() {
             ready(store.intern64(&host, &mut budget, 7, false)),
             Err(Fault::Capacity)
         );
-        assert!(!store.contains(BigIntId::new(1)));
+        assert!(store.id_at(1).is_none());
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
 
         host.redirect.store(0, Ordering::Relaxed);
@@ -407,6 +409,8 @@ fn bind_appended_and_restored_words() {
             Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
         let restored = ready(BigInts::read_snapshot(&host, &mut target, &mut input)).unwrap();
         input.finish().unwrap();
+        assert!(!restored.contains(id));
+        let id = restored.id_at(id.index()).unwrap();
         assert_eq!(restored.bits64(id), Ok(7));
         host.redirect.store(2, Ordering::Relaxed);
         assert_eq!(restored.bits64(id), Err(Fault::Capacity));
@@ -435,12 +439,12 @@ fn staged_writes_require_both_backings() {
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
 
             host.redirect.store(0, Ordering::Relaxed);
-            assert!(!store.contains(BigIntId::new(2)));
+            assert!(store.id_at(2).is_none());
             assert_eq!(store.bits64(id), Ok(7));
         }
         assert_eq!(ready(store.intern64(&host, &mut budget, 7, false)), Ok(id));
         let next = ready(store.intern64(&host, &mut budget, 8, false)).unwrap();
-        assert_eq!(next, BigIntId::new(2));
+        assert_eq!(next, store.id_at(2).unwrap());
         assert_eq!(store.bits64(next), Ok(8));
     }
 }
@@ -482,7 +486,7 @@ fn cancelled_number_conversion() {
     assert_eq!(result, Err(Fault::Cancelled));
     assert_eq!(budget.used(Resource::MemoryBytes), charged);
     assert_eq!(store.bits64(old).unwrap(), 19);
-    assert!(!store.contains(BigIntId::new(2)));
+    assert!(store.id_at(2).is_none());
     host.stop.store(false, Ordering::Relaxed);
     assert_eq!(budget.check(&host), Err(Fault::Cancelled));
 }
@@ -507,14 +511,15 @@ fn redirected_number_conversion() {
     assert_eq!(budget.used(Resource::MemoryBytes), charged);
     assert_eq!(store.bits64(old).unwrap(), 7);
     host.redirect.store(0, Ordering::Relaxed);
-    let next = BigIntId::new(2);
-    assert!(!store.contains(next));
+
+    assert!(store.id_at(2).is_none());
     let retry = ready(jillclimb_bigint_ops::from_number(
         &host,
         &mut budget,
         &mut store,
         47.0,
     ));
+    let next = store.id_at(2).unwrap();
     assert_eq!(retry, Ok(Some(next)));
     assert_eq!(store.bits64(next).unwrap(), 47);
 }
@@ -542,7 +547,7 @@ fn cancelled_dependent_write() {
     assert_eq!(destination, 0);
     assert!(!called);
     assert_eq!(result, Err(Fault::Cancelled));
-    assert!(!store.contains(BigIntId::new(1)));
+    assert!(store.id_at(1).is_none());
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
 
@@ -572,7 +577,7 @@ fn cancelled_width_conversion() {
         assert_eq!(result, Err(Fault::Cancelled));
         assert_eq!(budget.used(Resource::MemoryBytes), charged);
         assert_eq!(store.bits64(old).unwrap(), 47);
-        assert!(!store.contains(BigIntId::new(2)));
+        assert!(store.id_at(2).is_none());
     }
 }
 
@@ -585,10 +590,10 @@ fn replacement_unwind() {
         let mut budget = Budget::new(&policy);
         let mut store = BigInts::new();
         let id = ready(store.intern64(&host, &mut budget, 7, false)).unwrap();
-        let next = BigIntId::new(2);
+
         let staged = ready(store.prepare64(&host, &mut budget, 8, false)).unwrap();
         catch_unwind(AssertUnwindSafe(|| staged.commit(|| panic!("publisher")))).unwrap_err();
-        assert!(!store.contains(next));
+        assert!(store.id_at(2).is_none());
         assert_eq!(store.bits64(id), Ok(7));
         assert_eq!(budget.used(Resource::MemoryBytes), 8);
 
@@ -596,6 +601,7 @@ fn replacement_unwind() {
         host.fail_retire.store(true, Ordering::Relaxed);
         catch_unwind(AssertUnwindSafe(|| staged.commit(|| {}))).unwrap_err();
         assert_eq!(store.bits64(id), Ok(7));
+        let next = store.id_at(2).unwrap();
         assert_eq!(store.bits64(next), Ok(8));
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
         assert_eq!(
@@ -633,11 +639,11 @@ fn a_stopped_writer_cannot_publish() {
         let host = Services::default();
         let mut budget = Budget::new(&Policy::permissive());
         let mut store = BigInts::new();
-        let first = BigIntId::new(1);
+
         if seed {
             assert_eq!(
                 ready(store.intern(&host, &mut budget, BigInt::ONE)),
-                Ok(first)
+                Ok(store.id_at(1).unwrap())
             );
         }
         let retained = budget.used(Resource::MemoryBytes);
@@ -653,15 +659,15 @@ fn a_stopped_writer_cannot_publish() {
             Err(Error::Interrupted(Fault::Cancelled))
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), retained);
-        assert_eq!(store.contains(first), seed);
-        assert!(!store.contains(BigIntId::new(2)));
+        assert_eq!(store.id_at(1).is_some(), seed);
+        assert!(store.id_at(2).is_none());
         let mut fresh = Budget::new(&Policy::permissive());
         let retry = ready(store.intern(&host, &mut fresh, BigInt::ONE));
         if seed {
             assert_eq!(retry, Err(Fault::InvalidState));
-            assert_eq!(store.get(first).unwrap().limbs(), [1]);
+            assert_eq!(store.get(store.id_at(1).unwrap()).unwrap().limbs(), [1]);
         } else {
-            assert_eq!(retry, Ok(first));
+            assert_eq!(retry, Ok(store.id_at(1).unwrap()));
         }
     }
 }
@@ -691,8 +697,11 @@ fn cancelled_old_backing() {
         host.stop.store(false, Ordering::Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
         assert_eq!(budget.used(Resource::MemoryBytes), live);
-        assert_eq!(table.bits64(BigIntId::new(count)), Ok(u64::from(count)));
-        assert!(!table.contains(BigIntId::new(count + 1)));
+        assert_eq!(
+            table.bits64(table.id_at(count).unwrap()),
+            Ok(u64::from(count))
+        );
+        assert!(table.id_at(count + 1).is_none());
     }
 }
 
@@ -719,7 +728,10 @@ fn stopped_damaged_lookup() {
         let next = length + 1;
         let failed = ready(store.intern64(&host, &mut budget, u64::from(next), false));
         host.retained.store(0, Ordering::Relaxed);
-        assert_eq!(store.bits64(BigIntId::new(length)), Ok(u64::from(length)));
+        assert_eq!(
+            store.bits64(store.id_at(length).unwrap()),
+            Ok(u64::from(length))
+        );
         assert!(!host.cancelled());
         assert_eq!(
             ready(store.intern64(&host, &mut budget, u64::from(next), false)),
@@ -727,7 +739,7 @@ fn stopped_damaged_lookup() {
         );
         assert_eq!(failed, Err(Fault::Cancelled));
         assert_eq!(budget.used(Resource::MemoryBytes), live);
-        assert!(!store.contains(BigIntId::new(next)));
+        assert!(store.id_at(next).is_none());
     }
 }
 
@@ -812,7 +824,7 @@ fn stopped_operand_cannot_return_or_throw() {
                     &mut store,
                     jillclimb_bytecode::NumericOp::Divide,
                     id,
-                    BigIntId::new(0),
+                    BigIntId::ZERO,
                 ))
             } else {
                 ready(jillclimb_bigint_ops::unary(

@@ -1,11 +1,13 @@
 //! Flat ECMAScript values. Numeric IDs name slots in one running instance.
 //!
-//! Guest IDs carry no owner or service grant. Keep them with the issuing
+//! IDs grant no authority. Nonzero integers also identify their table. Keep them with the issuing
 //! instance. Collection can move or reuse a slot. Use owned handles to keep
 //! host references across executions and snapshots.
 #![no_std]
 
 use core::num::NonZeroU32;
+
+pub use jillclimb_integer_id::{BigIntId, BigIntSpace, IntegerCounter, IntegerIssuer};
 
 /// Rust equality compares storage identities and uses Rust floating point
 /// equality. ECMAScript comparisons also depend on the contents of the heap
@@ -205,19 +207,6 @@ impl StringId {
 pub struct SymbolId(u32);
 
 impl SymbolId {
-    pub const fn new(index: u32) -> Self {
-        Self(index)
-    }
-
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct BigIntId(u32);
-
-impl BigIntId {
     pub const fn new(index: u32) -> Self {
         Self(index)
     }

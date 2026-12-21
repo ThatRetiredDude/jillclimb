@@ -21,7 +21,7 @@ use jillclimb_property::Descriptor;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_typed_array::{DataView, TypedArray};
 use jillclimb_value::{
-    BigIntId, ExportId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
+    ExportId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
 };
 
 pub use jillclimb_for_in::KeyRole;
@@ -989,7 +989,10 @@ where
         ObjectKind::PromiseFunction(function) => {
             write_tagged(out, 15, |out| function.write_snapshot(out))
         }
-        ObjectKind::BigInt(id) => write_words(out, 16, [("boxed_bigint_id", id.index())]),
+        ObjectKind::BigInt(id) => {
+            let index = out.integer_index(id)?;
+            write_words(out, 16, [("boxed_bigint_id", index)])
+        }
         ObjectKind::RegExp {
             source,
             flags,
@@ -1252,11 +1255,7 @@ where
             jillclimb_jobs::Function::read_snapshot,
             ObjectKind::PromiseFunction,
         ),
-        16 => read_as(
-            input,
-            |input| input.named_u32("boxed_bigint_id"),
-            |id| ObjectKind::BigInt(BigIntId::new(id)),
-        ),
+        16 => read_as(input, Decoder::boxed_integer, ObjectKind::BigInt),
         17 | 104 => read_pair(
             input,
             "source_id",

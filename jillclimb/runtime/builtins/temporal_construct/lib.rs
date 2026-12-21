@@ -13,7 +13,7 @@ use jillclimb_intrinsic::{Builtin, InstantMethod};
 use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_temporal::{Calendar, Date, DateTime, Instant, Slots, Time};
-use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer, Operand};
+use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer};
 use jillclimb_value::{ObjectId, Value};
 
 /// A partial list of constructor inputs, or a finished value awaiting its
@@ -81,7 +81,7 @@ impl Input {
         Ok(Self::Components(Components {
             target,
             kind,
-            fields: core::array::from_fn(|i| Operand::new(call.arg(i))),
+            fields: core::array::from_fn(|i| Component::new(call.arg(i))),
             next: 0,
             calendar: Calendar::Iso,
         }))
@@ -98,12 +98,71 @@ enum Kind {
     Duration,
 }
 
+/// Numeric components and bare calendar names both reject `BigInt`. Preserve
+/// the type until the field's turn so earlier coercions can still run.
+#[derive(Clone, Copy, Debug)]
+struct Component(Packed);
+
+impl Component {
+    const fn new(value: Value) -> Self {
+        Self(match value {
+            Value::Undefined => Packed::Undefined,
+            Value::Null => Packed::Null,
+            Value::Boolean(v) => Packed::Boolean(v),
+            Value::Number(v) => Packed::Number(Unaligned(v)),
+            Value::Object(v) => Packed::Object(Unaligned(v)),
+            Value::String(v) => Packed::String(Unaligned(v)),
+            Value::Symbol(v) => Packed::Symbol(Unaligned(v)),
+            Value::BigInt(_) => Packed::BigInt,
+        })
+    }
+
+    const fn get(self) -> Value {
+        match self.0 {
+            Packed::Undefined => Value::Undefined,
+            Packed::Null => Value::Null,
+            Packed::Boolean(v) => Value::Boolean(v),
+            Packed::Number(v) => Value::Number(v.0),
+            Packed::Object(v) => Value::Object(v.0),
+            Packed::String(v) => Value::String(v.0),
+            Packed::Symbol(v) => Value::Symbol(v.0),
+            Packed::BigInt => Value::BigInt(jillclimb_value::BigIntId::ZERO),
+        }
+    }
+
+    const fn number(self) -> Option<f64> {
+        if let Packed::Number(v) = self.0 {
+            Some(v.0)
+        } else {
+            None
+        }
+    }
+}
+
+// Keep the typed ID or number inline, with one byte of tag per field.
+// Copy the payload out by value, never borrow the unaligned member.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+struct Unaligned<T: Copy>(T);
+
+#[derive(Clone, Copy, Debug)]
+enum Packed {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(Unaligned<f64>),
+    Object(Unaligned<ObjectId>),
+    String(Unaligned<jillclimb_value::StringId>),
+    Symbol(Unaligned<jillclimb_value::SymbolId>),
+    BigInt,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Components {
     target: ObjectId,
     // Numeric conversions overwrite their operand in place, leaving each
     // unread component intact when coercion invokes guest code.
-    fields: [Operand; 10],
+    fields: [Component; 10],
     next: u8,
     kind: Kind,
     calendar: Calendar,
@@ -338,7 +397,7 @@ where
                     .fields
                     .get_mut(usize::from(state.next))
                     .ok_or(Fault::InvalidState)? =
-                    Operand::new(Value::Number(cx.integer(value, conversion)?));
+                    Component::new(Value::Number(cx.integer(value, conversion)?));
                 state.advance()?;
             }
         }
@@ -395,7 +454,7 @@ fn unsigned(n: f64) -> Option<u32> {
     Some(jillclimb_binary::to_uint32(n))
 }
 
-fn date(year: Operand, month: Operand, day: Operand) -> Option<Date> {
+fn date(year: Component, month: Component, day: Component) -> Option<Date> {
     let y = year.number()?;
     if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&y) {
         return None;

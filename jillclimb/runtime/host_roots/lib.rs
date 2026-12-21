@@ -16,13 +16,14 @@ use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use jillclimb_gc::Gc;
+use jillclimb_integer_id::{IntegerBank, IntegerSlot};
 use jillclimb_policy::{Account, Budget, Fault, Host, Resource};
 use jillclimb_realm_lease::Lock;
 use jillclimb_snapshot::{
     CapturedCheckpoint, Decoder, Encoder, Reader, RootBinding, RootIssuer, RootKey, RootStamp,
     SnapshotError, Writer,
 };
-use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_snapshot::HandleId;
 
@@ -145,20 +146,20 @@ impl<'a, 'h, 'g, H: RootHost> RootTrace<'a, 'h, 'g, H> {
         if self.gc.marking() {
             return Err(Fault::InvalidState);
         }
-        self.lease.0.trace(self.gc)?;
-        Ok(StagedRoots(self))
+        let bank = self.lease.0.trace(self.gc)?;
+        Ok(StagedRoots(self, bank))
     }
 }
 
 /// Dropping this permit abandons the staged bank. Only commit exposes it.
 #[must_use]
-pub struct StagedRoots<'a, 'h, 'g, H: RootHost>(RootTrace<'a, 'h, 'g, H>);
+pub struct StagedRoots<'a, 'h, 'g, H: RootHost>(RootTrace<'a, 'h, 'g, H>, IntegerBank);
 
 impl<'a, 'g, H: RootHost> StagedRoots<'a, '_, 'g, H> {
     pub fn commit(self) -> jillclimb_gc::Result<&'a mut Gc<'g>> {
         let RootTrace { lease, gc } = self.0;
         lease.0.locked(|t| {
-            t.current = t.current.other();
+            t.current = t.current.other(self.1);
             t.legacy_slots = 0;
             Ok(())
         })?;
@@ -211,7 +212,7 @@ impl<'h, H: RootHost> Roots<'h, H> {
             issuer,
             active: AtomicU8::new(0),
             table: H::Lock::occupied(Table {
-                current: Side::First,
+                current: Side::First(IntegerBank::EMPTY),
                 stamp,
                 claims_changed: false,
                 slots: None,
@@ -362,7 +363,8 @@ impl<'h, H: RootHost> Roots<'h, H> {
         Ok(RootLease(self))
     }
 
-    fn trace(&self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+    fn trace(&self, gc: &mut Gc<'_>) -> jillclimb_gc::Result<IntegerBank> {
+        let mut bank = IntegerBank::EMPTY;
         let (len, current, mut order) = self.locked(|t| {
             if gc.marking() {
                 t.pack()?;
@@ -373,7 +375,7 @@ impl<'h, H: RootHost> Roots<'h, H> {
             gc.check()?;
             let (id, old) = self.locked(|t| t.at(i).map(|slot| (slot.id, slot.stored)))?;
             order.admit(id)?;
-            let staged = old.trace(gc, current)?;
+            let staged = old.trace(gc, current, &mut bank)?;
             if !gc.marking() {
                 // Tracing can poll the host. Check the actual destination
                 // and leave the visible value and reference counts intact.
@@ -390,7 +392,7 @@ impl<'h, H: RootHost> Roots<'h, H> {
         if !gc.marking() {
             gc.poll()?;
         }
-        Ok(())
+        Ok(bank)
     }
 
     /// Bind the checkpoint to the same table that emitted the final section.
@@ -489,7 +491,7 @@ impl<'h, H: RootHost> Roots<'h, H> {
         let guard = budget.reserve(host, jillclimb_policy::live::MemoryBytes, bytes)?;
         let stamp = issuer.stamp();
         let mut table = Table {
-            current: Side::First,
+            current: Side::First(IntegerBank::EMPTY),
             stamp: Some(stamp),
             claims_changed: false,
             slots: None,
@@ -504,6 +506,7 @@ impl<'h, H: RootHost> Roots<'h, H> {
                 capacity,
             });
         }
+        let mut bank = IntegerBank::EMPTY;
         let slots = table.storage().map_err(Fault::widen)?;
         // The first row witnesses the allocation even in an empty image.
         if let Some(first) = slots.first_mut() {
@@ -529,12 +532,13 @@ impl<'h, H: RootHost> Roots<'h, H> {
             }
             slot.0 = Row::Issued(Issued {
                 id,
-                stored: Stored::new(stamp, value),
+                stored: Stored::new(stamp, value, &mut bank).map_err(Fault::widen)?,
                 balance: Balance::restored(saved),
             });
             previous = Some(id);
         }
         input.end()?;
+        table.current = Side::First(bank);
         let table = H::Lock::occupied(table);
         guard.keep();
         Ok(Self {
@@ -1064,6 +1068,8 @@ impl<B: AsMut<[RootSlot]>> Table<B> {
         let i = self.len;
         let len = i.checked_add(1).ok_or(Fault::Overflow)?;
         let stamp = self.stamp.ok_or(Fault::Overflow)?;
+        let mut current = self.current;
+        let stored = Stored::new(stamp, value, current.bank())?;
         let slot = match replacement {
             Some(storage) => {
                 let slots = storage.lend()?;
@@ -1100,12 +1106,13 @@ impl<B: AsMut<[RootSlot]>> Table<B> {
         };
         slot.0 = Row::Issued(Issued {
             id,
-            stored: Stored::new(stamp, value),
+            stored,
             balance: Balance::ONE,
         });
         if replacement.is_some() {
             core::mem::swap(&mut self.slots, replacement);
         }
+        self.current = current;
         self.next = next;
         self.len = len;
         Ok(id)
@@ -1313,15 +1320,21 @@ impl Counts {
 /// use one side for the whole table while collection stages the other.
 #[derive(Clone, Copy)]
 enum Side {
-    First,
-    Second,
+    First(IntegerBank),
+    Second(IntegerBank),
 }
 
 impl Side {
-    const fn other(self) -> Self {
+    const fn other(self, bank: IntegerBank) -> Self {
         match self {
-            Self::First => Self::Second,
-            Self::Second => Self::First,
+            Self::First(_) => Self::Second(bank),
+            Self::Second(_) => Self::First(bank),
+        }
+    }
+
+    const fn bank(&mut self) -> &mut IntegerBank {
+        match self {
+            Self::First(bank) | Self::Second(bank) => bank,
         }
     }
 
@@ -1330,15 +1343,15 @@ impl Side {
         T: Copy,
     {
         match self {
-            Self::First => pair.0,
-            Self::Second => pair.1,
+            Self::First(_) => pair.0,
+            Self::Second(_) => pair.1,
         }
     }
 
     fn stage<T>(self, pair: &mut (T, T), value: T) {
         match self {
-            Self::First => pair.1 = value,
-            Self::Second => pair.0 = value,
+            Self::First(_) => pair.1 = value,
+            Self::Second(_) => pair.0 = value,
         }
     }
 }
@@ -1355,13 +1368,13 @@ enum Stored {
     String(RootStamp, (StringId, StringId)),
     Object(RootStamp, (ObjectId, ObjectId)),
     Symbol(RootStamp, (SymbolId, SymbolId)),
-    BigInt(RootStamp, (BigIntId, BigIntId)),
+    BigInt(RootStamp, (IntegerSlot, IntegerSlot)),
 }
 const _: [(); size_of::<(u64, Value, usize, usize)>()] = [(); size_of::<RootSlot>()];
 
 impl Stored {
-    const fn new(stamp: RootStamp, value: Value) -> Self {
-        match value {
+    fn new(stamp: RootStamp, value: Value, bank: &mut IntegerBank) -> jillclimb_gc::Result<Self> {
+        Ok(match value {
             Value::Undefined => Self::Undefined(stamp),
             Value::Null => Self::Null(stamp),
             Value::Boolean(v) => Self::Boolean(stamp, v),
@@ -1369,8 +1382,11 @@ impl Stored {
             Value::String(v) => Self::String(stamp, (v, v)),
             Value::Object(v) => Self::Object(stamp, (v, v)),
             Value::Symbol(v) => Self::Symbol(stamp, (v, v)),
-            Value::BigInt(v) => Self::BigInt(stamp, (v, v)),
-        }
+            Value::BigInt(v) => {
+                let slot = bank.admit(v).ok_or(Fault::InvalidState)?;
+                Self::BigInt(stamp, (slot, slot))
+            }
+        })
     }
 
     const fn stamp(self) -> RootStamp {
@@ -1385,7 +1401,12 @@ impl Stored {
             | Self::BigInt(s, _) => s,
         }
     }
-    fn trace(mut self, gc: &mut Gc<'_>, current: Side) -> jillclimb_gc::Result<Self> {
+    fn trace(
+        mut self,
+        gc: &mut Gc<'_>,
+        mut current: Side,
+        bank: &mut IntegerBank,
+    ) -> jillclimb_gc::Result<Self> {
         match &mut self {
             Self::Object(_, pair) => {
                 let next = gc.object(current.read(*pair))?;
@@ -1400,15 +1421,16 @@ impl Stored {
                 current.stage(pair, next)
             }
             Self::BigInt(_, pair) => {
-                let next = gc.bigint(current.read(*pair))?;
-                current.stage(pair, next)
+                let slot = current.read(*pair);
+                let next = gc.bigint(current.bank().read(slot))?;
+                current.stage(pair, bank.admit(next).ok_or(Fault::InvalidState)?)
             }
             Self::Undefined(_) | Self::Null(_) | Self::Boolean(..) | Self::Number(..) => {}
         }
         Ok(self)
     }
 
-    const fn value(self, current: Side) -> Value {
+    const fn value(self, mut current: Side) -> Value {
         match self {
             Self::Undefined(_) => Value::Undefined,
             Self::Null(_) => Value::Null,
@@ -1417,7 +1439,10 @@ impl Stored {
             Self::String(_, pair) => Value::String(current.read(pair)),
             Self::Object(_, pair) => Value::Object(current.read(pair)),
             Self::Symbol(_, pair) => Value::Symbol(current.read(pair)),
-            Self::BigInt(_, pair) => Value::BigInt(current.read(pair)),
+            Self::BigInt(_, pair) => {
+                let slot = current.read(pair);
+                Value::BigInt(current.bank().read(slot))
+            }
         }
     }
 }

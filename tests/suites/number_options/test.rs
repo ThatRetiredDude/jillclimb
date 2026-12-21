@@ -214,7 +214,7 @@ fn active_ranges() {
     js.set(
         object,
         "minimumFractionDigits",
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
     );
     let result = js.parse(Value::Undefined, Value::Object(object)).unwrap();
     assert_eq!(
@@ -236,7 +236,7 @@ fn active_ranges() {
     js.set(
         object,
         "minimumSignificantDigits",
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
     );
     assert_eq!(
         js.parse(Value::Undefined, Value::Object(object)),

@@ -554,7 +554,7 @@ fn integer_options() {
     f.getter(proto, "toString");
     let tag = f.text("en");
     let options = f.object(None);
-    let value = Value::BigInt(jillclimb_value::BigIntId::new(1));
+    let value = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     f.define(options, "firstDayOfWeek", Partial::value(value));
     f.define(options, "numeric", Partial::value(value));
     let CallStep::Call {

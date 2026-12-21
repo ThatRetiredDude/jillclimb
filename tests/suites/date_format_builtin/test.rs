@@ -266,7 +266,7 @@ fn binding_and_clock() {
         for args in [
             &[][..],
             &[Value::Null],
-            &[Value::Number(f64::NAN), Value::BigInt(BigIntId::new(0))],
+            &[Value::Number(f64::NAN), Value::BigInt(BigIntId::ZERO)],
         ] {
             assert_eq!(
                 js.execute(method, object, args),

@@ -541,7 +541,7 @@ fn comparator_keeps_its_payer() {
     assert_eq!(other.used(Resource::Fuel), 0);
 }
 
-/// A second decimal table with the same handles cannot reverse the sort.
+/// A second decimal table with the same slots cannot reverse the sort.
 #[test]
 fn bigint_comparison_keeps_its_payer() {
     let mut source = Fixture::new(2);
@@ -549,10 +549,9 @@ fn bigint_comparison_keeps_its_payer() {
     let mut items = [Value::Null; 2];
     for (index, (a, b)) in [(23, 12), (12, 23)].into_iter().enumerate() {
         let id = ready(source.integers.intern_i128(&Local, &mut source.budget, a)).unwrap();
-        assert_eq!(
-            ready(other.integers.intern_i128(&Local, &mut other.budget, b)).unwrap(),
-            id
-        );
+        let rival = ready(other.integers.intern_i128(&Local, &mut other.budget, b)).unwrap();
+        assert_eq!(id.index(), rival.index());
+        assert_ne!(id, rival);
         items[index] = Value::BigInt(id);
         source.write(index, items[index]);
     }

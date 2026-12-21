@@ -13,7 +13,7 @@ use jillclimb_migration::Chain;
 use jillclimb_policy::{
     Account, Budget, Cancellation, Fault, Limit, OwnedBudget, Policy, Resource, Stop,
 };
-use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{BigIntId, BigIntSpace, ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_policy::Host;
 
@@ -552,6 +552,7 @@ impl Atom {
 }
 
 pub struct Encoder<'a, H, W> {
+    integers: Option<BigIntId>,
     host: &'a H,
     output: Option<Output<'a, W>>,
     live: &'a Budget,
@@ -593,6 +594,7 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
             return Err(SnapshotError::Busy);
         }
         let mut stream = Self {
+            integers: None,
             host,
             output: Some(Output { writer, bytes: 0 }),
             status: Ok(()),
@@ -717,6 +719,33 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         self.u64(u64::try_from(size).map_err(|_| Fault::Overflow)?)
     }
 
+    pub fn bind_integers(
+        &mut self,
+        space: Option<BigIntSpace>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        if self.integers.is_some_and(|id| !id.belongs_to(space)) {
+            return Err(SnapshotError::Invalid);
+        }
+        self.integers = Some(space.map_or(BigIntId::ZERO, |owner| owner.id(1)));
+        Ok(())
+    }
+
+    pub fn integer_index(
+        &mut self,
+        id: BigIntId,
+    ) -> Result<u32, SnapshotError<H::Error, W::Error>> {
+        if id != BigIntId::ZERO {
+            if self
+                .integers
+                .is_some_and(|previous| !previous.same_space(id))
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            self.integers = Some(id);
+        }
+        Ok(id.index())
+    }
+
     pub fn value(&mut self, value: Value) -> Result<(), SnapshotError<H::Error, W::Error>> {
         let (tag, name, index) = match value {
             Value::Undefined => return self.named_u8("tag", 0),
@@ -730,7 +759,7 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
             Value::String(id) => (5, "string_id", id.index()),
             Value::Object(id) => (6, "object_id", id.index()),
             Value::Symbol(id) => (7, "symbol_id", id.index()),
-            Value::BigInt(id) => (8, "bigint_id", id.index()),
+            Value::BigInt(id) => (8, "bigint_id", self.integer_index(id)?),
         };
         self.named_u8("tag", tag)?;
         self.named_u32(name, index)
@@ -765,6 +794,8 @@ enum ProgramWriter {
 }
 
 pub struct Decoder<'a, H, R> {
+    integers: BigIntSpace,
+    integers_claimed: bool,
     program_writer: ProgramWriter,
     host: &'a H,
     reader: Option<&'a mut R>,
@@ -835,6 +866,8 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     ) -> Result<(Self, OwnedBudget), SnapshotError<H::Error, R::Error>> {
         let mut budget = inherit(host, checkpoint.budget(), ceiling)?;
         let stream = Self {
+            integers: BigIntSpace::fresh().ok_or(Fault::Overflow)?,
+            integers_claimed: false,
             host,
             reader: Some(reader),
             receiver: budget.account().ok_or(Fault::Overflow)?,
@@ -1192,7 +1225,23 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     /// Handles returned here are unresolved. Check their bounds and slot
     /// kinds before making the restored instance available to the embedder.
     pub fn value(&mut self) -> Result<Value, SnapshotError<H::Error, R::Error>> {
-        self.decode_fields(|fields| Fields::value(fields))
+        let space = self.integers;
+        self.decode_fields(|fields| fields.value(space))
+    }
+
+    pub fn boxed_integer(&mut self) -> Result<BigIntId, SnapshotError<H::Error, R::Error>> {
+        Ok(self.integers.id(self.named_u32("boxed_bigint_id")?))
+    }
+
+    /// Only one table can adopt the numbering assigned to decoded values.
+    pub const fn claim_integers(
+        &mut self,
+    ) -> Result<BigIntSpace, SnapshotError<H::Error, R::Error>> {
+        if self.integers_claimed {
+            return Err(SnapshotError::Invalid);
+        }
+        self.integers_claimed = true;
+        Ok(self.integers)
     }
 }
 
@@ -1352,7 +1401,7 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
         usize::try_from(self.u64()?).map_err(|_| SnapshotRecordError::Size.into())
     }
 
-    fn value(&mut self) -> Result<Value, FieldError> {
+    fn value(&mut self, integers: BigIntSpace) -> Result<Value, FieldError> {
         match self.named_u8("tag")? {
             0 => Ok(Value::Undefined),
             1 => Ok(Value::Null),
@@ -1364,7 +1413,7 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
             5 => Ok(Value::String(StringId::new(self.named_u32("string_id")?))),
             6 => Ok(Value::Object(ObjectId::new(self.named_u32("object_id")?))),
             7 => Ok(Value::Symbol(SymbolId::new(self.named_u32("symbol_id")?))),
-            8 => Ok(Value::BigInt(BigIntId::new(self.named_u32("bigint_id")?))),
+            8 => Ok(Value::BigInt(integers.id(self.named_u32("bigint_id")?))),
             _ => Err(SnapshotRecordError::ValueTag.into()),
         }
     }

@@ -1005,10 +1005,9 @@ fn data_setter_keeps_its_integer_table() {
         )
         .unwrap();
         let mut other = BigInts::new();
-        assert_eq!(
-            ready(other.intern64(v.host, v.budget, 19, true)).unwrap(),
-            n
-        );
+        let rival = ready(other.intern64(v.host, v.budget, 19, true)).unwrap();
+        assert_eq!(n.index(), rival.index());
+        assert_ne!(n, rival);
         std::mem::swap(v.integers, &mut other);
         let fuel = v.budget.used(Resource::Fuel);
         let refused = setter.set(&mut v, 0, Value::BigInt(n));
@@ -1038,10 +1037,9 @@ fn data_conversion_keeps_its_integer_table() {
         let receiver = returned(construct(&mut v, &[buffer]));
         let id = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
         let mut other = BigInts::new();
-        assert_eq!(
-            ready(other.intern64(v.host, v.budget, 19, true)).unwrap(),
-            id
-        );
+        let rival = ready(other.intern64(v.host, v.budget, 19, true)).unwrap();
+        assert_eq!(id.index(), rival.index());
+        assert_ne!(id, rival);
         let n = Value::BigInt(id);
         for (args, reply) in [
             ([buffer, n], Value::Number(0.0)),
@@ -1091,7 +1089,9 @@ fn prefix_integer_owner() {
         let (target, indexed) = Target::new(&mut v, object).unwrap().unwrap();
         let n = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
         let mut peer = BigInts::new();
-        assert_eq!(ready(peer.intern64(v.host, v.budget, 19, true)).unwrap(), n);
+        let rival = ready(peer.intern64(v.host, v.budget, 19, true)).unwrap();
+        assert_eq!(n.index(), rival.index());
+        assert_ne!(n, rival);
         let values = [Value::BigInt(n)];
         core::mem::swap(v.integers, &mut peer);
         let before = v.budget.used(Resource::Fuel);

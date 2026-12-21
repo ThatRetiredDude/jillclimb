@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostArguments, HostAttributes, HostBinding, HostDispatch, HostFunctionKey, HostResult,
     HostResume, Immediate, Limit, NativeResult, ObjectPreview, OwnValue, Policy, Pristine, Realm,
     Resource, Value, ValueHandle, compile, export_cache, import_cache,
@@ -144,7 +144,8 @@ impl ExtensionHost for Services {
                         .map(|id| NativeResult::Return(Value::Object(id)))
                 }
                 (12, _) => {
-                    let invalid = Value::BigInt(BigIntId::new(u32::MAX));
+                    let invalid =
+                        Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(u32::MAX));
                     assert_eq!(
                         call.record(&[("bad", invalid)]).await,
                         Err(jillclimb::OutputError)
@@ -194,7 +195,9 @@ impl ExtensionHost for Services {
                     args: HostArguments::None,
                     resume: HostResume {
                         step: 0,
-                        state: Value::BigInt(BigIntId::new(u32::MAX)),
+                        state: Value::BigInt(
+                            jillclimb_value::BigIntSpace::fresh().unwrap().id(u32::MAX),
+                        ),
                     },
                 }),
                 (15 | 16, Value::Object(old)) => {
@@ -1441,7 +1444,8 @@ fn inspection_slot_collisions() {
     .object()
     .unwrap();
     assert_eq!(text.id(), other_text.id());
-    assert_eq!(n.id(), other_n.id());
+    assert_eq!(n.id().index(), other_n.id().index());
+    assert_ne!(n.id(), other_n.id());
     assert_eq!(promise.id(), other.id());
 
     let before = right.used(Resource::Fuel).unwrap();

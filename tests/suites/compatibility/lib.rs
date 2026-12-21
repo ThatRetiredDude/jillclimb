@@ -68,6 +68,7 @@ pub const CASES: &[Case] = &[
     script!("heap", (26, 18)),
     script!("indexed_names", (27, 23)),
     script!("indices", (34, 24)),
+    script!("integer_keys", (38, 25)),
     script!("intl", (26, 18)),
     script!("iterators", (26, 18), CHECK_JOBS),
     script!("jobs", (26, 18), CHECK_JOBS),
@@ -475,7 +476,7 @@ fn restore_roots(checkpoint: &StoredCheckpoint, data: &[u8]) {
     let zero = claim(4).unwrap();
     assert_eq!(
         zero.get().unwrap(),
-        Value::BigInt(jillclimb::BigIntId::new(0))
+        Value::BigInt(jillclimb::BigIntId::ZERO)
     );
     // The v38 writer additionally retained each primitive across compaction.
     if matches!(

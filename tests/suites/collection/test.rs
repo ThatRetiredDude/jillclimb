@@ -431,7 +431,7 @@ fn key_identity() {
         nan,
         Value::String(StringId::new(0)),
         Value::Symbol(SymbolId::new(0)),
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
         Value::Object(ObjectId::new(0)),
         Value::Object(ObjectId::new(1)),
         Value::Null,
@@ -1539,7 +1539,7 @@ fn weak_tables_reject_strong_operations() {
                 Value::Null,
                 Value::Boolean(false),
                 Value::Number(0.0),
-                Value::BigInt(BigIntId::new(0)),
+                Value::BigInt(BigIntId::ZERO),
                 Value::String(StringId::new(0)),
             ] {
                 assert!(matches!(
@@ -2491,4 +2491,35 @@ fn stopped_payer_cannot_compact_or_retire_a_map() {
         assert_eq!(tables.size(id).unwrap(), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }
+}
+
+/// Keyed storage cannot adopt a foreign numbering through insertion or update.
+#[test]
+fn integer_keys_and_values_keep_their_numbering() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut tables = KeyedTables::new();
+    let map = create(&mut tables, &host, &mut budget, Kind::Map, 10);
+    let home = jillclimb_value::BigIntSpace::fresh().unwrap();
+    let peer = jillclimb_value::BigIntSpace::fresh().unwrap();
+    let local = Value::BigInt(home.id(1));
+    let foreign = Value::BigInt(peer.id(1));
+    ready(tables.set(&host, &mut budget, map, local, local)).unwrap();
+    assert_eq!(tables.get(&host, &mut budget, map, foreign).unwrap(), None);
+    for (key, value) in [(foreign, local), (local, foreign)] {
+        assert!(matches!(
+            ready(tables.set(&host, &mut budget, map, key, value)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(
+            tables.get(&host, &mut budget, map, local).unwrap(),
+            Some(local)
+        );
+    }
+    let next = Value::BigInt(home.id(2));
+    ready(tables.set(&host, &mut budget, map, local, next)).unwrap();
+    assert_eq!(
+        tables.get(&host, &mut budget, map, local).unwrap(),
+        Some(next)
+    );
 }

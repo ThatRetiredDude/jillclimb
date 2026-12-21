@@ -294,7 +294,7 @@ fn copied_view_keeps_its_source() {
     });
 }
 
-/// The same payer can own integer tables with conflicting values at one ID.
+/// The same payer can own integer tables with conflicting values at one slot.
 #[test]
 fn element_list_keeps_its_integer_table() {
     with_views(&Policy::default(), |views| {
@@ -307,10 +307,9 @@ fn element_list_keeps_its_integer_table() {
         };
         let mut peer = BigInts::new();
         let id = ready(views.integers.intern64(&Local, views.budget, 23, false)).unwrap();
-        assert_eq!(
-            ready(peer.intern64(&Local, views.budget, 51, false)).unwrap(),
-            id
-        );
+        let rival = ready(peer.intern64(&Local, views.budget, 51, false)).unwrap();
+        assert_eq!(id.index(), rival.index());
+        assert_ne!(id, rival);
         let values = [Value::BigInt(id)];
         let plan = layout.list(views, &values).unwrap();
         core::mem::swap(views.integers, &mut peer);

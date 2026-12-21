@@ -57,7 +57,7 @@ impl Phase {
                 *input = Input::relative(cx, relative)?;
                 *self = Self::Relative;
             }
-            if let Some(request) = input.advance(cx, Value::Undefined, value.take())? {
+            if let Some(request) = input.advance(cx, Ok(None), value.take())? {
                 return Ok(Step::Read(request));
             }
             match input.finish(cx)? {

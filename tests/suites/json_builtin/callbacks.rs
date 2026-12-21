@@ -908,7 +908,7 @@ fn missing_scratch_records_do_not_consume_outer_callbacks() {
 fn bigint_hook_returns_raw_json() {
     let mut budget = Budget::new(&Policy::default());
     let mut d = Driver::new(&mut budget);
-    let value = Value::BigInt(jillclimb_value::BigIntId::new(0));
+    let value = Value::BigInt(jillclimb_value::BigIntId::ZERO);
     let input = [value, Value::Undefined, Value::Undefined];
     assert_eq!(
         d.start(JsonMethod::Stringify, input).complete(),
@@ -979,7 +979,7 @@ fn inherited_proxy_reads() {
                 .set_prototype(&d.host, d.scope.split().0, proto, Some(proxy))
                 .unwrap()
         );
-        let primitive = Value::BigInt(jillclimb_value::BigIntId::new(0));
+        let primitive = Value::BigInt(jillclimb_value::BigIntId::ZERO);
         let step = d.start(
             JsonMethod::Stringify,
             [primitive, Value::Undefined, Value::Undefined],
@@ -2030,7 +2030,9 @@ fn walk_table() {
         let mut sibling = BigInts::new();
         let id = ready(source.intern_i128(&Storage, &mut budget, 12)).unwrap();
         let payer = if same { &mut budget } else { &mut peer };
-        assert_eq!(id, ready(sibling.intern_i128(&Storage, payer, 37)).unwrap());
+        let peer_id = ready(sibling.intern_i128(&Storage, payer, 37)).unwrap();
+        assert_eq!(id.index(), peer_id.index());
+        assert_ne!(id, peer_id);
         let mut d = Driver::new(&mut budget);
         let empty = d.key("");
         let args = [d.boxed(ObjectKind::String(empty))];

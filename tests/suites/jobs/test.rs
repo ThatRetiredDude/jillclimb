@@ -1732,7 +1732,7 @@ fn stored_request_values() {
         Value::String(StringId::new(u32::MAX)),
         Value::Object(owner),
         Value::Symbol(jillclimb_value::SymbolId::new(42)),
-        Value::BigInt(jillclimb_value::BigIntId::new(5)),
+        Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(5)),
         Value::Number(-0.0),
         Value::Number(f64::from_bits(0x7ff0_0000_0000_0001)),
     ] {

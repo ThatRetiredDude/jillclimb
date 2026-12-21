@@ -166,7 +166,9 @@ async fn double(
 ) -> Result<BigIntId, Error<Fault<fmt::Error>>> {
     table
         .create(host, budget, 2, |table, dest, mut meter| {
-            let one = table.get(BigIntId::new(1)).map_err(Error::Interrupted)?;
+            let one = table
+                .get(table.id_at(1).unwrap())
+                .map_err(Error::Interrupted)?;
             finish(
                 Arithmetic::Add
                     .plan(one, one)
@@ -200,9 +202,11 @@ fn identity() {
     }
     assert_eq!(host.calls.load(Relaxed), 3);
     assert_eq!(budget.used(Resource::MemoryBytes), 48);
-    assert!(!table.contains(BigIntId::new(4)));
+    assert!(table.id_at(4).is_none());
     assert_eq!(
-        table.get(BigIntId::new(u32::MAX)).unwrap_err(),
+        table
+            .get(jillclimb_value::BigIntSpace::fresh().unwrap().id(u32::MAX))
+            .unwrap_err(),
         Fault::InvalidState
     );
 }
@@ -218,7 +222,7 @@ fn read_only_table() {
         let zero = table
             .view()
             .unwrap()
-            .get::<fmt::Error>(BigIntId::new(0))
+            .get::<fmt::Error>(BigIntId::ZERO)
             .unwrap();
         assert!(zero.limbs().is_empty());
         let id = finish(table.intern_i128(&host, &mut budget, i128::MIN)).unwrap();
@@ -230,7 +234,7 @@ fn read_only_table() {
                 table
                     .view()
                     .unwrap()
-                    .get::<fmt::Error>(BigIntId::new(invalid))
+                    .get::<fmt::Error>(jillclimb_value::BigIntSpace::fresh().unwrap().id(invalid))
                     .unwrap_err(),
                 Fault::InvalidState
             );
@@ -254,8 +258,8 @@ fn populated(policy: &Policy) -> (TestHost, OwnedBudget, BigInts<TestHost>) {
 }
 
 fn retained(table: &BigInts<TestHost>, budget: &Budget) {
-    assert_eq!(table.get(BigIntId::new(1)).unwrap().limbs(), [1]);
-    assert!(!table.contains(BigIntId::new(2)));
+    assert_eq!(table.get(table.id_at(1).unwrap()).unwrap().limbs(), [1]);
+    assert!(table.id_at(2).is_none());
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
 }
 
@@ -372,7 +376,7 @@ fn binary_views() {
     let id = finish(table.intern(&host, &mut budget, wide)).unwrap();
     assert_eq!(table.bits64(id).unwrap(), u64::MAX);
     assert_eq!(
-        table.bits64(BigIntId::new(u32::MAX)),
+        table.bits64(jillclimb_value::BigIntSpace::fresh().unwrap().id(u32::MAX)),
         Err(Fault::InvalidState)
     );
 }
@@ -385,7 +389,7 @@ fn save(host: &TestHost, budget: &Budget, table: &BigInts<TestHost>) -> (Stream,
     (stream, checkpoint)
 }
 
-/// Restoration preserves IDs, spent budget, memory charge and the fuel
+/// Restoration preserves slot numbers, spent budget, memory charge and the fuel
 /// consumed by later calculations. Empty storage requires no host call.
 #[test]
 fn restore() {
@@ -397,12 +401,17 @@ fn restore() {
         Decoder::new(&host, &mut stream, &checkpoint, &Policy::permissive(), 1).unwrap();
     let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
-    let value = restored.get(id).unwrap();
+    assert!(!restored.contains(id));
+    let value = restored.get(restored.id_at(id.index()).unwrap()).unwrap();
     assert!(value.negative());
     assert_eq!(value.limbs(), wide.limbs());
     assert_eq!(
-        finish(double(&mut table, &host, &mut budget)),
+        finish(double(&mut table, &host, &mut budget))
+            .unwrap()
+            .index(),
         finish(double(&mut restored, &host, &mut copied))
+            .unwrap()
+            .index()
     );
     for &resource in Resource::ALL {
         assert_eq!(budget.used(resource), copied.used(resource));
@@ -414,7 +423,7 @@ fn restore() {
         Decoder::new(&host, &mut stream, &checkpoint, &Policy::default(), 1).unwrap();
     let empty = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
-    assert!(!empty.contains(BigIntId::new(1)));
+    assert!(empty.id_at(1).is_none());
     assert_eq!(host.calls.load(Relaxed), 0);
 }
 
@@ -449,7 +458,7 @@ fn restore_indexed() {
         let mut table = BigInts::new();
         for i in 1..=1000 {
             let id = finish(table.intern64(&host, &mut budget, u64::from(i), false)).unwrap();
-            assert_eq!(id, BigIntId::new(i));
+            assert_eq!(id.index(), i);
         }
         // Both allocation count and metered work exclude a full copy per insert.
         assert!(host.calls.load(Relaxed) < 64);
@@ -464,7 +473,7 @@ fn restore_indexed() {
             let id = finish(table.intern_i128(&host, &mut budget, i)).unwrap();
             assert_eq!(
                 finish(restored.intern_i128(&host, &mut copied, i)).unwrap(),
-                id
+                restored.id_at(id.index()).unwrap()
             );
         }
         for &resource in Resource::ALL {
@@ -496,10 +505,10 @@ fn discard_indexed_append() {
         drop(finish(table.prepare64(&host, &mut budget, u64::MAX, false)).unwrap());
         let prepared = finish(table.prepare64(&host, &mut budget, 35, false)).unwrap();
         assert_eq!(prepared.commit_if(|| false).unwrap(), None);
-        assert!(!table.contains(BigIntId::new(34)));
+        assert!(table.id_at(34).is_none());
         for i in [34, 35, 34, 35] {
             let id = finish(table.intern64(&host, &mut budget, u64::from(i), false)).unwrap();
-            assert_eq!(id, BigIntId::new(i));
+            assert_eq!(id.index(), i);
         }
         assert_eq!(host.calls.load(Relaxed), allocated);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
@@ -539,7 +548,7 @@ fn restore_large_compact() {
     let restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
     assert_eq!(copied.used(Resource::MemoryBytes), 33 * 8);
-    assert_eq!(restored.bits64(BigIntId::new(33)).unwrap(), 33);
+    assert_eq!(restored.bits64(restored.id_at(33).unwrap()).unwrap(), 33);
 }
 
 // Each case comes from a real table. Count cancellation checks separately
@@ -591,10 +600,10 @@ fn restore_work(count: u32, indexed: bool) -> usize {
     }
     // The first and last probes must pay exactly the live table's cost.
     for i in [1, count, count / 2] {
-        let bits = table.bits64(BigIntId::new(i)).unwrap();
+        let bits = table.bits64(table.id_at(i).unwrap()).unwrap();
         let expected = finish(table.intern64(&host, &mut budget, bits, false)).unwrap();
         let actual = finish(restored.intern64(&host, &mut copied, bits, false)).unwrap();
-        assert_eq!(actual, expected);
+        assert_eq!(actual, restored.id_at(expected.index()).unwrap());
         assert_eq!(copied.used(Resource::Fuel), budget.used(Resource::Fuel));
     }
     // Interrupt the final uniqueness scan or bucket cleanup, after the last
@@ -670,7 +679,7 @@ fn restore_mixed_widths() {
         assert_eq!(finish(table.intern(&host, &mut budget, value)).unwrap(), id);
         assert_eq!(
             finish(restored.intern(&host, &mut copied, value)).unwrap(),
-            id
+            restored.id_at(id.index()).unwrap()
         );
         assert_eq!(budget.used(Resource::Fuel), copied.used(Resource::Fuel));
     }
@@ -882,7 +891,7 @@ fn conditional_commit() {
         let pending = finish(table.prepare64(&host, &mut budget, bits, true)).unwrap();
         let id = pending.commit_if(|| attempt(bits)).unwrap().unwrap();
         assert_eq!(word.load(SeqCst), 0);
-        assert_eq!(id, BigIntId::new(2));
+        assert_eq!(id.index(), 2);
         assert_eq!(table.bits64(id).unwrap(), bits);
         assert!(table.get(id).unwrap().negative());
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
@@ -944,6 +953,7 @@ fn wide_failures_preserve_the_first_cause() {
                 let mut table =
                     finish(BigInts::read_snapshot(&host, &mut budget, &mut input)).unwrap();
                 input.finish().unwrap();
+                let id = table.id_at(id.index()).unwrap();
                 assert_eq!(finish(table.intern(&host, &mut budget, wide)).unwrap(), id);
                 *host.0.failure.lock().unwrap() =
                     Some((host.0.calls.load(Relaxed), Failure::Refuse));
@@ -955,10 +965,10 @@ fn wide_failures_preserve_the_first_cause() {
                 assert_eq!(table.get(id).unwrap().limbs(), wide.limbs());
                 assert_eq!(budget.used(Resource::MemoryBytes), 24);
 
-                assert!(!table.contains(BigIntId::new(3)));
+                assert!(table.id_at(3).is_none());
                 assert_eq!(
                     finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap(),
-                    BigIntId::new(3)
+                    table.id_at(3).unwrap()
                 );
                 assert_eq!(budget.used(Resource::MemoryBytes), 32);
             }
@@ -975,16 +985,14 @@ fn conversion_identity() {
     let host = TestHost::default();
     let mut budget = Budget::new(&Policy::default());
     let mut table = BigInts::new();
-    let first = BigIntId::new(1);
+    let first = jillclimb_value::BigIntSpace::fresh().unwrap().id(1);
     assert!(matches!(
         table.existing(&host, &mut budget, first),
         Err(Fault::InvalidState)
     ));
     assert_eq!(host.calls.load(Relaxed), 0);
-    assert_eq!(
-        finish(table.intern(&host, &mut budget, BigInt::ONE)),
-        Ok(first)
-    );
+    let first = finish(table.intern(&host, &mut budget, BigInt::ONE)).unwrap();
+    assert_eq!(first.index(), 1);
     let fuel = budget.used(Resource::Fuel);
     let live = budget.used(Resource::MemoryBytes);
     let mut peer = Budget::new(&Policy::default());
@@ -1087,8 +1095,10 @@ fn compaction_retires_integer_readers() {
         if keep_first {
             assert_eq!(pending.enter(&table), Ok(first));
         } else {
-            assert_eq!(gc.bigint(last).unwrap(), first);
-            assert_eq!(table.bits64(first), Ok(37));
+            let moved = gc.bigint(last).unwrap();
+            assert_eq!(moved.index(), first.index());
+            assert_eq!(table.bits64(moved), Ok(37));
+            assert_eq!(table.bits64(first), Err(Fault::InvalidState));
             assert_eq!(pending.enter(&table), Err(Fault::InvalidState));
         }
     }
@@ -1100,10 +1110,16 @@ fn compaction_retires_integer_readers() {
     let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
     assert_eq!(copied.used(Resource::MemoryBytes), bytes);
-    assert_eq!(restored.bits64(first), Ok(37));
+    assert_eq!(restored.bits64(first), Err(Fault::InvalidState));
     assert_eq!(
-        finish(restored.intern_i128(&host, &mut copied, 13)),
-        Ok(last)
+        restored.bits64(restored.id_at(first.index()).unwrap()),
+        Ok(37)
+    );
+    assert_eq!(
+        finish(restored.intern_i128(&host, &mut copied, 13))
+            .unwrap()
+            .index(),
+        last.index()
     );
     assert_eq!(copied.used(Resource::MemoryBytes), bytes);
     assert_eq!(pending.enter(&restored), Err(Fault::InvalidState));
@@ -1152,15 +1168,22 @@ fn foreign_integer_plan() {
     let mut b = BigInts::new();
     let first = finish(a.intern_i128(&host, &mut budget, 13)).unwrap();
     let last = finish(a.intern_i128(&host, &mut budget, 37)).unwrap();
-    assert_eq!(finish(b.intern_i128(&host, &mut budget, 17)), Ok(first));
-    assert_eq!(finish(b.intern_i128(&host, &mut budget, 51)), Ok(last));
+    let peer_first = finish(b.intern_i128(&host, &mut budget, 17)).unwrap();
+    assert_eq!(peer_first.index(), first.index());
+    assert_eq!(
+        finish(b.intern_i128(&host, &mut budget, 51))
+            .unwrap()
+            .index(),
+        last.index()
+    );
     let mut scratch = [GcSlot::default(); 3];
     let mut gc = Gc::new(&mut scratch, [0, 0, 0, 0, 0, 3, 0, 0], &|| false).unwrap();
     let target = a.gc_roots(&mut gc).unwrap();
     let mut peer_slots = [GcSlot::default(); 3];
     let mut peer = Gc::new(&mut peer_slots, [0, 0, 0, 0, 0, 3, 0, 0], &|| false).unwrap();
     let other = b.gc_roots(&mut peer).unwrap();
-    peer.bigint(first).unwrap();
+    assert_eq!(peer.bigint(first), Err(Fault::InvalidState));
+    peer.bigint(peer_first).unwrap();
     while peer.pop().unwrap().is_some() {}
     peer.plan().unwrap();
     gc.bigint(last).unwrap();
@@ -1173,6 +1196,253 @@ fn foreign_integer_plan() {
     );
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
     target.compact(&mut gc, &mut budget).unwrap();
-    assert_eq!(a.bits64(first), Ok(37));
-    assert_eq!(b.bits64(first), Ok(17));
+    assert_eq!(a.bits64(gc.bigint(last).unwrap()), Ok(37));
+    assert_eq!(b.bits64(peer_first), Ok(17));
+}
+
+// A shared payer cannot make another table's integers equal or readable.
+#[test]
+fn separate_tables_preserve_integer_identity() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut left = BigInts::new();
+    let mut right = BigInts::new();
+    let a = finish(left.intern_i128(&host, &mut budget, 5)).unwrap();
+    let b = finish(right.intern_i128(&host, &mut budget, 8)).unwrap();
+    assert_eq!(a.index(), b.index());
+    assert_eq!(left.bits64(a), Ok(5));
+    assert_eq!(right.bits64(b), Ok(8));
+    assert_eq!(right.bits64(a), Err(Fault::InvalidState));
+    assert!(!left.contains(b));
+    assert_ne!(a, b);
+}
+
+/// Formatting and hashing a coordinate must not disclose the issuing host or counter.
+#[test]
+fn opaque_integer_numbering() {
+    use jillclimb_value::{IntegerCounter, IntegerIssuer};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::LazyLock;
+
+    static HOST: LazyLock<IntegerIssuer> = LazyLock::new(|| IntegerIssuer(IntegerCounter::new()));
+    let first = HOST.issue().unwrap().id(7);
+    let later = HOST.issue().unwrap().id(7);
+    let local = IntegerIssuer::LOCAL.issue().unwrap().id(7);
+    assert_ne!(first, later);
+    assert_ne!(first, local);
+    let mut slot = DefaultHasher::new();
+    7u32.hash(&mut slot);
+    for id in [first, later, local] {
+        assert_eq!(format!("{id:?}"), "BigIntId(7)");
+        let mut handle = DefaultHasher::new();
+        id.hash(&mut handle);
+        assert_eq!(handle.finish(), slot.finish());
+    }
+}
+
+/// An integer root visited before its table cannot authorize a peer at the same slot.
+#[test]
+fn early_integer_root_requires_its_table() {
+    use jillclimb_gc::{Gc, GcSlot};
+
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut source = BigInts::new();
+    let mut peer = BigInts::new();
+    let zero = finish(source.intern_i128(&host, &mut budget, 0)).unwrap();
+    let live = finish(source.intern_i128(&host, &mut budget, 4)).unwrap();
+    let other = finish(peer.intern_i128(&host, &mut budget, 6)).unwrap();
+    assert_eq!(live.index(), other.index());
+    let mut slots = [GcSlot::default(); 2];
+    let mut gc = Gc::new(&mut slots, [0, 0, 0, 0, 0, 2, 0, 0], &|| false).unwrap();
+    assert_eq!(gc.bigint(zero), Ok(zero));
+    assert_eq!(gc.bigint(live), Ok(live));
+    assert!(matches!(peer.gc_roots(&mut gc), Err(Fault::InvalidState)));
+    let trace = source.gc_roots(&mut gc).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(source.bits64(gc.bigint(live).unwrap()), Ok(4));
+    assert_eq!(peer.bits64(other), Ok(6));
+}
+
+/// Neither a typed root nor a bare slot may relocate to zero before its table joins.
+#[test]
+fn nonzero_integer_waits_for_table() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = TestHost::default();
+    for typed in [false, true] {
+        let mut budget = Budget::new(&Policy::default());
+        let mut table = BigInts::new();
+        let dead = finish(table.intern_i128(&host, &mut budget, 4)).unwrap();
+        let live = finish(table.intern_i128(&host, &mut budget, 6)).unwrap();
+        let len = table.gc_len().unwrap();
+        let mut slots = vec![GcSlot::default(); len];
+        let mut gc = Gc::new(&mut slots, [0, 0, 0, 0, 0, len, 0, 0], &|| false).unwrap();
+        if typed {
+            gc.bigint(live).unwrap();
+            gc.bigint(BigIntId::ZERO).unwrap();
+            assert!(matches!(gc.pop(), Ok(Some((Space::BigInt, 0)))));
+        } else {
+            gc.index(Space::BigInt, live.index()).unwrap();
+        }
+        assert!(matches!(gc.pop(), Err(Fault::InvalidState)));
+        assert_eq!(gc.plan(), Err(Fault::InvalidState));
+        assert!(matches!(
+            gc.bind(Space::BigInt, len),
+            Err(Fault::InvalidState)
+        ));
+        let trace = table.gc_roots(&mut gc).unwrap();
+        while gc.pop().unwrap().is_some() {}
+        gc.plan().unwrap();
+        trace.compact(&mut gc, &mut budget).unwrap();
+        let moved = gc.bigint(live).unwrap();
+        assert_eq!(moved.index(), dead.index());
+        assert_eq!(table.bits64(moved), Ok(6));
+        assert_eq!(gc.bigint(BigIntId::ZERO), Ok(BigIntId::ZERO));
+    }
+}
+
+/// Cancelling enrollment leaves zero usable with or without a table.
+#[test]
+fn cancelled_zero_enrollment_can_retry() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    for enroll in [false, true] {
+        let cancel = AtomicBool::new(false);
+        let cancelled = || cancel.swap(false, Relaxed);
+        let mut slots = [GcSlot::default(); 1];
+        let mut gc = Gc::new(&mut slots, [0, 0, 0, 0, 0, 1, 0, 0], &cancelled).unwrap();
+        cancel.store(true, Relaxed);
+        assert!(matches!(gc.bind(Space::BigInt, 1), Err(Fault::Cancelled)));
+        assert!(gc.pop().unwrap().is_none());
+        if enroll {
+            gc.bind(Space::BigInt, 1).unwrap();
+        } else {
+            gc.bigint(BigIntId::ZERO).unwrap();
+        }
+        assert!(matches!(gc.pop(), Ok(Some((Space::BigInt, 0)))));
+        gc.plan().unwrap();
+        assert_eq!(gc.bigint(BigIntId::ZERO), Ok(BigIntId::ZERO));
+    }
+}
+
+/// A zero-only trace needs no integer owner and grants no authority to heap keys.
+#[test]
+fn zero_only_integer_trace() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut empty = BigInts::<TestHost>::new();
+    let mut slots = [GcSlot::default(); 1];
+    let mut gc = Gc::new(&mut slots, [0, 0, 0, 0, 0, 1, 0, 0], &|| false).unwrap();
+    let heap = gc.bind(Space::Heap, 0).unwrap();
+    let trace = empty.gc_roots(&mut gc).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    assert!(matches!(
+        heap.integer_destination(&gc),
+        Err(Fault::InvalidState)
+    ));
+    trace.compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(empty.bits64(BigIntId::ZERO), Ok(0));
+}
+
+/// Equal issuance ordinals and slot numbers do not identify the same table.
+#[test]
+fn independent_integer_issuers_cannot_alias() {
+    use jillclimb_value::{IntegerCounter, IntegerIssuer};
+
+    static LEFT: IntegerIssuer = IntegerIssuer(IntegerCounter::new());
+    static RIGHT: IntegerIssuer = IntegerIssuer(IntegerCounter::new());
+    let left = LEFT.issue().unwrap();
+    let right = RIGHT.issue().unwrap();
+    let id = left.id(1);
+    assert!(left != right);
+    assert_ne!(id, right.id(1));
+    assert!(id.belongs_to(Some(left)));
+    assert!(!id.belongs_to(Some(right)));
+    assert!(!id.same_space(right.id(1)));
+    assert_eq!(left.id(0), right.id(0));
+
+    // Retiring a client does not reset its permanent issuer.
+    let mut home = BigInts::<TestHost>::with_issuer(&LEFT);
+    let mut peer = BigInts::<TestHost>::with_issuer(&RIGHT);
+    let waiting = home.suspend(3).unwrap();
+    let foreign = peer.suspend(4).unwrap();
+    assert_eq!(waiting.enter(&peer), Err(Fault::InvalidState));
+    assert_eq!(foreign.enter(&home), Err(Fault::InvalidState));
+    assert_eq!(waiting.enter(&home), Ok(3));
+    drop(home);
+    let mut replacement = BigInts::<TestHost>::with_issuer(&LEFT);
+    let new = replacement.suspend(5).unwrap();
+    assert_eq!(waiting.enter(&replacement), Err(Fault::InvalidState));
+    assert_eq!(new.enter(&replacement), Ok(5));
+}
+
+/// A detached operand cannot equal a different live integer after both move.
+#[test]
+fn relocation_keeps_surviving_integers_distinct() {
+    use jillclimb_gc::{Gc, GcSlot};
+    use jillclimb_value::Value;
+
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut table = BigInts::new();
+    finish(table.intern_i128(&host, &mut budget, 8)).unwrap();
+    let left = finish(table.intern_i128(&host, &mut budget, 4)).unwrap();
+    let right = finish(table.intern_i128(&host, &mut budget, 6)).unwrap();
+    let operand = Value::BigInt(left);
+    let mut slots = [GcSlot::default(); 4];
+    let mut gc = Gc::new(&mut slots, [0, 0, 0, 0, 0, 4, 0, 0], &|| false).unwrap();
+    let trace = table.gc_roots(&mut gc).unwrap();
+    gc.bigint(left).unwrap();
+    gc.bigint(right).unwrap();
+    while gc.pop().unwrap().is_some() {}
+    gc.plan().unwrap();
+    trace.compact(&mut gc, &mut budget).unwrap();
+    let moved_left = gc.bigint(left).unwrap();
+    let moved_right = gc.bigint(right).unwrap();
+    assert_eq!(moved_right.index(), left.index());
+    assert_eq!(table.bits64(moved_left), Ok(4));
+    assert_eq!(table.bits64(moved_right), Ok(6));
+    assert!(!operand.same_value(Value::BigInt(moved_right)));
+    assert!(!operand.same_value_zero(Value::BigInt(moved_right)));
+    assert_eq!(table.bits64(left), Err(Fault::InvalidState));
+}
+
+/// A peer result cannot address a slot allocated later in the original table.
+#[test]
+fn growing_a_table_does_not_adopt_a_peer_result() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut table = BigInts::new();
+    let mut peer = BigInts::new();
+    let foreign = finish(peer.intern_i128(&host, &mut budget, 6)).unwrap();
+    assert!(!table.contains(foreign));
+    let local = finish(table.intern_i128(&host, &mut budget, 4)).unwrap();
+    assert_eq!(local.index(), foreign.index());
+    assert_eq!(table.bits64(local), Ok(4));
+    assert_eq!(peer.bits64(foreign), Ok(6));
+    assert!(!table.contains(foreign));
+    assert_eq!(table.bits64(foreign), Err(Fault::InvalidState));
+}
+
+/// A plan belongs to its issuing trace even when issuer ordinals coincide.
+#[test]
+fn independent_trace_issuers_cannot_exchange_plans() {
+    use jillclimb_gc::{Gc, Issuer, Space};
+    static HOME: Issuer = Issuer::new();
+    static PEER: Issuer = Issuer::new();
+    let mut home = Gc::with_issuer(&HOME, &mut [], [0; 8], &|| false).unwrap();
+    let mut peer = Gc::with_issuer(&PEER, &mut [], [0; 8], &|| false).unwrap();
+    let local = home.bind(Space::Heap, 0).unwrap();
+    let foreign = peer.bind(Space::Heap, 0).unwrap();
+    home.plan().unwrap();
+    peer.plan().unwrap();
+    assert!(local.planned(&home));
+    assert!(!foreign.planned(&home));
+    assert!(!local.planned(&peer));
+    assert!(foreign.planned(&peer));
 }

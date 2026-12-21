@@ -10,7 +10,7 @@ use jillclimb_intrinsic::{
 use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Partial};
 use jillclimb_string_call::{Ordinary, Replacement, Resume, WorkResume};
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -806,7 +806,7 @@ fn integer_coercion_respects_operand_type() {
         .heap
         .install_intrinsic(Intrinsic::BigIntToString, formatter)
         .unwrap();
-    let bigint = Value::BigInt(BigIntId::new(1));
+    let bigint = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let object = realm.object();
     let text = realm.text("123");
     let start = realm.text("1");

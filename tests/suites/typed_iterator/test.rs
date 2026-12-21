@@ -19,7 +19,7 @@ use jillclimb_intrinsic::{ArrayMethod, Intrinsic, TypedArrayMethod, WellKnownSym
 use jillclimb_policy::{Budget, Fault, Host, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_typed_array::Buffer;
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 use jillclimb_view_access::Views;
 
 #[derive(Default)]
@@ -222,7 +222,7 @@ impl Realm {
             }
         ));
         assert_eq!(self.heap.slot_count().unwrap(), slots);
-        assert!(!self.integers.contains(BigIntId::new(1)));
+        assert!(self.integers.id_at(1).is_none());
         assert_eq!(self.budget.used(Resource::MemoryBytes), memory);
     }
 }
@@ -311,7 +311,7 @@ fn integer_entries() {
         let mut r = Realm::new(&Policy::default(), element, None);
         let keys = object(r.create(TypedArrayMethod::Keys));
         assert_eq!(r.next(keys), Some(Value::Number(0.0)));
-        assert!(!r.integers.contains(BigIntId::new(1)));
+        assert!(r.integers.id_at(1).is_none());
         let entries = object(r.create(TypedArrayMethod::Entries));
         let Some(Value::Object(pair)) = r.next(entries) else {
             panic!()
@@ -415,9 +415,12 @@ fn interrupted_integer_publication() {
         assert_eq!(r.heap.kind(iter).unwrap(), cursor);
         assert_eq!(r.heap.slot_count().unwrap(), slots);
         assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
-        assert!(!r.integers.contains(BigIntId::new(count + 1)));
+        assert!(r.integers.id_at(count + 1).is_none());
         for i in 1..=count {
-            assert_eq!(r.integers.bits64(BigIntId::new(i)).unwrap(), bits(i));
+            assert_eq!(
+                r.integers.bits64(r.integers.id_at(i).unwrap()).unwrap(),
+                bits(i)
+            );
         }
     }
 }

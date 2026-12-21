@@ -15,5 +15,6 @@ interpreter_library(
         "//jillclimb/runtime/realm_lease",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
+        "//jillclimb/runtime/value/integer_id",
     ],
 )

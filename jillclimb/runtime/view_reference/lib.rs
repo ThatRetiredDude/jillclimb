@@ -497,7 +497,7 @@ fn integer_index<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    let value = views.integers.get(id)?;
+    let value = views.integers.get_for(views.budget, id)?;
     if value.bit_length().ok_or(Fault::Overflow)? > 70 {
         return Ok(None);
     }

@@ -10,7 +10,7 @@ use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, UriMethod, WellKnown
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::Partial;
 use jillclimb_uri_builtin::{begin, call, resume};
-use jillclimb_value::{BigIntId, PropertyKey, Value};
+use jillclimb_value::{PropertyKey, Value};
 
 #[derive(Clone, Copy)]
 enum Change {
@@ -259,7 +259,9 @@ fn integer_inputs() {
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     let formatter = heap.intrinsic(Intrinsic::BigIntToString).unwrap();
     let decimal = string(&mut heap, &mut budget, &b"-9007199254740993".map(u16::from));
-    let input = [Value::BigInt(BigIntId::new(1))];
+    let input = [Value::BigInt(
+        jillclimb_value::BigIntSpace::fresh().unwrap().id(1),
+    )];
     for method in [
         UriMethod::EncodeUri,
         UriMethod::EncodeUriComponent,
@@ -471,7 +473,7 @@ fn formatter_admission() {
         let other = heap.create_object(&Local, &mut budget, kind, None).unwrap();
         heap.install_intrinsic(Intrinsic::BigIntToString, other)
             .unwrap();
-        let integer = Value::BigInt(BigIntId::new(1));
+        let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
         let method = UriMethod::DecodeUri;
         let slots = heap.slot_count().unwrap();
         let memory = budget.used(Resource::MemoryBytes);

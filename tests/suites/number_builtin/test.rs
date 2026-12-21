@@ -84,7 +84,7 @@ fn constructor() {
         number(realm.call(call_number, Value::Null, &[Value::Boolean(true)])),
         1.0
     );
-    let zero = Value::BigInt(BigIntId::new(0));
+    let zero = Value::BigInt(BigIntId::ZERO);
     assert_eq!(
         number(realm.call(call_number, Value::Null, &[zero])).to_bits(),
         0
@@ -251,10 +251,9 @@ fn constructor_getter() {
             .unwrap()
     );
     let mut other = BigInts::new();
-    assert_eq!(
-        integer,
-        ready(other.intern_i128(&Local, &mut peer.budget, 37)).unwrap()
-    );
+    let rival = ready(other.intern_i128(&Local, &mut peer.budget, 37)).unwrap();
+    assert_eq!(integer.index(), rival.index());
+    assert_ne!(integer, rival);
     let slots = peer.heap.slot_count().unwrap();
     let fuel = peer.budget.used(Resource::Fuel);
     let mixed = ready(jillclimb_number_builtin::resume(
@@ -609,10 +608,9 @@ fn parse_retained_integer() {
     let mut table = BigInts::new();
     let mut peer = BigInts::new();
     let id = ready(table.intern_i128(&Local, &mut budget, 123)).unwrap();
-    assert_eq!(
-        id,
-        ready(peer.intern_i128(&Local, &mut budget, 37)).unwrap()
-    );
+    let rival = ready(peer.intern_i128(&Local, &mut budget, 37)).unwrap();
+    assert_eq!(id.index(), rival.index());
+    assert_ne!(id, rival);
     let call = Call {
         receiver: Value::Undefined,
         new_target: None,

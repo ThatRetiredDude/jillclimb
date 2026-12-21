@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "frame_slots",
     src = "lib.rs",
-    expected_deps = ["//jillclimb/runtime/value"],
+    expected_deps = [
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/value/integer_id",
+    ],
     visibility = [
         "//jillclimb/runtime/builtin:__pkg__",
         "//jillclimb/runtime/builtin_work:__pkg__",

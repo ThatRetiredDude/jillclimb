@@ -41,6 +41,60 @@ impl Hint {
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(PendingGetter<Conversion>);
 
+/// A property read and its subsequent primitive conversion share one heap
+/// proof. The caller's cast travels beside the conversion's stage.
+#[derive(Clone, Copy, Debug)]
+pub struct Read<T>(PendingGetter<Progress<T>>);
+
+#[derive(Clone, Copy, Debug)]
+enum Progress<T> {
+    Getter(T),
+    Convert(ObjectId, Method, After, T),
+}
+
+impl<T> Read<T> {
+    pub fn getter<H>(heap: &mut Heap<H>, cast: T) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.suspend_getter(Progress::Getter(cast)).map(Self)
+    }
+    pub fn convert<H>(heap: &mut Heap<H>, cast: T, resume: Resume) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Conversion {
+            object,
+            method,
+            after,
+        } = resume.0.enter(heap)?;
+        heap.suspend_getter(Progress::Convert(object, method, after, cast))
+            .map(Self)
+    }
+    pub fn check_heap<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0.owner().enter(heap)
+    }
+    pub fn enter<H>(self, heap: &mut Heap<H>) -> Result<(T, Option<Resume>), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0.enter(heap)? {
+            Progress::Getter(cast) => Ok((cast, None)),
+            Progress::Convert(object, method, after, cast) => {
+                let resume = heap.suspend_getter(Conversion {
+                    object,
+                    method,
+                    after,
+                })?;
+                Ok((cast, Some(Resume(resume))))
+            }
+        }
+    }
+}
+
 impl Resume {
     /// Outer methods must check a thrown reply even if they skip conversion.
     pub fn check_heap<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>

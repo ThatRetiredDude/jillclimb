@@ -689,7 +689,7 @@ fn invalid_conversions() {
 fn zero_integer_conversion() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut r = Realm::with_policy(&policy);
-        let zero = Value::BigInt(BigIntId::new(0));
+        let zero = Value::BigInt(BigIntId::ZERO);
         let arg = r.object();
         let expected = BuiltinStep::Return(r.text(&[48, 48, 48]));
         assert_eq!(
@@ -746,7 +746,7 @@ fn integer_operands_and_getter_results() {
     r.heap
         .install_intrinsic(Intrinsic::BigIntToString, f)
         .unwrap();
-    let integer = Value::BigInt(BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let digits = r.text(&[49, 50, 51]);
     let pair = r.text(&[49, 50, 51, 49, 50, 51]);
     assert_eq!(

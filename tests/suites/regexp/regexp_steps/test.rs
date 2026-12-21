@@ -326,7 +326,7 @@ fn temporary_text_and_integer_formatter() {
     let hint = Value::String(r.heap.intern_str(&Local, &mut r.budget, "string").unwrap());
     let convert = called(r.start(Op::Text(Value::Object(obj))), fun, obj, &[hint]);
     let formatter = r.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
-    let raw = Value::BigInt(jillclimb_value::BigIntId::new(17));
+    let raw = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(17));
     let direct = r.start(Op::String(raw));
     let indirect = r.send(convert, raw);
     let formatted = Value::String(

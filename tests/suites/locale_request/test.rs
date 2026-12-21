@@ -400,7 +400,7 @@ fn element_types_and_abrupt_conversion() {
     r.property(array, "0", Some(object));
     for (v, error) in [
         (
-            Ok(Value::BigInt(BigIntId::new(0))),
+            Ok(Value::BigInt(BigIntId::ZERO)),
             BuiltinStep::Error(ErrorKind::Range),
         ),
         (Ok(symbol), BuiltinStep::Error(ErrorKind::Type)),

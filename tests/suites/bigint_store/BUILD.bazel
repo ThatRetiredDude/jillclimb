@@ -50,5 +50,6 @@ compile_fail_test(
         "//jillclimb/runtime/builtins/bigint_ops",
         "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
     ],
 )

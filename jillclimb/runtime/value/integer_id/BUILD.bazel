@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "integer_id",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/collection:__pkg__",
+        "//jillclimb/runtime/host_roots:__pkg__",
+        "//jillclimb/runtime/value:__pkg__",
+    ],
+)

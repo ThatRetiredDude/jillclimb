@@ -55,22 +55,29 @@ async_record::read b0be2b86ec30a717
   16 44 | Unknown async generator state or unknown async object tag.
 
 bigint_store/bigint_storage::last
-bigint_store/bigint_storage::read_snapshot 458f4b4d1b40c45e
-  24:0 25:0 26:2 27:2 29 | Every descriptor needs a limb. The reader rejects extra limbs in an empty store, more than MAX_LIMBS, or buckets for at most u32::BITS descriptors.
-  53:0 54 71:0 72 | Each magnitude must consume at least one limb and their lengths must sum to the declared total.
-  67 | Failure to encode a signed end offset aborts the restore.
-  98:0 99 | An interned integer cannot occupy two IDs.
-  10:3 13:0 13:2 14 | The spare-limb marker requires a GC writer, a nonempty table and a positive surplus.
+bigint_store/bigint_storage::get@4 41e467c151d21a82
+  1:0 2 | Restored slot descriptors start at one. BigInts::get handles implicit zero before looking up a slot.
+  13:0 14 | A descriptor with no magnitude limbs rejects the record.
+value/integer_id::belongs_to 9cf3524eb8f93bbb
+  1:0 | BigInts::get handles implicit zero before resolving a restored operand through a table view.
+bigint_store/bigint_storage::id_at 7c5eb0bfff7510b0
+  3:1 6 | A nonzero integer outside the restored table fails reference validation.
+bigint_store/bigint_storage::read_snapshot 4604e75dbc1abd28
+  25:0 26:0 27:2 28:2 30 | Every descriptor needs a limb. The reader rejects extra limbs in an empty store, more than MAX_LIMBS, or buckets for at most u32::BITS descriptors.
+  54:0 55 72:0 73 | Each magnitude must consume at least one limb and their lengths must sum to the declared total.
+  68 | Failure to encode a signed end offset aborts the restore.
+  99:0 100 | An interned integer cannot occupy two IDs.
+  11:3 14:0 14:2 15 | The spare-limb marker requires a GC writer, a nonempty table and a positive surplus.
 bigint_store/bigint_storage::read 3c633fe42d33a114
   2:0 3:0 5 | A changed storage extent or address fails the host buffer check.
-bigint_store/bigint_storage::unique fb028d2dd7487f0d
+bigint_store/bigint_storage::unique f7f87fd10381eea0
   21 | Error return from the fallible width sort.
   50:1 51 | Every window of size two has a pair of IDs.
   53:0 54 | Equal adjacent values would duplicate an interned integer.
-bigint_store/bigint_storage::rebuild@2 b58672d5102c33a1
+bigint_store/bigint_storage::rebuild@2 ccdc17180b994c44
   6:0 7 | Duplicate values reject the store before any buckets are rebuilt.
-bigint_store/bigint_storage::index 1b512acbdac31c1c
-  2 3 24:0 25 | read_snapshot calls index only up to u32::BITS descriptors. These compact tables cannot have buckets. Larger saved indexes use View::rebuild.
+bigint_store/bigint_storage::index de515b4650dce075
+  2 3 24:0 25 | read_snapshot calls index only up to u32::BITS descriptors. These compact tables cannot have buckets. Larger saved indexes use Slots::rebuild.
   19:1 22 | An occupied search result duplicates a saved magnitude and fails the uniqueness check.
 bigint_store/bigint_storage::full
 bigint_store/bigint_storage::place 3e965ae03697e57c
@@ -422,7 +429,7 @@ collection::gc_len 8e8e908f585b2605
 collection::placement 9c53f380fa73a2c2
   8:0 9 | Restoring issues fresh rows and appends in order. Only a live rollback can rewind the boundary.
   13:0 14 | An unexpected row number in a spare slot prevents installation.
-collection::read cec9bc0c0711ee00
+collection::read@1 cec9bc0c0711ee00
   1:0 2 | A row not issued for this store and position fails the ownership check.
 collection::write a7e181401fa303dc
   5:0 6 | A row not issued for this store and position fails the ownership check.
@@ -432,7 +439,7 @@ collection::matches_heap f70ed0e61e3a44d8
   3 | Restore checks matches_heap only for an empty heap. Populated restored heaps call link_heap to acquire their first owner.
 collection::link_heap 796a1da036476f1f
   1:0 1:2 2 | The heap can link a populated standalone table only once.
-collection::read_snapshot@1 03ba11bd511bbbf9
+collection::read_snapshot@1 3668fb93ff3b8b13
   13:0 13:2 14 | Used slots must fit in capacity and capacity must fit in u32.
   22 | Failure to reserve the declared live storage aborts the restore.
 collection::read_record 003e7a7fd3383b37
@@ -440,7 +447,7 @@ collection::read_record 003e7a7fd3383b37
   33:0 35:0 37 | Negative zero is not canonical. Weak keys must be objects or symbols.
   46:1 47 | An occupied key would duplicate an earlier entry.
   54 | Unknown collection record tags are invalid.
-collection::validate 071bd7a8bae914c8
+collection::validate 25144fd08c0cb569
   30 | The used prefix cannot contain an empty slot.
 collection::snapshot_owner
 collection::snapshot_iterator_owner 6be7ee4f845539d0
@@ -872,10 +879,10 @@ heap_record::read@4
 heap_record::read_scope
 heap_record::read_collator 597397f9e88699f2
   15:0 16 | The writer uses the implicit default for English, never an explicit English locale.
-heap_record::read_kind 30befcb60fb3d39c
+heap_record::read_kind 06e7a7adb23ce3e4
   14:1 | A writer without keyed bindings cannot grant a service. See damaged_function_key_version and damaged_v37_writer.
   19:1 | A writer without native bindings cannot grant a host method. See damaged_host_methods and damaged_v37_writer.
-  92:0 93 270 | English uses the implicit list locale. Unknown object tags fail decoding.
+  92:0 93 266 | English uses the implicit list locale. Unknown object tags fail decoding.
 heap_record::read_host_method
 heap_record::read_as
 heap_record::read_pair
@@ -908,9 +915,9 @@ heap_sequence::read 8ac50b7e20aff17e
 
 host_roots::new@3
 host_roots::restore_legacy
-host_roots::restore 7470611bfdc0b5cc
-  13:0 14 52:0 52:2 53 | Live roots fit the allocation. Their IDs strictly increase below the next unused ID.
-  43:0 44 60:2 61 | New host storage cannot replace an issued handle with a restored row.
+host_roots::restore 36f2b0a6d9a0dd04
+  13:0 14 53:0 53:2 54 | Live roots fit the allocation. Their IDs strictly increase below the next unused ID.
+  44:0 45 61:2 62 | New host storage cannot replace an issued handle with a restored row.
 host_roots::lend 9e3475da7d8cdc3a
   2:0 3 | The host must supply the requested capacity before the root table can be restored.
 host_roots::storage
@@ -1212,6 +1219,10 @@ snapshot::realm@2 efa1d3cbc4701ba9
   10:0 11 | Main went directly from v30 to v32. No writer defines v31.
   21 | A storage writer attestation must match its specific realm version. damaged_v35_writer, damaged_v36_writer and damaged_v37_writer check this refusal.
 snapshot::open
+snapshot::claim_integers ff59063e28f4c740
+  3:0 4 | One decoder can restore only one integer table. A second claim rejects the record.
+value/integer_id::admit 37d11d9aabc75cf4
+  2:2 3 | Every nonzero integer decoded in the same stream has the numbering claimed by its table.
 snapshot::bytecode_version 5de5e097c8420ca6
   11 | A v35 realm must consistently identify bytecode 24 or 25. An attested v36 or v37 storage preview must identify 25. Mixed or mismatched program headers reject the realm.
 snapshot::legacy_storage
@@ -1268,7 +1279,7 @@ snapshot::u64@3 3c219754b686bb34
 snapshot::flag@3 84b2c7f73cb4a4a1
   4 5 | Only a byte of value zero or one can represent a flag.
 snapshot::size@3
-snapshot::value@3 e0f43078dabd84b6
+snapshot::value@3 ce497cd748539c74
   13 | Unknown value tags are invalid.
 snapshot::widen ff33379ed468f1ea
   0 1 2 3 4 5 6 7 8 9 11 13 | FieldError is widened only after decoding failed.

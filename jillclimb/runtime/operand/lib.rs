@@ -347,7 +347,7 @@ where
 {
     budget.charge_fuel(host, 1).await?;
     if let Value::BigInt(id) = value
-        && id != BigIntId::new(0)
+        && id != BigIntId::ZERO
     {
         let n = integers.get(id)?;
         let size = jillclimb_bigint_format::capacity(n, jillclimb_bigint_format::Radix::DECIMAL)?;

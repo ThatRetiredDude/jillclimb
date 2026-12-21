@@ -443,7 +443,7 @@ where
         0.0
     } else if let Value::BigInt(id) = call.arg(0) {
         // The resumable entry rounds every nonzero integer before this step.
-        if id != BigIntId::new(0) {
+        if id != BigIntId::ZERO {
             return Err(Fault::Unsupported);
         }
         0.0

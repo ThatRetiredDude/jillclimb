@@ -374,7 +374,9 @@ fn index_reply_keeps_the_saved_integer() {
             let step = start(v, Method::Store, &[array, index, Value::BigInt(n)]);
             let next = requested(v, step, index);
             let mut peer = BigInts::new();
-            assert_eq!(n, ready(peer.intern64(v.host, v.budget, 19, true)).unwrap());
+            let rival = ready(peer.intern64(v.host, v.budget, 19, true)).unwrap();
+            assert_eq!(n.index(), rival.index());
+            assert_ne!(n, rival);
             std::mem::swap(v.integers, &mut peer);
             let before = v.budget.used(Resource::Fuel);
             let offset = Ok(Value::Number(0.0));

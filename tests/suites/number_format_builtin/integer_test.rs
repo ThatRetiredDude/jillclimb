@@ -473,7 +473,11 @@ fn formatting_requires_the_integer_payer() {
     let mut owner = Fixture::new();
     let mut peer = Fixture::new();
     let value = owner.integer("12");
-    assert_eq!(value, peer.integer("37"));
+    let (Value::BigInt(first), Value::BigInt(rival)) = (value, peer.integer("37")) else {
+        panic!("missing integer operands")
+    };
+    assert_eq!(first.index(), rival.index());
+    assert_ne!(first, rival);
     let fuel = owner.budget.used(Resource::Fuel);
     let memory = owner.budget.used(Resource::MemoryBytes);
     let slots = owner.heap.slot_count().unwrap();

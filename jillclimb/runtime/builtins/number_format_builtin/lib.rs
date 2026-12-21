@@ -420,7 +420,7 @@ where
                 }
             }
         }
-        Value::BigInt(id) if id == BigIntId::new(0) => 0.0,
+        Value::BigInt(id) if id == BigIntId::ZERO => 0.0,
         // The caller must supply the integer store to resolve a nonzero ID.
         Value::BigInt(_) => return Err(Fault::Unsupported),
         Value::Undefined

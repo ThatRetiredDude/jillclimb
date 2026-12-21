@@ -112,10 +112,9 @@ fn epoch_payer() {
     let id = ready(integers.intern_i128(&Local, budget, 7)).unwrap();
     let mut other = Budget::new(&Policy::default());
     let foreign = &mut BigInts::new();
-    assert_eq!(
-        id,
-        ready(foreign.intern_i128(&Local, &mut other, i128::MAX)).unwrap()
-    );
+    let rival = ready(foreign.intern_i128(&Local, &mut other, i128::MAX)).unwrap();
+    assert_eq!(id.index(), rival.index());
+    assert_ne!(id, rival);
     let instant = Builtin::Instant(InstantMethod::FromEpochNanoseconds);
     let call = Call {
         new_target: None,
@@ -142,10 +141,9 @@ fn epoch_payer() {
     assert!(matches!(mismatch, Err(Fault::InvalidState)), "{mismatch:?}");
     assert_eq!(budget.used(Resource::Fuel), fuel);
     let peer = &mut BigInts::new();
-    assert_eq!(
-        id,
-        ready(peer.intern_i128(&Local, budget, i128::MAX)).unwrap()
-    );
+    let rival = ready(peer.intern_i128(&Local, budget, i128::MAX)).unwrap();
+    assert_eq!(id.index(), rival.index());
+    assert_ne!(id, rival);
     let fuel = budget.used(Resource::Fuel);
     let bytes = budget.used(Resource::MemoryBytes);
     for reply in [value, Err(Value::BigInt(id))] {

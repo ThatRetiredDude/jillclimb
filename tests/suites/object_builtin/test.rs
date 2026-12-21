@@ -1203,7 +1203,7 @@ fn bigint_property() {
     let object = realm.object(Value::Null);
     realm.put(object, "-123", Value::Undefined);
     let text = realm.text("-123");
-    let key = Value::BigInt(jillclimb_value::BigIntId::new(1));
+    let key = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let args = [Value::Object(object), key];
     let call = Call {
         receiver: Value::Undefined,

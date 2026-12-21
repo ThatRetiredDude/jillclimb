@@ -10,10 +10,42 @@ use jillclimb_heap::HeapHost;
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_temporal::{Calendar, DateTime, Slots, Time};
 use jillclimb_temporal_fields::{DateTarget, Fields};
-use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer, options};
+use jillclimb_temporal_object::{
+    Class, Context, Error, Identifier, Instance, Integer, PendingOptions,
+};
 use jillclimb_temporal_read::{Cast, Request};
 use jillclimb_temporal_source::{OffsetOption, Settings, Source, Target};
 use jillclimb_value::{ObjectId, StringId, Value};
+
+/// A comparison converts the left input before it can reject the right.
+#[derive(Clone, Copy, Debug)]
+pub enum Operand {
+    Object(ObjectId),
+    String(StringId),
+    Invalid,
+}
+
+impl Operand {
+    pub const fn new(value: Value) -> Self {
+        match value {
+            Value::Object(id) => Self::Object(id),
+            Value::String(id) => Self::String(id),
+            Value::Null
+            | Value::Undefined
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => Self::Invalid,
+        }
+    }
+
+    pub fn input<H>(self, cx: &mut Context<'_, H>, class: Class) -> Result<Input, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        Input::convert(cx, class, self, Mode::Full)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Input {
@@ -60,32 +92,38 @@ impl Input {
     where
         H: HeapHost + BigIntHost,
     {
-        Self::convert(cx, class, value, Mode::Full)
+        Operand::new(value).input(cx, class)
     }
 
     pub fn relative<H>(cx: &mut Context<'_, H>, value: Value) -> Result<Self, Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
-        Self::convert(cx, Class::ZonedDateTime, value, Mode::Relative)
+        Self::convert(
+            cx,
+            Class::ZonedDateTime,
+            Operand::new(value),
+            Mode::Relative,
+        )
     }
 
     fn convert<H>(
         cx: &mut Context<'_, H>,
         class: Class,
-        value: Value,
+        value: Operand,
         mode: Mode,
     ) -> Result<Self, Error<H::Error>>
     where
         H: HeapHost + BigIntHost,
     {
-        if let Value::String(id) = value {
+        if let Operand::String(id) = value {
             let data = Data::parse(cx, class, mode, id)?;
             return Ok(Self::prepare(class, mode, None, data, Stage::Options));
         }
-        let Value::Object(id) = value else {
+        let Operand::Object(id) = value else {
             return Err(ErrorKind::Type.into());
         };
+        let value = Value::Object(id);
         let mut calendar = None;
         if let Some(instance) = cx.instance(value)? {
             if let Some(data) = Data::copy(class, mode, instance) {
@@ -168,7 +206,7 @@ impl Input {
     pub fn advance<H>(
         &mut self,
         cx: &mut Context<'_, H>,
-        opts: Value,
+        opts: PendingOptions,
         value: Option<Value>,
     ) -> Result<Option<Request>, Error<H::Error>>
     where
@@ -205,7 +243,7 @@ impl Input {
         }
         if self.stage == Stage::Options {
             if let Some(key) = self.key()
-                && let Some(id) = options(opts)?
+                && let Some(id) = opts?
             {
                 return Ok(Some(Request::Property(id, key, Cast::Text)));
             }

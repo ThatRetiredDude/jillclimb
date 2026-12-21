@@ -68,7 +68,7 @@ fn retained_formatter() {
         )
         .unwrap()
     );
-    let integer = Value::BigInt(BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let step = ready(jillclimb_text_primitive::resume(
         &Local,
         &mut budget,
@@ -127,7 +127,7 @@ fn inline_values() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     for value in [
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
         Value::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap()),
         Value::Number(-0.0),
         Value::Undefined,
@@ -153,7 +153,7 @@ fn retained_formatter_rejoins_heap_and_payer() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     let mut sibling = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-    let integer = Value::BigInt(BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let Call {
         resume: pending, ..
     } = ready(begin(&Local, &mut budget, &mut heap, integer)).unwrap()

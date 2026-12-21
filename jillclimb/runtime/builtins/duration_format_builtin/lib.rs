@@ -17,7 +17,7 @@ use jillclimb_intl_render::Output;
 use jillclimb_intrinsic::{Builtin, DurationFormatMethod, DurationMethod, Intrinsic};
 use jillclimb_policy::Fault;
 use jillclimb_temporal_input::Input;
-use jillclimb_temporal_object::{Class, Context, Error, Instance};
+use jillclimb_temporal_object::{Class, Context, Error, Instance, PendingOptions};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +41,7 @@ enum Next {
     Prototype(jillclimb_constructor_prototype::Lookup, Inputs),
     Locales(
         Purpose,
-        Value,
+        PendingOptions,
         PendingGetter<jillclimb_locale_request::Resume>,
     ),
     Read(Action, jillclimb_temporal_read::Resume),
@@ -80,14 +80,14 @@ impl jillclimb_intl_render::Pattern for Pattern {
 #[derive(Clone, Copy, Debug)]
 struct Inputs {
     locales: Value,
-    options: Value,
+    options: PendingOptions,
 }
 
 impl Inputs {
     fn new(call: Call<'_>) -> Self {
         Self {
             locales: call.arg(0),
-            options: call.arg(1),
+            options: jillclimb_temporal_object::options(call.arg(1)),
         }
     }
 
@@ -107,8 +107,8 @@ enum Task<'a> {
     Reply(Resume, Result<Value, Value>),
     Invoke(CallStep<Resume>),
     Prototype(ObjectId, Inputs),
-    Locales(Purpose, Value, Selection),
-    Selected(Purpose, Value, Option<StringId>),
+    Locales(Purpose, PendingOptions, Selection),
+    Selected(Purpose, PendingOptions, Option<StringId>),
     Read(Action, Option<(jillclimb_temporal_read::Resume, Value)>),
     Construct(ObjectId, Options),
     Resolved(Options),
@@ -320,7 +320,7 @@ where
 async fn locales<H>(
     cx: &mut Context<'_, H>,
     purpose: Purpose,
-    options: Value,
+    options: PendingOptions,
     selection: Selection,
     task: &mut Task<'_>,
 ) -> Result<(), Error<H::Error>>
@@ -361,7 +361,7 @@ where
 
 async fn options<H>(
     cx: &mut Context<'_, H>,
-    value: Value,
+    value: PendingOptions,
     task: &mut Task<'_>,
     purpose: Purpose,
     locale: Option<StringId>,
@@ -369,7 +369,7 @@ async fn options<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    let object = jillclimb_temporal_object::options(value)?;
+    let object = value?;
     let selected = pin!(jillclimb_locale_list::number(
         cx.host, cx.budget, cx.heap, locale
     ))
@@ -413,7 +413,7 @@ where
                     fields.request()
                 }
                 Action::Display(formatter, output, input) => {
-                    let Some(request) = input.advance(cx, Value::Undefined, value)? else {
+                    let Some(request) = input.advance(cx, Ok(None), value)? else {
                         let Instance::Duration(duration) = input.finish(cx)? else {
                             return Err(Fault::InvalidState.into());
                         };

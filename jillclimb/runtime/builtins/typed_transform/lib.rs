@@ -64,12 +64,15 @@ impl Method {
         let phase = match self {
             Self::Filter => WorkStep::Prepare {
                 slots: length.get(),
-                resume: Phase::Filter(Filter {
-                    mapper,
-                    indices: Indices::new(object, length, false),
-                    kept: 0,
-                    pending: None,
-                }),
+                resume: Phase::Filter(
+                    Pending::new(views, ())?,
+                    Filter {
+                        mapper,
+                        indices: Indices::new(object, length, false),
+                        kept: 0,
+                        pending: None,
+                    },
+                ),
             },
             Self::Map => {
                 let plan = Output {
@@ -83,13 +86,12 @@ impl Method {
         if let WorkStep::Run(Complete(done)) = phase {
             return Ok(WorkStep::Run(Complete(done)));
         }
-        let owner = Pending::new(views, ())?;
-        Ok(phase.map_resume(|next| Resume(owner, next)))
+        Ok(phase.map_resume(Resume))
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Pending<()>, Phase);
+pub struct Resume(Phase);
 
 impl Resume {
     pub async fn resume<H>(
@@ -101,7 +103,12 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        self.0.enter(views)?;
+        // Item traversal already checks both stores. Retain a separate
+        // proof only during filtering and species construction.
+        match &self.0 {
+            Phase::Filter(owner, _) | Phase::Create(owner, _, _) => owner.enter(views)?,
+            Phase::Map(next) => next.check_stores(views)?,
+        }
         views.budget.charge_fuel(views.host, 1).await?;
         let value = match result {
             Ok(value) => value,
@@ -110,9 +117,9 @@ impl Resume {
                 return Ok(WorkStep::Run(Complete(Throw(error))));
             }
         };
-        let step = match self.1 {
-            Phase::Filter(filter) => pin!(filter.advance(views, registers, value)).await?,
-            Phase::Create(plan, next) => {
+        let step = match self.0 {
+            Phase::Filter(_, filter) => pin!(filter.advance(views, registers, value)).await?,
+            Phase::Create(_, plan, next) => {
                 let step = pin!(next.resume(views, Ok(value))).await?;
                 pin!(plan.created(views, registers, step)).await?
             }
@@ -120,7 +127,7 @@ impl Resume {
                 .await?
                 .map_resume(Phase::Map),
         };
-        Ok(WorkStep::Run(step.map_resume(|next| Self(self.0, next))))
+        Ok(WorkStep::Run(step.map_resume(Self)))
     }
 }
 
@@ -132,8 +139,8 @@ struct Callback {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Filter(Filter),
-    Create(Output, jillclimb_typed_species::Resume),
+    Filter(Pending<()>, Filter),
+    Create(Pending<()>, Output, jillclimb_typed_species::Resume),
     Map(jillclimb_typed_items::Resume),
 }
 
@@ -182,7 +189,7 @@ impl Filter {
             callee: self.mapper.callee,
             receiver,
             args,
-            resume: Phase::Filter(self),
+            resume: Phase::Filter(Pending::new(views, ())?, self),
         })
     }
 }
@@ -222,7 +229,8 @@ impl Output {
         H: HeapHost + BufferHost + BigIntHost,
     {
         let Complete(Return(Value::Object(target))) = step else {
-            return Ok(step.map_resume(|next| Phase::Create(self, next)));
+            return step
+                .try_map_resume(|next| Ok(Phase::Create(Pending::new(views, ())?, self, next)));
         };
         match self.mapper {
             Some(mapper) => {

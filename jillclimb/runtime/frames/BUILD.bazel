@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/registers",
         "//jillclimb/runtime/shared_binding",
         "//jillclimb/runtime/value",
+        "//jillclimb/runtime/value/integer_id",
         "//lib/runtime/byte_location",
         "//lib/runtime/credit",
     ],

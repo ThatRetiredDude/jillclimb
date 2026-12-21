@@ -6,7 +6,7 @@ use jillclimb_heap::{Heap, ObjectKind, OwnedHeap, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
-use jillclimb_primitive::{Hint, Resume, begin, ordinary, resume};
+use jillclimb_primitive::{Hint, Read, Resume, begin, ordinary, resume};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -361,6 +361,18 @@ fn conversion_owner() {
     let (_, invoke) = f.called(step, f.second);
     let before = peer.budget.used(Resource::Fuel);
     for state in [get, invoke] {
+        assert!(matches!(
+            Read::convert(&mut peer.heap, 3_u8, state),
+            Err(Fault::InvalidState)
+        ));
+        let cast = Read::convert(&mut f.heap, 3_u8, state).unwrap();
+        assert!(matches!(
+            cast.enter(&mut peer.heap),
+            Err(Fault::InvalidState)
+        ));
+        let (tag, restored) = cast.enter(&mut f.heap).unwrap();
+        assert_eq!(tag, 3);
+        restored.unwrap().check_heap(&f.heap).unwrap();
         for result in [
             Ok(Value::Object(peer.second)),
             Err(Value::Object(peer.input)),

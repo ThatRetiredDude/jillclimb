@@ -426,7 +426,7 @@ fn named_primitive_receiver() {
         let proto = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
             .unwrap();
-        let original = Value::BigInt(BigIntId::new(0));
+        let original = Value::BigInt(BigIntId::ZERO);
         let units = [0xdfff, 0x2f];
         assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
         let CallStep::Call {

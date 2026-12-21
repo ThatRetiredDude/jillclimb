@@ -10,6 +10,7 @@ host_test(
     ]),
     deps = [
         "//jillclimb",
+        "//jillclimb/runtime/value",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
     ],

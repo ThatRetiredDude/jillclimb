@@ -160,7 +160,7 @@ fn addition_callbacks() {
     let big = r.integer("9007199254740993");
     let step = r.resume(first, Ok(big));
     let second = r.hook(step, right, "default");
-    // A peer table can charge the same payer and assign the same ID to 7n.
+    // A peer table can charge the same payer and assign the same slot to 7n.
     let mut peer = BigInts::new();
     let alias = ready(jillclimb_bigint_ops::from_string(
         &Local,
@@ -170,7 +170,8 @@ fn addition_callbacks() {
     ))
     .unwrap()
     .unwrap();
-    assert_eq!(big, Value::BigInt(alias));
+    assert!(matches!(big, Value::BigInt(id) if id.index() == alias.index()));
+    assert_ne!(big, Value::BigInt(alias));
     let suffix = r.text("!");
     let fuel = r.budget.used(Resource::Fuel);
     let changed = ready(resume(

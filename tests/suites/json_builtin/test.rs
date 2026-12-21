@@ -1628,10 +1628,9 @@ fn integer_input_requires_its_payer() {
     let mut source = BigInts::new();
     let mut another = BigInts::new();
     let id = ready(source.intern_i128(&host, &mut owner.budget, 12)).unwrap();
-    assert_eq!(
-        id,
-        ready(another.intern_i128(&host, &mut peer.budget, 37)).unwrap()
-    );
+    let peer_id = ready(another.intern_i128(&host, &mut peer.budget, 37)).unwrap();
+    assert_eq!(id.index(), peer_id.index());
+    assert_ne!(id, peer_id);
     let args = [Value::BigInt(id), Value::Object(owner.callable())];
     // Matching the peer meter and records still cannot claim this heap.
     {
@@ -1780,10 +1779,9 @@ fn primitive_reply_keeps_integer_table() {
     let mut source = BigInts::new();
     let mut sibling = BigInts::new();
     let id = ready(source.intern_i128(&host, &mut test.budget, 12)).unwrap();
-    assert_eq!(
-        id,
-        ready(sibling.intern_i128(&host, &mut test.budget, 37)).unwrap()
-    );
+    let peer_id = ready(sibling.intern_i128(&host, &mut test.budget, 37)).unwrap();
+    assert_eq!(id.index(), peer_id.index());
+    assert_ne!(id, peer_id);
     let mut scope = jillclimb_json_builtin::WorkScope::new(&mut test.budget);
     let (budget, work) = scope.split();
     let context = jillclimb_json_builtin::Context::new(&test.host, budget, &mut source).unwrap();

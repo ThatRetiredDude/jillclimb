@@ -3043,6 +3043,65 @@ pub struct Initializer<'a, 'r, H: ExtensionHost> {
     key: PropertyKey,
 }
 
+// Keep the full object record out of the asynchronous dispatch frame.
+struct Callee {
+    service: ExtensionId,
+    binding: Option<ObjectId>,
+    method: Option<u32>,
+    context: Option<ObjectId>,
+}
+
+impl Callee {
+    fn resolve<H>(
+        heap: &Heap<H>,
+        callee: ObjectId,
+        new_target: Option<ObjectId>,
+    ) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let kind = heap.kind(callee)?;
+        if let Some(id) = new_target {
+            if !matches!(
+                kind,
+                ObjectKind::HostMethod {
+                    constructor: true,
+                    ..
+                }
+            ) {
+                return Ok(None);
+            }
+            heap.kind(id)?;
+        }
+        let (binding, method, context) = if let ObjectKind::HostMethod {
+            binding,
+            method,
+            context,
+            ..
+        } = kind
+        {
+            (Some(binding), Some(method), Some(context))
+        } else if let Some(brand) = kind.host_brand() {
+            let binding = match brand {
+                HostCallable::HtmlDda => None,
+                HostCallable::Function | HostCallable::Keyed(_) => Some(callee),
+            };
+            (binding, None, None)
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        let service = heap
+            .service(binding.unwrap_or(callee))?
+            .ok_or(Fault::MissingCapability(Capability::Extension))?;
+        Ok(Some(Self {
+            service,
+            binding,
+            method,
+            context,
+        }))
+    }
+}
+
 fn create_function<H>(
     host: &H,
     budget: &mut Budget,
@@ -3365,39 +3424,15 @@ where
         stores.check_roots(heap, budget)?;
         budget.charge_fuel(host, 1).await?;
     }
-    let kind = heap.kind(callee)?;
-    if let Some(id) = call.new_target {
-        if !matches!(
-            kind,
-            ObjectKind::HostMethod {
-                constructor: true,
-                ..
-            }
-        ) {
-            return Ok(Response(Completion::Error(ErrorKind::Type)));
-        }
-        heap.kind(id)?;
-    }
-    let (binding, method, context) = if let ObjectKind::HostMethod {
+    let Some(Callee {
+        service,
         binding,
         method,
         context,
-        ..
-    } = kind
-    {
-        (Some(binding), Some(method), Some(context))
-    } else if let Some(brand) = kind.host_brand() {
-        let binding = match brand {
-            HostCallable::HtmlDda => None,
-            HostCallable::Function | HostCallable::Keyed(_) => Some(callee),
-        };
-        (binding, None, None)
-    } else {
-        return Err(Fault::InvalidState);
+    }) = Callee::resolve(heap, callee, call.new_target)?
+    else {
+        return Ok(Response(Completion::Error(ErrorKind::Type)));
     };
-    let service = heap
-        .service(binding.unwrap_or(callee))?
-        .ok_or(Fault::MissingCapability(Capability::Extension))?;
     let (entry, resumed, suspension) = match returned {
         Some((issued, authority, state, result)) => {
             let (entry, suspension) = match authority {

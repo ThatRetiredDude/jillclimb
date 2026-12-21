@@ -125,7 +125,7 @@ fn type_names() {
         (Value::Null, "object"),
         (Value::Undefined, "undefined"),
         (Value::Symbol(symbol), "symbol"),
-        (Value::BigInt(BigIntId::new(0)), "bigint"),
+        (Value::BigInt(BigIntId::ZERO), "bigint"),
     ] {
         let result = ready(unary(
             &Local,
@@ -183,7 +183,7 @@ fn bigint_dispatch() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         let mut heap = Heap::new();
         let mut budget = Budget::new(&policy);
-        let big = Value::BigInt(BigIntId::new(0));
+        let big = Value::BigInt(BigIntId::ZERO);
         let num = Value::Number(1.0);
         let mut apply = |op| ready(unary(&Local, &mut budget, &mut heap, op, big));
         assert_eq!(apply(UnaryOp::ToNumeric).unwrap(), BuiltinStep::Return(big));

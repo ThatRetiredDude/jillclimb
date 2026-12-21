@@ -331,7 +331,7 @@ fn truncate() {
         }
         assert_eq!(
             r.call(method, Value::Undefined, &[Value::Number(-0.5), eleven]),
-            BuiltinStep::Return(Value::BigInt(BigIntId::new(0)))
+            BuiltinStep::Return(Value::BigInt(BigIntId::ZERO))
         );
         assert_eq!(
             r.call(method, Value::Undefined, &[wide, expected]),
@@ -449,7 +449,7 @@ fn refusal_after_conversion() {
         Err(Fault::Host(fmt::Error))
     );
     assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
-    assert!(!realm.integers.contains(BigIntId::new(1)));
+    assert!(realm.integers.id_at(1).is_none());
 }
 
 /// Dropping or cancelling a width conversion releases all provisional
@@ -494,17 +494,15 @@ fn staged_width() {
                         }
                     }
                     assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
-                    assert!(!realm.integers.contains(BigIntId::new(1)));
+                    assert!(realm.integers.id_at(1).is_none());
                     if !cancel {
-                        let id = BigIntId::new(1);
-                        assert_eq!(
-                            realm.invoke(BigIntMethod::AsIntN, frame),
-                            Ok(BuiltinStep::Return(Value::BigInt(id)))
-                        );
+                        let step = realm.invoke(BigIntMethod::AsIntN, frame);
+                        let id = realm.integers.id_at(1).unwrap();
+                        assert_eq!(step, Ok(BuiltinStep::Return(Value::BigInt(id))));
                         let result = realm.integers.get(id).unwrap();
                         assert!(result.negative());
                         assert_eq!(result.limbs(), &[1]);
-                        assert!(!realm.integers.contains(BigIntId::new(2)));
+                        assert!(realm.integers.id_at(2).is_none());
                     }
                 }
             }
@@ -549,7 +547,7 @@ fn typed_bits() {
     }
     assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
     assert_eq!(realm.host.delay.load(Relaxed), 1);
-    assert!(!realm.integers.contains(BigIntId::new(2)));
+    assert!(realm.integers.id_at(2).is_none());
 
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(FUEL));
@@ -686,13 +684,13 @@ fn suspended_resume() {
                 }
                 assert_eq!(r.budget.used(Resource::MemoryBytes), before);
                 assert!(r.budget.used(Resource::Fuel) > fuel);
-                assert!(!r.integers.contains(BigIntId::new(1)));
+                assert!(r.integers.id_at(1).is_none());
                 if !cancel {
                     assert_eq!(
                         complete(r.resume(state, Ok(value))),
                         BuiltinStep::Return(r.integer(Value::Number(-1.0)))
                     );
-                    assert!(!r.integers.contains(BigIntId::new(2)));
+                    assert!(r.integers.id_at(2).is_none());
                 }
             }
         }
@@ -723,7 +721,7 @@ fn exhausted_resume() {
         Err(args[1]),
     ));
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-    assert!(!r.integers.contains(BigIntId::new(1)));
+    assert!(r.integers.id_at(1).is_none());
 }
 
 /// Exact primitive conversion distinguishes type, syntax and range
@@ -766,7 +764,7 @@ fn bounded_integers() {
         }
         assert_eq!(r.host.delay.load(Relaxed), 1);
         assert_eq!(r.budget.used(Resource::MemoryBytes), before);
-        assert!(!r.integers.contains(BigIntId::new(3)));
+        assert!(r.integers.id_at(3).is_none());
     }
 }
 
@@ -782,7 +780,10 @@ fn primitive_entry_errors_are_terminal() {
         for (input, cause) in [
             (object, Fault::Unsupported),
             (missing, Fault::InvalidState),
-            (Value::BigInt(BigIntId::new(1)), Fault::InvalidState),
+            (
+                Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1)),
+                Fault::InvalidState,
+            ),
         ] {
             assert_eq!(
                 to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, input).unwrap_err(),
@@ -805,7 +806,7 @@ fn primitive_entry_errors_are_terminal() {
         );
         // Only the VM's Intl dispatcher can interpret these guest options.
         let frame = Call {
-            receiver: Value::BigInt(BigIntId::new(0)),
+            receiver: Value::BigInt(BigIntId::ZERO),
             new_target: None,
             args: &[Value::Undefined, object],
         };
@@ -832,7 +833,7 @@ fn primitive_entry_errors_are_terminal() {
         );
         assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(r.host.delay.load(Relaxed), 1);
-        assert!(!r.integers.contains(BigIntId::new(1)));
+        assert!(r.integers.id_at(1).is_none());
     }
 }
 
@@ -843,10 +844,9 @@ fn retained_integer() {
     let (mut realm, hooks) = Realm::with_hooks();
     let integer = realm.integer(Value::Number(255.0));
     let mut peer = BigInts::new();
-    assert_eq!(
-        Value::BigInt(finish(peer.intern_i128(&realm.host, &mut realm.budget, 16)).unwrap()),
-        integer
-    );
+    let other = finish(peer.intern_i128(&realm.host, &mut realm.budget, 16)).unwrap();
+    assert!(matches!(integer,Value::BigInt(id) if id.index()==other.index()));
+    assert_ne!(integer, Value::BigInt(other));
     let radix = realm
         .start(
             BigIntMethod::ToString,
@@ -902,12 +902,14 @@ fn primitive_conversion_keeps_both_stores_with_their_payer() {
     let text = owner.text("12");
     assert_eq!(text, peer.text("37"));
     let integer = owner.integer(Value::Number(12.0));
-    assert_eq!(integer, peer.integer(Value::Number(37.0)));
+    let other = peer.integer(Value::Number(37.0));
+    assert!(matches!((integer,other),(Value::BigInt(a),Value::BigInt(b)) if a.index()==b.index()));
+    assert_ne!(integer, other);
 
     let fuel = owner.budget.used(Resource::Fuel);
     let bytes = owner.budget.used(Resource::MemoryBytes);
     for (heap, integers, value) in [
-        (&owner.heap, &mut peer.integers, integer),
+        (&owner.heap, &mut peer.integers, other),
         (&peer.heap, &mut owner.integers, text),
     ] {
         assert_eq!(
@@ -931,7 +933,7 @@ fn primitive_conversion_keeps_both_stores_with_their_payer() {
     }
     assert_eq!(owner.budget.used(Resource::Fuel), fuel);
     assert_eq!(owner.budget.used(Resource::MemoryBytes), bytes);
-    for (r, expected) in [(&mut owner, 12), (&mut peer, 37)] {
+    for (r, integer, expected) in [(&mut owner, integer, 12), (&mut peer, other, 37)] {
         for value in [text, integer] {
             assert_eq!(
                 to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, value),

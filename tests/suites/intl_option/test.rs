@@ -107,7 +107,7 @@ fn option_receivers() {
     for arg in [
         Value::Boolean(false),
         Value::Number(42.0),
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
         symbol,
         string,
     ] {
@@ -239,7 +239,7 @@ fn delayed_conversion() {
             CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
         ));
     }
-    let integer = Value::BigInt(BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     assert!(matches!(
         f.convert(integer, Kind::Number),
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))

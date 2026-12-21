@@ -357,14 +357,20 @@ impl Field {
     }
 }
 
+// The eleven tagged option fields are read by value. Avoid padding each
+// word while preserving its nominal type across a suspended getter.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+struct Compact<T: Copy>(T);
+
 // Only String inputs can yield unbounded, syntactically valid values.
 // A finite Number whose spelling passes this grammar is a nonnegative
 // integer of at most eight digits. Retain it exactly, without interning
 // temporary strings or putting guest-sized text in the continuation.
 #[derive(Clone, Copy, Debug)]
 enum Saved {
-    String(StringId),
-    Integer(u32),
+    String(Compact<StringId>),
+    Integer(Compact<u32>),
     Boolean(bool),
     Day([u8; 3]),
     Null,
@@ -375,7 +381,7 @@ enum Saved {
 impl Saved {
     fn retain<E>(value: Value) -> Result<Self, Fault<E>> {
         Ok(match value {
-            Value::String(id) => Self::String(id),
+            Value::String(id) => Self::String(Compact(id)),
             Value::Boolean(b) => Self::Boolean(b),
             Value::Null => Self::Null,
             Value::Number(n) if n.is_nan() => Self::Nan,
@@ -385,9 +391,9 @@ impl Saved {
                 if n != 0.0 && f64::from(integer).to_bits() != n.to_bits() {
                     return Err(Fault::InvalidState);
                 }
-                Self::Integer(integer)
+                Self::Integer(Compact(integer))
             }
-            Value::BigInt(id) if id == BigIntId::new(0) => Self::Integer(0),
+            Value::BigInt(id) if id == BigIntId::ZERO => Self::Integer(Compact(0)),
             Value::BigInt(_) | Value::Symbol(_) | Value::Undefined | Value::Object(_) => {
                 return Err(Fault::InvalidState);
             }
@@ -400,7 +406,7 @@ impl Saved {
         inline: &'a mut [u16; 8],
     ) -> Result<&'a [u16], Fault<E>> {
         let raw = match self {
-            Self::String(id) => return strings.get(id).ok_or(Fault::InvalidState),
+            Self::String(id) => return strings.get(id.0).ok_or(Fault::InvalidState),
             Self::Day(day) => {
                 let dest = inline.get_mut(..day.len()).ok_or(Fault::InvalidState)?;
                 for (out, unit) in dest.iter_mut().zip(day) {
@@ -408,7 +414,7 @@ impl Saved {
                 }
                 return Ok(dest);
             }
-            Self::Integer(n) => Value::Number(f64::from(n)),
+            Self::Integer(n) => Value::Number(f64::from(n.0)),
             Self::Boolean(b) => Value::Boolean(b),
             Self::Null => Value::Null,
             Self::Nan => Value::Number(f64::NAN),

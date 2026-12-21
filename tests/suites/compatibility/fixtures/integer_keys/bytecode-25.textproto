@@ -1,0 +1,85 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 899
+  memory_bytes: 849
+}
+stream_sha256: "9622dfa9eca3cef717a9bb86eda80baafb9fd773b7fc2bd06533d92b8166a1ec"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 128
+    registers: 7
+    constant_count: 19
+    instruction_count: 36
+    text_units: 23
+    function_count: 0
+    module_entry_count: 0
+    verification_work: 85
+    payload {
+      source_line: "// The zero key and two nonzero keys share a restored collection.\n"
+      source_line: "const keys = new Map([[0n, 3n], [3n, -2n], [-2n, 0n]]);\n"
+      source_line: "true;\n"
+      constant { id: 0 text: "keys" }
+      constant { id: 1 text: "keys" }
+      constant { id: 2 text: "Map" }
+      constant { id: 3 number_bits: 0 }
+      constant { id: 4 number_bits: 0 }
+      constant { id: 5 bigint_limbs_le: "" }
+      constant { id: 6 number_bits: 4607182418800017408 }
+      constant { id: 7 padding_le: "\x00\x00\x00\x00" bigint_limbs_le: "\x03\x00\x00\x00" }
+      constant { id: 8 number_bits: 4607182418800017408 }
+      constant { id: 9 number_bits: 0 }
+      constant { id: 10 bigint_limbs_le: "\x03\x00\x00\x00" }
+      constant { id: 11 number_bits: 4607182418800017408 }
+      constant { id: 12 bigint_limbs_le: "\x02\x00\x00\x00" }
+      constant { id: 13 number_bits: 4611686018427387904 }
+      constant { id: 14 number_bits: 0 }
+      constant { id: 15 bigint_limbs_le: "\x02\x00\x00\x00" }
+      constant { id: 16 number_bits: 4607182418800017408 }
+      constant { id: 17 bigint_limbs_le: "" }
+      constant { id: 18 boolean: true }
+      pool_tail_le: "\x00\x00\x00\x00"
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "LoadName" dst: 1 name: 2 strict: false }
+      instruction { pc: 2 opcode: "NewArray" dst: 2 }
+      instruction { pc: 3 opcode: "LoadConstant" dst: 3 constant: 3 }
+      instruction { pc: 4 opcode: "NewArray" dst: 4 }
+      instruction { pc: 5 opcode: "LoadConstant" dst: 5 constant: 4 }
+      instruction { pc: 6 opcode: "LoadConstant" dst: 6 constant: 5 }
+      instruction { pc: 7 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 5 constant: 6 }
+      instruction { pc: 9 opcode: "LoadConstant" dst: 6 constant: 7 }
+      instruction { pc: 10 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 11 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 3 constant: 8 }
+      instruction { pc: 13 opcode: "NewArray" dst: 4 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 5 constant: 9 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 6 constant: 10 }
+      instruction { pc: 16 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 17 opcode: "LoadConstant" dst: 5 constant: 11 }
+      instruction { pc: 18 opcode: "LoadConstant" dst: 6 constant: 12 }
+      instruction { pc: 19 opcode: "Unary" dst: 6 src: 6 op: "Minus" }
+      instruction { pc: 20 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 21 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 22 opcode: "LoadConstant" dst: 3 constant: 13 }
+      instruction { pc: 23 opcode: "NewArray" dst: 4 }
+      instruction { pc: 24 opcode: "LoadConstant" dst: 5 constant: 14 }
+      instruction { pc: 25 opcode: "LoadConstant" dst: 6 constant: 15 }
+      instruction { pc: 26 opcode: "Unary" dst: 6 src: 6 op: "Minus" }
+      instruction { pc: 27 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 28 opcode: "LoadConstant" dst: 5 constant: 16 }
+      instruction { pc: 29 opcode: "LoadConstant" dst: 6 constant: 17 }
+      instruction { pc: 30 opcode: "DefineProperty" object: 4 key: 5 value: 6 }
+      instruction { pc: 31 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 32 opcode: "Construct" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 33 opcode: "Initialize" name: 1 src: 1 }
+      instruction { pc: 34 opcode: "LoadConstant" dst: 0 constant: 18 }
+      instruction { pc: 35 opcode: "Return" src: 0 }
+    }
+  }
+}

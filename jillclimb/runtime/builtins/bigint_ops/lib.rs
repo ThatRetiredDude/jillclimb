@@ -276,7 +276,7 @@ where
     let size = limbs.len();
     store.check_size(size)?;
     if size == 0 {
-        return Ok(BigIntId::new(0));
+        return Ok(BigIntId::ZERO);
     }
     budget.charge_fuel(host, size).await?;
     store

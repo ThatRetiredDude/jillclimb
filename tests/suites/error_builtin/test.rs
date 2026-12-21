@@ -10,7 +10,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ErrorMethod, Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, OwnedBudget, Policy};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
     heap: OwnedHeap<Local>,
@@ -290,7 +290,7 @@ fn integer_message() {
     let mut r = Realm::new();
     let prototype = r.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
     r.data(prototype, "toString", Value::Null);
-    let integer = Value::BigInt(BigIntId::new(1));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     let call = Call {
         receiver: Value::Undefined,
         new_target: None,

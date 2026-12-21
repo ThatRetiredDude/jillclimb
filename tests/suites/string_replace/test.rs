@@ -8,7 +8,7 @@ use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKn
 use jillclimb_policy::{Budget, Fault, Limit, OwnedBudget, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_string_replace::Method;
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
     budget: OwnedBudget,
@@ -656,7 +656,7 @@ fn returned_integer() {
     .unwrap() else {
         panic!()
     };
-    let integer = Value::BigInt(BigIntId::new(19));
+    let integer = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(19));
     let WorkStep::Run(CallStep::Call {
         callee,
         receiver,

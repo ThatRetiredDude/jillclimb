@@ -21,7 +21,7 @@ fn spelling() {
         (Value::Boolean(true), "true"),
         (Value::Boolean(false), "false"),
         (Value::Number(-0.0), "0"),
-        (Value::BigInt(BigIntId::new(0)), "0"),
+        (Value::BigInt(BigIntId::ZERO), "0"),
         (Value::Number(f64::NAN), "NaN"),
         (Value::Number(f64::INFINITY), "Infinity"),
         (
@@ -64,7 +64,7 @@ fn symbol_and_bigint() {
         ready(to_string(&Local, &mut budget, &mut heap, symbol)).unwrap(),
         None
     );
-    for (value, truth) in [(symbol, true), (Value::BigInt(BigIntId::new(0)), false)] {
+    for (value, truth) in [(symbol, true), (Value::BigInt(BigIntId::ZERO), false)] {
         assert_eq!(to_number(&Local, &mut budget, &heap, value).unwrap(), None);
         assert_eq!(to_boolean(&heap, value).unwrap(), truth);
     }
@@ -82,7 +82,7 @@ fn converted_subjects() {
     ));
     for pending in [
         Value::Object(ObjectId::new(0)),
-        Value::BigInt(BigIntId::new(1)),
+        Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1)),
     ] {
         assert!(matches!(
             Text::converted::<()>(pending),

@@ -350,10 +350,9 @@ fn constructor_and_predicate_keep_their_integers() {
     };
     let mut other = BigInts::new();
     let integer = ready(views.integers.intern64(views.host, views.budget, 7, true)).unwrap();
-    assert_eq!(
-        ready(other.intern64(views.host, views.budget, 19, true)).unwrap(),
-        integer
-    );
+    let rival = ready(other.intern64(views.host, views.budget, 19, true)).unwrap();
+    assert_eq!(integer.index(), rival.index());
+    assert_ne!(integer, rival);
     let args = &[Value::BigInt(integer)];
     let call = Call {
         receiver: Value::Object(constructor),
@@ -466,10 +465,9 @@ fn compaction_retires_detached_predicates() {
     while gc.pop().unwrap().is_some() {}
     gc.plan().unwrap();
     trace.compact(&mut gc, views.budget).unwrap();
-    assert_eq!(
-        ready(views.integers.intern64(&Local, views.budget, 19, true)).unwrap(),
-        first
-    );
+    let rival = ready(views.integers.intern64(&Local, views.budget, 19, true)).unwrap();
+    assert_eq!(first.index(), rival.index());
+    assert_ne!(first, rival);
     let reply = Ok(Value::Boolean(true));
     let fuel = views.budget.used(Resource::Fuel);
     let result = ready(resume.resume(&mut views, reply));

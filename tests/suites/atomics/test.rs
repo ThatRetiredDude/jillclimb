@@ -13,7 +13,7 @@ use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_typed_array::Buffer;
-use jillclimb_value::{BigIntId, ObjectId, Value};
+use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
 
 #[derive(Default)]
@@ -454,7 +454,7 @@ fn interrupted_destination() {
                             )
                     ));
                     assert_eq!(v.budget.used(Resource::MemoryBytes), before);
-                    assert!(!v.integers.contains(BigIntId::new(1)));
+                    assert!(v.integers.id_at(1).is_none());
                     assert_eq!(v.buffers.get(id).unwrap().1, [255; 8]);
                 });
             }
@@ -591,7 +591,7 @@ fn cancelled_wide_operand() {
             assert_eq!(v.buffers.get(id).unwrap().1, [0; 8]);
             assert!(matches!(result, Err(Failure::Fault(Fault::Cancelled))));
             assert_eq!(v.budget.used(Resource::MemoryBytes), memory);
-            assert!(!v.integers.contains(BigIntId::new(1)));
+            assert!(v.integers.id_at(1).is_none());
         });
     }
 }
@@ -608,10 +608,9 @@ fn atomic_operand_keeps_its_integer_table() {
             let value = ready(v.integers.intern64(v.host, v.budget, 7, true)).unwrap();
             let slot = Array::write(v, array).unwrap().at(0).unwrap();
             let mut other = BigInts::new();
-            assert_eq!(
-                ready(other.intern64(v.host, v.budget, 19, true)).unwrap(),
-                value
-            );
+            let peer_id = ready(other.intern64(v.host, v.budget, 19, true)).unwrap();
+            assert_eq!(value.index(), peer_id.index());
+            assert_ne!(value, peer_id);
             std::mem::swap(v.integers, &mut other);
             let fuel = v.budget.used(Resource::Fuel);
             let result = ready(slot.store(v, Value::BigInt(value)));

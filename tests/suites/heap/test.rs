@@ -1586,7 +1586,7 @@ fn argument_list_images() {
         vec![head(), append(0, Value::Object(ObjectId::new(0)))],
         vec![head(), append(0, Value::Object(ObjectId::new(2))), object()],
         vec![head(), append(0, Value::String(StringId::new(0)))],
-        vec![head(), append(0, Value::BigInt(BigIntId::new(0)))],
+        vec![head(), append(0, Value::BigInt(BigIntId::ZERO))],
         vec![
             Record::String { end: 0 },
             object(),
@@ -2183,7 +2183,7 @@ fn validate_disposable_slots() {
         Action::Call(Method::Adopt {
             realm: jillclimb_value::RealmId::PRIMARY,
             method,
-            value: Value::BigInt(BigIntId::new(1)),
+            value: Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1)),
         }),
     ] {
         records[3] = Record::Resource { root, action };
@@ -5978,7 +5978,7 @@ fn joint_iterator_images() {
             method(),
             owner(start, zip, 1),
             item(JointItem {
-                padding: Value::BigInt(BigIntId::new(0)),
+                padding: Value::BigInt(BigIntId::ZERO),
                 ..live
             }),
         ],
@@ -6310,7 +6310,9 @@ fn hostile_heap_records() {
             callable(),
             bound(0, 1),
             receiver(),
-            Record::BoundArgument(Value::BigInt(BigIntId::new(u32::MAX))),
+            Record::BoundArgument(Value::BigInt(
+                jillclimb_value::BigIntSpace::fresh().unwrap().id(u32::MAX),
+            )),
         ],
         vec![object(Some(1)), Record::ForIn(None)],
         vec![object(None), cursor()],
@@ -6393,7 +6395,7 @@ fn hostile_heap_records() {
 #[test]
 fn missing_bigint_store() {
     for number in [0, 1, u32::MAX] {
-        let id = BigIntId::new(number);
+        let id = jillclimb_value::BigIntSpace::fresh().unwrap().id(number);
         let object = |kind| Record::Object {
             realm: jillclimb_value::RealmId::PRIMARY,
             kind,
@@ -6423,15 +6425,22 @@ fn linked_integer_wrapper() {
     let mut budget = Budget::new(&policy);
     let mut heap = Heap::new();
     finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
-    let id = BigIntId::new(5);
+    let id = jillclimb_value::BigIntSpace::fresh().unwrap().id(5);
     let object = heap
         .create_object(&host, &mut budget, ObjectKind::BigInt(id), None)
         .unwrap();
     let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
-    for accepted in [Some(BigIntId::new(4)), None, Some(id)] {
+    for accepted in [
+        Some(jillclimb_value::BigIntSpace::fresh().unwrap().id(4)),
+        None,
+        Some(id),
+    ] {
         let mut stream = data.clone();
         let (mut input, mut budget) =
             Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+        let space = input.claim_integers().unwrap();
+        let id = space.id(id.index());
+        let accepted = accepted.map(|v| space.id(v.index()));
         let checks = AtomicUsize::new(0);
         let result = finish(Heap::stage_snapshot(
             &host,
@@ -11340,7 +11349,7 @@ fn private_snapshot_links() {
             home: Some(home),
         };
         let owner = stage_method(&host, &mut budget, &mut heap, kind(0, prototype));
-        let integer = BigIntId::new(77);
+        let integer = jillclimb_value::BigIntSpace::fresh().unwrap().id(77);
         let field_index = heap.slot_count().unwrap();
         assert!(
             heap.add_private_field(&host, &mut budget, owner, name(1), Value::Null)
@@ -11398,6 +11407,7 @@ fn private_snapshot_links() {
             }
             let (mut input, mut restored) =
                 Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+            let integer = input.claim_integers().unwrap().id(integer.index());
             let staged = finish(Heap::stage_snapshot(
                 &host,
                 &mut restored,
@@ -12626,7 +12636,7 @@ fn snapshot_key_types() {
         Value::Boolean(true),
         Value::Number(1.0),
         Value::Object(ObjectId::new(0)),
-        Value::BigInt(BigIntId::new(0)),
+        Value::BigInt(BigIntId::ZERO),
     ] {
         let mut data = Packet::default();
         let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();

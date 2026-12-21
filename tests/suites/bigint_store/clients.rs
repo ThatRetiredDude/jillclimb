@@ -89,3 +89,12 @@ fn single_integer_relocation() {
         include_str!("clients_cases/single_integer_relocation_2.fail.rs"),
     );
 }
+
+// Copying an issued ID preserves provenance. A slot number cannot recreate it.
+#[test]
+fn no_slot_conversion() {
+    check(
+        include_str!("clients_cases/no_slot.pass.rs"),
+        include_str!("clients_cases/no_slot.fail.rs"),
+    );
+}

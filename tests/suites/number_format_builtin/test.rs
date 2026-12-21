@@ -696,10 +696,9 @@ fn retained_integers() {
     let mut js = Realm::new();
     let mut other = BigInts::new();
     let original = ready(js.integers.intern_i128(&Local, &mut js.budget, 12)).unwrap();
-    assert_eq!(
-        original,
-        ready(other.intern_i128(&Local, &mut js.budget, 37)).unwrap()
-    );
+    let rival = ready(other.intern_i128(&Local, &mut js.budget, 37)).unwrap();
+    assert_eq!(original.index(), rival.index());
+    assert_ne!(original, rival);
     let value = Value::BigInt(original);
     let formatter = js.formatter(&[]);
     let getter = js.heap.intrinsic(Intrinsic::NumberFormat).unwrap();

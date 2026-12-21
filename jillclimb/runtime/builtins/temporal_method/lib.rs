@@ -14,7 +14,9 @@ use jillclimb_intrinsic::{Builtin, Key};
 use jillclimb_policy::Fault;
 use jillclimb_temporal::{Overflow, Slots, Temporal, Zone};
 use jillclimb_temporal_input::Input;
-use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Operand, options};
+use jillclimb_temporal_object::{
+    Class, Context, Error, Identifier, Instance, PendingOptions, options,
+};
 use jillclimb_temporal_ops::{Position, equal, to_zoned, transition, with_time};
 use jillclimb_temporal_options::{Direction, Output, Progress, Relative, State as Arithmetic};
 use jillclimb_temporal_read::{Cast, Request};
@@ -100,13 +102,11 @@ impl State {
 
 // Converting the other operand, and for differences checking the calendars,
 // must precede any options error. Some additions ignore options entirely.
-type PendingOptions = Result<Option<ObjectId>, ErrorKind>;
-
 #[derive(Clone, Copy, Debug)]
 enum Action {
-    From(Operand),
+    From(PendingOptions),
     Create,
-    First(Operand),
+    First(jillclimb_temporal_input::Operand),
     Last(Position),
     Add(ObjectId, PendingOptions),
     Subtract(ObjectId, PendingOptions),
@@ -135,9 +135,9 @@ impl Step {
         H: HeapHost + BigIntHost,
     {
         let opts = if let Action::From(opts) = action {
-            opts.get()
+            opts
         } else {
-            Value::Undefined
+            Ok(None)
         };
         if let Some(request) = source.advance(cx, opts, input)? {
             return Ok(Self::Read(State::Operand(action, source), request));
@@ -179,7 +179,7 @@ impl Step {
                 let left = Position::new(value).ok_or(Fault::InvalidState)?;
                 Ok(Self::Operand(
                     Action::Last(left),
-                    Input::new(cx, value.class(), second.get())?,
+                    second.input(cx, value.class())?,
                 ))
             }
             Action::Last(left) => {
@@ -379,7 +379,7 @@ impl Step {
         }
         if key == "with" {
             return Ok(Self::Operand(
-                Action::From(Operand::new(opts)),
+                Action::From(options(opts)),
                 Input::partial(cx, receiver, arg)?,
             ));
         }
@@ -432,10 +432,10 @@ where
         Step::member(cx, id, receiver, key, arg, opts)?
     } else {
         let action = match key {
-            "from" => Action::From(Operand::new(opts)),
+            "from" => Action::From(options(opts)),
             // Duration comparison needs two complete operands in the VM registers.
             "compare" if class == Class::Duration => return Err(Fault::Unsupported.into()),
-            "compare" => Action::First(Operand::new(opts)),
+            "compare" => Action::First(jillclimb_temporal_input::Operand::new(opts)),
             _ => return Err(Fault::InvalidState.into()),
         };
         Step::Operand(action, Input::new(cx, class, arg)?)

@@ -612,10 +612,11 @@ enum DigitInput {
     Boolean(bool),
     Number(u8),
     OutOfRange,
-    String(StringId),
-    Object(ObjectId),
-    Symbol(SymbolId),
-    BigInt(BigIntId),
+    String(Compact<StringId>),
+    Object(Compact<ObjectId>),
+    Symbol(Compact<SymbolId>),
+    // ToNumber rejects every BigInt when this bound is selected.
+    BigInt,
 }
 
 impl DigitInput {
@@ -633,10 +634,10 @@ impl DigitInput {
                     Err(_) => Self::OutOfRange,
                 }
             }
-            Value::String(id) => Self::String(id),
-            Value::Object(id) => Self::Object(id),
-            Value::Symbol(id) => Self::Symbol(id),
-            Value::BigInt(id) => Self::BigInt(id),
+            Value::String(id) => Self::String(Compact(id)),
+            Value::Object(id) => Self::Object(Compact(id)),
+            Value::Symbol(id) => Self::Symbol(Compact(id)),
+            Value::BigInt(_) => Self::BigInt,
         }
     }
 
@@ -647,13 +648,18 @@ impl DigitInput {
             Self::Boolean(value) => Value::Boolean(value),
             Self::Number(n) => Value::Number(f64::from(n)),
             Self::OutOfRange => Value::Number(f64::NAN),
-            Self::String(id) => Value::String(id),
-            Self::Object(id) => Value::Object(id),
-            Self::Symbol(id) => Value::Symbol(id),
-            Self::BigInt(id) => Value::BigInt(id),
+            Self::String(id) => Value::String(id.0),
+            Self::Object(id) => Value::Object(id.0),
+            Self::Symbol(id) => Value::Symbol(id.0),
+            Self::BigInt => Value::BigInt(BigIntId::ZERO),
         }
     }
 }
+
+// Avoid padding each saved digit bound. References are copied by value.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+struct Compact<T: Copy>(T);
 
 struct Reader<'a, H: HeapHost> {
     host: &'a H,

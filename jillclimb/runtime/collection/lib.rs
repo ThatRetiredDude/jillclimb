@@ -120,9 +120,10 @@ use core::pin::pin;
 use climb_identity::Identity;
 use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Metered;
+use jillclimb_integer_id::{IntegerBank, IntegerSlot};
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{ObjectId, StringId, SymbolId, Value};
 
 use resident::Rows;
 
@@ -209,6 +210,7 @@ pub enum Owners {
 // Strong entries pin insertion order for cursors. Weak entries have no
 // cursors and the collector can relocate them beyond the last pinned slot.
 pub struct KeyedTables<B, E> {
+    integers: IntegerBank,
     buffer: Metered<B>,
     rows: Rows,
     owners: Owners,
@@ -224,6 +226,7 @@ where
         Self {
             buffer: Metered::empty(),
             rows: Rows::EMPTY,
+            integers: IntegerBank::EMPTY,
             owners: Owners::Standalone,
             used: 0,
             error: PhantomData,
@@ -277,7 +280,7 @@ where
                     let item = self.item(CollectionId(index), id)?;
                     if item.value.is_some() {
                         if table.kind.is_weak() {
-                            item.mark_weak(id, gc)?;
+                            item.mark_weak(id, gc, self.integers)?;
                         } else {
                             gc.index(Space::Collection, id.get())?;
                         }
@@ -298,9 +301,9 @@ where
             Slot::Item(item) => {
                 let table = self.table(item.owner)?;
                 if table.first.is_some_and(|first| index >= first.get()) {
-                    gc.value(Value::from(item.key))?;
+                    gc.value(item.key.read(self.integers))?;
                     if let Some(value) = item.value {
-                        gc.value(Value::from(value))?;
+                        gc.value(value.read(self.integers))?;
                     }
                 }
             }
@@ -316,11 +319,13 @@ where
         self.buffer.check_payer(budget)?;
         budget.status()?;
         let mut rebuild = Rebuild {
+            integers: self.integers,
             rows: self.rows,
             count: self.used,
             tables: self,
         };
         rebuild.tables.rebuild(gc, budget, &mut rebuild.rows)?;
+        rebuild.integers = rebuild.tables.integers;
         rebuild.rows = rebuild.tables.rows;
         rebuild.count = rebuild.tables.used;
         Ok(())
@@ -349,6 +354,7 @@ where
                 *original = Rows::EMPTY;
             }
         }
+        let old_integers = core::mem::replace(&mut self.integers, IntegerBank::EMPTY);
         self.rows.rewind(&mut self.used, 0);
         for index in 0..count {
             gc.check()?;
@@ -372,8 +378,11 @@ where
                 }
                 Slot::Item(mut item) => {
                     item.owner.gc(gc)?;
-                    let key = gc.value(Value::from(item.key))?;
-                    let value = item.value.map(|v| gc.value(Value::from(v))).transpose()?;
+                    let key = gc.value(item.key.read(old_integers))?;
+                    let value = item
+                        .value
+                        .map(|v| gc.value(v.read(old_integers)))
+                        .transpose()?;
                     let Entry::Vacant(entry) = self.search_entry(item.owner, key, || gc.check())?
                     else {
                         return Err(Fault::InvalidState);
@@ -440,6 +449,7 @@ where
         let mut fresh = Self {
             buffer,
             rows: Rows::issue(count)?,
+            integers: self.integers,
             owners: self.owners,
             ..Self::new()
         };
@@ -455,11 +465,16 @@ where
                         let EntryEdit {
                             entry: Entry::Vacant(slot),
                             budget,
-                        } = fresh.entry(host, &mut guard, item.owner, Value::from(item.key))?
+                        } = fresh.entry(
+                            host,
+                            &mut guard,
+                            item.owner,
+                            item.key.read(self.integers),
+                        )?
                         else {
                             return Err(Fault::InvalidState);
                         };
-                        slot.append(host, budget, item.value.map(Value::from))
+                        slot.append(host, budget, item.value.map(|v| v.read(self.integers)))
                             .map_err(Fault::widen)?;
                     }
                     continue;
@@ -878,10 +893,10 @@ where
                 .spend(cancel, Resource::Fuel, 1)
                 .map_err(Stop::fault)?;
             let item = self.item(id, index)?;
-            if let Some(value) = item.value.map(Value::from) {
+            if let Some(value) = item.value.map(|v| v.read(self.integers)) {
                 budget.poll(cancel).map_err(Stop::fault)?;
                 iter.cursor = Cursor::After(index);
-                return Ok(Some((Value::from(item.key), value)));
+                return Ok(Some((item.key.read(self.integers), value)));
             }
             next = item.next;
         }
@@ -929,7 +944,7 @@ where
                 Slot::Item(item) => {
                     let table = self.table(item.owner)?;
                     if table.first.is_some_and(|first| index >= first.get()) {
-                        item.write_snapshot(out, table.kind)?;
+                        item.write_snapshot(out, table.kind, self.integers)?;
                         out.end()?;
                         continue;
                     }
@@ -977,6 +992,7 @@ where
         let mut result = Self {
             buffer: slots,
             rows: Rows::issue(capacity)?,
+            integers: IntegerBank::EMPTY,
             owners: Owners::Standalone,
             used: 0,
             error: PhantomData,
@@ -1076,12 +1092,12 @@ where
                     SnapshotError::require_link(owner(t.owner, CollectionId(index)))?;
                 }
                 Slot::Item(item) => {
-                    SnapshotError::require_link(value(Value::from(item.key)))?;
-                    if let Some(v) = item.value.map(Value::from) {
+                    SnapshotError::require_link(value(item.key.read(self.integers)))?;
+                    if let Some(v) = item.value.map(|v| v.read(self.integers)) {
                         SnapshotError::require_link(value(v))?;
                     }
                     if self.kind(item.owner)?.is_weak()
-                        && let Value::Symbol(id) = Value::from(item.key)
+                        && let Value::Symbol(id) = item.key.read(self.integers)
                     {
                         SnapshotError::require_link(weak_symbol(id))?;
                     }
@@ -1181,6 +1197,7 @@ where
         key: Value,
     ) -> Result<LiveEntry<'_>, Fault<E>> {
         let rows = self.rows;
+        let integers = self.integers;
         let [table, item] = self
             .slots_mut(cancel, budget)?
             .get_disjoint_mut([offset(id.0)?, offset(index.get())?])
@@ -1190,7 +1207,7 @@ where
         if table.first.is_none_or(|first| index < first)
             || table.last.is_none_or(|last| index > last)
             || item.value.is_none()
-            || !key.same_value_zero(Value::from(item.key))
+            || !key.same_value_zero(item.key.read(integers))
         {
             return Err(Fault::InvalidState);
         }
@@ -1308,8 +1325,8 @@ where
             };
             charge()?;
             let item = self.item(id, i)?;
-            if key.same_value_zero(Value::from(item.key)) {
-                return Ok(match item.value.map(Value::from) {
+            if key.same_value_zero(item.key.read(self.integers)) {
+                return Ok(match item.value.map(|v| v.read(self.integers)) {
                     Some(value) => Search::Occupied { index: i, value },
                     None => Search::Vacant {
                         parent,
@@ -1343,6 +1360,7 @@ where
 /// row changes, the old layout cannot be recovered. Withhold its key until
 /// the entire rebuild succeeds so no reader can observe a partial map.
 struct Rebuild<'a, B, E> {
+    integers: IntegerBank,
     tables: &'a mut KeyedTables<B, E>,
     rows: Rows,
     count: usize,
@@ -1350,6 +1368,7 @@ struct Rebuild<'a, B, E> {
 
 impl<B, E> Drop for Rebuild<'_, B, E> {
     fn drop(&mut self) {
+        self.tables.integers = self.integers;
         self.tables.rows = self.rows;
         self.tables.used = self.count;
     }
@@ -1678,8 +1697,8 @@ impl Item {
     /// Only a reachable table registers this edge. If its key is not
     /// marked yet, visiting the key later will enqueue the entry. Chains
     /// through other weak tables need no repeated scans or recursion.
-    fn mark_weak(&self, id: NonZeroU32, gc: &mut Gc<'_>) -> GcResult {
-        let key = match Value::from(self.key) {
+    fn mark_weak(&self, id: NonZeroU32, gc: &mut Gc<'_>, integers: IntegerBank) -> GcResult {
+        let key = match self.key.read(integers) {
             Value::Object(id) => id.index(),
             Value::Symbol(id) => id.index(),
             Value::Undefined
@@ -1701,6 +1720,7 @@ impl Item {
         &self,
         out: &mut Encoder<'_, H, W>,
         kind: Kind,
+        integers: IntegerBank,
     ) -> Result<(), SnapshotError<H::Error, W::Error>>
     where
         H: Host,
@@ -1708,12 +1728,12 @@ impl Item {
     {
         out.named_u8("kind", 5)?;
         out.named_u32("owner_id", self.owner.0)?;
-        out.named_value("key", self.key.into())?;
+        out.named_value("key", self.key.read(integers))?;
         out.named_flag("has_value", self.value.is_some())?;
         if let Some(value) = self.value
             && !kind.is_set()
         {
-            out.named_value("value", value.into())?;
+            out.named_value("value", value.read(integers))?;
         }
         Ok(())
     }
@@ -1730,11 +1750,11 @@ enum StoredValue {
     Object(ObjectId),
     String(StringId),
     Symbol(SymbolId),
-    BigInt(BigIntId),
+    BigInt(IntegerSlot),
 }
-impl From<Value> for StoredValue {
-    fn from(value: Value) -> Self {
-        match value {
+impl StoredValue {
+    fn store<E>(value: Value, integers: &mut IntegerBank) -> Result<Self, Fault<E>> {
+        Ok(match value {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Boolean(v) => Self::Boolean(v),
@@ -1742,21 +1762,19 @@ impl From<Value> for StoredValue {
             Value::Object(v) => Self::Object(v),
             Value::String(v) => Self::String(v),
             Value::Symbol(v) => Self::Symbol(v),
-            Value::BigInt(v) => Self::BigInt(v),
-        }
+            Value::BigInt(v) => Self::BigInt(integers.admit(v).ok_or(Fault::InvalidState)?),
+        })
     }
-}
-impl From<StoredValue> for Value {
-    fn from(value: StoredValue) -> Self {
-        match value {
-            StoredValue::Undefined => Self::Undefined,
-            StoredValue::Null => Self::Null,
-            StoredValue::Boolean(v) => Self::Boolean(v),
-            StoredValue::Number(v) => Self::Number(f64::from_ne_bytes(v)),
-            StoredValue::Object(v) => Self::Object(v),
-            StoredValue::String(v) => Self::String(v),
-            StoredValue::Symbol(v) => Self::Symbol(v),
-            StoredValue::BigInt(v) => Self::BigInt(v),
+    const fn read(self, integers: IntegerBank) -> Value {
+        match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Boolean(v) => Value::Boolean(v),
+            Self::Number(v) => Value::Number(f64::from_ne_bytes(v)),
+            Self::Object(v) => Value::Object(v),
+            Self::String(v) => Value::String(v),
+            Self::Symbol(v) => Value::Symbol(v),
+            Self::BigInt(v) => Value::BigInt(integers.read(v)),
         }
     }
 }
@@ -1827,9 +1845,12 @@ where
                 if kind.is_set() {
                     return budget.poll(cancel).map_err(Stop::fault);
                 }
+                let mut integers = tables.integers;
+                let value = StoredValue::store(value, &mut integers)?;
                 let entry = tables.occupied_mut(cancel, budget, id, index, key)?;
                 budget.poll(cancel).map_err(Stop::fault)?;
-                *entry.value = Some(value.into());
+                *entry.value = Some(value);
+                tables.integers = integers;
                 Ok(())
             }
             Entry::Vacant(slot) => slot
@@ -1930,10 +1951,13 @@ where
             (None, Some(_)) => return Err(Fault::InvalidState),
         };
         let header = tables.rows.write(header, id.0)?.table_mut(id)?;
+        let mut integers = tables.integers;
         let item = Item {
             owner: id,
-            key: key.into(),
-            value: value.map(StoredValue::from),
+            key: StoredValue::store(key, &mut integers)?,
+            value: value
+                .map(|v| StoredValue::store(v, &mut integers))
+                .transpose()?,
             next: None,
             branches,
         };
@@ -1943,6 +1967,7 @@ where
         *parent.unwrap_or(&mut table.root) = Some(index);
         table.last = Some(index);
         *header = table;
+        tables.integers = integers;
         tables.used = next;
         Ok(())
     }

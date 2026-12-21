@@ -126,7 +126,7 @@ fn dispatch() {
     let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true))
         .unwrap()
         .unwrap();
-    let zero = BigIntId::new(0);
+    let zero = BigIntId::ZERO;
     for (op, input, expected) in [
         (UnaryOp::BitNot, minus_one, zero),
         (UnaryOp::ToNumeric, value, value),
@@ -165,7 +165,7 @@ fn dispatch() {
 fn failures() {
     let mut meter = Budget::new(&Policy::default());
     let mut store = BigInts::new();
-    let zero = BigIntId::new(0);
+    let zero = BigIntId::ZERO;
     for (op, kind) in [
         (NumericOp::Divide, ErrorKind::Range),
         (NumericOp::UnsignedRightShift, ErrorKind::Type),
@@ -185,7 +185,7 @@ fn failures() {
             &mut meter,
             &mut store,
             UnaryOp::Plus,
-            BigIntId::new(1)
+            jillclimb_value::BigIntSpace::fresh().unwrap().id(1)
         )),
         Err(Fault::InvalidState)
     );
@@ -301,7 +301,7 @@ fn constant_canonicality() {
     let mut table = BigInts::new();
     assert_eq!(
         finish(constant(&Runtime, &mut budget, &mut table, &[])),
-        Ok(BigIntId::new(0))
+        Ok(BigIntId::ZERO)
     );
     assert_eq!(
         finish(constant(
@@ -313,7 +313,7 @@ fn constant_canonicality() {
         Err(Fault::InvalidState)
     );
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert!(!table.contains(BigIntId::new(1)));
+    assert!(table.id_at(1).is_none());
 }
 
 /// Borrowed input never enters the table. Unsigned extension and shifts
@@ -411,7 +411,7 @@ fn result_width() {
     let mut store = BigInts::new();
     let host = Narrow::<1>;
     let max = finish(store.intern64(&host, &mut budget, u64::from(u32::MAX), false)).unwrap();
-    let zero = BigIntId::new(0);
+    let zero = BigIntId::ZERO;
     let before = budget.used(Resource::MemoryBytes);
     let add = finish(binary(
         &host,
@@ -448,7 +448,7 @@ fn result_width() {
         )),
         Ok(BuiltinStep::Error(ErrorKind::Range))
     );
-    assert!(!empty.contains(BigIntId::new(1)));
+    assert!(empty.id_at(1).is_none());
 }
 
 /// Negative exponents and oversized powers throw before publication.
@@ -531,7 +531,7 @@ fn staged_string_conversion() {
             Err(Fault::Capacity)
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert!(!store.contains(BigIntId::new(1)));
+        assert!(store.id_at(1).is_none());
         let result = finish(from_string(&Runtime, &mut budget, &mut store, &units))
             .unwrap()
             .unwrap();
@@ -580,7 +580,7 @@ fn rejected_constants_preserve_the_integer_table() {
                 Err(error)
             );
             assert_eq!(store.bits64(first).unwrap(), 9);
-            assert!(!store.contains(BigIntId::new(2)));
+            assert!(store.id_at(2).is_none());
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
         }
         let second = finish(constant(
@@ -612,13 +612,7 @@ fn string_scratch_requires_fuel_before_allocation() {
         };
         let mut budget = Budget::new(&policy);
         let rhs = Operand::String(&text);
-        let result = finish(compare(
-            &Runtime,
-            &mut budget,
-            &store,
-            BigIntId::new(0),
-            rhs,
-        ));
+        let result = finish(compare(&Runtime, &mut budget, &store, BigIntId::ZERO, rhs));
         assert_eq!(result.unwrap_err(), expected);
         assert_eq!(
             budget.used(Resource::Fuel),
@@ -648,7 +642,7 @@ fn string_scratch_requires_fuel_before_allocation() {
 #[test]
 fn interrupted_comparison_is_not_unordered() {
     let text = b"18446744073709551616!".map(u16::from);
-    let zero = BigIntId::new(0);
+    let zero = BigIntId::ZERO;
     let store = BigInts::new();
     for mut policy in [Policy::default(), Policy::permissive()] {
         let mut full = Budget::new(&policy);
@@ -678,7 +672,7 @@ fn interrupted_comparison_is_not_unordered() {
             }
             assert_eq!(budget.used(Resource::Fuel), fuel);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert!(!store.contains(BigIntId::new(1)));
+            assert!(store.id_at(1).is_none());
         }
     }
 }
@@ -690,7 +684,7 @@ fn high_words_control_truthiness_and_shift_bounds() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut store = BigInts::new();
-        let zero = BigIntId::new(0);
+        let zero = BigIntId::ZERO;
         let high = finish(constant(
             &Runtime,
             &mut budget,
@@ -739,7 +733,7 @@ fn high_words_control_truthiness_and_shift_bounds() {
             );
         }
         assert_eq!(store.get(high).unwrap().limbs(), [0, 0, 1]);
-        assert!(!store.contains(BigIntId::new(2)));
+        assert!(store.id_at(2).is_none());
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }
 }
@@ -789,7 +783,7 @@ fn single_unit_grants() {
         };
         let square = operate(NumericOp::Multiply, a, a);
         assert_eq!(operate(NumericOp::Divide, square, a), a);
-        assert_eq!(operate(NumericOp::Remainder, square, a), BigIntId::new(0));
+        assert_eq!(operate(NumericOp::Remainder, square, a), BigIntId::ZERO);
         let power = operate(NumericOp::Exponentiate, a, b);
         let shifted = operate(NumericOp::LeftShift, power, b);
         assert_eq!(operate(NumericOp::RightShift, shifted, b), power);
@@ -839,7 +833,7 @@ fn dense_power_storage() {
             }
             assert_eq!(store.bits64(base).unwrap(), 3);
             assert_eq!(store.bits64(exponent).unwrap(), 65_536);
-            assert!(!store.contains(BigIntId::new(3)));
+            assert!(store.id_at(3).is_none());
             assert_eq!(meter.used(Resource::MemoryBytes), memory);
         }
     }
@@ -855,10 +849,11 @@ fn operands_keep_their_payer() {
     let mut foreign = BigInts::new();
     let local = finish(values.intern_i128(&Runtime, &mut meter, 12)).unwrap();
     let alias = finish(foreign.intern_i128(&Runtime, &mut other, 37)).unwrap();
-    assert_eq!(local, alias);
+    assert_eq!(local.index(), alias.index());
+    assert_ne!(local, alias);
     let fuel = meter.used(Resource::Fuel);
     assert_eq!(
-        to_number(&Runtime, &mut meter, &foreign, local),
+        to_number(&Runtime, &mut meter, &foreign, alias),
         Err(Fault::InvalidState)
     );
     assert_eq!(
@@ -866,7 +861,7 @@ fn operands_keep_their_payer() {
             &Runtime,
             &mut meter,
             &foreign,
-            local,
+            alias,
             Operand::Number(12.0)
         )),
         Err(Fault::InvalidState)
@@ -877,7 +872,7 @@ fn operands_keep_their_payer() {
             &mut meter,
             &mut foreign,
             UnaryOp::ToNumeric,
-            local
+            alias
         )),
         Err(Fault::InvalidState)
     );
@@ -887,8 +882,8 @@ fn operands_keep_their_payer() {
             &mut meter,
             &mut foreign,
             NumericOp::Divide,
-            local,
-            BigIntId::new(0)
+            alias,
+            BigIntId::ZERO
         )),
         Err(Fault::InvalidState)
     );
@@ -897,7 +892,7 @@ fn operands_keep_their_payer() {
             &Runtime,
             &mut meter,
             &mut foreign,
-            local,
+            alias,
             2,
             false
         )),

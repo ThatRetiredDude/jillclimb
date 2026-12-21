@@ -28,7 +28,7 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, Writer};
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 static PAIR_UNLOCK: std::sync::Barrier = std::sync::Barrier::new(2);
 
@@ -1479,7 +1479,7 @@ fn validate_before_effects() {
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
     let callee = install_service(&host, &mut budget, &mut heap, 2);
     let invalid = Value::Object(ObjectId::new(u32::MAX));
-    let missing = Value::BigInt(BigIntId::new(1));
+    let missing = Value::BigInt(jillclimb_value::BigIntSpace::fresh().unwrap().id(1));
     for (receiver, arg) in [
         (Value::Null, invalid),
         (invalid, Value::Null),
@@ -2189,7 +2189,8 @@ fn input_admission_rejects_substituted_stores() {
     let mut stranger = Budget::new(&Policy::permissive());
     let mut foreign = BigInts::new();
     let same = ready(foreign.intern64(&host, &mut stranger, 2, false)).unwrap();
-    assert_eq!(local, same);
+    assert_eq!(local.index(), same.index());
+    assert_ne!(local, same);
     let receiver = Value::Object(heap.intrinsic(Intrinsic::Global).unwrap());
     let args = [Value::BigInt(local)];
     for payer in [&mut budget, &mut stranger] {
@@ -2648,10 +2649,9 @@ fn suspended_integer_uses_its_issuing_table() {
     let mut original = BigInts::new();
     let mut peer = BigInts::new();
     let id = ready(original.intern64(&host, &mut budget, 42, false)).unwrap();
-    assert_eq!(
-        id,
-        ready(peer.intern64(&host, &mut budget, 73, false)).unwrap()
-    );
+    let peer_id = ready(peer.intern64(&host, &mut budget, 73, false)).unwrap();
+    assert_eq!(id.index(), peer_id.index());
+    assert_ne!(id, peer_id);
     let callee = install_service(&host, &mut budget, &mut heap, CALLBACK);
     let values = [Value::BigInt(id)];
     let call = HostFrame {
@@ -2690,7 +2690,8 @@ fn suspended_integer_uses_its_issuing_table() {
     .unwrap();
     assert!(matches!(reply, Completion::Return(Value::BigInt(value)) if value == id));
     assert_eq!(original.bits64(id).unwrap(), 42);
-    assert_eq!(peer.bits64(id).unwrap(), 73);
+    assert_eq!(peer.bits64(peer_id).unwrap(), 73);
+    assert_eq!(peer.bits64(id), Err(Fault::InvalidState));
 }
 
 /// A misdirected resume must not permanently attach a table to the peer.

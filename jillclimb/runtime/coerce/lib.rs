@@ -30,7 +30,7 @@ impl PrimitiveKey {
             Value::Null => InlinePrimitive::Null,
             Value::Boolean(value) => InlinePrimitive::Boolean(value),
             Value::Number(value) => InlinePrimitive::Number(value),
-            Value::BigInt(id) if id == BigIntId::new(0) => InlinePrimitive::BigIntZero,
+            Value::BigInt(id) if id == BigIntId::ZERO => InlinePrimitive::BigIntZero,
             Value::Object(_) | Value::BigInt(_) => return Err(Fault::Unsupported),
         };
         Ok(Self::Inline(inline))
@@ -54,7 +54,7 @@ impl InlinePrimitive {
             Self::Null => Value::Null,
             Self::Boolean(b) => Value::Boolean(b),
             Self::Number(n) => Value::Number(n),
-            Self::BigIntZero => Value::BigInt(BigIntId::new(0)),
+            Self::BigIntZero => Value::BigInt(BigIntId::ZERO),
         }
     }
 
@@ -331,7 +331,7 @@ where
 {
     match value {
         Value::String(id) => Ok(!heap.string(id)?.is_empty()),
-        Value::BigInt(id) => Ok(id != BigIntId::new(0)),
+        Value::BigInt(id) => Ok(id != BigIntId::ZERO),
         Value::Object(id) => Ok(!heap.kind(id)?.is_html_dda()),
         Value::Undefined
         | Value::Null
