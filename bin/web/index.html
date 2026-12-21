@@ -2,11 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="img-src 'none'; media-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="img-src blob:; media-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>jillclimb · Time-travel JavaScript console</title>
   <meta name="description" content="Run JavaScript in jillclimb, build an interactive window and rewind both the UI and the code behind it.">
   <link rel="stylesheet" href="./style.css?v=BUILD">
+  <link rel="stylesheet" href="./workspace-tabs.css?v=BUILD">
+  <link rel="stylesheet" href="./branch-map.css?v=BUILD">
+  <link rel="stylesheet" href="./branch-windows.css?v=BUILD">
+  <link rel="stylesheet" href="./function-source.css?v=BUILD">
   <script type="module" src="./ui.js?v=BUILD"></script>
 </head>
 <body>
@@ -16,91 +20,189 @@
       <path d="m9 36 7-12 3 5 12-16-5 13 3 1-8 9Z" fill="var(--surface)"/>
       <path d="M31 9V1h11l-3 3 3 3h-9v2Z" fill="currentColor"/>
     </svg>
-    <h1>jillclimb</h1>
-    <span class="subtitle">Time-travel REPL</span>
-    <div id="status" role="status">Loading…</div>
+    <div class="identity">
+      <h1>jillclimb</h1>
+    </div>
+    <nav id="workspaces" aria-label="Show REPL">
+      <button id="branch-toggle" aria-label="Branches" disabled aria-controls="timeline" aria-expanded="false"
+              title="Open branch pane">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="18" rx="2"/>
+          <path class="pane-fill" d="M3 4h6v16H3zM9 4v16"/>
+          <path class="pane-arrow" d="m14 9 3 3-3 3"/>
+        </svg>
+        Branches
+      </button>
+      <button id="workspace-main" disabled title="Show Main where you left it" aria-controls="window">Main</button>
+      <div id="fork-list">
+        <button hidden id="fork-list-toggle" aria-expanded="false" aria-controls="workspace-tabs">Forks</button>
+        <div id="workspace-tabs"></div>
+      </div>
+      <button id="workspace-tiles" hidden aria-controls="saved-windows">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M11 3v18m0-9h11"/></svg>
+        <span>Tiles</span>
+      </button>
+    </nav>
     <button id="theme" class="icon" aria-label="Switch to dark mode" title="Switch to dark mode">
       <svg class="moon" viewBox="0 0 24 24"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
       <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
     </button>
-    <button id="reset" disabled title="Reset to the example">
+    <button id="reset" aria-label="Reset" disabled title="Reset to the example">
       <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
-      Reset
+      <span>Reset</span>
     </button>
-    <div class="header-links">
-      <div id="views" role="group" aria-label="Workspace view">
-        <button aria-controls="console" aria-pressed="true">Console</button>
-        <button aria-controls="inspector" aria-pressed="false">Variables</button>
-      </div>
-      <a id="compare-link" href="#compare" aria-haspopup="dialog">Compare</a>
-      <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
-      <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
-      <a href="https://github.com/openai/jillclimb" target="_blank" rel="noopener noreferrer"
-         aria-label="GitHub repository for jillclimb (opens in a new tab)">GitHub</a>
-    </div>
   </header>
 
+  <div id="scrim"></div>
   <main>
-    <section id="window" aria-labelledby="window-toggle">
+    <div class="checkpoint-bar" id="checkpoint-bar">
+      <div class="transport" role="group" aria-label="Checkpoint controls">
+        <span class="checkpoint"><strong id="position">–</strong> / <span id="total">–</span></span>
+        <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
+          <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+        </button>
+        <div class="step-scrubber">
+          <input id="scrub" disabled type="range" min="0" max="0" value="0"
+                 aria-label="Branch checkpoint">
+          <span id="scrub-tip" hidden dir="auto"></span>
+        </div>
+        <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
+          <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+        </button>
+        <button id="local-latest" hidden title="Go to the latest step in this REPL">Latest</button>
+        <button id="fork-here" aria-label="Fork in new pane" disabled aria-controls="saved-windows"
+                title="Open a second pane to try a new input from this checkpoint">
+          Fork<span> in new pane</span>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v16m3-8h6m-3-3v6"/></svg>
+        </button>
+      </div>
+      <span id="checkpoint-caption" aria-live="polite"></span>
       <div class="window-bar">
         <h2>
-          <button id="window-toggle" aria-controls="stage" aria-expanded="true">
-            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>
-            Main window
+          <button id="window-toggle" aria-label="Preview" aria-controls="stage" aria-expanded="true">
+            <span>Preview</span>
             <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
           </button>
         </h2>
-        <div class="transport" role="group" aria-label="Checkpoint controls">
-          <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
-            <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
-          </button>
-          <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
-            <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
-          </button>
-          <button id="branch-toggle" disabled popovertarget="timeline" aria-controls="timeline" aria-expanded="false"
-                  title="Explore branches and checkpoints">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/>
-              <path d="M6 8v8m12-8c0 7-12 2-12 8"/>
-            </svg>
-            Branches
-            <span id="path">Main</span>
-            <span class="checkpoint"><strong id="position">–</strong> / <span id="total">–</span></span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-        </div>
-        <button id="demo-toggle" aria-haspopup="dialog" aria-controls="demos" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
-            <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
-          </svg>
-          Demos
-        </button>
-        <button id="blank" hidden title="Return to the empty checkpoint without deleting any work">Start blank</button>
-        <button id="window-help" aria-haspopup="dialog" aria-label="Window API"><span>Window</span> API</button>
+        <button id="edit-jsx" hidden aria-controls="input" title="Load the latest JSX on this branch into the editor">Edit JSX</button>
       </div>
-      <div id="stage" tabindex="-1" aria-live="polite"></div>
-      <div id="split" role="separator" tabindex="0" aria-label="Main window height"
-           aria-controls="window" aria-valuenow="60" aria-valuemin="20" aria-valuemax="80"
+    </div>
+
+    <nav id="timeline" aria-label="Branches" hidden>
+      <div class="map-bar">
+        <h2 id="map-title">Branches</h2>
+        <button id="all-branches" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>All branches
+        </button>
+        <button id="all-steps" title="View checkpoints across all branches">All steps</button>
+      </div>
+      <div id="branch-overview"></div>
+      <section id="branch-details" hidden>
+        <div id="branch-map"></div>
+        <button id="compare-step" hidden aria-controls="comparison" aria-expanded="false">
+          <span class="map-chevron" aria-hidden="true"></span>Compare
+        </button>
+        <div id="comparison" hidden></div>
+      </section>
+    </nav>
+
+    <section id="saved-windows" hidden tabindex="-1" aria-labelledby="saved-title">
+      <div class="saved-bar">
+        <h2 id="saved-title">Saved panes</h2>
+        <label><input type="checkbox" id="scrub-together"> Link sliders</label>
+        <div class="window-cursors">
+          <button id="first-difference"><span>First difference</span></button>
+          <button id="branch-tips">All latest</button>
+        </div>
+      </div>
+      <div id="window-frames"></div>
+      <template id="branch-repl">
+        <figure class="saved-window">
+          <figcaption>
+            <strong class="pair-name"></strong>
+            <span class="frame-point"></span>
+            <div class="frame-history">
+              <output class="frame-difference" hidden><bdi></bdi> <code></code></output>
+              <button class="pane-prev" disabled>
+                <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+              </button>
+              <input type="range" min="1">
+              <button class="pane-next" disabled>
+                <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+              </button>
+              <button class="pane-latest" hidden>Latest</button>
+              <span class="draft-hint">First input saves this fork</span>
+            </div>
+            <button class="pane-fork">
+              Fork<span> in new pane</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v16m3-8h6m-3-3v6"/></svg>
+            </button>
+            <button hidden class="discard-draft" title="Discard draft fork" aria-label="Discard draft fork">Discard</button>
+            <button class="icon expand-frame">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path class="out" d="M14 4h6v6m0-6-6 6M10 20H4v-6m0 6 6-6"/>
+                <path class="in" d="M20 10h-6V4m0 6 6-6M4 14h6v6m0-6-6 6"/>
+              </svg>
+            </button>
+          </figcaption>
+          <div class="session-footer">
+            <div class="session-tabs" role="tablist" aria-label="REPL view">
+              <button role="tab" aria-selected="true">UI</button>
+              <button role="tab" aria-selected="false" tabindex="-1">Console</button>
+              <button role="tab" aria-selected="false" tabindex="-1">Variables</button>
+            </div>
+            <div class="session-note">
+              <span role="status"></span>
+              <button class="stop" hidden>Stop</button>
+            </div>
+          </div>
+          <div class="frame-viewport" role="tabpanel">
+            <div class="session-stage" role="region" tabindex="0"></div>
+          </div>
+          <div class="session-console" role="tabpanel" hidden>
+            <div class="session-log" role="log" tabindex="0"></div>
+            <form class="session-prompt">
+              <textarea rows="2" placeholder="JavaScript or JSX…" spellcheck="false"
+                        autocapitalize="off" autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
+              <button type="submit">Run</button>
+            </form>
+          </div>
+          <div class="session-vars" role="tabpanel" tabindex="0" hidden></div>
+        </figure>
+      </template>
+    </section>
+
+    <section id="window" aria-labelledby="window-toggle">
+      <div id="stage" class="session-stage" role="region" aria-label="Branch UI" tabindex="0" aria-live="polite"></div>
+      <div id="split" role="separator" tabindex="0" aria-label="Window height"
+           aria-controls="window" aria-valuenow="72" aria-valuemin="20" aria-valuemax="80"
            title="Drag or use ↑ and ↓ to resize · Double-click to reset"></div>
     </section>
-    <section id="console" aria-label="Console">
-      <div class="bar">
-        <h2><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>Console</h2>
-        <button id="edit-jsx" hidden title="Load the latest JSX on this branch into the editor">Edit JSX</button>
-        <button id="shortcuts" title="Keyboard shortcuts">
-          <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/></svg>
-          Shortcuts
-        </button>
+
+    <div class="console-bar bar">
+      <h2><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>Console</h2>
+      <div id="views" class="session-tabs" role="group" aria-label="Branch view">
+        <button aria-controls="console" aria-pressed="true">Console</button>
+        <button aria-controls="inspector" aria-pressed="false">Variables</button>
       </div>
-      <section id="log" tabindex="0" aria-label="Console history">
+      <button id="window-help" aria-haspopup="dialog" aria-controls="window-api" aria-label="Window API">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 4 6 4 3 5v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1v14"/></svg>
+        <span><span class="api-label">Window </span>API</span>
+      </button>
+      <button id="shortcuts" title="Keyboard shortcuts" aria-haspopup="dialog" aria-controls="keys">
+        <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/></svg>
+        Shortcuts
+      </button>
+    </div>
+    <section id="console" aria-label="Console">
+      <section id="log" class="session-log" tabindex="0" aria-label="Console history">
         <noscript>Enable JavaScript to run this demo.</noscript>
       </section>
       <div class="composer">
-        <form>
+        <form class="session-prompt">
           <svg viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></svg>
           <textarea id="input" rows="1" disabled aria-label="JavaScript input"
-                    placeholder="Enter JavaScript or JSX…" spellcheck="false" autocapitalize="off"
+                    placeholder="JavaScript or JSX…" spellcheck="false" autocapitalize="off"
                     autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
           <button id="run" disabled>
             <svg viewBox="0 0 20 20"><path d="M5 3v14l12-7Z"/></svg>
@@ -118,38 +220,46 @@
            title="Drag or use ← and → to resize · Double-click to reset"></div>
       <div class="bar">
         <h2><svg viewBox="0 0 24 24"><path d="M9 3H8q-3 0-3 3v3q0 3-3 3 3 0 3 3v3q0 3 3 3h1m6-18h1q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3h-1"/></svg>Variables <span id="count"></span></h2>
-        <span class="scope" title="Hover over a highlighted name to see its value at the previous checkpoint">Global scope</span>
+        <span class="scope">Global scope</span>
       </div>
-      <section id="variables" tabindex="0" aria-label="Global variables"></section>
-      <section id="runtime" aria-label="Runtime at selected checkpoint">
-        <h2><svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Runtime</h2>
+      <section id="variables" class="session-vars" tabindex="0" aria-label="Global variables"></section>
+      <details id="runtime">
+        <summary>Fuel &amp; memory</summary>
         <div class="metrics">
           <div id="fuel" title="Total execution fuel spent at this checkpoint">
-            Fuel used<strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+            Total fuel <strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
           </div>
           <div id="memory" title="Live guest memory reserved at this checkpoint">
-            Memory<strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+            Memory <strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
           </div>
         </div>
-      </section>
+      </details>
     </aside>
   </main>
 
-  <nav id="timeline" aria-label="Timeline" popover>
-    <div id="tip"><strong></strong><code></code></div>
-    <div class="timeline">
-      <div id="tree">
-        <div id="rail">
-          <input id="scrub" disabled type="range" min="0" max="0" value="0"
-                 aria-label="Checkpoint">
-          <svg id="edges" preserveAspectRatio="none" aria-hidden="true"></svg>
-          <div id="points"></div>
-        </div>
-        <div id="branches" role="group" aria-label="Branches"></div>
-      </div>
-      <div id="ticks" aria-hidden="true"></div>
-    </div>
-  </nav>
+  <footer class="project-footer">
+    <div id="status" role="status">Loading…</div>
+    <nav aria-label="Project links">
+      <a id="compare-link" href="#compare" aria-haspopup="dialog">Engine comparison</a>
+      <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
+      <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
+      <a href="https://github.com/openai/jillclimb" target="_blank" rel="noopener noreferrer"
+         aria-label="GitHub repository for jillclimb (opens in a new tab)">GitHub</a>
+    </nav>
+  </footer>
+
+  <template id="function-source">
+    <dialog class="function-source">
+      <header>
+        <div class="source-identity"><h2></h2><span></span></div>
+        <button class="source-copy" aria-label="Copy source"><span role="status">Copy</span></button>
+        <button class="source-close icon" aria-label="Close source" title="Close source" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="source-body"><pre role="region" aria-label="Function source" tabindex="0"></pre></div>
+    </dialog>
+  </template>
 
   <dialog aria-labelledby="confirm">
     <p id="confirm"></p>
@@ -166,72 +276,27 @@
       <div><dt>Insert a new line</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd></div>
       <div><dt>Recall a command from the first or last input line</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
       <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+      <div><dt>Browse rows in the branch map</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+      <div><dt>Follow a parent, or open a branch or child step</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+      <div><dt>Inspect a branch, restore a checkpoint or toggle a range</dt><dd><kbd>Enter</kbd></dd></div>
+      <div><dt>Return to all branches, then close the pane</dt><dd><kbd>Esc</kbd></dd></div>
     </dl>
     <form method="dialog"><button autofocus>Close</button></form>
   </dialog>
 
-  <dialog id="demos" aria-labelledby="demo-title">
-    <form method="dialog">
-      <h2 id="demo-title">Open a demo</h2>
-      <button>Close</button>
-    </form>
-    <button value="climb" autofocus>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 20 8 9l3 5 5-9 6 15ZM16 5V2h5l-1 1.5L21 5Z"/></svg>
-      <span><strong>Climb</strong>Watch altitude change in Variables.</span>
-      <small></small>
-    </button>
-    <button value="atlas">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Zm6-3v15m6-12v15"/></svg>
-      <span><strong>Atlas</strong>Explore a fictional map, drop pins and write notes.</span>
-      <small></small>
-    </button>
-    <button value="postcard">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><circle cx="16" cy="9" r="2"/><path d="m2 16 6-6 6 6 3-3 5 5"/></svg>
-      <span><strong>Postcard</strong>Change the colors of a seaside sunset.</span>
-      <small></small>
-    </button>
-    <p>Run starts a new demo. Resume restores its latest checkpoint. Your draft stays in the editor.</p>
-  </dialog>
-
   <dialog id="window-api" aria-labelledby="api-title">
-    <h2 id="api-title">Main window API</h2>
-    <p>Use HTML tags and React style objects in the console. End with a JSX expression
-      to draw it, or call <code>ui.render(&lt;Postcard /&gt;)</code>. Clear with <code>ui.render(null)</code>.</p>
-    <p>Try the postcard: choose Lagoon, rewind one step, then choose Dusk.
-      Open <strong>Branches</strong> to switch between them, or <strong>Edit JSX</strong> to change the design.</p>
     <form method="dialog">
+      <h2 id="api-title">Window API</h2>
       <button autofocus>Close</button>
-      <button id="try-postcard" type="button" disabled>Run postcard</button>
     </form>
-    <pre><code id="postcard">function Postcard() {
-  const skies = {
-    Dawn: ["#ffc182", "#ef785f", "#883b52"],
-    Lagoon: ["#91e2de", "#20979a", "#144f61"],
-    Dusk: ["#ec9fa7", "#825999", "#312d58"]
-  };
-  const [place, set] = React.useState("Dawn");
-  const [sky, hills, land] = skies[place];
-  return &lt;section style={{
-    minHeight: "100%", padding: "5cqw", borderRadius: 12,
-    display: "grid", alignContent: "center", gap: 20,
-    background: `radial-gradient(ellipse 65% 60% at 94% 103%, ${land} 99%, transparent),
-      radial-gradient(ellipse 80% 63% at 6% 115%, ${hills} 99%, transparent),
-      radial-gradient(circle at 76% 35%, #fff6ca 9%, transparent 9.2%), ${sky}`
-  }}&gt;
-    &lt;h1 style={{font: "bold 15cqh Georgia", margin: 0,
-      color: "#25243b"}}&gt;{place}&lt;/h1&gt;
-    &lt;div style={{display: "flex", gap: 8}}&gt;
-      {Object.keys(skies).map(name =&gt;
-        &lt;button key={name} onClick={() =&gt; set(name)}
-          aria-pressed={place === name} style={{
-            border: "none", borderRadius: 24,
-            background: place === name ? "#25243b" : "#fff6",
-            color: place === name ? "white" : "#25243b"
-          }}&gt;{name}&lt;/button&gt;)}
-    &lt;/div&gt;
-  &lt;/section&gt;;
-}
-&lt;Postcard /&gt;</code></pre>
+    <p>For an empty REPL, rewind to step 01. Your first input starts a fork, so you can
+      return to the climb at any time.</p>
+    <p>Run <code>&lt;h1&gt;Hello&lt;/h1&gt;</code> to draw your first window.
+      Use HTML tags and React style objects. End with a JSX expression or call
+      <code>ui.render(jsx)</code>. Clear the view with <code>ui.render(null)</code>.</p>
+    <p>The pane stays fixed as you scroll. Content outside its bounds is clipped.
+      For a scrollable list, give it <code>style={{ height: "100%", overflowY: "auto" }}</code>.</p>
+    <p>Use <code>cqw</code> and <code>cqh</code> to size elements relative to the pane.</p>
     <p>Clicks run nested <code>onClick</code> handlers from the inside out in one checkpoint.
       Use <code>event.stopPropagation()</code> to stop there. Capture handlers aren’t supported.</p>
     <p>Inputs, text areas and selects save edits on change, even without a handler.
@@ -243,12 +308,19 @@
       components or effects. The guest has no browser DOM, raw HTML or external resources.</p>
     <p>The starter also uses <code>&lt;row&gt;</code>, <code>&lt;column&gt;</code>,
       <code>&lt;title&gt;</code> and <code>&lt;trail value={40} /&gt;</code>.</p>
+    <p>The <a href="./trail.js?v=BUILD" target="_blank" rel="noopener">trail renderer</a>
+      loads each image when a trail first uses it. <code>Climb</code> names both files.
+      <a href="./ascent.webp?v=BUILD" target="_blank" rel="noopener">ascent.webp</a> is the mountain painting.
+      <a href="./climber.webp?v=BUILD" target="_blank" rel="noopener">climber.webp</a> contains the three poses.</p>
+    <p>In the Climb demo, run <code>&lt;Climb panorama={false} /&gt;</code> to see the route
+      without the painting, or <code>&lt;Climb climber={false} /&gt;</code> to hide the hiker.
+      Run <code>&lt;Climb /&gt;</code> to restore both at the same altitude.</p>
   </dialog>
 
   <dialog class="report" id="engines" aria-labelledby="engines-title">
     <form method="dialog">
       <div>
-        <h2 id="engines-title">Compare JavaScript engines</h2>
+        <h2 id="engines-title">Engine comparison</h2>
         <small>As of <time datetime="2026-12-17T03:54Z">17 Dec 2026, 03:54 UTC</time></small>
       </div>
       <button autofocus>Close</button>
@@ -600,22 +672,25 @@
 
   <template id="example">
     <code>// Blank workspace</code>
-    <code>var altitude = 40;
-function Climb() {
+    <code>var altitude = 0;
+function Climb({
+  panorama = "ascent.webp",
+  climber = "climber.webp",
+}) {
   const [height, set] = React.useState(altitude);
   function move(by) {
     altitude = Math.max(0, Math.min(100, altitude + by));
     set(altitude);
   }
   return &lt;row&gt;
-    &lt;trail value={height} /&gt;
-    &lt;column&gt;
-      &lt;title&gt;{height === 100 ? "Summit" : "Altitude"} · {height}%&lt;/title&gt;
+    &lt;trail value={height} data-panorama={panorama} data-climber={climber} /&gt;
+    &lt;row className="climb-controls"&gt;
       &lt;row&gt;
-        &lt;button disabled={height === 100} onClick={() =&gt; move(10)}&gt;Climb +10&lt;/button&gt;
         &lt;button disabled={!height} onClick={() =&gt; move(-10)}&gt;Descend −10&lt;/button&gt;
+        &lt;button className="primary" disabled={height === 100} onClick={() =&gt; move(10)}&gt;Climb +10&lt;/button&gt;
       &lt;/row&gt;
-    &lt;/column&gt;
+      &lt;title&gt;{height === 100 ? "Summit" : "Altitude"} · {height}%&lt;/title&gt;
+    &lt;/row&gt;
   &lt;/row&gt;;
 }
 ui.render(&lt;Climb /&gt;);</code>

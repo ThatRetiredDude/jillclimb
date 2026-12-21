@@ -1,19 +1,20 @@
-import init, { Session } from "./engine.js?v=BUILD";
-import { pack, unpack, windowVersion } from "./checkpoint.js?v=BUILD";
-import { transform } from "./jsx.js?v=BUILD";
+import { createExecutions } from "./execution.js?v=BUILD";
+import { linkSources } from "./source-links.js?v=BUILD";
 
-// Each turn belongs to one branch. Other branches share its snapshot by
-// following parent indices, never by copying or replaying the prefix.
+// One writer per page. Execution workers propose results with no
+// history indices. Only this worker assigns branches and commits.
 const path = location.pathname;
-let db;
+let execute;
 let turns = [];
 let tips = [];
-let index;
-let branch;
-let session;
-let firstImage;
+const sessions = new Map();
+let active; // Reload resumes this session, including any fork it makes.
+let epoch = 0;
+let db;
 let revision;
+let warning;
 let replacing = false;
+let cursorChanged = false;
 const dirty = new Set();
 
 function openStore() {
@@ -27,31 +28,36 @@ function openStore() {
 }
 
 // Keep the old path key for the cursor and commit it atomically with just
-// the changed turns. Only the first snapshot stays on the JS heap.
+// the changed turns.
 function turnKeys() {
   return IDBKeyRange.bound([path, 0], [path, Infinity]);
 }
 
-async function load() {
+async function load(reset) {
   const [saved, history] = await new Promise((resolve, reject) => {
     const tx = db.transaction("timelines");
     const store = tx.objectStore("timelines");
     const cursor = store.get(path);
-    const nodes = store.getAll(turnKeys());
-    tx.oncomplete = () => resolve([cursor.result, nodes.result]);
+    const nodes = reset ? null : store.getAll(turnKeys());
+    tx.oncomplete = () => resolve([cursor.result, nodes?.result]);
     tx.onabort = () => reject(tx.error);
   });
-  revision = saved?.revision ?? 0;
-  if (!saved) return null;
+  const revision = saved?.revision ?? 0;
+  if (!saved || reset) return { revision };
   if (saved.version === undefined && Array.isArray(saved.turns)) {
     // The linear demo stored everything in the cursor record, including
     // any checkpoints after a rewind. Migrate those as part of Main.
     saved.turns.forEach((turn, i) => {
       turn.parent = i ? i - 1 : null;
       turn.branch = 0;
-      dirty.add(i);
     });
-    return { turns: saved.turns, branch: 0, index: saved.index };
+    return {
+      revision,
+      turns: saved.turns,
+      branch: 0,
+      index: saved.index,
+      migrate: true,
+    };
   }
   if (
     ![2, 3].includes(saved.version) || saved.count !== history.length
@@ -59,7 +65,27 @@ async function load() {
   ) {
     throw new Error("invalid or incompatible timeline");
   }
-  return { turns: history, branch: saved.branch, index: saved.index };
+  return { revision, turns: history, branch: saved.branch, index: saved.index };
+}
+
+function write(store, saved) {
+  // A stale tab must not reuse indices another tab has already saved.
+  const current = saved?.revision ?? 0;
+  if ((revision ?? 0) !== current) return;
+  const next = dirty.size ? current + 1 : current;
+  if (replacing) store.delete(turnKeys());
+  for (const i of dirty) store.put(turns[i], [path, i]);
+  // Another tab may have scrubbed without changing the revision.
+  // A background append must preserve that cursor as well.
+  const { index, branch } = cursorChanged || !saved ? active : saved;
+  store.put({
+    version: 3,
+    revision: next,
+    count: turns.length,
+    index,
+    branch,
+  }, path);
+  return next;
 }
 
 function save() {
@@ -69,63 +95,34 @@ function save() {
     const cursor = store.get(path);
     let next;
     cursor.onsuccess = () => {
-      // A stale tab must not reuse indices another tab has already saved.
-      const current = cursor.result?.revision ?? 0;
-      if (revision !== undefined && revision !== current) return;
-      next = dirty.size ? current + 1 : current;
-      if (replacing) store.delete(turnKeys());
-      for (const i of dirty) store.put(turns[i], [path, i]);
-      store.put({
-        version: 3,
-        revision: next,
-        count: turns.length,
-        index,
-        branch,
-      }, path);
+      try {
+        next = write(store, cursor.result);
+      } catch {
+        // put can throw before queuing the request. Handle that as a
+        // failed save so the in-memory sessions remain usable.
+        tx.abort();
+      }
     };
     tx.oncomplete = () => resolve(next);
     tx.onabort = () => reject(tx.error);
   });
 }
 
-// Previews make scrubbing instant. Always refresh the selected window from
-// the VM, even if the variables preview is current. A failed inspection
-// must not invalidate an otherwise good checkpoint.
-function inspect(repl, turn) {
+async function commit() {
+  if (!db) return "storage unavailable; new checkpoints last until reload";
   try {
-    turn.view = repl.view();
+    const next = await save();
+    if (next === undefined)
+      return "another tab changed the timeline; this tab's changes are unsaved";
+    revision = next;
+    cursorChanged = replacing = false;
+    dirty.clear();
   } catch {
-    turn.view = null;
-  }
-  if (turn.variables?.version === 2) return;
-  try {
-    turn.variables = JSON.parse(repl.variables());
-  } catch {
-    turn.variables ??= null;
+    return "could not save this change; keep this tab open";
   }
 }
 
-function evaluate(repl, source, first, version) {
-  // Bound the copy into Wasm before the host checks the UTF-8 byte length.
-  if (source.length > 64 * 1024) throw new Error("script exceeds 64 KiB");
-  // Keep the original JSX for the transcript and command recall. Only
-  // jillclimb executes the transformed script, never the worker.
-  const script = transform(source);
-  const output = JSON.parse(repl.run(script));
-  const turn = {
-    source,
-    jsx: script !== source,
-    output,
-    ...pack(repl.save(), first),
-    memory: repl.memory(),
-    fuel: repl.fuel(),
-  };
-  if (version) turn.windowVersion = version;
-  inspect(repl, turn);
-  return turn;
-}
-
-function readTips() {
+function readTips(turns) {
   const leaves = [];
   for (const [i, { parent, branch }] of turns.entries()) {
     if (
@@ -142,148 +139,220 @@ function readTips() {
   return leaves;
 }
 
-async function restore(id, selected) {
+function checkCursor(id, branch, history = turns, leaves = tips) {
   // At a shared ancestor the cursor alone can't tell us which future to show.
-  let cursor = tips[selected];
-  while (cursor != null && cursor !== id) cursor = turns[cursor].parent;
-  const turn = turns[id];
-  if (cursor == null) throw new Error("cannot restore this checkpoint");
-  const repl = Session.restore(
-    id === 0 ? firstImage : await unpack(turn, firstImage),
-  );
-  // Updating a preview is not a timeline edit. Don't invalidate another
-  // tab's save just because this tab inspected an older checkpoint.
-  inspect(repl, turn);
-  return repl;
+  if (Number.isInteger(branch) && Number.isInteger(id)) {
+    for (let i = leaves[branch]; i != null; i = history[i].parent)
+      if (i === id) return;
+  }
+  throw new Error("cannot restore this checkpoint");
 }
 
-async function change(
-  {
-    type,
-    sources,
-    source,
-    fresh,
-    action,
-    index: selection,
-    branch: selected,
-    cursor,
-  },
-) {
-  if (type === "init" || type === "reset" || type === "stop") {
-    await init({
-      module_or_path: new URL("./engine_bg.wasm?v=BUILD", import.meta.url),
-    });
-    db ??= await openStore().catch(() => null);
-    const saved = type !== "reset" && db && await load();
-    if (saved) {
-      ({ turns, index, branch } = saved);
-      tips = readTips();
-      firstImage = await unpack(turns[0]);
-      // Another tab can move the shared cursor without editing history.
-      // Stop keeps this tab's cursor only if it still refers to that history.
-      const keepCursor = type === "stop" && cursor
-        && cursor.revision === revision;
-      if (keepCursor) ({ index, branch } = cursor);
-      session = await restore(index, branch);
-      if (!dirty.size && !keepCursor) return;
-    } else {
-      const fresh = new Session();
-      const history = [];
-      let first;
-      for (const [i, script] of sources.entries()) {
-        const turn = evaluate(fresh, script, first, windowVersion);
-        first ??= await unpack(turn);
-        history.push({ ...turn, parent: i ? i - 1 : null, branch: 0 });
-      }
-      session?.free();
-      session = fresh;
-      firstImage = first;
-      turns = history;
-      branch = 0;
-      index = history.length - 1;
-      tips = [index];
-      replacing = true;
-      dirty.clear();
-      for (const i of turns.keys()) dirty.add(i);
+async function open({ type, sources, alternatives = [], cursor }) {
+  execute ??= await createExecutions();
+  db ??= await openStore().catch(() => null);
+  // A warm reset must use our last observed revision. A cold reset
+  // (after a failed load) needs only the revision, not a readable tree.
+  const saved = !db || (type === "reset" && turns.length)
+    ? { revision }
+    : await load(type === "reset");
+  let { turns: history, index, branch } = saved;
+  const seed = !history;
+  if (seed) {
+    const { result, error } = await execute({ type: "seed", sources }).done;
+    if (error !== undefined) throw error;
+    history = result;
+    // Each example input starts from the same live UI. Publish the
+    // siblings together so the first render shows a complete fork.
+    const parent = history.length - 1;
+    for (const [branch, { source, action }] of alternatives.entries()) {
+      const { result, error } = await execute(
+        { type: "run", source },
+        history[0],
+        history[parent],
+      ).done;
+      if (error !== undefined) throw error;
+      Object.assign(result, { parent, branch, action });
+      history.push(result);
     }
-  } else if (type === "seek") {
-    const restored = await restore(selection, selected);
-    session?.free();
-    session = restored;
-    index = selection;
-    branch = selected;
-  } else if (type === "run") {
-    // Start a preset at the common blank checkpoint. Don't move the
-    // cursor or create a branch until the component has rendered.
-    const parent = fresh ? 0 : index;
-    // The guest renderer lives in the snapshot. Only the empty root can
-    // start a new one without dropping user state. Keep firstImage intact:
-    // older branches still borrow bytes from it.
-    const version = turns[parent].windowVersion;
-    const upgrade = parent === 0 && version !== windowVersion
-      && turns[0].source === "// Blank workspace";
-    if (parent !== index || upgrade) {
-      session?.free();
-      session = null;
-    }
-    session ??= upgrade ? new Session() : await restore(parent, branch);
-    let next;
-    try {
-      next = evaluate(
-        session,
-        source,
-        firstImage,
-        upgrade ? windowVersion : version,
-      );
-    } catch (error) {
-      // A stopped computation may have changed the realm. Never commit a
-      // partial turn or create a branch when evaluation fails.
-      session.free();
-      session = null;
-      throw error;
-    }
-    if (parent !== tips[branch]) branch = tips.length;
-    turns.push({ ...next, action, parent, branch });
-    index = turns.length - 1;
-    tips[branch] = index;
-    dirty.add(index);
   }
+  const keepCursor = !seed && type === "stop" && cursor
+    && cursor.revision === saved.revision;
+  if (keepCursor) ({ index, branch } = cursor);
+  const leaves = readTips(history);
+  if (seed) {
+    branch = 0;
+    index = leaves[0];
+  }
+  checkCursor(index, branch, history, leaves);
+  if (!seed) {
+    const turn = history[index];
+    const { result, error } = await execute({ type: "seek" }, history[0], turn)
+      .done;
+    if (error !== undefined) throw error;
+    Object.assign(turn, result);
+    turn.variables ??= null;
+  }
+  if (seed) history.forEach((_, i) => linkSources(history, i));
+  else linkSources(history, index);
 
-  if (!db) return "storage unavailable; new checkpoints last until reload";
-  try {
-    const next = await save();
-    if (next === undefined)
-      return "another tab changed the timeline; this tab's changes are unsaved";
-    revision = next;
-    replacing = false;
-    dirty.clear();
-  } catch {
-    return "could not save this change; keep this tab open";
-  }
+  // A failed reset leaves every cursor and running computation intact.
+  for (const s of sessions.values()) cancel(s);
+  sessions.clear();
+  active = { index, branch };
+  sessions.set(undefined, active);
+  epoch++;
+  turns = history;
+  tips = leaves;
+  revision = saved.revision;
+  replacing = seed;
+  dirty.clear();
+  if (seed || saved.migrate) { for (const i of turns.keys()) dirty.add(i); }
+  cursorChanged = !!(dirty.size || keepCursor);
+  warning = cursorChanged ? await commit() : undefined;
+  return seed;
 }
 
-// Keep snapshots in the worker. After loading the tree only one preview
-// can change per request, even when the reader switches branches.
 function preview({ snapshot, shared, ...entry }) {
   return entry;
 }
 
-self.onmessage = async event => {
-  try {
-    const warning = await change(event.data);
-    const initial = ["init", "reset", "stop"].includes(event.data.type);
-    const data = initial
-      ? { turns: turns.map(preview) }
-      : { turn: preview(turns[index]) };
-    self.postMessage({
+function post({ session, request }, data) {
+  self.postMessage({ session, request, epoch, revision, warning, ...data });
+}
+
+function state(message, { index, branch }, data) {
+  post(message, {
+    type: "state",
+    index,
+    branch,
+    turn: preview(turns[index]),
+    ...data,
+  });
+}
+
+function cancel(s) {
+  if (!s?.job) return false;
+  s.job.cancel();
+  s.job = null;
+  return true;
+}
+
+async function activate(s, index, branch) {
+  cursorChanged ||= active.index !== index || active.branch !== branch;
+  active = s;
+  Object.assign(s, { index, branch });
+  if (cursorChanged) warning = await commit();
+}
+
+// Order edits, saves and replies together. A job enters this queue
+// to read its parent and again to commit, never during execution.
+let tail = Promise.resolve();
+function ordered(message, fn) {
+  return tail = tail.then(fn).catch(error => {
+    post(message, {
+      type: message.type === "focus" ? "focused" : "error",
+      message: String(error),
+    });
+  });
+}
+
+async function start(message, receivedEpoch) {
+  const { type } = message;
+  const key = message.session ?? undefined;
+  if ((message.epoch ?? receivedEpoch) !== epoch)
+    throw new Error("the timeline was replaced");
+  if (key !== undefined && typeof key !== "string")
+    throw new Error("invalid session");
+  if (key === undefined && ["init", "stop", "reset"].includes(type)) {
+    const seeded = await open(message);
+    const { index, branch } = active;
+    post(message, {
       type: "state",
+      seeded,
       index,
       branch,
-      revision,
-      ...data,
-      warning,
+      turns: turns.map(preview),
     });
-  } catch (error) {
-    self.postMessage({ type: "error", message: String(error) });
+    return;
   }
+
+  let s = key === undefined ? active : sessions.get(key);
+  if (type === "close" && key !== undefined) {
+    if (s === active) return; // Still in use outside the comparison.
+    cancel(s);
+    sessions.delete(key);
+    return;
+  }
+  if (type === "focus") {
+    // A running pane may finish before the page sees its reply.
+    // With no explicit seek, follow that session across the commit.
+    const { index, branch } = "index" in message || "branch" in message
+      ? message
+      : s ?? {};
+    if (!s || s.index !== index || s.branch !== branch) {
+      if (s?.job) throw new Error("this session is busy");
+      checkCursor(index, branch);
+      if (!s) sessions.set(key, s = {});
+    }
+    await activate(s, index, branch);
+    post(message, { type: "focused", index, branch });
+    return;
+  }
+  if (type === "cancel" && s) {
+    state(message, s, { cancelled: cancel(s) });
+    return;
+  }
+  if (type !== "seek" && type !== "run") throw new Error("unknown request");
+  if (s?.job) throw new Error("this session is busy");
+  const { index, branch } = type === "seek" || message.index !== undefined
+    ? message
+    : s ?? {};
+  checkCursor(index, branch);
+  if (!s) sessions.set(key, s = { index, branch });
+  // A locally scrubbed pane can run without first restoring a VM.
+  // Stop and errors keep it at the requested checkpoint.
+  if (type === "run" && key !== undefined) {
+    if (s === active) await activate(s, index, branch);
+    else Object.assign(s, { index, branch });
+  }
+  const job = s.job = execute(
+    { type, source: message.source },
+    turns[0],
+    turns[index],
+  );
+  return { s, job, parent: index, branch };
+}
+
+self.onmessage = async ({ data }) => {
+  const received = epoch;
+  const work = await ordered(data, () => start(data, received));
+  if (!work) return;
+  const { s, job, parent, branch } = work;
+  const { result, error } = await job.done;
+  await ordered(data, async () => {
+    if (s.job !== job) return;
+    s.job = null;
+    if (error !== undefined) throw error;
+    const append = data.type === "run";
+    if (append) {
+      // A sibling may have advanced this tip while we evaluated.
+      // Both results survive, including two runs at the same tip.
+      const extend = data.fork !== true && tips[branch] === parent;
+      s.branch = extend ? branch : tips.length;
+      s.index = tips[s.branch] = turns.length;
+      Object.assign(result, { action: data.action, parent, branch: s.branch });
+      turns.push(result);
+      dirty.add(s.index);
+    } else {
+      s.branch = branch;
+      s.index = parent;
+      Object.assign(turns[parent], result);
+      turns[parent].variables ??= null;
+    }
+    linkSources(turns, s.index);
+    if (s === active) cursorChanged = true;
+    if (append || cursorChanged) warning = await commit();
+    state(data, s, append ? { appended: true } : {});
+  });
 };

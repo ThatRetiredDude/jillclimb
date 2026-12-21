@@ -1,0 +1,240 @@
+#saved-windows {
+  display: none;
+  grid-area: saved;
+  min-width: 0;
+  background: var(--panel);
+  outline-offset: -2px;
+}
+.saved-bar:not([hidden]) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+  padding-inline: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  align-items: center;
+  min-height: var(--bar-height);
+}
+#saved-title { margin-right: auto; }
+.window-cursors { display: flex; }
+/* A new divergence shouldn't wrap the toolbar and move the apps. */
+#first-difference {
+  display: grid;
+  & span, &::after { grid-area: 1 / 1; }
+  &::after { content: "First different input · 999" / ""; visibility: hidden; }
+}
+.window-cursors button { color: var(--muted); }
+.window-cursors [aria-pressed=true] {
+  background: var(--inset);
+  color: var(--ink);
+  text-decoration: underline var(--purple) 2px;
+  text-underline-offset: 5px;
+}
+.saved-bar label { display: flex; min-height: 32px; align-items: center; cursor: pointer; }
+.saved-bar input { accent-color: var(--purple); margin-inline: 2px 6px; }
+@media (width < 640px) {
+  #saved-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .saved-bar:not([hidden]) { column-gap: 4px; }
+}
+#window-frames {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: 1px solid var(--rule);
+  padding-inline-start: 1px;
+}
+.saved-window {
+  --gutter: 8px;
+  --side: var(--gutter);
+  --caption-height: 28px;
+  --bar-height: 26px;
+  position: relative;
+  /* Each group of neighbors between expanded REPLs can have its own
+     column count within the same grid, without moving focused editors. */
+  grid-column: 1;
+  margin: -1px var(--right, 0%) 0 calc(var(--left, 0%) - 1px);
+  min-width: 0;
+  min-height: calc(var(--caption-height) + var(--bar-height) + 216px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas: "caption" "panel" "footer";
+  container: session / inline-size;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+}
+.saved-window.active, .saved-window:has(:focus-visible) { border-color: var(--track-color); z-index: 1; }
+.saved-window :focus-visible { outline-color: var(--track-color); }
+.saved-window :is([role=tabpanel], .session-stage, .session-log) { outline-offset: -2px; }
+/* A swipe past the end of a transcript can reach the next row of tiles. */
+.saved-window :is(.session-log, .session-vars, .session-stage) { overscroll-behavior-y: auto; }
+.saved-window figcaption {
+  display: grid;
+  grid-area: caption;
+  /* Keep the thumb still as the tip label changes to a fork origin. */
+  grid-template-columns: clamp(14ch, 20%, 18ch) minmax(0, 1fr) auto auto;
+  grid-template-areas: "name history fork expand" "point history fork expand";
+  align-items: center;
+  column-gap: 4px;
+  min-height: var(--caption-height);
+  padding: 2px 4px 2px var(--gutter);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  border-bottom: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--track-color) 5%, var(--surface));
+}
+.saved-window .pair-name { grid-area: name; }
+.frame-point { grid-area: point; color: var(--muted); font-size: 12px; text-wrap: balance; }
+.frame-history {
+  grid-area: history;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+.frame-difference:not([hidden]) {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  & code:not([hidden]) {
+    margin-left: 6px;
+    color: var(--muted);
+    font: 12px/1.15 var(--mono);
+    white-space: pre;
+  }
+}
+.frame-difference.at-split { color: var(--track-color); }
+.draft-hint { display: none; color: var(--track-color); }
+.draft-fork .draft-hint { display: block; }
+.discard-draft, .pane-fork { grid-area: fork; }
+.pane-fork { color: var(--track-color); border-color: var(--rule); white-space: nowrap; }
+.pane-fork:not([hidden]) { display: block; }
+.pane-fork svg { display: none; }
+.pane-prev, .pane-next { width: var(--control-height); padding: 0; }
+.pane-latest { color: var(--muted); padding-inline: 4px; }
+/* Leave room for Latest while dragging the thumb to or from the tip. */
+.saved-window:not(.draft-fork) .pane-latest[hidden] { display: block; visibility: hidden; }
+.expand-frame { grid-area: expand; color: var(--muted); }
+:is(.pane-prev, .pane-next, .expand-frame) svg { width: 16px; }
+.expand-frame[aria-expanded=true] .out, .expand-frame[aria-expanded=false] .in { display: none; }
+.saved-window input[type=range] {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  height: var(--caption-height);
+  accent-color: var(--track-color);
+  cursor: ew-resize;
+  touch-action: none;
+}
+.saved-window [role=tabpanel] {
+  grid-area: panel;
+  min-width: 0;
+  min-height: 0;
+  /* A long transcript or variable list shouldn't resize its window. */
+  contain: size;
+}
+.frame-viewport:not([hidden]) { display: flex; }
+.session-console:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  container-type: size;
+  & .session-prompt { margin: 2px 4px; }
+  & .session-prompt textarea { max-height: min(8lh, 40cqh); }
+  & .session-prompt button { min-width: 7em; border-color: var(--rule); }
+  & .session-prompt:focus-within button:enabled {
+    color: var(--track-color);
+    border-color: currentColor;
+  }
+}
+.cell-source { min-width: 0; }
+.cell-source[open] { padding-bottom: 0; }
+.cell-source summary {
+  position: relative;
+  min-height: 24px;
+  padding: 1px 20px 1px 0;
+  overflow-wrap: anywhere;
+}
+.cell-source summary::before { top: 9px; right: 6px; left: auto; }
+.cell-source:not([open]) summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.cell-source code { display: block; }
+.earlier-steps { color: var(--track-color); }
+.session-footer {
+  grid-area: footer;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap-reverse;
+  border-top: 1px solid var(--edge);
+}
+.session-note {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  margin-inline: auto 4px;
+  color: var(--muted);
+  font-size: 12px;
+  & > span {
+    max-height: 3lh;
+    overflow: auto;
+    scrollbar-width: thin;
+    overflow-wrap: anywhere;
+  }
+  & button {
+    height: var(--bar-height);
+    min-width: 44px;
+    color: var(--error);
+  }
+}
+.session-note.error { color: var(--error); }
+.saved-window .session-tabs {
+  gap: 0;
+  & button { min-width: 32px; padding-inline: 8px; outline-offset: -2px; }
+}
+@container session (width < 24rem) {
+  /* Stop conveys the run state. Leave the adjacent status available
+     to screen readers without adding a row during a gesture. */
+  .session-note > span:has(+ button:not([hidden])) {
+    position: absolute;
+    width: 1px;
+    clip-path: inset(50%);
+  }
+}
+@container session (width < 38rem) {
+  .saved-window figcaption {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "name point fork expand" "history history history history";
+  }
+}
+@container session (width < 26rem) {
+  .pane-fork span { display: none; }
+  .pane-fork svg { display: inline-block; vertical-align: middle; margin-left: 4px; }
+}
+@media (pointer: coarse) {
+  .saved-window { --caption-height: 44px; --bar-height: 44px; --control-height: 44px; }
+  .saved-window :is(.session-tabs, figcaption) button { min-width: 44px; }
+  .session-console .session-prompt button, .saved-bar button, .saved-bar label { min-height: 44px; }
+}
+
+main.comparing {
+  overflow-y: auto;
+  overflow-anchor: none;
+  scroll-padding-top: var(--comparison-bar-height);
+  scrollbar-width: thin;
+  grid-template: "map saved" minmax(auto, 1fr) / var(--map-width, 0) minmax(0, 1fr);
+
+  & > :not(#saved-windows, #timeline) { display: none; }
+  & #saved-windows:not([hidden]) { display: flex; flex-direction: column; }
+  @media (width >= 1024px) {
+    container-type: size;
+  }
+}

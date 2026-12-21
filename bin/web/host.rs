@@ -28,6 +28,7 @@ pub const MAX_SOURCE: usize = 64 * 1024;
 pub const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_BINDINGS: usize = 48;
+const MAX_INSPECTED_SOURCE: usize = 256 * 1024;
 const MAX_FIELDS: usize = 12;
 const MAX_PREVIEW: usize = 120;
 const MAX_BINDING_KEY: usize = 512;
@@ -337,9 +338,10 @@ impl Repl {
             })
             .map_err(message)?;
         let mut items = Vec::new();
+        let mut scripts = InspectedScripts::default();
         for (name, key, binding, value) in bindings {
             let mut item = match value {
-                Some(ValueHandle::Object(id)) => self.object(id).map_err(message)?,
+                Some(ValueHandle::Object(id)) => self.object(id, &mut scripts).map_err(message)?,
                 Some(value) => self.leaf(value).map_err(message)?,
                 None if binding == GlobalBinding::Property => json!({"kind": "accessor"}),
                 None => json!({"kind": "uninitialized"}),
@@ -356,10 +358,14 @@ impl Repl {
             .into();
             items.push(item);
         }
-        Ok(json!({"version": 2, "items": items, "truncated": truncated}))
+        Ok(json!({"version": 2, "items": items, "truncated": truncated, "scripts": scripts.text}))
     }
 
-    fn object(&self, id: ObjectHandle) -> Result<Json, ExecutionError<io::Error>> {
+    fn object(
+        &self,
+        id: ObjectHandle,
+        scripts: &mut InspectedScripts,
+    ) -> Result<Json, ExecutionError<io::Error>> {
         let mut properties = Vec::new();
         let (kind, truncated) = self.realm.preview_object(id, 128, |key, value| {
             if properties.len() == MAX_FIELDS {
@@ -391,11 +397,18 @@ impl Repl {
                 } else {
                     ""
                 };
-                if let Some(name) = name.as_str() {
+                let mut function = if let Some(name) = name.as_str() {
                     json!({"kind": "function", "value": format!("{prefix}{name}()")})
                 } else {
                     json!({"kind": "function", "value": name, "prefix": prefix})
+                };
+                if let Some(Some(range)) = self
+                    .realm
+                    .inspect_function_source(id, |bytes, span| scripts.locate(bytes, span))?
+                {
+                    function["generated"] = range;
                 }
+                function
             }
             ObjectPreview::Resolve => json!({"kind": "function", "value": "resolve()"}),
             ObjectPreview::Reject => json!({"kind": "function", "value": "reject()"}),
@@ -451,6 +464,36 @@ impl Repl {
             |id| self.realm.with_string(id, string),
             |id| self.realm.with_bigint(id, integer),
         )
+    }
+}
+
+// Several bindings can point into one script. Send its text to the
+// history worker once so it can replace ranges with transcript links.
+#[derive(Default)]
+struct InspectedScripts {
+    text: Vec<String>,
+    bytes: usize,
+}
+
+impl InspectedScripts {
+    fn locate(&mut self, bytes: &[u8], span: std::ops::Range<usize>) -> Option<Json> {
+        if bytes.len() > MAX_SOURCE {
+            return None;
+        }
+        let source = str::from_utf8(bytes).ok()?;
+        let start = source.get(..span.start)?.encode_utf16().count();
+        let end = start + source.get(span)?.encode_utf16().count();
+        let script = if let Some(index) = self.text.iter().position(|s| s == source) {
+            index
+        } else {
+            if bytes.len() > MAX_INSPECTED_SOURCE - self.bytes {
+                return None;
+            }
+            self.bytes += bytes.len();
+            self.text.push(source.to_owned());
+            self.text.len() - 1
+        };
+        Some(json!({"script": script, "start": start, "end": end}))
     }
 }
 

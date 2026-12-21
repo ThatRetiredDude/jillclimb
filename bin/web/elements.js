@@ -4,6 +4,13 @@ export const maxNodes = 512;
 export const maxDepth = 32;
 export const maxView = 64 * 1024;
 
+// Saved REPLs already know how to checkpoint data-* props. Each layer
+// accepts its bundled filename, or false to leave that layer undrawn.
+export const trailFiles = new Map([
+  ["data-panorama", "ascent.webp"],
+  ["data-climber", "climber.webp"],
+]);
+
 const tags = new Set((
   "article aside footer header h1 h2 h3 h4 h5 h6 main nav section address "
   + "blockquote div dl dt dd figure figcaption hr li ol p pre ul "
@@ -36,7 +43,7 @@ function checkStyle(style) {
     )
       throw new TypeError("invalid style: " + name);
     // Accept gradients, transforms and CSS math, not resource references
-    // or escapes that could disguise them. The page also denies image loads.
+    // or escapes that could disguise them. CSP also denies network images.
     if (
       typeof value === "string"
       && /\\|\/\*|(?:url|src|image|image-set|paint)\s*\(/i.test(value)
@@ -53,6 +60,10 @@ export function checkElement(type, props) {
   for (const [key, value] of Object.entries(props)) {
     if (key === "style") {
       checkStyle(value);
+    } else if (type === "trail" && trailFiles.has(key)) {
+      const file = trailFiles.get(key);
+      if (value !== file && value !== false)
+        throw new TypeError(key + " expects \"" + file + "\" or false");
     } else if (
       (!attributes.has(key) && !/^(aria|data)-[a-z0-9_-]+$/.test(key))
       || key === "data-window-action" || key === "data-window-instance"

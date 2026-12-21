@@ -1,6 +1,12 @@
 // The renderer, including the signature of ui.click, lives in each image.
 export const windowVersion = 3;
 
+// Reuse old previews when adding source links wouldn't change a row.
+export function inspectionCurrent({ variables }) {
+  return variables?.version === 2
+    && (variables.linked || !variables.items.some(v => v.kind === "function"));
+}
+
 // Counters near the start of each image change on every turn. The code
 // that follows (including React) is often identical to the first image.
 // Only share bytes we compared, and never chain deltas through the history.

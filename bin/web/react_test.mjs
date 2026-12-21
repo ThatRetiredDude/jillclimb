@@ -7,8 +7,8 @@ import { pathToFileURL } from "node:url";
 const asset = name => pathToFileURL(resolve(process.argv[2], name));
 const { default: init, Session } = await import(asset("engine.js"));
 const { transform } = await import(asset("jsx.js"));
+const { linkSources } = await import(asset("source-links.js"));
 const { pack, unpack } = await import(asset("checkpoint.js"));
-const { atlas } = await import(asset("atlas.js"));
 await init({ module_or_path: readFileSync(asset("engine_bg.wasm")) });
 
 function run(session, source) {
@@ -26,10 +26,71 @@ const js = "1 < 2 && /<title>/.test(\"<title>\")";
 assert.equal(transform(js), js);
 assert.throws(() => transform("<row></column>"), SyntaxError);
 
+function checkSourceLinks() {
+  const history = [];
+  const submit = (session, source, parent = null) => {
+    run(session, source);
+    const fuel = session.fuel(), memory = session.memory();
+    const variables = JSON.parse(session.variables());
+    history.push({ source, parent, jsx: transform(source) !== source, variables });
+    linkSources(history, history.length - 1);
+    assert.equal(session.fuel(), fuel);
+    assert.equal(session.memory(), memory);
+    assert.equal(variables.scripts, undefined);
+    return name => {
+      const { definition } = variables.items.find(item => item.name === name);
+      if (!definition) return;
+      const { cell, start, end } = definition;
+      return [definition.ambiguous ? null : cell, history[cell].source.slice(start, end)];
+    };
+  };
+  // A sibling with the same compiled JS must not obscure a unique
+  // ancestor. A second possible origin on the same path must.
+  const main = new Session();
+  submit(main, "// start");
+  const fork = Session.restore(main.save());
+  const a = "var Draw = () => <row/>;", b = "var Draw = () => <row />;";
+  assert.equal(transform(a), transform(b));
+  assert.deepEqual(submit(main, a, 0)("Draw"), [1, "() => <row/>"]);
+  assert.deepEqual(submit(fork, b, 0)("Draw"), [2, "() => <row />"]);
+  assert.equal(submit(main, b, 1)("Draw"), undefined);
+
+  // A closure inside a JSX prop ends on its own closing tag. Astral
+  // characters occupy different numbers of Wasm bytes and editor columns.
+  const arrow = "(x) => <>🗻{x < 3 && <row/>}</>";
+  const method = "draw() { return <column {...this}/>; }";
+  const f = submit(fork, `
+    /* 🥾 */ var badge = <row test={${arrow}}/>;
+    var alias = badge.props.test;
+    var obj = { ${method} }, Render = obj.draw;
+    var wrapper = Render.bind(obj), native = Math.max;
+    var proxy = new Proxy(Render, {});
+    Object.defineProperty(alias, "name", { get() { throw "read"; } });
+  `, 2);
+  assert.deepEqual(f("alias"), [4, arrow]);
+  assert.deepEqual(f("Render"), [4, method]);
+  for (const key of ["wrapper", "native", "proxy"])
+    assert.equal(f(key), undefined);
+  const restored = Session.restore(fork.save());
+  assert.deepEqual(submit(restored, "// continue", 4)("alias"), [4, arrow]);
+  assert.deepEqual(submit(restored, b, 5)("Draw"), [null, "() => <row />"]);
+  for (const session of [main, fork, restored]) session.free();
+}
+checkSourceLinks();
+
 // The Climb trail and its global in Variables move together on every seek.
 function checkClimb(session, altitude) {
   assert.equal(view(session).children[0].value, altitude);
   assert.equal(variable(session, "altitude").value, String(altitude));
+}
+function clickLabel(session, label) {
+  const nodes = [view(session)];
+  for (const node of nodes) {
+    if (node.type === "button" && node.children.includes(label))
+      return run(session, `ui.click(${node.onClick})`);
+    if (node.children) nodes.push(...node.children);
+  }
+  assert.fail("missing button " + label);
 }
 const html = readFileSync(asset("index.html"), "utf8");
 const decode = code =>
@@ -41,10 +102,10 @@ const main = new Session();
 run(main, blank);
 const first = main.save();
 run(main, climb);
-checkClimb(main, 40);
+checkClimb(main, 0);
 const base = main.save();
-run(main, "ui.click(0)");
-checkClimb(main, 50);
+clickLabel(main, "Climb +10");
+checkClimb(main, 10);
 
 // Only byte-identical ranges may be shared with the first checkpoint.
 const image = main.save();
@@ -55,66 +116,14 @@ assert.deepEqual(await unpack(pack(first)), first);
 await assert.rejects(unpack(turn));
 await assert.rejects(unpack({ ...turn, shared: -1 }, first));
 const earlier = Session.restore(base);
-checkClimb(earlier, 40);
+checkClimb(earlier, 0);
 earlier.free();
 const fork = Session.restore(await unpack(turn, first));
-checkClimb(fork, 50);
-run(fork, "ui.click(1)");
-checkClimb(fork, 40);
-checkClimb(main, 50);
+checkClimb(fork, 10);
+clickLabel(fork, "Descend −10");
+checkClimb(fork, 0);
+checkClimb(main, 10);
 fork.free();
-
-// Atlas has its own history cursor, independent of the host timeline.
-function checkHistory(session, stops, cursor) {
-  const nav = view(session).children[0].children;
-  assert.equal(nav[1].props.disabled, cursor === 0);
-  assert.equal(nav[2].props.disabled, cursor === stops.length - 1);
-  assert.equal(variable(session, "place").value, stops[cursor]);
-  const { fields } = variable(session, "journey");
-  assert.deepEqual(fields.map(field => field.value), stops);
-}
-function checkStop(session, note, pinned) {
-  const [, pane] = view(session).children;
-  const [, field, pin] = pane.children[1].children;
-  assert.equal(field.children[1].props.value, note);
-  assert.equal(pin.props["aria-pressed"], pinned);
-}
-// Revisiting a place remounts its controls, not its saved content.
-const atlasView = session =>
-  JSON.parse(
-    session.view(),
-    (key, value) => key === "instance" ? undefined : value,
-  );
-const map = Session.restore(first);
-run(map, atlas);
-checkHistory(map, ["World"], 0);
-run(map, "ui.click(3)"); // Alpine
-run(map, "ui.click(3)"); // Sunrise Pass
-run(map, "ui.click(5)"); // Pin stop
-run(map, "ui.change(4, \"Windy\", false)");
-checkStop(map, "Windy", true);
-const pass = atlasView(map);
-run(map, "ui.click(1)"); // Back to Alpine
-const crossroads = map.save();
-const route = ["World", "Alpine", "Sunrise Pass"];
-const restored = Session.restore(crossroads);
-checkHistory(restored, route, 1);
-run(restored, "ui.click(2)"); // Forward restores both pin and note.
-checkHistory(restored, route, 2);
-assert.deepEqual(atlasView(restored), pass);
-
-// A fork replaces only its own forward entries, not saved field notes.
-const detour = Session.restore(crossroads);
-run(detour, "ui.click(4)"); // Glacier Lake
-checkHistory(detour, ["World", "Alpine", "Glacier Lake"], 2);
-checkStop(detour, "", false);
-checkHistory(restored, route, 2);
-run(detour, "ui.click(1)");
-run(detour, "ui.click(3)"); // Revisit Sunrise Pass via a new entry.
-assert.deepEqual(atlasView(detour), pass);
-map.free();
-restored.free();
-detour.free();
 
 // Bare JSX mounts nested components. Each owns its state and effects;
 // restoring a branch must not repeat a mount or affect the other branch.
@@ -122,7 +131,8 @@ const scores = `
   function Score({name}) {
     const [n, set] = React.useState(0);
     React.useEffect(() => console.log(name, n), [n]);
-    return <button onClick={() => set(n + 1)}>{name}: {n}</button>;
+    return <button style={{color: n ? "green" : "gray", borderRadius: 2}}
+      onClick={() => set(n + 1)}>{name}: {n}</button>;
   }
   <>{["A", "B"].map(name => <Score key={name} {...{name}} />)}</>
 `;
@@ -135,44 +145,24 @@ const labels = session =>
 assert.deepEqual(labels(main), ["A: 1", "B: 0"]);
 assert.deepEqual(labels(other), ["A: 0", "B: 1"]);
 
-// Fork the actual example at Dawn. Both its styles and its handlers have to
-// follow the selected checkpoint, without rebuilding the component.
-const postcard = decode(
-  html.split("<code id=\"postcard\">")[1].split("</code>")[0],
-);
-run(main, postcard);
-const dawn = main.save();
-const dusk = Session.restore(dawn);
-run(main, "ui.click(1)");
-run(dusk, "ui.click(2)");
-function checkPostcard(session, place, color) {
-  const { type, children, props } = view(session);
-  assert.equal(type, "section");
-  assert.ok(props.style.background.includes(color));
-  assert.equal(props.style.borderRadius, 12);
-  assert.deepEqual(children[0].children, [place]);
-  const selected = children[1].children.filter(item =>
-    item.props["aria-pressed"]
-  );
-  assert.deepEqual(selected.map(item => item.children), [[place]]);
-}
-checkPostcard(main, "Lagoon", "#91e2de");
-checkPostcard(dusk, "Dusk", "#ec9fa7");
-const rewind = Session.restore(dawn);
-checkPostcard(rewind, "Dawn", "#ffc182");
-const forward = Session.restore(main.save());
-checkPostcard(forward, "Lagoon", "#91e2de");
-run(forward, "ui.click(2)");
-assert.deepEqual(view(forward), view(dusk));
-
-// Editing the component in the REPL changes this branch, not its sibling.
-run(forward, postcard.replaceAll("Dawn", "Noon"));
-checkPostcard(forward, "Noon", "#ffc182");
-checkPostcard(dusk, "Dusk", "#ec9fa7");
+// Restored inline styles follow state, and a source edit is local to its fork.
+const colors = session => view(session).children.map(n => n.props.style.color);
+const edit = Session.restore(main.save());
+assert.deepEqual(colors(edit), ["green", "gray"]);
+assert.equal(view(edit).children[0].props.style.borderRadius, 2);
+run(edit, scores.replace('"green"', '"blue"'));
+run(edit, "ui.click(0)");
+assert.deepEqual(colors(edit), ["blue", "gray"]);
+assert.deepEqual(colors(main), ["green", "gray"]);
+assert.deepEqual(colors(other), ["gray", "green"]);
+edit.free();
+main.free();
+other.free();
 
 // Committed form values and nested button content are data, not code.
+const form = Session.restore(first);
 run(
-  rewind,
+  form,
   `
   function Card() {
     const [name, set] = React.useState("June");
@@ -185,12 +175,14 @@ run(
 `,
 );
 const text = "\"); ui.render(null); // <b>";
-run(rewind, "ui.change(0, " + JSON.stringify(text) + ", false)");
-const card = Session.restore(rewind.save());
+run(form, "ui.change(0, " + JSON.stringify(text) + ", false)");
+const card = Session.restore(form.save());
+form.free();
 assert.equal(view(card).children[0].props.value, text);
 assert.deepEqual(view(card).children[1].children[0].children, [text]);
 run(card, "ui.change(0, \"\", false)");
 assert.equal(view(card).children[1].props.disabled, true);
+card.free();
 
 // Uncontrolled edits survive even when onChange only logs, or is absent.
 const fields = Session.restore(first);
@@ -366,7 +358,7 @@ for (const [type, props] of [
   ["div", { style: { background: "url(\"x\")" } }],
   ["div", { style: { background: "u\\72l(\"x\")" } }],
 ]) {
-  const session = Session.restore(dawn);
+  const session = Session.restore(first);
   const source = "ui.render(React.createElement(" + JSON.stringify(type) + ", "
     + JSON.stringify(props) + "))";
   assert.throws(() => session.run(source), /window render failed/);

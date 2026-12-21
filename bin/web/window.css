@@ -1,5 +1,8 @@
 * { box-sizing: border-box; }
 :host > div { height: 100%; display: flow-root; }
+:host > .center-page { align-content: unsafe center; }
+/* Older Atlas checkpoints still have navigation and editable field notes. */
+:host > div > .atlas { height: 100%; overflow: auto; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :disabled { opacity: .45; cursor: default; }
 input, select, textarea { font: inherit; }
@@ -8,10 +11,10 @@ input, select, textarea { font: inherit; }
 :is([part=column], [part=row]) { display: flex; gap: 10px; align-items: center; }
 [part=column] { flex-direction: column; align-items: start; }
 [part=row] { flex-wrap: wrap; }
-:host > div > [part=row] { gap: clamp(14px, 2vw, 32px); }
-:host > div > :is([part=row], [part=column]) { min-height: 100%; justify-content: center; }
+:host > div > [part=row] { gap: 8px; }
+:host > div > :is([part=row], [part=column]) { height: 100%; justify-content: safe center; }
 :host > div > [part=column] { align-items: center; }
-[part=title] { margin: 0; font: 600 clamp(20px, 2.2vw, 36px)/1.2 Georgia, serif; letter-spacing: -.04em; }
+[part=title] { margin: 0; font: 600 clamp(20px, 5cqw, 28px)/1.1 Georgia, serif; letter-spacing: -.04em; }
 button {
   cursor: pointer;
   font: 550 13px system-ui, sans-serif;
@@ -23,30 +26,64 @@ button {
   max-width: 100%;
   padding: 7px 14px;
 }
-[part=row] > button:first-child { color: white; background: var(--button); border-color: transparent; }
+[part=row]:where(:not(:has(> button.primary))) > button:first-child,
+[part=row] > button.primary { color: white; background: var(--button); border-color: transparent; }
 button:enabled:hover { filter: brightness(.94); }
 [part=row] > button:enabled:hover { color: white; background: #a4330e; border-color: transparent; }
 progress { accent-color: var(--accent); max-width: 100%; }
-svg {
-  /* Fit the SVG's viewBox in the space left by the divider. */
+[part=row].climb-controls { justify-content: center; column-gap: 12px; }
+.climb-controls [part=title] {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  /* Reserve the longest label in this font so a click never moves its target. */
+  &::after {
+    content: "Summit · 100%";
+    display: block;
+    height: 0;
+    visibility: hidden;
+    overflow: clip;
+  }
+}
+[part=trail] {
   --ratio: calc(380 / 140);
-  display: block;
+  aspect-ratio: var(--ratio);
+  container-type: size;
+  position: relative;
+  overflow: hidden;
+  border-radius: 9px;
   flex: 1 1 32%;
   min-width: 0;
   width: 100%;
   height: auto;
   max-width: min(100%, 100cqh * var(--ratio));
+}
+[part=trail] > svg {
+  position: absolute;
   stroke: none;
   stroke-linecap: round;
   stroke-linejoin: round;
   fill: none;
-  border-radius: 9px;
 }
 .empty { display: grid; place-items: center; height: 100%; margin: 0; text-align: center; }
-@container (aspect-ratio < 12 / 5) and (height > 230px) {
-  :host > div > [part=row]:has(> svg) { flex-direction: column; }
-  :host > div > [part=row] > svg { flex: none; max-width: min(100%, (100cqh - 100px) * var(--ratio)); }
-  svg + [part=column] { align-items: center; }
+/* Keep controls beside the trail when there isn't room below it. */
+:host > div > [part=row]:has(> [part=trail]:first-child + :is([part=column], .climb-controls):last-child) {
+  flex-wrap: nowrap;
+  @container (aspect-ratio < 3) and (height >= 148px) {
+    flex-direction: column;
+    gap: 6px;
+    & > [part=trail] {
+      flex: 0 1 100cqw;
+      min-height: 0;
+    }
+    & > [part=column] {
+      flex: none;
+      flex-flow: row wrap;
+      align-items: center;
+      justify-content: center;
+      column-gap: 8px;
+    }
+    & > .climb-controls { flex: none; }
+  }
 }
 @media (width < 520px) {
   button { padding-inline: 8px; font-size: 12px; }
@@ -56,4 +93,13 @@ svg {
   [part=column] { gap: 4px; }
   [part=title] { font-size: 18px; }
   button { min-height: 32px; padding-block: 4px; }
+}
+@media (pointer: fine) {
+  :is([part=column], [part=row]) { gap: 4px; }
+  button { min-height: 28px; padding: 3px 8px; border-radius: 3px; }
+}
+@container (width <= 370px) or (height < 148px) {
+  .climb-controls > [part=row] { gap: 4px; }
+  .climb-controls button { padding-inline: 4px; font-size: 12px; }
+  .climb-controls [part=title] { font-size: 16px; }
 }

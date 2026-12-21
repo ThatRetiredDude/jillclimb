@@ -1085,6 +1085,51 @@ impl<'h, H: Runtime> Realm<'h, H> {
         Ok(result?)
     }
 
+    /// Locate a function in a submitted UTF-8 script or module without
+    /// running guest code. Lend the defining program's bytes and the
+    /// function's half-open byte range. The host can bound its read before
+    /// decoding. The realm stays busy through the callback.
+    ///
+    /// Return `None` for wrappers, native functions, adapters and generated
+    /// code. In particular, eval's referrer is not its defining program.
+    pub fn inspect_function_source<T>(
+        &self,
+        object: ObjectHandle,
+        read: impl FnOnce(&[u8], core::ops::Range<usize>) -> T,
+    ) -> Result<Option<T>, ExecutionError<H::Error>> {
+        let lease = ReadLease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let id = self.local_object(object)?;
+        let execution = &lease.state().ok_or(Fault::InvalidState)?.execution;
+        execution.budget.status()?;
+        if self.host.cancelled() {
+            return Err(Fault::Cancelled.into());
+        }
+        let heap = execution.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let ObjectKind::Function {
+            program, function, ..
+        } = heap.kind(id)?
+        else {
+            return Ok(None);
+        };
+        let code = CodeId(program);
+        if execution.programs.source_of(code)? != Some(code) {
+            return Ok(None);
+        }
+        let script = execution.programs.borrowed(code)?;
+        let meta = script
+            .function(FunctionId(function))
+            .ok_or(Fault::InvalidState)?;
+        let Some(bytes) = script.source_bytes() else {
+            return Ok(None);
+        };
+        let start = usize::try_from(meta.source_start).map_err(|_| Fault::Overflow)?;
+        let end = usize::try_from(meta.source_end).map_err(|_| Fault::Overflow)?;
+        if bytes.get(start..end).ok_or(Fault::InvalidState)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(read(bytes, start..end)))
+    }
+
     /// Inspect the head of the ready job queue without consuming it or
     /// running guest code. An import still needs its loader. This excludes
     /// dormant reactions, remote notifications and timers.

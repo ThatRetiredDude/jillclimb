@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { button, saved, submit, variable } from "./browser_steps.mjs";
+import {
+  button,
+  rewindToFirst,
+  saved,
+  submit,
+  variable,
+} from "./browser_steps.mjs";
 
 export async function repeatedClick(page) {
   // Neither click on a stable button can disappear while a save is pending.
@@ -23,6 +29,8 @@ export async function repeatedClick(page) {
 
 export async function shiftedAction(page) {
   // Adding an earlier handler changes the action number, not the button.
+  await rewindToFirst(page);
+  await saved(page, 0, 1, 2);
   await submit(
     page,
     `
@@ -37,17 +45,18 @@ export async function shiftedAction(page) {
     <Counter />
   `,
   );
-  await saved(page, 0, 3);
+  await saved(page, 1, 2);
   await button(page, "Add").dblclick();
-  await page.locator("#status.saved").waitFor();
+  await saved(page, 1, 4);
   await page.reload();
-  await page.locator("#status.saved").waitFor();
+  await saved(page, 1, 4);
   assert.equal(await page.locator("#stage output").innerText(), "2");
-  await saved(page, 0, 5);
 }
 
 export async function clickTargets(page) {
   // Delegated clicks identify the hit element, even across an edit and reload.
+  await rewindToFirst(page);
+  await saved(page, 0, 1, 2);
   await submit(
     page,
     `
@@ -66,37 +75,38 @@ export async function clickTargets(page) {
     <Choices />
   `,
   );
-  await saved(page, 0, 3);
+  await saved(page, 1, 2);
   await page.getByRole("textbox", { name: "Order" }).fill("BA");
   await button(page, "A").click();
-  await saved(page, 0, 5);
+  await saved(page, 1, 4);
   await variable(page, "hit", "\"A/row \"");
   await page.reload();
-  await saved(page, 0, 5);
+  await saved(page, 1, 4);
   await button(page, "B").click();
-  await saved(page, 0, 6);
+  await saved(page, 1, 5);
   await variable(page, "hit", "\"A/row B/row \"");
   // A change listener must not consume a click or steal the field's focus.
   await page.getByRole("textbox", { name: "Name" }).click();
-  await page.locator("#status.saved").waitFor();
+  await saved(page, 1, 6);
   await variable(page, "hit", "\"A/row B/row name/row \"");
-  await saved(page, 0, 7);
   await page.keyboard.type("Ada");
   // Moving the caret runs the click handler but doesn't commit the draft.
   const name = page.getByRole("textbox", { name: "Name" });
   await name.click();
-  await saved(page, 0, 8);
+  await saved(page, 1, 7);
   assert.equal(await name.inputValue(), "Ada");
   await page.keyboard.press("Tab");
-  await saved(page, 0, 9);
+  await saved(page, 1, 8);
   await page.reload();
-  await saved(page, 0, 9);
+  await saved(page, 1, 8);
   assert.equal(await name.inputValue(), "Ada");
 }
 
 export async function toggleClicks(page) {
   // A label and its control produce one click path. Only a new selection
   // also changes the field, in that same checkpoint.
+  await rewindToFirst(page);
+  await saved(page, 0, 1, 2);
   await submit(
     page,
     `
@@ -109,24 +119,25 @@ export async function toggleClicks(page) {
     </div>
   `,
   );
-  await saved(page, 0, 3);
+  await saved(page, 1, 2);
   const one = page.getByRole("radio", { name: "One" });
   await one.click();
-  await saved(page, 0, 4);
+  await saved(page, 1, 3);
   await one.click();
-  await page.locator("#status.saved").waitFor();
+  await saved(page, 1, 4);
   await variable(page, "events", "\"AaAa\"");
   const two = page.locator("#stage").getByText("Two", { exact: true });
   await two.click();
-  await saved(page, 0, 6);
+  await saved(page, 1, 5);
   await two.click();
-  await page.locator("#status.saved").waitFor();
+  await saved(page, 1, 6);
   await variable(page, "events", "\"AaAabBb\"");
-  await saved(page, 0, 7);
   assert.equal(await one.isChecked(), false);
 }
 
 export async function gestures(page) {
+  await rewindToFirst(page);
+  await saved(page, 0, 1, 2);
   await submit(
     page,
     `
@@ -154,7 +165,7 @@ export async function gestures(page) {
     <Contact />
   `,
   );
-  await saved(page, 0, 3);
+  await saved(page, 1, 2);
   const name = page.getByRole("textbox", { name: "Name" });
   const city = page.getByRole("textbox", { name: "City" });
   const notify = page.getByRole("checkbox", { name: "Notify" });
@@ -162,13 +173,13 @@ export async function gestures(page) {
   // Type without refocusing: Tab and Shift+Tab must survive the redraw.
   await name.fill("xyz");
   await page.keyboard.press("Tab");
-  await saved(page, 0, 4);
+  await saved(page, 1, 3);
   await variable(page, "fieldLog", "\"xyz\"");
   assert.equal(await name.inputValue(), "xyz");
   await page.keyboard.type("Paris");
   assert.equal(await city.inputValue(), "Paris");
   await page.keyboard.press("Shift+Tab");
-  await saved(page, 0, 5);
+  await saved(page, 1, 4);
   assert.equal(await city.inputValue(), "Paris");
   await page.keyboard.press("ControlOrMeta+A");
   await page.keyboard.type("xyz!");
@@ -176,25 +187,25 @@ export async function gestures(page) {
 
   // The edit commits first, then the checkbox. Both are uncontrolled.
   await notify.click();
-  await saved(page, 0, 7);
+  await saved(page, 1, 6);
   await variable(page, "checkedLog", "true");
   assert.equal(await notify.isChecked(), true);
   await button(page, "Previous checkpoint").click();
-  await saved(page, 0, 6, 7);
+  await saved(page, 1, 5, 6);
   assert.equal(await name.inputValue(), "xyz!");
   assert.equal(await notify.isChecked(), false);
   await button(page, "Next checkpoint").click();
-  await saved(page, 0, 7);
+  await saved(page, 1, 6);
   assert.equal(await notify.isChecked(), true);
   await notify.click();
-  await saved(page, 0, 8);
+  await saved(page, 1, 7);
   assert.equal(await notify.isChecked(), false);
   await variable(page, "checkedLog", "false");
 
   // The same button has a new label and closure after the edit commits.
   await name.fill("June");
   await button(page, "Save xyz!").click();
-  await saved(page, 0, 10);
+  await saved(page, 1, 9);
   await variable(page, "savedName", "\"June\"");
 
   // A field commit must not turn the user's Run gesture into Stop.
@@ -203,21 +214,23 @@ export async function gestures(page) {
   );
   await name.fill("Ada");
   await button(page, "Run").click();
-  await saved(page, 0, 12);
+  await saved(page, 1, 11);
   await variable(page, "captured", "\"Ada\"");
 
   // Each gesture runs one guest event path in one checkpoint.
   await button(page, "Bubble").click();
-  await saved(page, 0, 13);
+  await saved(page, 1, 12);
   await variable(page, "eventLog", "\"CP\"");
   await button(page, "Child only").click();
-  await saved(page, 0, 14);
+  await saved(page, 1, 13);
   await variable(page, "eventLog", "\"CPS\"");
 }
 
 export async function keyedButtons(page) {
   // Identical buttons move with their keys. A replacement must not inherit
   // a click intended for the button the edit removed.
+  await rewindToFirst(page);
+  await saved(page, 0, 1, 2);
   await submit(
     page,
     `
@@ -235,19 +248,19 @@ export async function keyedButtons(page) {
     <Choices />
   `,
   );
-  await saved(page, 0, 3);
+  await saved(page, 1, 2);
   const order = page.getByRole("textbox", { name: "Order" });
   const first = button(page, "Choose").first();
   await order.fill("BA");
   await first.click();
-  await saved(page, 0, 5);
+  await saved(page, 1, 4);
   await variable(page, "picked", "\"A\"");
   await order.fill("CA");
   await first.click();
-  await saved(page, 0, 6);
+  await saved(page, 1, 5);
   assert.equal(await order.inputValue(), "CA");
   await variable(page, "picked", "\"A\"");
   await first.click();
-  await saved(page, 0, 7);
+  await saved(page, 1, 6);
   await variable(page, "picked", "\"AC\"");
 }

@@ -1213,6 +1213,58 @@ fn inspect_properties() {
     }
 }
 
+/// A closure links to its defining script, never to an eval caller, a
+/// wrapped function or the same object slot in another realm.
+#[test]
+fn inspect_function_source() {
+    let host = Services::default();
+    host.allow_scripts.store(true, Relaxed);
+    let policy = Policy::permissive();
+    let realm = Realm::new(&host, &policy);
+    let source = include_str!("cases/inspect_function_source.js");
+    let code = run(compile(&host, source, CompileOptions::default(), &policy)).unwrap();
+    let object = run(realm.execute_object(&code)).unwrap().unwrap();
+    let field = |name: &str| {
+        let key: Vec<_> = name.encode_utf16().collect();
+        let property = realm.inspect_object(object, &key).unwrap().unwrap();
+        let OwnValue::Data(ValueHandle::Object(id)) = property.value() else {
+            panic!("expected function");
+        };
+        id
+    };
+    let alias = field("alias");
+    realm
+        .inspect_function_source(alias, |bytes, span| {
+            assert_eq!(bytes, source.as_bytes());
+            assert_eq!(&source[span], r#"() => "🗻""#);
+            assert!(matches!(
+                realm.inspect_function_source(alias, |_, _| ()),
+                Err(ExecutionError::Busy)
+            ));
+        })
+        .unwrap()
+        .unwrap();
+    for name in ["inherited", "detached", "bound", "proxy", "native"] {
+        assert_eq!(
+            realm
+                .inspect_function_source(field(name), |_, _| ())
+                .unwrap(),
+            None
+        );
+    }
+    let peer = Realm::new(&host, &policy);
+    assert!(run(peer.execute_object(&code)).unwrap().is_some());
+    assert!(matches!(
+        peer.inspect_function_source(alias, |_, _| ()),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    host.cancelled.store(true, Relaxed);
+    assert!(matches!(
+        realm.inspect_function_source(alias, |_, _| ()),
+        Err(ExecutionError::Fault(Fault::Cancelled))
+    ));
+}
+
 /// A preview excludes re-entry and honors the scan limit even when the
 /// first property is hidden. Cancellation must also stop a read-only walk.
 #[test]

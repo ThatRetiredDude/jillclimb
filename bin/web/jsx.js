@@ -13,7 +13,7 @@ function text(value) {
   }).filter(Boolean).join(" ");
 }
 
-export function transform(source) {
+export function transform(source, copied) {
   if (!source.includes("<")) return source;
 
   // Leave JavaScript (including syntax this parser doesn't know yet) to
@@ -45,6 +45,14 @@ export function transform(source) {
   );
   const preview = last?.type === "ExpressionStatement" ? last.expression : null;
 
+  // A function can start inside a JSX expression and end on a closing
+  // tag. Even an empty slice locates a boundary of the replacement.
+  let script = "";
+  function copy(start, end) {
+    copied?.(script.length, start, end);
+    script += source.slice(start, end);
+  }
+
   // Replace only outermost JSX ranges. Re-enter JavaScript inside {...}
   // so nested JSX in callbacks, conditionals, etc. uses the same rules.
   function js(node) {
@@ -61,44 +69,54 @@ export function transform(source) {
       }
     }
     let offset = node.start;
-    let result = "";
     for (const child of elements.sort((a, b) => a.start - b.start)) {
-      result += source.slice(offset, child.start);
-      result += child === preview
-        ? `ui.render(${element(child)})`
-        : `(${element(child)})`;
+      copy(offset, child.start);
+      script += child === preview ? "ui.render(" : "(";
+      element(child);
+      script += ")";
       offset = child.end;
     }
-    return result + source.slice(offset, node.end);
+    copy(offset, node.end);
   }
 
-  function value(node) {
+  function expression(node, spread = false) {
+    script += spread ? "...(" : "(";
+    js(node);
+    script += ")";
+  }
+
+  function value(node, separator = "") {
     switch (node.type) {
       case "Literal":
-        return JSON.stringify(node.value.replace(/\r?\n[ \t]+/g, " "));
+        script += separator
+          + JSON.stringify(node.value.replace(/\r?\n[ \t]+/g, " "));
+        break;
       case "JSXText": {
         const content = text(node.value);
-        return content && JSON.stringify(content);
+        if (content) script += separator + JSON.stringify(content);
+        break;
       }
       case "JSXExpressionContainer":
-        return node.expression.type === "JSXEmptyExpression"
-          ? ""
-          : `(${js(node.expression)})`;
       case "JSXSpreadChild":
-        return `...(${js(node.expression)})`;
+        if (node.expression.type !== "JSXEmptyExpression") {
+          script += separator;
+          expression(node.expression, node.type === "JSXSpreadChild");
+        }
+        break;
       default:
-        return element(node);
+        script += separator;
+        element(node);
     }
   }
 
   function prop(attribute) {
     if (attribute.type === "JSXSpreadAttribute")
-      return `...(${js(attribute.argument)})`;
+      return expression(attribute.argument, true);
     const { name, value: item } = attribute;
     // Even __proto__ is an ordinary prop, never an object literal setter.
-    return `[${JSON.stringify(source.slice(name.start, name.end))}]:${
-      item ? value(item) : "true"
-    }`;
+    script += `[${JSON.stringify(source.slice(name.start, name.end))}]:`;
+    if (item) value(item);
+    else script += "true";
   }
 
   function element(node) {
@@ -112,11 +130,18 @@ export function transform(source) {
           throw new SyntaxError("unexpected '-' in JSX member name");
       } else if (/^[a-z]|[-:]/.test(tag)) tag = JSON.stringify(tag);
     }
-    const attributes = opening?.attributes.map(prop);
-    const props = attributes?.length ? `{${attributes.join(",")}}` : "null";
-    const children = node.children.map(value).filter(Boolean);
-    return `React.createElement(${[tag, props, ...children].join(",")})`;
+    script += `React.createElement(${tag},`;
+    if (opening?.attributes.length) {
+      for (const [i, attribute] of opening.attributes.entries()) {
+        script += i ? "," : "{";
+        prop(attribute);
+      }
+      script += "}";
+    } else script += "null";
+    for (const child of node.children) value(child, ",");
+    script += ")";
   }
 
-  return js(program);
+  js(program);
+  return script;
 }

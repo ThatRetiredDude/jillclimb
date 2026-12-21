@@ -67,7 +67,7 @@ export function drawWindow(source, dispatch) {
     let node;
     if (type === "trail") {
       if (!Number.isFinite(view.value)) throw new TypeError("invalid trail");
-      node = trail(Math.max(0, Math.min(view.value, 100)));
+      node = trail(Math.max(0, Math.min(view.value, 100)), props);
     } else {
       const layout = type === "row" || type === "column";
       node = document.createElement(
