@@ -41,6 +41,11 @@
       !== instant.epochNanoseconds + 82800123456789n
   )
     return "civil day";
+  // A restored zone preserves the exact origin of sub-day differences.
+  const later = end.getTimeZoneTransition("next");
+  const earlier = later.subtract({ hours: 6 });
+  if (!later.add(later.until(earlier, { largestUnit: "day" })).equals(earlier))
+    return "repeated hour";
   const finish = new Date(end.epochMilliseconds);
   if (
     when(stamp) !== before

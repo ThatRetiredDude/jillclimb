@@ -58,6 +58,20 @@ fn spring_transition() {
     }
 }
 
+/// A difference across midnight preserves both occurrences of a repeated hour.
+#[test]
+fn repeated_hour() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, include_str!("cases/repeated_hour.js"));
+}
+
+/// Rounding across a long day uses the true distance to its boundary.
+#[test]
+fn repeated_hour_rounding() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, include_str!("cases/repeated_hour_rounding.js"));
+}
+
 /// Month rounding uses the relative calendar. An explicitly supplied
 /// automatic largest unit satisfies the requirement for a unit.
 #[test]

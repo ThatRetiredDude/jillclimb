@@ -119,6 +119,11 @@ impl Span {
     }
 
     fn at(&self, date: Date) -> Option<i128> {
+        // Adding no calendar days preserves the exact instant. Resolving
+        // its wall time again could select the other occurrence in a fold.
+        if date == self.start.date {
+            return Some(self.origin);
+        }
         let wall = DateTime {
             date,
             time: self.start.time,
@@ -143,15 +148,14 @@ impl Span {
             });
         };
         let end = zone.local(Instant::new(self.destination)?)?;
-        let clock_only = Difference {
-            date: DateDuration::default(),
-            time: elapsed,
-        };
         // A backward offset change across midnight can reverse the local
         // date ordering. No whole calendar day has elapsed in that case.
         // TODO(anp) revisit these fold cases when TC39 resolves #3311.
         if self.start.date == end.date || (end.date > self.start.date) != (elapsed > 0) {
-            return Some(clock_only);
+            return Some(Difference {
+                date: DateDuration::default(),
+                time: elapsed,
+            });
         }
         // DifferenceZonedDateTime permits two forward corrections. In a
         // backward fold across midnight, even the next date's compatible
@@ -169,11 +173,6 @@ impl Span {
             if time.signum() != i128::from(direction) {
                 let date = DateDuration::until(self.calendar, self.start.date, date, largest)?;
                 return Some(Difference { date, time });
-            }
-            // Compatible disambiguation of the origin picked an earlier
-            // occurrence, overshooting the destination when going backwards.
-            if date == self.start.date {
-                return Some(clock_only);
             }
         }
         None
@@ -252,13 +251,7 @@ impl Span {
             | Unit::Microsecond
             | Unit::Nanosecond => return None,
         };
-        // Preserve the exact origin in a fold. A zero *smallest* field
-        // alone is insufficient when any larger field is nonzero.
-        let ns = if date == DateDuration::default() {
-            self.origin
-        } else {
-            self.at(date.add_to(self.calendar, self.start.date, Overflow::Constrain)?)?
-        };
+        let ns = self.at(date.add_to(self.calendar, self.start.date, Overflow::Constrain)?)?;
         Some(Bound { date, ns })
     }
 
