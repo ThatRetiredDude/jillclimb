@@ -1,0 +1,8 @@
+version = 1
+name = "jillclimb"
+
+[setup]
+script = ""
+
+[cleanup]
+script = "bazel clean --expunge_async"
