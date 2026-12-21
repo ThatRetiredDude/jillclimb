@@ -483,7 +483,7 @@ impl<'a> Action<'a> {
             None | Some(ObjectCheck::Object) => {
                 return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
             }
-            Some(ObjectCheck::Iterator) => Issue::Iterator(value),
+            Some(ObjectCheck::Iterator) => Issue::Type("iterator result must be an object"),
             Some(ObjectCheck::Close) => Issue::Type("iterator.return(): expected an object"),
             Some(ObjectCheck::Pattern) => {
                 Issue::Type("destructuring: iterator and its results must be objects")
@@ -950,7 +950,6 @@ impl ContextAction {
 /// Source ranges refer to the active, verified program, including eval code.
 pub enum Issue {
     Type(&'static str),
-    Iterator(Value),
     Destructure(Text),
     MissingNext(u32, u32),
 }
@@ -970,14 +969,6 @@ impl Issue {
         let id = match self {
             Self::Type(message) => {
                 pin!(Diagnostic::Type(message).create(host, budget, heap)).await?
-            }
-            Self::Iterator(value) => {
-                let message = jillclimb_error_object::TypeMessage {
-                    before: "iterator result ",
-                    value,
-                    after: " is not an object",
-                };
-                pin!(message.create(host, budget, heap)).await?
             }
             Self::Destructure(key) => {
                 let units = program.text(key).ok_or(Fault::InvalidState)?;

@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_error_object::{Diagnostic, TypeMessage};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PendingGetter};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
 use jillclimb_iterator_argument::{Callback, Count, Role};
@@ -80,11 +80,7 @@ impl Resume {
                 if let (Transform::FlatMap(_), Ok(mapped)) = (op, result)
                     && !matches!(mapped, Value::Object(_))
                 {
-                    let message = TypeMessage {
-                        before: "",
-                        value: mapped,
-                        after: " is not an object",
-                    };
+                    let message = Diagnostic::Type("iterator flatMap mapper must return an object");
                     let id = pin!(message.create(host, cx.budget, cx.heap)).await?;
                     // Close the outer iterator with the original abrupt completion.
                     result = Err(Value::Object(id));

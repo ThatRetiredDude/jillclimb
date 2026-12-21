@@ -1,3 +1,5 @@
+// Mismatches have one payload-free diagnostic after all descriptor reads.
+const mismatch = "invalid Proxy ownKeys result for the target";
 const key = "\ud888", marker = {}, hidden = Symbol("private-key");
 let target = { first: 1 };
 Object.defineProperty(target, key, { value: 2 });
@@ -26,10 +28,7 @@ try {
   Reflect.ownKeys(outer);
   throw 3;
 } catch (e) {
-  if (
-    !(e instanceof TypeError) || !e.message.includes(key)
-    || !e.message.includes("non-configurable")
-  ) throw 4;
+  if (!(e instanceof TypeError) || e.message !== mismatch) throw 4;
 }
 const secret = Object.freeze({ [hidden]: 0 });
 try {
@@ -40,7 +39,7 @@ try {
   }));
   throw 5;
 } catch (e) {
-  if (!(e instanceof TypeError) || e.message.includes("private-key")) throw 6;
+  if (!(e instanceof TypeError) || e.message !== mismatch) throw 6;
 }
 const extra = new Proxy(target, {
   ownKeys() {
@@ -51,7 +50,7 @@ try {
   Reflect.ownKeys(extra);
   throw 7;
 } catch (e) {
-  if (!(e instanceof TypeError) || !e.message.includes("'x'")) throw 8;
+  if (!(e instanceof TypeError) || e.message !== mismatch) throw 8;
 }
 const replaced = new Proxy(target, {
   ownKeys() {
@@ -62,7 +61,6 @@ try {
   Reflect.ownKeys(replaced);
   throw 9;
 } catch (e) {
-  if (!(e instanceof TypeError) || !e.message.includes("missing key 'first'"))
-    throw 10;
+  if (!(e instanceof TypeError) || e.message !== mismatch) throw 10;
 }
 true;

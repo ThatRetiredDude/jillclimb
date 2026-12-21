@@ -1093,3 +1093,75 @@ fn assignment_key_keeps_the_receiver() {
             .is_some()
     );
 }
+
+/// Proxy `[[DefineOwnProperty]]` receives the same key regardless of interning.
+#[test]
+fn define_numeric_proxy_key() {
+    use jillclimb_access_vm::begin;
+    use jillclimb_bigint_store::BigInts;
+    use jillclimb_call::{Arguments, CallStep};
+    use jillclimb_heap::{ProxyKind, ProxySlots};
+
+    for interned in [true, false] {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 8, 24)).unwrap();
+        let target = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let handler = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let hook = heap.intrinsic(Intrinsic::Object).unwrap();
+        let key = heap
+            .intern_str(&Local, &mut budget, "defineProperty")
+            .unwrap();
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                handler,
+                PropertyKey::String(key),
+                Descriptor::data(Value::Object(hook)).into()
+            )
+            .unwrap()
+        );
+        let proxy = heap
+            .create_proxy(
+                &Local,
+                &mut budget,
+                ProxyKind::Object,
+                ProxySlots { target, handler },
+            )
+            .unwrap();
+        let units = b"58237".map(u16::from);
+        assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
+        if interned {
+            heap.intern(&Local, &mut budget, &units).unwrap();
+        }
+        let step = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut BigInts::new(),
+            Value::Object(proxy),
+            Value::Number(58237.0),
+            Action::Define(Value::Null),
+        ))
+        .unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args: Arguments::Three([object, name, Value::Object(_)]),
+            ..
+        } = step
+        else {
+            panic!("missing defineProperty trap");
+        };
+        assert_eq!(callee, hook);
+        assert_eq!(receiver, Value::Object(handler));
+        assert_eq!(object, Value::Object(target));
+        let expected = heap.find(&Local, &mut budget, &units).unwrap().unwrap();
+        assert_eq!(name, Value::String(expected));
+    }
+}

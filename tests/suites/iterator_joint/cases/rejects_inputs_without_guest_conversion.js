@@ -25,28 +25,28 @@ function reject(op, message) {
 }
 reject(
   () => Iterator.concat([], Symbol.match),
-  "Symbol(Symbol.match) is not an object",
+  "iterator requires an object",
 );
 reject(
   () => Iterator.from(Symbol("hidden")),
-  "symbol is not a string or an object",
+  "iterator requires a string or object",
 );
 reject(
   () => Iterator.from({ [Symbol.iterator]: opaque }),
-  "object is not a function",
+  "iterator method must be a function",
 );
 reject(
   () => Iterator.concat({ [Symbol.iterator]: -42 }),
-  "-42 is not a function",
+  "iterator method must be a function",
 );
 reject(() =>
   Iterator.from({
     [Symbol.iterator]() {
       return null;
     },
-  }), "null is not an object");
+  }), "iterator requires an object");
 for (let zip of [Iterator.zip, Iterator.zipKeyed]) {
-  reject(() => zip(0, opaque), "0 is not an object");
+  reject(() => zip(0, opaque), "iterator requires an object");
   reject(() => zip([], 1), "options must be an object");
   reject(() =>
     zip(opaque, {
@@ -54,14 +54,14 @@ for (let zip of [Iterator.zip, Iterator.zipKeyed]) {
       get padding() {
         calls++;
       },
-    }), "custom is not a valid zip mode");
-  reject(() => zip(opaque, { mode: opaque }), "object is not a valid zip mode");
+    }), "invalid zip mode");
+  reject(() => zip(opaque, { mode: opaque }), "invalid zip mode");
   reject(
     () => zip(opaque, { mode: "longest", padding: 23n }),
-    "bigint is not valid padding for zip",
+    "invalid zip padding",
   );
   for (let bad of ["\udfff", "\0", "x".repeat(256)]) {
-    reject(() => zip(opaque, { mode: bad }), "string is not a valid zip mode");
+    reject(() => zip(opaque, { mode: bad }), "invalid zip mode");
   }
 }
 calls === 0;

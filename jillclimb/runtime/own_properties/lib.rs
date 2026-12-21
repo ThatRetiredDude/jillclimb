@@ -169,6 +169,8 @@ impl Query {
             Self::Descriptor => {
                 if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)? {
                     scan.stage(host, budget, heap, desc)?;
+                } else {
+                    scan.keys.skip(host, budget, heap)?;
                 }
             }
             Self::Attributes => {
@@ -190,6 +192,8 @@ impl Query {
                         );
                     }
                     scan.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
+                } else {
+                    scan.keys.skip(host, budget, heap)?;
                 }
             }
         }
@@ -291,6 +295,7 @@ impl Scan {
     {
         while let Some(key) = self.keys.next(host, budget, heap)? {
             if !self.selection.includes(key, true) {
+                self.keys.skip(host, budget, heap)?;
                 continue;
             }
             if self.selection.keys_only() {
@@ -315,9 +320,11 @@ impl Scan {
                 );
             }
             let Some(descriptor) = heap.own(host, budget, self.source, key)? else {
+                self.keys.skip(host, budget, heap)?;
                 continue;
             };
             if !self.selection.includes(key, descriptor.enumerable) {
+                self.keys.skip(host, budget, heap)?;
                 continue;
             }
             if matches!(self.selection, Properties::Entries | Properties::Values)

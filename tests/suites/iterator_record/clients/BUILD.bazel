@@ -5,8 +5,10 @@ compile_fail_test(
     src = "clients_test.rs",
     deps = [
         "//jillclimb/runtime/builtins/array_from",
+        "//jillclimb/runtime/builtins/iterator_argument",
         "//jillclimb/runtime/builtins/iterator_builtin",
         "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/builtins/iterator_state",
+        "//jillclimb/runtime/value",
     ],
 )

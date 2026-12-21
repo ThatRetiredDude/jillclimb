@@ -147,3 +147,12 @@ fn dispatch_owner_cannot_be_replaced() {
         include_str!("clients_test_cases/dispatch_owner_cannot_be_replaced.fail.rs"),
     );
 }
+
+/// A protocol failure cannot carry a rejected operand into its diagnostic.
+#[test]
+fn rejection_has_no_operand() {
+    check(
+        include_str!("clients_test_cases/rejection_has_no_operand.pass.rs"),
+        include_str!("clients_test_cases/rejection_has_no_operand.fail.rs"),
+    );
+}

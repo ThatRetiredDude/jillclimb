@@ -837,7 +837,7 @@ impl<H: HeapHost> Heap<H> {
         &mut self,
         host: &impl Cancellation,
         budget: &mut Budget,
-        entry: Entry,
+        mut entry: Entry,
     ) -> Result<u32, Fault<Infallible>> {
         let index = self.cursor.slots;
         let id = encode(index)?;
@@ -848,6 +848,9 @@ impl<H: HeapHost> Heap<H> {
         budget.poll(host).map_err(Stop::fault)?;
         if let Entry::String { index, .. } = &entry {
             HeapSlot::link_string(old, index, StringId::new(id))?;
+        }
+        if let Entry::Property(p) = &mut entry {
+            p.rebuild_run(old, id)?;
         }
         slot.0 = entry;
         if let Entry::RegisteredSymbol(id, ..) = entry {
@@ -6266,8 +6269,10 @@ impl<H: HeapHost> Heap<H> {
         updated: Descriptor,
     ) -> Result<bool, Fault<Infallible>> {
         let id = object.id;
+        let position = self.slot_count_compact()?;
         let mut property = Property {
-            place: PropertyPlace::published(self.slot_count_compact()?, object.last())?,
+            place: PropertyPlace::published(position, object.last())?,
+            run_peer: position,
             owner: id,
             key,
             stored: Some(Stored::Own(updated)),
@@ -6427,7 +6432,8 @@ impl<H: HeapHost> Heap<H> {
         let publish = change.prepare(&mut object)?;
         budget.check(host)?;
         // Preflight checked and charged both passes through this same view.
-        // No keys or links change and no effects intervene during commit.
+        // Rebuild runs in place. Keys and lookup links stay unchanged.
+        let mut last = head.unwrap_or_else(|| id.index());
         let mut next = head;
         while let Some(index) = next {
             let pos = offset(index)?;
@@ -6441,7 +6447,16 @@ impl<H: HeapHost> Heap<H> {
                 p.stored = None;
                 slots.get_mut(pos).ok_or(Fault::InvalidState)?.0 = Entry::Property(p);
             }
+            if p.stored.is_some() {
+                PropertyRun { first: index, last }.link(slots, id)?;
+                last = p.previous_or_owner();
+            }
         }
+        PropertyRun {
+            first: id.index(),
+            last,
+        }
+        .link(slots, id)?;
         publish();
         slots.get_mut(start).ok_or(Fault::InvalidState)?.0 = Entry::Object(object);
         Ok(length == requested)
@@ -6507,9 +6522,24 @@ impl<H: HeapHost> Heap<H> {
             return Ok(false);
         }
         let index = index.ok_or(Fault::InvalidState)?;
-        let remove = self.edit_property(id, key, index, PropertyEdit::Delete)?;
+        self.writable(offset(id.index())?)?;
+        let slots = self.slots.write()?;
+        let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
+        let p = Property::at(slots, id, index)?;
+        let (Stored::Own(Descriptor { configurable, .. }) | Stored::Mapped { configurable, .. }) =
+            p.stored.ok_or(Fault::InvalidState)?;
+        if p.key != key || !configurable {
+            return Err(Fault::InvalidState);
+        }
+        let before = PropertyRun::ending_at(slots, id, p.previous_or_owner())?;
+        let last = p.run_peer;
+        if last != index && PropertyRun::ending_at(slots, id, last)?.first != index {
+            return Err(Fault::InvalidState);
+        }
+        let merged = PropertyRun { last, ..before };
         budget.check(host)?;
-        remove();
+        Property::at_mut(slots, index)?.stored = None;
+        merged.link(slots, id)?;
         Ok(true)
     }
 
@@ -6789,13 +6819,14 @@ impl<H: HeapHost> Heap<H> {
         PropertyUpdate::resolve(slots, owner, key, index, self.cursor_owner)
     }
 
-    fn edit_property(
+    fn attach_parameter(
         &mut self,
         owner: ObjectId,
         key: PropertyKey,
         index: u32,
-        edit: PropertyEdit,
-    ) -> Result<impl FnOnce() + '_, Fault<H::Error>> {
+        id: ParameterId,
+        expected: Value,
+    ) -> Result<(), Fault<H::Error>> {
         self.writable(offset(owner.index())?)?;
         let Entry::Property(property) = self.slot_mut(offset(index)?)? else {
             return Err(Fault::InvalidState);
@@ -6804,41 +6835,26 @@ impl<H: HeapHost> Heap<H> {
         if property.key != key {
             return Err(Fault::InvalidState);
         }
-        let stored = &mut property.stored;
-        let current = stored.ok_or(Fault::InvalidState)?;
-        let replacement = match edit {
-            PropertyEdit::Delete => {
-                let (Stored::Own(Descriptor { configurable, .. })
-                | Stored::Mapped { configurable, .. }) = current;
-                if !configurable {
-                    return Err(Fault::InvalidState);
-                }
-                None
-            }
-            PropertyEdit::Attach(id, expected) => {
-                let Stored::Own(Descriptor {
-                    kind:
-                        Kind::Data {
-                            writable: true,
-                            value,
-                        },
-                    configurable,
-                    enumerable,
-                }) = current
-                else {
-                    return Err(Fault::InvalidState);
-                };
-                if !value.same_value(expected) {
-                    return Err(Fault::InvalidState);
-                }
-                Some(Stored::Mapped {
-                    id,
-                    configurable,
-                    enumerable,
-                })
-            }
+        let Some(Stored::Own(Descriptor {
+            kind: Kind::Data {
+                writable: true,
+                value,
+            },
+            configurable,
+            enumerable,
+        })) = property.stored
+        else {
+            return Err(Fault::InvalidState);
         };
-        Ok(move || *stored = replacement)
+        if !value.same_value(expected) {
+            return Err(Fault::InvalidState);
+        }
+        property.stored = Some(Stored::Mapped {
+            id,
+            configurable,
+            enumerable,
+        });
+        Ok(())
     }
 }
 
@@ -7040,6 +7056,7 @@ impl<H: HeapHost> Heap<H> {
                     // The owner link changes before storing this property.
                     *started = true;
                     property.place = PropertyPlace::published(dest, prev.map(NonZeroU32::get))?;
+                    property.rebuild_run(slots, dest)?;
                     property.links = Property::links(
                         slots,
                         property.owner,
@@ -7685,6 +7702,7 @@ impl<H: HeapHost> Heap<H> {
                     let previous = self.object_mut(owner)?.replace_last(slot)?;
                     Entry::Property(Property {
                         place: PropertyPlace::published(slot, previous)?,
+                        run_peer: slot,
                         owner,
                         key,
                         stored: descriptor.map(Stored::Own),
@@ -8348,13 +8366,7 @@ impl<H: HeapHost> Heap<H> {
         }
         let id = ParameterId::new(index).ok_or(Fault::InvalidState)?;
         if attached {
-            let attach = self.edit_property(
-                p.owner,
-                p.key,
-                cell.property,
-                PropertyEdit::Attach(id, cell.value),
-            )?;
-            attach();
+            self.attach_parameter(p.owner, p.key, cell.property, id, cell.value)?;
         }
         *group = Some(ParameterGroup {
             owner: p.owner,
@@ -9050,15 +9062,21 @@ impl<H: HeapHost> Heap<H> {
                 {
                     return Err(SnapshotError::Invalid);
                 }
-                return SnapshotError::require_link(
-                    self.proxy_links(index, slots, object.kind.is_callable())
-                        .map_err(Fault::widen),
-                );
+                // Pre-GC images always retain both cleared objects. Compaction
+                // can put survivors from unrelated pairs next to each other.
+                if slots.is_some() || input.legacy_gc() {
+                    return SnapshotError::require_link(
+                        self.proxy_links(index, slots, object.kind.is_callable())
+                            .map_err(Fault::widen),
+                    );
+                }
             }
             ObjectKind::ProxyRevoker(link) => {
-                return SnapshotError::require_link(
-                    self.revoker_link(index, link).map_err(Fault::widen),
-                );
+                if link.is_some() || input.legacy_gc() {
+                    return SnapshotError::require_link(
+                        self.revoker_link(index, link).map_err(Fault::widen),
+                    );
+                }
             }
             ObjectKind::String(id) => {
                 self.string(id)?;
@@ -9198,7 +9216,7 @@ impl<H: HeapHost> Heap<H> {
     }
 
     /// The VM separately checks constructor eligibility, including indirect
-    /// bound targets. A revoked proxy still needs its adjacent cleared revoker.
+    /// bound targets. Only pre-GC snapshots check for a cleared neighbor.
     fn proxy_links(
         &self,
         index: u32,
@@ -11931,14 +11949,19 @@ impl Keys {
             .used
             .checked_sub(self.frame.start)
             .ok_or(Fault::InvalidState)?;
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        // Keep one exclusive view while building the trie. A later
+        // provider view must not replace a partially linked parent.
+        let rows = heap
+            .work
+            .slots
+            .write()?
+            .get_mut(self.frame.start..heap.work.used)
+            .ok_or(Fault::Capacity)?;
         for at in 0..len {
             budget.charge_fuel(host, 1).await?;
-            let rows = heap
-                .work
-                .slots
-                .write()?
-                .get_mut(self.frame.start..heap.work.used)
-                .ok_or(Fault::Capacity)?;
             let slot = rows.get_mut(at).ok_or(Fault::Capacity)?;
             let (Entry::Pending(key, None) | Entry::Indexed { key, .. }) = slot.0 else {
                 return Err(Fault::InvalidState);
@@ -12016,6 +12039,32 @@ impl Keys {
     where
         H: HeapHost,
     {
+        self.select(host, budget, heap, SelectedProperty::Include(update))
+    }
+
+    /// Commit an omission explicitly. A stale unvisited row is never a skip.
+    pub fn skip<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.select(host, budget, heap, SelectedProperty::Skip)
+    }
+
+    fn select<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        update: SelectedProperty,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         self.check_account(heap, budget)?;
         if self.next == self.frame.start || heap.floor.is_some() {
             return Err(Fault::InvalidState);
@@ -12048,7 +12097,11 @@ impl Keys {
     where
         H: HeapHost,
     {
-        self.previous(heap).map(|(_, pending)| pending)
+        match self.previous(heap)?.1 {
+            Some(SelectedProperty::Include(update)) => Ok(Some(update)),
+            Some(SelectedProperty::Skip) => Ok(None),
+            None => Err(Fault::InvalidState),
+        }
     }
 
     /// Resolve the original property after its attributes trap returns.
@@ -12059,7 +12112,10 @@ impl Keys {
         self.previous(heap).map(|(key, _)| key)
     }
 
-    fn previous<H>(&self, heap: &Heap<H>) -> Result<(PropertyKey, Option<Partial>), Fault<H::Error>>
+    fn previous<H>(
+        &self,
+        heap: &Heap<H>,
+    ) -> Result<(PropertyKey, Option<SelectedProperty>), Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -15644,8 +15700,10 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
             configurable,
             ..Descriptor::data(Value::Undefined)
         };
+        let position = heap.slot_count()?;
         let mut property = Property {
-            place: PropertyPlace::published(heap.slot_count()?, self.global.last())?,
+            place: PropertyPlace::published(position, self.global.last())?,
+            run_peer: position,
             owner: self.id,
             key,
             stored: Some(Stored::Own(descriptor)),
@@ -16512,6 +16570,12 @@ impl ParkedToken {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SelectedProperty {
+    Include(Partial),
+    Skip,
+}
+
 #[derive(Clone, Copy, Default)]
 enum Entry {
     #[default]
@@ -16526,7 +16590,7 @@ enum Entry {
         private: Option<NonZeroU32>,
     },
     Visits(Visits),
-    Pending(FrameKey, Option<Partial>),
+    Pending(FrameKey, Option<SelectedProperty>),
     Ranked(FrameKey<(Rank, PropertyKey)>),
     Indexed {
         key: FrameKey,
@@ -17456,6 +17520,9 @@ struct Property {
     key: PropertyKey,
     stored: Option<Stored>,
     links: Links,
+    /// Endpoints of a `PropertyRun` point to one another. Interior
+    /// tombstones are never consulted.
+    run_peer: u32,
 }
 
 /// Global replacement scratch rows target a descriptor but cannot join a property chain.
@@ -17492,11 +17559,79 @@ enum Stored {
     },
 }
 
-/// Changes to property presence or mapping require a live destination.
-#[derive(Clone, Copy)]
-enum PropertyEdit {
-    Delete,
-    Attach(ParameterId, Value),
+/// In insertion order, group each live property with the consecutive deleted
+/// rows after it. The owner stands in for a live row before the oldest
+/// property, so even a list with no live keys has a run.
+///
+/// The first row of the final run is the newest live property. Inserting
+/// into a deleted row in that run preserves order. Linking just the two
+/// endpoints makes delete (join) and reuse (split) independent of the number
+/// of holes. Appending adds a singleton, leaving the old prefix intact.
+struct PropertyRun {
+    first: u32,
+    last: u32,
+}
+
+impl PropertyRun {
+    /// Call only at a run boundary — the list head or just before a live row.
+    fn ending_at<E>(slots: &[HeapSlot], owner: ObjectId, last: u32) -> Result<Self, Fault<E>> {
+        if last == owner.index() {
+            return Ok(Self { first: last, last });
+        }
+        let end = Property::at(slots, owner, last)?;
+        let first = end.run_peer;
+        if first > last || end.stored.is_some() != (first == last) {
+            return Err(Fault::InvalidState);
+        }
+        if first != owner.index() && first != last {
+            let start = Property::at(slots, owner, first)?;
+            if start.run_peer != last || start.stored.is_none() {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(Self { first, last })
+    }
+
+    /// Split before a deleted row so it can become live.
+    fn split_before<E>(
+        self,
+        slots: &[HeapSlot],
+        owner: ObjectId,
+        index: u32,
+        p: &Property,
+    ) -> Result<Option<[Self; 2]>, Fault<E>> {
+        if p.stored.is_some() || index > self.last {
+            return Err(Fault::InvalidState);
+        }
+        if index < self.first {
+            return Ok(None);
+        }
+        let prev = p.previous_or_owner();
+        if prev < self.first
+            || (prev != self.first && Property::at(slots, owner, prev)?.stored.is_some())
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Some([
+            Self { last: prev, ..self },
+            Self {
+                first: index,
+                ..self
+            },
+        ]))
+    }
+
+    /// Preflight checked both endpoints in this writable view. Publication
+    /// changes neither slot positions nor tags.
+    fn link<E>(self, slots: &mut [HeapSlot], owner: ObjectId) -> Result<(), Fault<E>> {
+        if self.first != owner.index() && self.first != self.last {
+            Property::at_mut(slots, self.first)?.run_peer = self.last;
+        }
+        if self.last != owner.index() {
+            Property::at_mut(slots, self.last)?.run_peer = self.first;
+        }
+        Ok(())
+    }
 }
 
 /// Borrow only the writable fields of an existing property. A mapped
@@ -18073,9 +18208,36 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl Property {
+    fn previous_or_owner(&self) -> u32 {
+        self.previous().unwrap_or_else(|| self.owner.index())
+    }
+
+    /// Only used for rows already checked in this slice.
+    fn at_mut<E>(slots: &mut [HeapSlot], index: u32) -> Result<&mut Self, Fault<E>> {
+        match slots.get_mut(offset(index)?) {
+            Some(HeapSlot(Entry::Property(p))) => Ok(p),
+            _ => Err(Fault::InvalidState),
+        }
+    }
+
+    /// Restore and collection visit rows oldest first.
+    fn rebuild_run<E>(&mut self, slots: &mut [HeapSlot], index: u32) -> Result<(), Fault<E>> {
+        if self.stored.is_some() {
+            self.run_peer = index;
+        } else {
+            let last = self.previous_or_owner();
+            let first = PropertyRun::ending_at(slots, self.owner, last)?.first;
+            if first != self.owner.index() {
+                Self::at_mut(slots, first)?.run_peer = index;
+            }
+            self.run_peer = first;
+        }
+        Ok(())
+    }
+
     /// Array indices enumerate numerically. After a shrink, reuse the
-    /// newest deleted entry for the exact key, preserving its links. Other
-    /// keys must retain their insertion order. On a miss, leave this new
+    /// deleted suffix only if its links place the new index first
+    /// in a reverse insertion order preview. On a miss, leave this new
     /// property ready to append.
     fn grow_index(
         &mut self,
@@ -18101,28 +18263,33 @@ impl Property {
         if found.array_index(slots, units)? != Some(expected) {
             return Err(Fault::InvalidState);
         }
-        let [owner, element] = slots
-            .get_disjoint_mut([offset(self.owner.index())?, offset(index)?])
-            .map_err(|_| Fault::InvalidState)?;
-        let array = owner.object_mut(self.owner)?;
-        let Entry::Property(entry) = &mut element.0 else {
-            return Err(Fault::InvalidState);
-        };
+        let head = self.previous().ok_or(Fault::InvalidState)?;
+        let run = PropertyRun::ending_at(slots, self.owner, head)?;
+        let split = run.split_before(slots, self.owner, index, found)?;
+        let array = slots
+            .get_mut(offset(self.owner.index())?)
+            .ok_or(Fault::InvalidState)?
+            .object_mut(self.owner)?;
         if array.last() != self.previous()
             || !array.prototype.extensible()
             || !matches!(array.kind, ObjectKind::Array { length: old, writable: true } if old == length)
-            || entry.stored.is_some()
         {
             return Err(Fault::InvalidState);
         }
-        // find checks that the property follows its writable owner. Neither
-        // update can cross the batch floor. No host access follows the poll.
+        let Some(runs) = split else {
+            return Ok(false);
+        };
+        // All endpoints follow the writable owner and were checked in
+        // this view. No host access or slot tag changes follow the poll.
         budget.poll(host).map_err(Stop::fault)?;
-        entry.stored = self.stored;
         array.kind = ObjectKind::Array {
             length: expected.required_length(),
             writable: true,
         };
+        Self::at_mut(slots, index)?.stored = self.stored;
+        for run in runs {
+            run.link(slots, self.owner)?;
+        }
         Ok(true)
     }
 

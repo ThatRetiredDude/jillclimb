@@ -36,7 +36,8 @@ const obj = {
   },
 };
 const first = collect(obj);
-if (log !== "gbao" || first.message !== "true is not a function") throw 4;
+if (log !== "gbao" || first.message !== "iterator method must be a function")
+  throw 4;
 const second = collect({
   [Symbol.iterator]() {
     log += "m";
@@ -45,7 +46,7 @@ const second = collect({
 });
 if (
   log !== "mbao"
-  || second.message !== "Symbol(Symbol.iterator) is not an object"
+  || second.message !== "iterator requires an object"
 ) throw 5;
 const third = collect({
   get [Symbol.iterator]() {

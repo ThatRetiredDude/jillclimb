@@ -857,25 +857,32 @@ fn exact_copy_meter() {
 /// and its deleted index absent. Retry reuses the full arena under both presets.
 #[test]
 fn refill_rechecks_storage_and_cancellation() {
+    const INDICES: [u32; 4] = [0, 1, 2, 3];
     for policy in [Policy::default(), Policy::permissive()] {
         let prepare = || {
             let host = Provider::default();
             let mut budget = Budget::new(&policy);
             let mut heap = Heap::new();
-            ready(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
+            ready(heap.reserve(&host, &mut budget, 1 + 2 * INDICES.len(), INDICES.len())).unwrap();
             let short = ObjectKind::Array {
-                length: 0,
+                length: 1,
                 writable: true,
             };
             let array = heap.create_object(&host, &mut budget, short, None).unwrap();
-            let key = PropertyKey::String(heap.intern_index(&host, &mut budget, 51).unwrap());
             let data = Descriptor::data(Value::Object(array));
+            // Refill between two holes while the first element remains live.
+            let [_, _, key, _] = INDICES.map(|index| {
+                let key =
+                    PropertyKey::String(heap.intern_index(&host, &mut budget, index).unwrap());
+                assert_eq!(
+                    heap.define(&host, &mut budget, array, key, data.into()),
+                    Ok(true)
+                );
+                key
+            });
+            ready(heap.collect(&host, &mut budget)).unwrap();
             assert_eq!(
-                heap.define(&host, &mut budget, array, key, data.into()),
-                Ok(true)
-            );
-            assert_eq!(
-                heap.set_array_length(&host, &mut budget, array, 0),
+                heap.set_array_length(&host, &mut budget, array, 1),
                 Ok(true)
             );
             (host, budget, heap, short, array, key, data)
@@ -883,6 +890,7 @@ fn refill_rechecks_storage_and_cancellation() {
         let (host, mut budget, mut heap, short, array, key, data) = prepare();
         let requests = host.requests.load(Relaxed);
         let memory = budget.used(Resource::MemoryBytes);
+        let slots = heap.slot_count().unwrap();
         for delta in [-1, 1] {
             host.slot_write.store(delta, Relaxed);
             let result = heap.define(&host, &mut budget, array, key, data.into());
@@ -899,7 +907,7 @@ fn refill_rechecks_storage_and_cancellation() {
         let polls = usize::MAX - host.checks_left.lock().unwrap().take().unwrap();
         assert!(polls > 0);
         assert_eq!(
-            heap.set_array_length(&host, &mut budget, array, 0),
+            heap.set_array_length(&host, &mut budget, array, 1),
             Ok(true)
         );
         for cut in 0..polls {
@@ -916,7 +924,7 @@ fn refill_rechecks_storage_and_cancellation() {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(heap.slot_count(), Ok(3));
+            assert_eq!(heap.slot_count(), Ok(slots));
             assert_eq!(host.requests.load(Relaxed), requests);
             assert_eq!(attempt.used(Resource::MemoryBytes), memory);
         }
@@ -926,7 +934,7 @@ fn refill_rechecks_storage_and_cancellation() {
         );
         let actual = heap.own(&host, &mut budget, array, key).unwrap().unwrap();
         assert!(matches!(actual.kind, Kind::Data { value: Value::Object(id), .. } if id == array));
-        assert_eq!(heap.slot_count(), Ok(3));
+        assert_eq!(heap.slot_count(), Ok(slots));
         assert_eq!(host.requests.load(Relaxed), requests);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }

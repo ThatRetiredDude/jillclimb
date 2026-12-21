@@ -170,3 +170,15 @@ fn revoked_construct_trap_still_requires_object() {
         "cases/revoked_construct_trap_still_requires_object.js"
     ));
 }
+
+/// Argument diagnostics do not disclose rejected values.
+#[test]
+fn invalid_arguments() {
+    check(include_str!("cases/invalid_arguments.js"));
+}
+
+/// Failed key validation does not disclose target key order.
+#[test]
+fn omitted_key_order() {
+    check(include_str!("cases/omitted_key_order.js"));
+}

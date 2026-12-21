@@ -73,6 +73,24 @@ fn abrupt() {
     check(include_str!("cases/abrupt.js"));
 }
 
+/// Reject primitive mapper results without exposing them, even if closing throws.
+#[test]
+fn rejected_result() {
+    check(include_str!("cases/rejected_result.js"));
+}
+
+/// Neither a rejected iterator nor its rejected next result enters the message.
+#[test]
+fn rejected_step() {
+    check(include_str!("cases/rejected_step.js"));
+}
+
+/// Builtin iterator acquisition and option checks also keep rejected values private.
+#[test]
+fn rejected_protocol() {
+    check(include_str!("cases/rejected_protocol.js"));
+}
+
 /// A suspended inner closes first, then the outer even if both throw.
 /// No return is looked up on finished or empty inner iterators.
 #[test]

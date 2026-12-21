@@ -7,14 +7,14 @@ use jillclimb_array_length::Step;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep, ErrorKind};
-use jillclimb_error_object::{Diagnostic, TypeMessage};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, KeyBuilder, KeyInquiry, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::{Array, List, Reported};
 use jillclimb_key_scope::{KeyOwner, KeyScope, Retained};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_proxy_trap::{Method, Reflect, reflect};
-use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
@@ -133,7 +133,7 @@ impl Question {
                 let check = Check {
                     keys,
                     extensible,
-                    missing: None,
+                    missing: false,
                 };
                 pin!(check.next(report, host, budget, heap)).await
             }
@@ -143,13 +143,7 @@ impl Question {
                 if (fixed || !check.extensible)
                     && !report.list.match_key(host, budget, heap, key)?
                 {
-                    // §10.5.11 checks all non-configurable keys first,
-                    // preserving the original order within both groups.
-                    if fixed && !matches!(check.missing, Some(Missing::Fixed(_))) {
-                        check.missing = Some(Missing::Fixed(key.into()));
-                    } else if check.missing.is_none() {
-                        check.missing = Some(Missing::Configurable(key.into()));
-                    }
+                    check.missing = true;
                 }
                 pin!(check.next(report, host, budget, heap)).await
             }
@@ -298,13 +292,7 @@ impl Report {
 struct Check {
     keys: Array,
     extensible: bool,
-    missing: Option<Missing>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Missing {
-    Fixed(ReportedKey),
-    Configurable(ReportedKey),
+    missing: bool,
 }
 
 impl Check {
@@ -328,102 +316,16 @@ impl Check {
                 Question::Attributes(self, key),
             );
         }
-        if let Some(violation) = self.violation(report, host, budget, heap).await? {
-            let id = pin!(violation.error(host, budget, heap)).await?;
+        // The trap list has unique keys. On a closed target, membership
+        // and equal counts establish equality without naming a private key.
+        let count = usize::try_from(self.keys.length()).map_err(|_| Fault::Overflow)?;
+        if self.missing || (!self.extensible && count != report.list.length()) {
+            let message = Diagnostic::Type("invalid Proxy ownKeys result for the target");
+            let id = pin!(message.create(host, budget, heap)).await?;
             return Ok(Complete(Throw(Value::Object(id))));
         }
         let array = pin!(report.list.publish(host, budget, heap)).await?;
         Ok(Complete(Return(Value::Object(array))))
-    }
-
-    async fn violation<H>(
-        &self,
-        report: Report,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-    ) -> Result<Option<Violation>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        if let Some(missing) = self.missing {
-            return Ok(Some(Violation::Missing(missing)));
-        }
-        let count = usize::try_from(self.keys.length()).map_err(|_| Fault::Overflow)?;
-        if self.extensible || count == report.list.length() {
-            return Ok(None);
-        }
-        // On the error path only, find the first extra key in trap order.
-        if let Some(key) = report
-            .list
-            .keys()
-            .first_unmatched(host, budget, heap)
-            .await?
-        {
-            return Ok(Some(Violation::Unexpected(key.into())));
-        }
-        Err(Fault::InvalidState)
-    }
-}
-
-/// Discard symbol identity when recording a mismatch. Neither a pending
-/// diagnostic nor its formatter can inspect a private symbol description.
-#[derive(Clone, Copy, Debug)]
-enum ReportedKey {
-    String(StringId),
-    Symbol,
-}
-
-impl From<PropertyKey> for ReportedKey {
-    fn from(key: PropertyKey) -> Self {
-        match key {
-            PropertyKey::String(id) => Self::String(id),
-            PropertyKey::Symbol(_) => Self::Symbol,
-        }
-    }
-}
-
-enum Violation {
-    Missing(Missing),
-    Unexpected(ReportedKey),
-}
-
-impl Violation {
-    async fn error<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<ObjectId, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let closed = "' for a non-extensible target";
-        let (before, key, after) = match self {
-            Self::Missing(Missing::Fixed(key)) => (
-                "Proxy ownKeys: omitted non-configurable property '",
-                key,
-                "'",
-            ),
-            Self::Missing(Missing::Configurable(key)) => {
-                ("Proxy ownKeys: missing key '", key, closed)
-            }
-            Self::Unexpected(key) => ("Proxy ownKeys: unexpected key '", key, closed),
-        };
-        match key {
-            ReportedKey::Symbol => {
-                let detail = Diagnostic::Type("Proxy ownKeys: symbol keys do not match the target");
-                pin!(detail.create(host, budget, heap)).await
-            }
-            ReportedKey::String(id) => {
-                let detail = TypeMessage {
-                    before,
-                    value: Value::String(id),
-                    after,
-                };
-                pin!(detail.create(host, budget, heap)).await
-            }
-        }
     }
 }
 

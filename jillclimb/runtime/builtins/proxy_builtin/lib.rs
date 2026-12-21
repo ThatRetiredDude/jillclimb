@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_error_object::{Diagnostic, TypeMessage};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_intrinsic::{Intrinsic, ProxyMethod};
 use jillclimb_policy::{Budget, Fault};
@@ -35,16 +35,7 @@ where
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
     let (Value::Object(target), Value::Object(handler)) = (call.arg(0), call.arg(1)) else {
-        let (before, value) = if matches!(call.arg(0), Value::Object(_)) {
-            ("Proxy handler must be an object, got ", call.arg(1))
-        } else {
-            ("Proxy target must be an object, got ", call.arg(0))
-        };
-        let message = TypeMessage {
-            before,
-            value,
-            after: "",
-        };
+        let message = Diagnostic::Type("supply an object as the Proxy target and handler");
         let id = pin!(message.create(host, budget, heap)).await?;
         return Ok(BuiltinStep::Throw(Value::Object(id)));
     };

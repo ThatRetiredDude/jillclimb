@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_bootstrap::initialize;
-use jillclimb_error_object::{Aggregate, Details, Diagnostic, TypeMessage, suppressed};
+use jillclimb_error_object::{Aggregate, Details, Diagnostic, suppressed};
 use jillclimb_heap::{Heap, ObjectKind, OwnedHeap};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
@@ -116,18 +116,16 @@ fn diagnostic_cutoffs() {
     let mut policy = Policy::permissive();
     let mut initial = Budget::new(&policy);
     let template = ready(initialize(&Local, &mut initial)).unwrap();
-    let value = Value::Symbol(template.well_known(WellKnownSymbol::Iterator).unwrap());
+    let symbol = template.well_known(WellKnownSymbol::Iterator).unwrap();
+    let name = template.symbol(symbol).unwrap().unwrap();
+    let length = template.string(name).unwrap().len();
     let count = template.slot_count().unwrap();
     for fuel in 0..1024 {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut budget = Budget::new(&policy);
         let mut heap = ready(template.duplicate(&Local, budget.host_setup().budget())).unwrap();
-        let message = TypeMessage {
-            before: "[",
-            value,
-            after: "]",
-        };
-        match ready(message.create(&Local, &mut budget, &mut heap)) {
+        let message = Diagnostic::Type("[Symbol(");
+        match ready(message.with_slice(&Local, &mut budget, &mut heap, name, 0..length, ")]")) {
             Ok(id) => {
                 let Some(Value::String(text)) =
                     field(&heap, budget.host_setup().budget(), id, "message")

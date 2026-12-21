@@ -96,7 +96,7 @@ impl Record {
             }
             if !matches!(source, Value::Object(_)) {
                 budget.charge(host, Resource::Fuel, 1)?;
-                return Ok(Checked::Rejected(Rejection::StringOrObject(source)));
+                return Ok(Checked::Rejected(Rejection::StringOrObject));
             }
         }
         Protocol::Flattenable.check(host, budget, heap, source)
@@ -141,7 +141,7 @@ impl Record {
                 Opening(OpeningStage::Iterator),
             )))
         } else {
-            Ok(Checked::Rejected(Rejection::Callable(method)))
+            Ok(Checked::Rejected(Rejection::Callable))
         }
     }
 
@@ -272,7 +272,7 @@ impl Protocol {
     {
         budget.charge(host, Resource::Fuel, 1)?;
         let Value::Object(object) = source else {
-            return Ok(Checked::Rejected(Rejection::Object(source)));
+            return Ok(Checked::Rejected(Rejection::Object));
         };
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
         let step = jillclimb_proxy_trap::read_key(host, budget, heap, object, key, source)?;
@@ -460,7 +460,7 @@ impl Opening {
             OpeningStage::Method(source, kind) => kind.method(host, budget, heap, source, value),
             OpeningStage::Iterator => {
                 let Value::Object(object) = value else {
-                    return Ok(Checked::Rejected(Rejection::Object(value)));
+                    return Ok(Checked::Rejected(Rejection::Object));
                 };
                 Record::direct(host, budget, heap, object).map(Checked::Ready)
             }

@@ -614,9 +614,8 @@ heap::export_cell c3c4b37fbf1af8fa
 heap::parameter_site b84e7a3b1b00ae10
   1:1 2 5:1 6 | The cell and its argument property must both exist with the expected slot types.
 heap::pending_parameter
-heap::edit_property 749e3ec233573acf
-  8:1 9 12:0 13 27:1 37 39:0 40 | An attached parameter must replace the expected writable data property with the same key and value.
-  19 20 21 21:0 21:1 22 23 24 | Restore attaches arguments to writable properties. Only live deletion requests PropertyEdit::Delete.
+heap::attach_parameter c82b0e9b61c2a5e6
+  9:1 10 13:0 14 16:1 25 27:0 28 | An attached parameter must replace the expected writable data property with the same key and value.
 heap::read_snapshot 22e9249fbe99d332
   0 1 2 3 4 5 6 8 9 10 11 12 14 | Realm restore calls Heap::stage_snapshot with program validation. This standalone entry point passes no code links.
 heap::stage_snapshot
@@ -625,8 +624,8 @@ heap::stage@1 1a453256c5819c9e
   42 43 45 | The read_slots error mapper only runs when the staged heap fails validation or the host interrupts it.
   47 | Error return from staging the slot table.
 heap::read_units
-heap::read_slots 8b3bf5f6af7e4e87
-  15 60:0 61 124 185:0 186:0 191 307:0 308 | Invalid slot owner, forward object reference, out-of-order global or template link, or string extent mismatching the saved header.
+heap::read_slots 14a4ecf36c8dde31
+  15 60:0 61 124 185:0 186:0 191 308:0 309 | Invalid slot owner, forward object reference, out-of-order global or template link, or string extent mismatching the saved header.
   29:0 30 | An export requires an earlier module owner.
   69:1 70 | A bound receiver must immediately follow a bound function. The slot sequence already checked this owner.
   93:0 94 107:0 108 184:0 | Only the standalone heap reader omits the external code links. A realm always supplies them.
@@ -650,6 +649,12 @@ heap::push_restored 3e3ee2876f760f28
   56:1 57 59:0 60 | Buffer owners must arrive in slot order in a fresh unlinked heap.
 heap::link_string 1c7ef8e50af61469
   5:1 11 13:0 14 | A string split requires the original string in its recorded parent slot.
+heap::rebuild_run
+heap::previous_or_owner
+heap::ending_at 563ddcb262ec421d
+  6:0 6:2 7 11:0 11:2 12 | Restore assigns the run endpoints as it appends each property. A live row ends a singleton run until a deleted successor links back to it. Both endpoints then point to each other.
+heap::at_mut b2198591c8ccb3de
+  3 | Restore updates the live property at the start of the run that ending_at just validated in the same slice.
 heap::index_ranges a1aa9a46c9092fbf
   41:1 50 | Rebuilding the string index returns no index only for a duplicate interned spelling.
   48 | Propagation of a failed string index rebuild.
@@ -667,9 +672,8 @@ heap::check_slots bfb2752d9f6c1105
   52 55:0 59 65 | The RegExp head and tail must be adjacent, with the correct realm constructor and valid capture spans.
   85:2 86 91:2 92 | The for-in visited list must follow pending keys and exist for an active object.
   128 | A published slot cannot be empty or pending.
-heap::read_parameter 23a90689c40f156f
-  7:1 8 10:0 12:0 13:0 15 19:0 19:2 20 22:0 23 | Mapped cells form consecutive groups with the same scope and a distinct indexed argument property per cell. Attached cells must match the writable property value.
-  11:0 33 | A parameter must claim its own property once. A prior mapping or failed attachment invalidates the table.
+heap::read_parameter 00aa8b4f0f7e2aa9
+  7:1 8 10:0 11:0 12:0 13:0 15 19:0 19:2 20 22:0 23 | Mapped cells form consecutive groups with the same scope and a distinct indexed argument property per cell. Attached cells must match the writable property value.
 heap::check_namespace_owners
 heap::note ad6a2eeedcede5a1
   8:0 9:0 10:0 12 | Namespace objects are non-extensible, belong to the primary realm and have a null prototype. Any other shape rejects the image.
@@ -707,8 +711,8 @@ heap::check_intrinsics 8d081f9607fe4ee0
   22:1 | Each function root must identify its original builtin.
 heap::check_root 04313e6e8eee7058
   12:0 13 16:0 17 21:2 22 30:1 31 34:0 35 38:0 38:3 39 | An intrinsic must belong to its realm. RegExp and Object.prototype require their bootstrap shape. Symbol rows must match the issued name and description.
-heap::check_object d950b2f7c0b997d8
-  40:0 40:2 41 46:0 46:2 47 55:0 60 106:0 107 118:0 119 145:0 146 187:0 188:2 190 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
+heap::check_object 94001c7b3044ac3f
+  40:0 40:2 41 46:0 46:2 47 55:0 60 112:0 113 124:0 125 151:0 152 193:0 194:2 196 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
   73:0 74:0 75:0 77 | A proxy has no ordinary own property list or parent and keeps its extensible ordinary slot.
   59 | Propagating a failed iterator callback or window check aborts object validation.
 heap::of@1 c200985e97be1b4b
@@ -1417,7 +1421,7 @@ shared builtins/segment next_segment parse read joins@1 advance@1 class@1 joins@
 shared builtins/segment_locale lookup | Resolve a Segmenter locale against supported language data.
 shared builtins/string_index find_iter locate | Search immutable UTF-16 operands in the intern table during execution as well as restore. A mapped formal must already be interned.
 shared builtins/string_index bind inherit search distinguish side radix trie immediate | Find and publish UTF-16 spellings during execution and restore. The decoder also uses ranks when overlapping ranges exhaust the comparison allowance.
-shared heap append_slot | Publish reserved entries during execution. Restore inserts strings through index_ranges.
+shared heap append_slot | Publish reserved slots during execution and restore. The reader indexes strings in index_ranges and links property runs in rebuild_run.
 shared builtins/temporal new@1 new@2 | Check date and time ranges in Temporal value constructors.
 shared builtins/typed_array new@1 | Check a buffer's initial and maximum lengths when creating its shape.
 shared builtins/typed_index classify | Classify property keys as integer indices for typed array access.

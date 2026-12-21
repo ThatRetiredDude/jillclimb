@@ -328,3 +328,31 @@ fn stamped_proxy() {
         }
     }
 }
+
+/// A collected checkpoint can retain just the proxy or just the cleared revoker.
+#[test]
+fn independent_revoked_objects() {
+    let policy = Policy::default();
+    let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!(
+        "snapshot_cases/independent_revoked_objects.js"
+    ));
+    let probe = script(include_str!(
+        "snapshot_cases/independent_revoked_objects_2.js"
+    ));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        run(original.execute(&setup)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        assert_eq!(run(original.execute(&probe)).unwrap(), Value::Boolean(true));
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        assert_eq!(run(restored.execute(&probe)).unwrap(), Value::Boolean(true));
+    }
+}

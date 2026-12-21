@@ -19,15 +19,14 @@ fn check(source: &str) {
     }
 }
 
-/// Descriptor side effects precede missing-key errors. Diagnose fixed
-/// keys before configurable keys, preserving UTF-16 and hiding symbols.
+/// Descriptor side effects precede errors that disclose no target keys.
 #[test]
 fn own_key_diagnostics() {
     check(include_str!("cases/own_key_diagnostics.js"));
 }
 
 /// Reject a primitive target or handler without running guest conversion
-/// hooks. `Proxy.revocable` checks the target before the handler too.
+/// hooks or disclosing either argument in the diagnostic.
 #[test]
 fn invalid_proxy_arguments() {
     check(include_str!("cases/invalid_proxy_arguments.js"));

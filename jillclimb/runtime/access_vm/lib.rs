@@ -473,6 +473,16 @@ impl Reference {
                 step
             }
             Decision::Write(object, descriptor, value, strict) => {
+                // Exotic definitions can expose the spelling to a trap.
+                // Use the same descriptor dispatch as for an existing key.
+                if jillclimb_descriptor_value::requires_dispatch(batch.kind(object)?) {
+                    batch.commit();
+                    let step = pin!(jillclimb_property_definition::partial(
+                        host, budget, heap, object, key, descriptor
+                    ))
+                    .await?;
+                    return definition(step, value, strict);
+                }
                 let written = batch.commit_define(host, budget, object, key, descriptor)?;
                 assigned(written, value, strict)
             }

@@ -155,6 +155,7 @@ impl Plan {
                     );
                     return Ok(Progress::Step(step?));
                 }
+                self.keys.skip(host, budget, heap)?;
                 Progress::Collect(None)
             }
             Some((Phase::Attributes, value)) => {
@@ -201,9 +202,11 @@ impl Plan {
                 // Earlier getters can delete an own property or change its
                 // enumerability. Newly added names are absent from the list.
                 let Some(descriptor) = heap.own(host, budget, self.source, key)? else {
+                    self.keys.skip(host, budget, heap)?;
                     continue;
                 };
                 if !descriptor.enumerable {
+                    self.keys.skip(host, budget, heap)?;
                     continue;
                 }
                 let value = match descriptor.kind {

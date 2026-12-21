@@ -487,7 +487,7 @@ impl Build {
                     return Ok(Action::Finish);
                 };
                 let Value::Object(source) = value else {
-                    return Ok(Action::Reject(Rejection::Object(value), None));
+                    return Ok(Action::Reject(Rejection::Object, None));
                 };
                 Ok(Action::Read(Field::Method(source)))
             }
@@ -540,7 +540,7 @@ impl Build {
         match field {
             Field::Mode(options) => {
                 let Some(mode) = mode(heap, value)? else {
-                    return Ok(Action::Reject(Rejection::Mode(value), None));
+                    return Ok(Action::Reject(Rejection::Mode, None));
                 };
                 self.mode = mode;
                 if mode == ZipMode::Longest {
@@ -552,7 +552,7 @@ impl Build {
                 if let Value::Object(id) = value {
                     self.padding = Some(id);
                 } else if !matches!(value, Value::Undefined) {
-                    return Ok(Action::Reject(Rejection::Padding(value), None));
+                    return Ok(Action::Reject(Rejection::Padding, None));
                 }
                 Ok(Action::Collect)
             }
@@ -563,7 +563,7 @@ impl Build {
                     self.append(rows, source, Some(method))?;
                     return Ok(Action::Input);
                 }
-                Ok(Action::Reject(Rejection::Callable(value), None))
+                Ok(Action::Reject(Rejection::Callable, None))
             }
             Field::OwnKeys(_) => Ok(Action::KeyList(Keys::Captured(Array::new(heap, value)?))),
             Field::Enumerability(source, key) => {
@@ -835,7 +835,7 @@ fn start(method: Method, args: &[Value]) -> Entry {
         Method::Zip | Method::ZipKeyed => {
             let source = args.first().copied().unwrap_or(Value::Undefined);
             let Value::Object(id) = source else {
-                return Entry::Reject(Rejection::Object(source));
+                return Entry::Reject(Rejection::Object);
             };
             let shape = if matches!(method, Method::Zip) {
                 Shape::Zip(id)

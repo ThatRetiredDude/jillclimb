@@ -1469,6 +1469,46 @@ fn damaged_host_methods() {
     }
 }
 
+/// A pre-GC writer retained both members of every revoked pair.
+#[test]
+fn damaged_pre_gc_proxy_pair() {
+    use Atom::{U8, U32};
+
+    const CLEARED_PROXY: [Atom; 3] = [U8(82), U8(0), U8(0)];
+    const CLEARED_REVOKER: [Atom; 2] = [U8(83), U8(0)];
+    // The revoker's header contains its slot tag, extensibility flag
+    // and a present function prototype.
+    const HEADER_ATOMS: usize = 4;
+    const REVOKER_OFFSET: usize = CLEARED_PROXY.len() + HEADER_ATOMS;
+    const LIST_FORMAT: Atom = U8(78);
+    const BOXED_BOOLEAN: Atom = U8(4);
+
+    let policy = Policy::permissive();
+    let (checkpoint, mut atoms) = fields("retained/realm-35-25.textproto");
+    let proxy = atoms
+        .windows(REVOKER_OFFSET + CLEARED_REVOKER.len())
+        .position(|w| {
+            matches!(
+                w.strip_prefix(&CLEARED_PROXY)
+                    .and_then(|rest| rest.strip_suffix(&CLEARED_REVOKER)),
+                Some([U8(4), U8(1), U8(1), U32(_)])
+            )
+        })
+        .unwrap();
+    let revoker = proxy + REVOKER_OFFSET;
+    // Each replacement accepts the same payload, so framing and slot
+    // positions stay intact while one cleared object loses its partner.
+    for (index, replacement) in [(proxy, LIST_FORMAT), (revoker, BOXED_BOOLEAN)] {
+        let old = std::mem::replace(&mut atoms[index], replacement);
+        let mut input = Fields(atoms.iter());
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut input)),
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
+        ));
+        atoms[index] = old;
+    }
+}
+
 /// Corruption cannot turn a shared buffer into an unknown backing store,
 /// forge a completed promise result or cross an element chain's bounds.
 #[test]

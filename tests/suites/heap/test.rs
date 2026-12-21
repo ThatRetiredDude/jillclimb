@@ -45,6 +45,7 @@ struct Provider {
     clear_on_write: bool,
     short_read: Arc<AtomicUsize>,
     short_write: Arc<AtomicUsize>,
+    rollback: Arc<AtomicUsize>,
     swap: Arc<Mutex<Option<(usize, usize)>>>,
     exchange: Exchange<HeapSlot>,
 }
@@ -77,6 +78,7 @@ impl Provider {
             clear_on_write: self.clear_on_write,
             short_read: Arc::clone(&self.short_read),
             short_write: Arc::clone(&self.short_write),
+            rollback: Arc::clone(&self.rollback),
             swap: Arc::clone(&self.swap),
         };
         if matches!(request, Request::Delay) {
@@ -172,6 +174,7 @@ struct Buffer<T> {
     clear_on_write: bool,
     short_read: Arc<AtomicUsize>,
     short_write: Arc<AtomicUsize>,
+    rollback: Arc<AtomicUsize>,
     swap: Arc<Mutex<Option<(usize, usize)>>>,
     exchange: Option<Exchange<T>>,
 }
@@ -229,6 +232,13 @@ impl<T: Clone> AsMut<[T]> for Buffer<T> {
         if self.exchange.is_some()
             && let Some((_, previous)) = &mut self.replay
         {
+            if self
+                .rollback
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
+            {
+                self.items[0] = previous[0].clone();
+            }
             previous.clone_from_slice(&self.items);
         }
         &mut self.items
@@ -956,15 +966,15 @@ fn revocation_checks_both_slots() {
     }
 }
 
-/// Proxy validation requires an external verifier. A cleared pair still
-/// requires both adjacent records, even when its two-way link is gone.
+/// A live revoker must point to the live proxy immediately before it.
+/// Both live and revoked proxies need an external verifier.
 #[test]
 fn proxy_snapshot_links() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        finish(heap.reserve(&host, &mut budget, 4, 0)).unwrap();
         let target = heap
             .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
             .unwrap();
@@ -986,23 +996,22 @@ fn proxy_snapshot_links() {
         let revoked = ObjectKind::Proxy { kind, slots: None };
         let cleared = ObjectKind::ProxyRevoker(None);
         let ordinary = ObjectKind::Ordinary;
-        for (before, first, second, validate) in [
-            (ordinary, active, linked, false),
-            (ordinary, revoked, cleared, false),
-            (ordinary, active, cleared, true),
-            (ordinary, revoked, linked, true),
-            (ordinary, revoked, ordinary, true),
-            (ordinary, ordinary, cleared, true),
-            (ordinary, ordinary, revoked, true),
-            (cleared, ordinary, ordinary, true),
+        // `linked` points to slot 1 in each image.
+        for kinds in [
+            [ordinary, revoked, linked, ordinary],
+            [ordinary, ordinary, linked, ordinary],
+            // The link skips its neighbor even though both proxies are live.
+            [ordinary, active, active, linked],
+            // A live revoker in the first slot has no preceding proxy.
+            [linked, ordinary, ordinary, ordinary],
         ] {
             // Invalid links enter only through the record decoder.
             let mut records = Packet::default();
             let mut out = Encoder::new(&host, &mut records, &budget, 1).unwrap();
-            for n in [3, 0, 3, 0] {
+            for n in [4, 0, 4, 0] {
                 out.u32(n).unwrap();
             }
-            for kind in [before, first, second] {
+            for kind in kinds {
                 Record::Object {
                     realm: jillclimb_value::RealmId::PRIMARY,
                     kind,
@@ -1015,28 +1024,23 @@ fn proxy_snapshot_links() {
             let checkpoint = out.finish().unwrap();
             let (mut input, mut resumed) =
                 Decoder::new(&host, &mut records, &checkpoint, &policy, 1).unwrap();
-            let result = if validate {
-                finish(Heap::stage_snapshot(
-                    &host,
-                    &mut resumed,
-                    &mut input,
-                    |kind| Ok(matches!(kind, ObjectKind::Proxy { .. })),
-                ))
-            } else {
-                finish(Heap::read_snapshot(&host, &mut resumed, &mut input))
-            };
-            let expected = if validate {
-                SnapshotError::Record(SnapshotRecordError::Reference)
-            } else {
-                SnapshotError::Invalid
-            };
-            assert_eq!(result.err(), Some(expected));
+            let result = finish(Heap::stage_snapshot(
+                &host,
+                &mut resumed,
+                &mut input,
+                |kind| Ok(matches!(kind, ObjectKind::Proxy { .. })),
+            ));
+            assert_eq!(
+                result.err(),
+                Some(SnapshotError::Record(SnapshotRecordError::Reference)),
+                "{kinds:?}"
+            );
             assert_eq!(resumed.used(Resource::MemoryBytes), 0);
         }
 
-        // Shorten the target and handler views or the cleared revoker view,
-        // then the preceding proxy view. Retry the original image last.
-        for (first, second, reads) in [(active, linked, 3), (revoked, cleared, 2)] {
+        // A live pair reads the target, handler, revoker and linked proxy.
+        // A revoked pair has only the revoker row left to visit.
+        for (first, second, reads) in [(active, linked, 4), (revoked, cleared, 1)] {
             if first == revoked {
                 heap.revoke_proxy(&host, &mut budget, revoker).unwrap();
                 assert_eq!(
@@ -1052,6 +1056,14 @@ fn proxy_snapshot_links() {
                 assert_eq!(heap.kind(proxy).unwrap(), revoked);
             }
             let (records, checkpoint) = Packet::capture(&host, &budget, &heap);
+            let mut data = records.clone();
+            let (mut input, mut resumed) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert_eq!(
+                finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).err(),
+                Some(SnapshotError::Invalid)
+            );
+            assert_eq!(resumed.used(Resource::MemoryBytes), 0);
             for short in (0..=reads).rev() {
                 let mut data = records.clone();
                 let (mut input, mut resumed) =
@@ -1077,6 +1089,89 @@ fn proxy_snapshot_links() {
                     assert_eq!(resumed.used(Resource::MemoryBytes), 0);
                 }
                 assert_eq!(host.live.load(Relaxed), 1);
+            }
+        }
+    }
+}
+
+/// A standalone snapshot may contain a cleared revoker beside an unrelated
+/// live proxy. Calling that revoker after restore must leave the proxy live.
+#[test]
+fn compacted_proxy_neighbors() {
+    use jillclimb_gc::{Gc, GcSlot};
+
+    let policy = Policy::default();
+    for keep_live in [false, true] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 7, 0)).unwrap();
+        let target = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let kind = ProxyKind::Object;
+        let slots = ProxySlots {
+            target,
+            handler: target,
+        };
+        let [(active, _), (_, revoke), (proxy, partner)] = std::array::from_fn(|_| {
+            heap.create_revocable_proxy(&host, &mut budget, kind, slots, None)
+                .unwrap()
+        });
+        for id in [revoke, partner] {
+            heap.revoke_proxy(&host, &mut budget, id).unwrap();
+        }
+
+        let n = heap.slot_count().unwrap() as usize;
+        let mut scratch = vec![GcSlot::default(); n];
+        let mut gc = Gc::new(&mut scratch, [n, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+        let trace = heap.gc_roots(&mut gc).unwrap();
+        gc.object(revoke).unwrap();
+        gc.object(proxy).unwrap();
+        if keep_live {
+            gc.object(active).unwrap();
+        }
+        while let Some((_, id)) = gc.pop().unwrap() {
+            trace.visit(id, &mut gc).unwrap();
+        }
+        gc.plan().unwrap();
+        trace.compact(&mut gc, &mut budget).unwrap();
+
+        let proxy = gc.object(proxy).unwrap();
+        let revoke = gc.object(revoke).unwrap();
+        let active = keep_live.then(|| gc.object(active).unwrap());
+        // The cleared revoker is first or follows the unrelated live proxy.
+        // The revoked proxy is last, with no following slot to inspect.
+        assert_eq!(revoke.index(), active.map_or(0, |id| id.index() + 1));
+        assert_eq!(heap.slot_count(), Ok(proxy.index() + 1));
+
+        let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let mut restored = finish(Heap::stage_snapshot(
+            &host,
+            &mut resumed,
+            &mut input,
+            |kind| Ok(matches!(kind, ObjectKind::Proxy { .. })),
+        ))
+        .unwrap();
+        input.reconcile(&resumed).unwrap();
+        input.finish().unwrap();
+        for (heap, budget) in [(&mut heap, &mut budget), (&mut restored, &mut resumed)] {
+            heap.revoke_proxy(&host, budget, revoke).unwrap();
+            assert_eq!(heap.kind(revoke), Ok(ObjectKind::ProxyRevoker(None)));
+            assert_eq!(
+                heap.kind(proxy),
+                Ok(ObjectKind::Proxy { kind, slots: None })
+            );
+            if let Some(active) = active {
+                assert_eq!(
+                    heap.kind(active),
+                    Ok(ObjectKind::Proxy {
+                        kind,
+                        slots: Some(slots),
+                    })
+                );
             }
         }
     }
@@ -6870,7 +6965,7 @@ fn key_frames_spend_only_their_own_fuel() {
         finish(keys.index(&host, &mut peer, &mut heap)),
         Err(Fault::InvalidState)
     );
-    assert!(keys.staged(&heap).unwrap().is_none());
+    assert!(matches!(keys.staged(&heap), Err(Fault::InvalidState)));
     assert_eq!(
         finish(keys.index(&host, &mut owner, &mut heap)),
         Ok(Some(1))
@@ -6925,6 +7020,8 @@ fn staged_descriptor_keeps_its_key() {
     keys.stage(&host, &mut budget, &mut heap, update).unwrap();
     assert!(keys.staged(&heap).unwrap().is_some());
     assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(second));
+    assert!(matches!(keys.staged(&heap), Err(Fault::InvalidState)));
+    keys.skip(&host, &mut budget, &mut heap).unwrap();
     assert!(keys.staged(&heap).unwrap().is_none());
     keys.release(&mut budget, &mut heap).unwrap();
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
@@ -16072,4 +16169,170 @@ fn collect_colliding_views() {
         assert_eq!(restored.intern(&host, &mut resumed, text), Ok(id));
         assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
     }
+}
+
+/// Building the duplicate index never reacquires a partially linked root.
+#[test]
+fn duplicate_trap_keys_use_one_workspace_view() {
+    let host = Provider {
+        replay_slots: Some(Arc::new(AtomicUsize::new(0))),
+        ..Provider::default()
+    };
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let first = PropertyKey::String(heap.intern(&host, &mut budget, &[0x61]).unwrap());
+    let second = PropertyKey::String(heap.intern(&host, &mut budget, &[0x62]).unwrap());
+    for duplicate in [true, false] {
+        let mut list = jillclimb_heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+        for key in [first, second] {
+            finish(list.push(&host, &mut budget, &mut heap, key)).unwrap();
+        }
+        if duplicate {
+            finish(list.push(&host, &mut budget, &mut heap, second)).unwrap();
+        }
+        let keys = list.keys();
+        // A third mutable view restores the root from before child insertion.
+        host.rollback.store(3, Relaxed);
+        let indexed = finish(keys.index(&host, &mut budget, &mut heap)).unwrap();
+        assert_eq!(indexed, if duplicate { None } else { Some(2) });
+        assert_eq!(host.rollback.swap(0, Relaxed), 2);
+        keys.release(&mut budget, &mut heap).unwrap();
+    }
+}
+
+/// A restored draft row cannot masquerade as an intentional omission.
+#[test]
+fn staged_descriptor_cannot_revert_to_unvisited() {
+    let stale = Arc::new(AtomicUsize::new(0));
+    let host = Provider {
+        replay_slots: Some(Arc::clone(&stale)),
+        ..Provider::default()
+    };
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let key = PropertyKey::String(heap.intern(&host, &mut budget, &[0x61]).unwrap());
+    let mut list = jillclimb_heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+    finish(list.push(&host, &mut budget, &mut heap, key)).unwrap();
+    let mut keys = list.keys();
+    assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(key));
+    keys.stage(&host, &mut budget, &mut heap, Partial::value(Value::Null))
+        .unwrap();
+    stale.store(1, Relaxed);
+    assert!(matches!(keys.staged(&heap), Err(Fault::InvalidState)));
+    stale.store(0, Relaxed);
+    assert!(keys.staged(&heap).unwrap().is_some());
+    keys.release(&mut budget, &mut heap).unwrap();
+}
+
+/// Reinsertion after an array shrink must have the same preview order as a fresh append.
+#[test]
+fn preview_after_regrowth() {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&policy);
+    finish(heap.reserve(&host, &mut budget, 32, 12)).unwrap();
+    let [high, low, named, length] = ["2", "0", "name", "length"]
+        .map(|s| PropertyKey::String(heap.intern_str(&host, &mut budget, s).unwrap()));
+    let symbol = PropertyKey::Symbol(heap.create_symbol(&host, &mut budget, None).unwrap());
+    let histories: [&[_]; 3] = [
+        &[low, named, symbol, high],
+        &[high, length, low, named, symbol, high],
+        &[low, named, high, symbol, length, high],
+    ];
+    let arrays = histories.map(|keys| {
+        let array = heap
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::Array {
+                    length: 0,
+                    writable: true,
+                },
+                None,
+            )
+            .unwrap();
+        for &key in keys {
+            let descriptor = if key == length {
+                Partial::value(Value::Number(1.0))
+            } else {
+                Descriptor::data(Value::Null).into()
+            };
+            assert!(
+                heap.define(&host, &mut budget, array, key, descriptor)
+                    .unwrap()
+            );
+        }
+        array
+    });
+    let (mut records, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut records, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for heap in [&heap, &restored] {
+        for array in arrays {
+            // A symbol is hidden from the preview but still counts toward its scan limit.
+            for (limit, expected) in [(1, &["2"][..]), (usize::MAX, &["2", "name", "0"][..])] {
+                let mut names = Vec::new();
+                let more = heap
+                    .visit_enumerable(&host, array, limit, |name, _| {
+                        names.push(String::from_utf16(name).unwrap());
+                        std::ops::ControlFlow::Continue(())
+                    })
+                    .unwrap();
+                assert_eq!(names, expected);
+                assert_eq!(more, limit == 1);
+            }
+        }
+    }
+}
+
+/// Refilling a deleted index needs the same slots and fuel after restore,
+/// even when the index precedes another deleted row and no capacity remains.
+#[test]
+fn restored_array_refill() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 5, 2)).unwrap();
+    let array = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::Array {
+                length: 0,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    let data = Descriptor::data(Value::Null).into();
+    let [first, _] = [0, 1].map(|i| {
+        let key = PropertyKey::String(heap.intern_index(&host, &mut budget, i).unwrap());
+        assert_eq!(heap.define(&host, &mut budget, array, key, data), Ok(true));
+        key
+    });
+    finish(heap.collect(&host, &mut budget)).unwrap();
+    let slots = heap.slot_count().unwrap();
+    assert_eq!(
+        heap.set_array_length(&host, &mut budget, array, 0),
+        Ok(true)
+    );
+
+    let (mut packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+
+    let refill = |heap: &mut Heap<Provider>, budget: &mut Budget| {
+        let start = budget.used(Resource::Fuel);
+        assert_eq!(heap.define(&host, budget, array, first, data), Ok(true));
+        assert_eq!(heap.slot_count().unwrap(), slots);
+        budget.used(Resource::Fuel) - start
+    };
+    let spent = refill(&mut heap, &mut budget);
+    assert_eq!(refill(&mut restored, &mut resumed), spent);
 }

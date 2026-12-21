@@ -76,6 +76,7 @@ pub const CASES: &[Case] = &[
     script!("legacy", (26, 18)),
     script!("links", (26, 18)),
     script!("mapped", (34, 24)),
+    script!("mapped_gaps", (38, 25)),
     script!("numbers", (26, 18)),
     script!("patterns", (26, 18)),
     script!("precision", (26, 22)),
