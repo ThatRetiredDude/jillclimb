@@ -119,6 +119,80 @@ fn external_import_keys() {
     });
 }
 
+/// External references preserve binary64 payloads across linking and restore.
+#[test]
+fn external_number_bits() {
+    let setup = format!(
+        include_str!("cases/external_number_bits.js.in"),
+        numbers = wat(include_str!("cases/external_number_bits.wat")),
+        imports = wat(include_str!("cases/external_import_keys.wat")),
+    );
+    with_pair(&[&setup], |realm, host| {
+        let check = include_str!("cases/external_number_bits.js");
+        assert_eq!(script(realm, check).raw(), Value::Boolean(true));
+        let (_, stream) = capture(host);
+        // Slot zero ends at -Infinity (key 7). Slot one retains the -0
+        // saved at key 3. Positive zero uses i31 and needs no external key.
+        assert_eq!(external_keys(&stream), [0, 1, 2, 2, 7, 3, 1, 0]);
+    });
+}
+
+/// A private external key cannot change floating-point status on later lookups.
+#[test]
+fn external_number_status() {
+    let setup = format!(
+        include_str!("cases/external_number_status.js.in"),
+        numbers = wat(include_str!("cases/external_number_bits.wat")),
+    );
+    with_pair(&[&setup], |realm, _| {
+        let source = include_str!("cases/external_number_status.js");
+        let check = run(compile(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &conformance_policy(),
+        ))
+        .unwrap();
+        let result = jillclimb_float_status::assert_status_preserved(|| run(realm.execute(&check)));
+        assert_eq!(result.unwrap(), Value::Boolean(true));
+    });
+}
+
+/// Finite membership probes must not raise a denormal exception.
+#[test]
+fn external_number_subnormal() {
+    with_pair(
+        &[include_str!("cases/external_number_subnormal.js")],
+        |realm, _| {
+            let source = include_str!("cases/external_number_probe.js");
+            let check = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &conformance_policy(),
+            ))
+            .unwrap();
+            let result =
+                jillclimb_float_status::assert_status_preserved(|| run(realm.execute(&check)));
+            assert_eq!(result.unwrap(), Value::Boolean(true));
+        },
+    );
+}
+
+/// A callback throw preserves its representation when caught as an externref.
+#[test]
+fn external_number_exception() {
+    let setup = format!(
+        include_str!("cases/external_number_exception.js.in"),
+        numbers = wat(include_str!("cases/external_number_bits.wat")),
+        module = wat(include_str!("cases/external_number_exception.wat")),
+    );
+    with_pair(&[&setup], |realm, _| {
+        let check = include_str!("cases/external_number_exception.js");
+        assert_eq!(script(realm, check).raw(), Value::Boolean(true));
+    });
+}
+
 /// A suspended Wasm import can return a host promise as an externref. Its
 /// resolver reenters the same store through a thenable getter after restore.
 #[test]

@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "float_status",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/suites:__subpackages__"],
+)

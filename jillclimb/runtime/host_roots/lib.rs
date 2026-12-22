@@ -381,7 +381,12 @@ impl<'h, H: RootHost> Roots<'h, H> {
                 // and leave the visible value and reference counts intact.
                 self.locked(|t| {
                     let slot = t.at(i)?;
-                    if slot.id != id || !slot.stored.value(current).same_value(old.value(current)) {
+                    if slot.id != id
+                        || !slot
+                            .stored
+                            .value(current)
+                            .same_representation(old.value(current))
+                    {
                         return Err(Fault::InvalidState);
                     }
                     slot.stored = staged;
@@ -586,7 +591,7 @@ impl<'a, H: RootHost> RootLease<'a, '_, H> {
                 let live = t.live()?;
                 for slot in live.iter_mut() {
                     let slot = slot.issued(stamp)?;
-                    if slot.live() && slot.stored.value(current).same_value(value) {
+                    if slot.live() && slot.stored.value(current).same_representation(value) {
                         // The same loan must also support reading and dropping the handle.
                         let id = slot.id;
                         RootSlot::find(live, stamp, id)?.acquire()?;

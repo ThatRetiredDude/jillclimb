@@ -56,3 +56,34 @@ fn export_handle_bounds() {
     assert_eq!(ExportId::new(0), None);
     assert_eq!(ExportId::new(u32::MAX).unwrap().index(), u32::MAX);
 }
+
+/// Each nonnumeric storage identity agrees across all three comparisons.
+#[test]
+fn storage_relations() {
+    use jillclimb_value::{BigIntId, BigIntSpace, StringId, SymbolId};
+
+    let values = [
+        Value::Undefined,
+        Value::Null,
+        Value::Boolean(false),
+        Value::Boolean(true),
+        Value::Number(f64::INFINITY),
+        Value::Number(f64::NEG_INFINITY),
+        Value::String(StringId::new(0)),
+        Value::String(StringId::new(1)),
+        Value::Object(ObjectId::new(0)),
+        Value::Object(ObjectId::new(1)),
+        Value::Symbol(SymbolId::new(0)),
+        Value::Symbol(SymbolId::new(1)),
+        Value::BigInt(BigIntId::ZERO),
+        Value::BigInt(BigIntSpace::fresh().unwrap().id(1)),
+        Value::BigInt(BigIntSpace::fresh().unwrap().id(1)),
+    ];
+    for (i, &left) in values.iter().enumerate() {
+        for (j, &right) in values.iter().enumerate() {
+            assert_eq!(left == right, i == j);
+            assert_eq!(left.same_value(right), i == j);
+            assert_eq!(left.same_value_zero(right), i == j);
+        }
+    }
+}

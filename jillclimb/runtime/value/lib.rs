@@ -9,10 +9,10 @@ use core::num::NonZeroU32;
 
 pub use jillclimb_integer_id::{BigIntId, BigIntSpace, IntegerCounter, IntegerIssuer};
 
-/// Rust equality compares storage identities and uses Rust floating point
+/// Rust equality compares storage identities and follows Rust floating-point
 /// equality. ECMAScript comparisons also depend on the contents of the heap
 /// and the operation-specific rules for NaN and signed zero.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Value {
     #[default]
     Undefined,
@@ -26,18 +26,83 @@ pub enum Value {
 }
 
 impl Value {
+    /// True if one local value can stand in for the other in lossless storage.
+    /// Host handles preserve all number bits, including NaN payloads.
+    pub fn same_representation(self, other: Self) -> bool {
+        self.compare(other, |left, right| left.to_bits() == right.to_bits())
+    }
+
     /// ECMAScript `SameValue`. String and `BigInt` IDs must be interned in
     /// the same instance. This operation distinguishes the two zeros.
     pub fn same_value(self, other: Self) -> bool {
-        if let (Self::Number(left), Self::Number(right)) = (self, other) {
-            return left.to_bits() == right.to_bits() || left.is_nan() && right.is_nan();
-        }
-        self == other
+        self.compare(other, |left, right| {
+            NumberKey::signed(left) == NumberKey::signed(right)
+        })
     }
 
     /// ECMAScript `SameValueZero`, subject to the same interning requirement.
     pub fn same_value_zero(self, other: Self) -> bool {
-        self == other || self.same_value(other)
+        match self {
+            Self::Undefined => matches!(other, Self::Undefined),
+            Self::Null => matches!(other, Self::Null),
+            Self::Boolean(x) => matches!(other, Self::Boolean(y) if x == y),
+            Self::Number(x) => {
+                matches!(other, Self::Number(y) if NumberKey::class(x) == NumberKey::class(y))
+            }
+            Self::String(x) => matches!(other, Self::String(y) if x == y),
+            Self::Object(x) => matches!(other, Self::Object(y) if x == y),
+            Self::Symbol(x) => matches!(other, Self::Symbol(y) if x == y),
+            Self::BigInt(x) => matches!(other, Self::BigInt(y) if x == y),
+        }
+    }
+
+    /// Only a pair of numbers can differ from the collection equivalence.
+    fn compare(self, other: Self, numbers: impl FnOnce(f64, f64) -> bool) -> bool {
+        if let (Self::Number(x), Self::Number(y)) = (self, other) {
+            return numbers(x, y);
+        }
+        self.same_value_zero(other)
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.compare(*other, NumberKey::strict)
+    }
+}
+
+/// One numeric `SameValueZero` class for equality and collection indexing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NumberKey(u64);
+
+impl NumberKey {
+    const NAN: Self = Self(f64::NAN.to_bits());
+
+    pub const fn class(number: f64) -> Self {
+        Self::signed(number).0
+    }
+
+    /// The negative-zero bit refines the collection class for `SameValue`.
+    /// Classify the magnitude without evaluating signaling NaNs or subnormals.
+    const fn signed(number: f64) -> (Self, bool) {
+        let bits = number.to_bits();
+        let sign = (-0.0_f64).to_bits();
+        if bits & !sign > f64::INFINITY.to_bits() {
+            (Self::NAN, false)
+        } else if bits == sign {
+            (Self(0), true)
+        } else {
+            (Self(bits), false)
+        }
+    }
+
+    fn strict(left: f64, right: f64) -> bool {
+        let key = Self::class(left);
+        key != Self::NAN && key == Self::class(right)
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
     }
 }
 

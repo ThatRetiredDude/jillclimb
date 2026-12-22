@@ -22,6 +22,7 @@ host_test(
         "example_cases/*.wat.in",
     ]),
     deps = [
+        "//tests/suites/float_status",
         "//tests/suites/wasm_host",
         "//willclimb",
     ],

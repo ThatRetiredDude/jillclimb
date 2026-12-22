@@ -525,7 +525,11 @@ impl ExtensionHost for TestHost<'_> {
             KEEP_REFUSE | KEEP_PENDING | KEEP_CANCEL => {
                 let mut call = call;
                 let key = call.persist(Receiver).unwrap();
-                assert_eq!(call.resolve(key).unwrap(), call.receiver());
+                let actual = call.resolve(key).unwrap();
+                match (actual, call.receiver()) {
+                    (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                    (a, b) => assert_eq!(a, b),
+                }
                 match id.index() {
                     KEEP_REFUSE => Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()),
                     KEEP_CANCEL => {
@@ -1088,6 +1092,16 @@ fn foreign_service_roots_are_refused_before_dispatch() {
 /// A persisted root occupies storage even if the callback never returns a reply.
 #[test]
 fn interrupted_root_charge() {
+    interrupted_root(None);
+}
+
+/// Refused, pending and cancelled transfers retain the supplied NaN bits.
+#[test]
+fn number_root_interruption() {
+    interrupted_root(Some(f64::NAN.to_bits() | 3));
+}
+
+fn interrupted_root(bits: Option<u64>) {
     for index in [KEEP_REFUSE, KEEP_PENDING, KEEP_CANCEL] {
         let host = Services::default();
         let mut budget = Budget::new(&Policy::default());
@@ -1097,13 +1111,15 @@ fn interrupted_root_charge() {
         let mut buffers = Buffers::new();
         let mut integers = BigInts::new();
         let mut collections = Collections::<Services>::new();
+        let _prior = bits.map(|_| roots.own(&mut budget, Value::Number(f64::NAN)).unwrap());
+        let receiver = bits.map_or(Value::Object(callee), |n| Value::Number(f64::from_bits(n)));
         let before = budget.used(Resource::MemoryBytes);
         // Refusal and abandonment permit retry. Reusing the same root
         // must not pay for its row twice.
         for _ in 0..2 {
             {
                 let call = HostFrame {
-                    receiver: Value::Object(callee),
+                    receiver,
                     args: ArgumentSlots::borrow(&[]).unwrap(),
                     new_target: None,
                 };
@@ -3041,4 +3057,101 @@ fn stop_on_refused_publication() {
     assert!(matches!(result, Err(Fault::Cancelled)));
     assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
     assert!(matches!(roots.claim(key), Err(Fault::InvalidState)));
+}
+
+/// Each numeric representation survives interning, transfer and release.
+#[test]
+fn number_root_identity() {
+    use jillclimb_host_roots::{Retain, persist};
+
+    let host = Services::default();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Roots::new(&host, &mut budget);
+    let nan = f64::NAN.to_bits();
+    let encodings = [
+        nan,
+        nan | 7,
+        (-f64::NAN).to_bits(),
+        f64::INFINITY.to_bits() | 1,
+        f64::INFINITY.to_bits(),
+        0,
+        (-0.0_f64).to_bits(),
+        1,
+        1.0_f64.to_bits(),
+    ];
+    let pending = encodings.map(|bits| {
+        let value = Value::Number(f64::from_bits(bits));
+        let held = roots.own(&mut budget, value).unwrap();
+        let duplicate = roots.own(&mut budget, value).unwrap();
+        assert_eq!(held, duplicate);
+        persist(held).unwrap()
+    });
+    for (key, expected) in pending.into_iter().zip(encodings).rev() {
+        let held = roots.claim(key).unwrap();
+        let Value::Number(value) = held.get().unwrap() else {
+            panic!("expected number");
+        };
+        assert_eq!(value.to_bits(), expected);
+        drop(held);
+        assert!(matches!(roots.resolve(key), Err(Fault::InvalidState)));
+    }
+}
+
+/// New transfers may reuse a saved number only if every bit agrees.
+#[test]
+fn restored_number_root_identity() {
+    use jillclimb_host_roots::persist;
+
+    const VERSION: u32 = 1;
+    let host = Services::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let roots = Roots::new(&host, &mut budget);
+    let seed = roots.own(&mut budget, Value::Number(f64::NAN)).unwrap();
+    persist(seed.try_clone().unwrap()).unwrap();
+    let second = f64::NAN.to_bits() | 9;
+    let peer = roots
+        .own(&mut budget, Value::Number(f64::from_bits(second)))
+        .unwrap();
+    persist(peer.try_clone().unwrap()).unwrap();
+    let mut stream = Stream::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+    roots.write(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut paid) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+    let restored = Roots::restore(&host, &mut input, &mut paid, |_| Ok(())).unwrap();
+    input.reconcile(&paid).unwrap();
+    input.finish().unwrap();
+    let same = restored.own(&mut paid, Value::Number(f64::NAN)).unwrap();
+    let bits = f64::NAN.to_bits() | 5;
+    let other = restored
+        .own(&mut paid, Value::Number(f64::from_bits(bits)))
+        .unwrap();
+    let saved = restored.claim_restored(seed.id()).unwrap();
+    let peer = restored.claim_restored(peer.id()).unwrap();
+    assert!(matches!(peer.get(), Ok(Value::Number(n)) if n.to_bits() == second));
+    assert!(matches!(saved.get(), Ok(Value::Number(n)) if n.to_bits() == f64::NAN.to_bits()));
+    assert_eq!(saved, same);
+    assert_ne!(saved, other);
+    assert!(matches!(other.get(), Ok(Value::Number(n)) if n.to_bits() == bits));
+}
+
+/// A finite lookup cannot reveal earlier signaling NaNs through CPU flags.
+#[test]
+fn number_root_lookup_status() {
+    use jillclimb_float_status::assert_status_preserved;
+
+    let host = Services::default();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Roots::new(&host, &mut budget);
+    let first = roots.own(&mut budget, Value::Number(3.0)).unwrap();
+    let signaling = f64::from_bits(f64::INFINITY.to_bits() | 1);
+    let _middle = roots.own(&mut budget, Value::Number(signaling)).unwrap();
+    let last = roots.own(&mut budget, Value::Number(4.0)).unwrap();
+    for held in [first, last] {
+        let value = held.get().unwrap();
+        let duplicate = assert_status_preserved(|| roots.own(&mut budget, value)).unwrap();
+        assert_eq!(duplicate, held);
+    }
 }

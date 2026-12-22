@@ -61,3 +61,15 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "numeric_keys",
+    src = "numeric_keys.rs",
+    compile_data = glob(["numeric_keys_cases/*.js"]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/float_status",
+    ],
+)

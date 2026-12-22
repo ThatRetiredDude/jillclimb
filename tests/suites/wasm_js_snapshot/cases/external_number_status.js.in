@@ -1,0 +1,2 @@
+var numbers = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({numbers:?}))).exports;
+var slot = new WebAssembly.Global({{ value: "externref", mutable: true }}, numbers.number(0x7ff0000000000001n));

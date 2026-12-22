@@ -70,14 +70,26 @@ impl Float {
         }
     }
 
+    // Sign instructions operate on the encoding. Widening even a discarded
+    // operand can raise a host exception for a signaling NaN or subnormal.
+    pub const fn abs(self, bits: u64) -> u64 {
+        bits & !self.sign_bit()
+    }
+
+    pub const fn neg(self, bits: u64) -> u64 {
+        bits ^ self.sign_bit()
+    }
+
+    pub const fn copysign(self, magnitude: u64, sign: u64) -> u64 {
+        self.abs(magnitude) | (sign & self.sign_bit())
+    }
+
     /// Binary32 inputs widen exactly. For their square roots, even the
     /// square of a binary32 rounding midpoint needs at most 50 bits, so
     /// a binary64 root cannot round across such a midpoint.
     pub fn unary(self, op: Unary, bits: u64) -> u64 {
         let x = self.decode(bits);
         let result = match op {
-            Unary::Abs => return bits & !self.sign_bit(),
-            Unary::Neg => return bits ^ self.sign_bit(),
             Unary::Ceil => climb_float::ceil(x),
             Unary::Floor => climb_float::floor(x),
             Unary::Trunc => climb_float::trunc(x),
@@ -91,7 +103,6 @@ impl Float {
         let x = self.decode(left);
         let y = self.decode(right);
         let arithmetic = match op {
-            Binary::CopySign => return (left & !self.sign_bit()) | (right & self.sign_bit()),
             Binary::PMin => return if y < x { right } else { left },
             Binary::PMax => return if x < y { right } else { left },
             Binary::Min | Binary::Max => {
@@ -228,8 +239,6 @@ impl<T: Destination> Truncated<T> {
 
 #[derive(Clone, Copy)]
 pub enum Unary {
-    Abs,
-    Neg,
     Ceil,
     Floor,
     Trunc,
@@ -245,7 +254,6 @@ pub enum Binary {
     Div,
     Min,
     Max,
-    CopySign,
     PMin,
     PMax,
 }

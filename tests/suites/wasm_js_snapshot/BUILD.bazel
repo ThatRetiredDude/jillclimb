@@ -16,6 +16,7 @@ host_test(
         "//extensions/wasm/snapshot",
         "//jillclimb",
         "//tests/conformance/host",
+        "//tests/suites/float_status",
         "//tests/suites/snapshot_examples",
         "//tests/suites/wasm_host",
         "//tests/suites/wasm_js_host",

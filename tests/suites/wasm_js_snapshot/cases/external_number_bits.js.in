@@ -1,0 +1,10 @@
+var W = WebAssembly;
+var numbers = new W.Instance(new W.Module(new Uint8Array({numbers:?}))).exports;
+var imports = new W.Module(new Uint8Array({imports:?}));
+var a = numbers.number(0x7ff8000000000001n);
+var b = numbers.number(0xfff0000000000002n);
+var globals = new W.Instance(imports, {{ "": {{ x: a, y: b }} }}).exports;
+var c = numbers.number(0x7ff0000000000002n);
+var pair = new W.Instance(imports, {{ "": {{ x: c, y: c }} }}).exports;
+var slots = new W.Table({{ element: "externref", initial: 2 }}, b);
+slots.set(1, -0);

@@ -20,6 +20,7 @@ host_test(
         "//jillclimb/runtime/realm_lease",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
+        "//tests/suites/float_status",
         "//tests/suites/heap_test_host",
     ],
 )

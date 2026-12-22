@@ -123,7 +123,7 @@ use jillclimb_heap_storage::Metered;
 use jillclimb_integer_id::{IntegerBank, IntegerSlot};
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{ObjectId, StringId, SymbolId, Value};
+use jillclimb_value::{NumberKey, ObjectId, StringId, SymbolId, Value};
 
 use resident::Rows;
 
@@ -1987,14 +1987,11 @@ pub fn canonical_key(key: Value) -> Value {
 }
 
 fn path(key: Value) -> u128 {
-    let (tag, payload) = match canonical_key(key) {
+    let (tag, payload) = match key {
         Value::Undefined => (0, 0),
         Value::Null => (1, 0),
         Value::Boolean(b) => (2, u64::from(b)),
-        Value::Number(n) => {
-            let n = if n.is_nan() { f64::NAN } else { n };
-            (3, n.to_bits().reverse_bits())
-        }
+        Value::Number(n) => (3, NumberKey::class(n).bits().reverse_bits()),
         Value::String(id) => (4, u64::from(id.index())),
         Value::Object(id) => (5, u64::from(id.index())),
         Value::Symbol(id) => (6, u64::from(id.index())),

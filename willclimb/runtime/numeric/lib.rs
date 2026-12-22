@@ -75,6 +75,9 @@ enum Integer {
 }
 
 enum FloatOp {
+    Abs,
+    Neg,
+    CopySign,
     Compare(Comparison),
     Unary(Unary),
     Binary(Binary),
@@ -96,6 +99,9 @@ impl FloatOp {
                 let left = shape.decode(bits()?);
                 return Ok(Value::I32(i32::from(test.test(left, shape.decode(right)))));
             }
+            Self::Abs => shape.abs(right),
+            Self::Neg => shape.neg(right),
+            Self::CopySign => shape.copysign(bits()?, right),
             Self::Unary(op) => shape.unary(op, right),
             Self::Binary(op) => shape.binary(op, bits()?, right),
         };
@@ -209,8 +215,8 @@ pub fn numeric(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Resu
         op::F32_GT => return FloatOp::Compare(Gt).apply(Single, pop),
         op::F32_LE => return FloatOp::Compare(Le).apply(Single, pop),
         op::F32_GE => return FloatOp::Compare(Ge).apply(Single, pop),
-        op::F32_ABS => return FloatOp::Unary(Unary::Abs).apply(Single, pop),
-        op::F32_NEG => return FloatOp::Unary(Unary::Neg).apply(Single, pop),
+        op::F32_ABS => return FloatOp::Abs.apply(Single, pop),
+        op::F32_NEG => return FloatOp::Neg.apply(Single, pop),
         op::F32_CEIL => return FloatOp::Unary(Unary::Ceil).apply(Single, pop),
         op::F32_FLOOR => return FloatOp::Unary(Unary::Floor).apply(Single, pop),
         op::F32_TRUNC => return FloatOp::Unary(Unary::Trunc).apply(Single, pop),
@@ -222,7 +228,7 @@ pub fn numeric(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Resu
         op::F32_DIV => return FloatOp::Binary(Binary::Div).apply(Single, pop),
         op::F32_MIN => return FloatOp::Binary(Binary::Min).apply(Single, pop),
         op::F32_MAX => return FloatOp::Binary(Binary::Max).apply(Single, pop),
-        op::F32_COPYSIGN => return FloatOp::Binary(Binary::CopySign).apply(Single, pop),
+        op::F32_COPYSIGN => return FloatOp::CopySign.apply(Single, pop),
         op::F32_CONVERT_I32_S => to_float(Single, ExactInteger::I32(pop()?.i32()?)),
         op::F32_CONVERT_I32_U => to_float(Single, ExactInteger::U32(pop()?.i32()?.cast_unsigned())),
         op::F32_CONVERT_I64_S => to_float(Single, ExactInteger::I64(pop()?.i64()?)),
@@ -233,8 +239,8 @@ pub fn numeric(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Resu
         op::F64_GT => return FloatOp::Compare(Gt).apply(Double, pop),
         op::F64_LE => return FloatOp::Compare(Le).apply(Double, pop),
         op::F64_GE => return FloatOp::Compare(Ge).apply(Double, pop),
-        op::F64_ABS => return FloatOp::Unary(Unary::Abs).apply(Double, pop),
-        op::F64_NEG => return FloatOp::Unary(Unary::Neg).apply(Double, pop),
+        op::F64_ABS => return FloatOp::Abs.apply(Double, pop),
+        op::F64_NEG => return FloatOp::Neg.apply(Double, pop),
         op::F64_CEIL => return FloatOp::Unary(Unary::Ceil).apply(Double, pop),
         op::F64_FLOOR => return FloatOp::Unary(Unary::Floor).apply(Double, pop),
         op::F64_TRUNC => return FloatOp::Unary(Unary::Trunc).apply(Double, pop),
@@ -246,7 +252,7 @@ pub fn numeric(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Resu
         op::F64_DIV => return FloatOp::Binary(Binary::Div).apply(Double, pop),
         op::F64_MIN => return FloatOp::Binary(Binary::Min).apply(Double, pop),
         op::F64_MAX => return FloatOp::Binary(Binary::Max).apply(Double, pop),
-        op::F64_COPYSIGN => return FloatOp::Binary(Binary::CopySign).apply(Double, pop),
+        op::F64_COPYSIGN => return FloatOp::CopySign.apply(Double, pop),
         op::F64_CONVERT_I32_S => to_float(Double, ExactInteger::I32(pop()?.i32()?)),
         op::F64_CONVERT_I32_U => to_float(Double, ExactInteger::U32(pop()?.i32()?.cast_unsigned())),
         op::F64_CONVERT_I64_S => to_float(Double, ExactInteger::I64(pop()?.i64()?)),

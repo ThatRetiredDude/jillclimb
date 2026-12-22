@@ -628,3 +628,40 @@ fn metered_vectors() {
         }
     }
 }
+
+/// Scalar and SIMD sign instructions only change sign bits. Neither
+/// operand may be widened, even for a subnormal or a signaling NaN.
+#[test]
+fn sign_operations_preserve_status_and_payload() {
+    const SIGN: u32 = (-0.0_f32).to_bits();
+    const ONE: u32 = 1.0_f32.to_bits();
+    const SUBNORMAL: u32 = 1;
+    const SIGNALING: u32 = f32::INFINITY.to_bits() | 1;
+
+    let host = Local::default();
+    let bytes = wat(include_str!("example_cases/sign.wat"));
+    let module = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    for magnitude in [0, ONE, f32::NAN.to_bits(), SIGNALING, SUBNORMAL] {
+        for sign in [0, SIGN] {
+            let bits = magnitude | sign;
+            for (name, expected) in [
+                ("sign", ONE | sign),
+                ("magnitude", magnitude | SIGN),
+                ("abs", magnitude),
+                ("neg", bits ^ SIGN),
+                ("vector_abs", magnitude),
+                ("vector_neg", bits ^ SIGN),
+            ] {
+                let entry = store.entry(instance, name).unwrap();
+                let args = [Value::F32(bits)];
+                let result = jillclimb_float_status::assert_status_preserved(|| {
+                    run(store.invoke(entry, &args))
+                })
+                .unwrap();
+                assert_eq!(result.raw(), [Value::F32(expected)], "{name} {bits:x}");
+            }
+        }
+    }
+}

@@ -641,8 +641,12 @@ fn float(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Result<Val
         op::F32X4_FLOOR | op::F64X2_FLOOR => Some(Unary::Floor),
         op::F32X4_TRUNC | op::F64X2_TRUNC => Some(Unary::Trunc),
         op::F32X4_NEAREST | op::F64X2_NEAREST => Some(Unary::Nearest),
-        op::F32X4_ABS | op::F64X2_ABS => Some(Unary::Abs),
-        op::F32X4_NEG | op::F64X2_NEG => Some(Unary::Neg),
+        op::F32X4_ABS | op::F64X2_ABS => {
+            return Ok(map(width, |i| shape.abs(last.get(i))));
+        }
+        op::F32X4_NEG | op::F64X2_NEG => {
+            return Ok(map(width, |i| shape.neg(last.get(i))));
+        }
         op::F32X4_SQRT | op::F64X2_SQRT => Some(Unary::Sqrt),
         _ => None,
     };
@@ -668,7 +672,7 @@ fn float(op: Opcode, mut pop: impl FnMut() -> Result<Value, Trap>) -> Result<Val
             return Ok(map(width, |i| {
                 let a = first.get(i);
                 let a = if matches!(op, op::F32X4_RELAXED_NMADD | op::F64X2_RELAXED_NMADD) {
-                    shape.unary(Unary::Neg, a)
+                    shape.neg(a)
                 } else {
                     a
                 };

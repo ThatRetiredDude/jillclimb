@@ -152,9 +152,31 @@ impl Key {
     }
 }
 
+/// The ordinary map preserves its first NaN, including in older checkpoints.
+/// Additional NaNs use a disjoint map with injective finite numeric keys.
+#[derive(Clone, Copy)]
+enum IndexKey {
+    Ordinary(Js),
+    Payload(u64),
+}
+
+impl IndexKey {
+    const fn parts(self) -> (&'static str, Js) {
+        match self {
+            Self::Ordinary(v) => ("ids", v),
+            Self::Payload(bits) => {
+                // Preserve sign and fraction, replacing the all-ones exponent.
+                const EXPONENT: u64 = f64::INFINITY.to_bits();
+                let finite = (bits & !EXPONENT) | 1.0_f64.to_bits();
+                ("payloads", Js::Number(f64::from_bits(finite)))
+            }
+        }
+    }
+}
+
 struct Append {
     dest: ObjectId,
-    key: Js,
+    key: IndexKey,
     v: Js,
     i: u32,
     id: u32,
@@ -175,11 +197,12 @@ impl Append {
             next,
         } = self;
         put(call, dest, i, v).await?;
-        let ids = if let Js::Object(map) = get(call, dest, "ids").await? {
+        let (name, key) = key.parts();
+        let ids = if let Js::Object(map) = get(call, dest, name).await? {
             map
         } else {
             let map = call.private_map(false).await.map_err(output_fault)?;
-            put(call, dest, "ids", Js::Object(map)).await?;
+            put(call, dest, name, Js::Object(map)).await?;
             map
         };
         call.map_set(ids, key, Js::Number(f64::from(id)))
@@ -535,32 +558,55 @@ where
 {
     // A Map follows relocated guest values. Its SameValueZero comparison
     // collapses the two zeros, so use a private sentinel for negative zero.
-    let key = if v.same_value(Js::Number(-0.0)) {
+    let ordinary = if v.same_representation(Js::Number(-0.0)) {
         Js::Object(ctx)
     } else {
         v
     };
     let table = field(call, ctx, "externs").await?;
+    let mut key = IndexKey::Ordinary(ordinary);
     let mut issued = 0;
     for dict in [Some(table), staged.map(|refs| refs.0)]
         .into_iter()
         .flatten()
     {
-        if let Js::Object(ids) = get(call, dict, "ids").await? {
-            let (count, entry) = call.map_entry(ids, key).map_err(output_fault)?;
-            if let Some(old) = entry {
-                // The first map starts at zero. A staged key includes the
-                // issued prefix, but its forward row starts at zero too.
-                let id = stored_ordinal(old)?;
-                let row = id.checked_sub(issued).ok_or(Error::InvalidState)?;
-                if row >= count || !get(call, dict, row).await?.same_value(v) {
+        key = IndexKey::Ordinary(ordinary);
+        let Js::Object(ids) = get(call, dict, "ids").await? else {
+            continue;
+        };
+        let (count, entry) = call.map_entry(ids, ordinary).map_err(output_fault)?;
+        let payloads = maybe(get(call, dict, "payloads").await?)?;
+        let extra = if let Some(map) = payloads {
+            call.map_entry(map, Js::Undefined).map_err(output_fault)?.0
+        } else {
+            0
+        };
+        let count = count.checked_add(extra).ok_or(Error::InvalidState)?;
+        if let Some(old) = entry {
+            let (id, prior) = indexed(call, dict, old, issued, count).await?;
+            if prior.same_representation(v) {
+                return Ok(Key::Existing(id));
+            }
+            // With distinct zeros, only NaNs can legitimately share a key.
+            let Js::Number(n) = v else {
+                return Err(Error::InvalidState);
+            };
+            if !prior.same_value(v) {
+                return Err(Error::InvalidState);
+            }
+            key = IndexKey::Payload(n.to_bits());
+            if let Some(map) = payloads
+                && let Some(old) = call.map_entry(map, key.parts().1).map_err(output_fault)?.1
+            {
+                let (id, prior) = indexed(call, dict, old, issued, count).await?;
+                if !prior.same_representation(v) {
                     return Err(Error::InvalidState);
                 }
                 return Ok(Key::Existing(id));
             }
-            if dict == table {
-                issued = count;
-            }
+        }
+        if dict == table {
+            issued = count;
         }
     }
     let (dest, i, base) = match staged {
@@ -582,6 +628,25 @@ where
         id,
         next,
     }))
+}
+
+/// Staged indices include the live prefix, whereas their forward rows start at zero.
+async fn indexed<J>(
+    call: &mut NativeCall<'_, J>,
+    dict: ObjectId,
+    old: Js,
+    issued: u32,
+    count: u32,
+) -> Result<(u32, Js), Error>
+where
+    J: ExtensionHost,
+{
+    let id = stored_ordinal(old)?;
+    let row = id.checked_sub(issued).ok_or(Error::InvalidState)?;
+    if row >= count {
+        return Err(Error::InvalidState);
+    }
+    Ok((id, get(call, dict, row).await?))
 }
 
 // Reject raw value conversions before the next getter. Wrapped imports

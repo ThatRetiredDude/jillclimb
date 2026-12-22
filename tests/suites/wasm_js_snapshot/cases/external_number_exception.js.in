@@ -1,0 +1,7 @@
+var W = WebAssembly;
+var numbers = new W.Instance(new W.Module(new Uint8Array({numbers:?}))).exports;
+var a = numbers.number(0xfff8000000000001n);
+var b = numbers.number(0x7ff8000000000001n);
+var saved = new W.Global({{ value: "externref" }}, a);
+var module = new W.Module(new Uint8Array({module:?}));
+var read = new W.Instance(module, {{ "": {{ tag: W.JSTag, raise() {{ throw b; }} }} }}).exports.read;
