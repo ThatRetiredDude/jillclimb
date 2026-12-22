@@ -45,6 +45,9 @@ impl Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Instructions,
+    /// Ge counts architecture-specific events such as locked x86 instructions.
+    /// It measures neither contention nor elapsed time.
+    Bus,
     Simulate,
 }
 
@@ -52,6 +55,7 @@ impl Mode {
     pub const fn events(self) -> &'static [&'static str] {
         match self {
             Self::Instructions => &["Ir"],
+            Self::Bus => &["Ir", "Ge"],
             Self::Simulate => &[
                 "Ir", "Dr", "Dw", "I1mr", "D1mr", "D1mw", "ILmr", "DLmr", "DLmw", "Bc", "Bcm",
                 "Bi", "Bim",

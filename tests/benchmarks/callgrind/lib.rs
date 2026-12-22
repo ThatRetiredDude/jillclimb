@@ -28,11 +28,20 @@ impl Profiler {
         let Some(path) = env::var_os("JILLCLIMB_LOADER") else {
             return Ok(None);
         };
-        let mode = match env::var_os("JILLCLIMB_SIMULATE") {
+        let mut mode = match env::var_os("JILLCLIMB_SIMULATE") {
             None => Mode::Instructions,
             Some(value) if value == "1" => Mode::Simulate,
             Some(_) => return Err("unset JILLCLIMB_SIMULATE or set it to 1".into()),
         };
+        if let Some(value) = env::var_os("JILLCLIMB_BUS") {
+            if value != "1" {
+                return Err("unset JILLCLIMB_BUS or set it to 1".into());
+            }
+            if mode == Mode::Simulate {
+                return Err("select either bus events or cache simulation".into());
+            }
+            mode = Mode::Bus;
+        }
         let loader = env::current_dir()?.join(path);
         let sample = env::current_dir()?.join(env::var("JILLCLIMB_SAMPLE")?);
         let work = PathBuf::from(env::var_os("TEST_TMPDIR").ok_or("missing TEST_TMPDIR")?)
@@ -184,6 +193,9 @@ impl Profiler {
             if file.try_exists()? {
                 fs::remove_file(file)?;
             }
+        }
+        if self.mode == Mode::Bus {
+            cmd.arg("--collect-bus=yes");
         }
         if self.mode == Mode::Simulate {
             cmd.args([

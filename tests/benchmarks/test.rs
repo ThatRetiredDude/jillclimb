@@ -83,7 +83,12 @@ fn only_successful_runs_have_execution_metrics() {
         // the machine instruction counts of the successful script.
         let table = std::fs::read_to_string(dir.join("callgrind.tsv")).unwrap();
         let mut rows = table.lines();
-        assert!(rows.next().unwrap().starts_with("suite\tcase\tphase\tIr"));
+        let header = rows.next().unwrap();
+        assert!(header.starts_with("suite\tcase\tphase\tIr"));
+        let bus = std::env::var_os("JILLCLIMB_BUS").is_some();
+        if bus {
+            assert_eq!(header, "suite\tcase\tphase\tIr\tGe");
+        }
         let mut counts = Vec::new();
         for case in ["ready", "repeated", "answer", "answer-again"] {
             for phase in ["compile", "execute"] {
@@ -91,7 +96,9 @@ fn only_successful_runs_have_execution_metrics() {
                 assert_eq!(row[..3], ["controls", case, phase]);
                 let ir: u64 = row[3].parse().unwrap();
                 assert!(ir > 0);
-                counts.push(ir);
+                // Repeated script and Wasm phases must preserve both counters.
+                let ge = bus.then(|| row[4].parse::<u64>().unwrap());
+                counts.push((ir, ge));
                 assert!(dir.join(format!("profiles/{case}.{phase}.out")).is_file());
             }
         }

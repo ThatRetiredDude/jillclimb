@@ -374,7 +374,7 @@ impl<'a> Profiles<'a> {
             .next()
             .and_then(|h| h.strip_prefix("suite\tcase\tphase\t"))
             .context("invalid Callgrind header")?;
-        let mode = [Mode::Instructions, Mode::Simulate]
+        let mode = [Mode::Instructions, Mode::Bus, Mode::Simulate]
             .into_iter()
             .find(|m| events.split('\t').eq(m.events().iter().copied()))
             .context("invalid Callgrind events")?;

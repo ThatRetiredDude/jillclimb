@@ -304,6 +304,19 @@ fn profiles() {
     let medians = accepts(&mut data.report());
     assert!(medians.contains("compile_Ir\texecute_Ir\tcold_Ir"));
     assert!(medians.ends_with("\t8\t42\t50\t12\t34\n"));
+    // Bus events remain separate from instruction totals, including zero counts.
+    fs::write(
+        &path,
+        concat!(
+            "suite\tcase\tphase\tIr\tGe\n",
+            "code_mode\trows-0\texecute\t10\t0\n",
+            "code_mode\tstatus\texecute\t42\t7\n",
+            "code_mode\tstatus\tcompile\t8\t1\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(accepts(&mut data.report()), medians);
+    fs::write(&path, format!("{partial}code_mode\tstatus\tcompile\t8\n")).unwrap();
     use_old_tag(&path);
     rejects(&mut data.report(), "expected suite");
     use_old_tag(&metrics);

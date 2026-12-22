@@ -72,6 +72,9 @@ test:callgrind --strip=never
 test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-tables-only
 test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=none
 test:callgrind --test_timeout=-1,-1,604800,604800
+# Count global bus events (Ge) without simulating caches or branches.
+test:callgrind-bus --config=callgrind
+test:callgrind-bus --test_env=JILLCLIMB_BUS=1
 test:callgrind-cache --config=callgrind
 test:callgrind-cache --test_env=JILLCLIMB_SIMULATE=1
 
