@@ -1718,3 +1718,9 @@ fn damaged_v35_writer_pair() {
         ));
     }
 }
+
+/// Private retirement and shared growth behave the same across a checkpoint.
+#[test]
+fn restored_mirror_grants() {
+    jillclimb_shared::check_mirror_grants();
+}

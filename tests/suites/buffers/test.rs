@@ -1432,6 +1432,20 @@ fn local_shared_growth() {
         (&host, &mut budget, &mut buffers),
         (&other, &mut live, &mut restored),
     ] {
+        // Only the latest full prefix can lend a mirror after growth.
+        for (view, len) in [(first, 3), (last, 2)] {
+            assert!(matches!(
+                store.bound_mirror(view, true, len),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert_eq!(store.bound_mirror(last, true, 3).unwrap().byte_length(), 3);
+        // Even the base's own key cannot detach a shared block.
+        let key = store.mirror_id(first).unwrap();
+        assert_eq!(
+            store.detach_mirror(provider, credit, first, key),
+            Err(Fault::InvalidState)
+        );
         assert_eq!(store.get(last).unwrap().1, [1, 2, 3]);
         assert!(store.same_block(provider, first, last).unwrap());
         assert!(store.same_block(provider, middle, last).unwrap());
@@ -2364,6 +2378,26 @@ fn bound_retirement_keeps_the_admitted_slot() {
     host.shorten.store(false, Relaxed);
     assert_eq!(payer.used(Resource::MemoryBytes), charge - 1);
     assert!(buffers.shape(&host, id).unwrap().is_detached());
+}
+
+/// Equal lengths cannot authorize writing a different byte from the one read.
+#[test]
+fn mirror_rejects_shifted_bytes() {
+    struct Shifted([u8; 2]);
+    impl AsRef<[u8]> for Shifted {
+        fn as_ref(&self) -> &[u8] {
+            &self.0[..1]
+        }
+    }
+    impl AsMut<[u8]> for Shifted {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0[1..]
+        }
+    }
+
+    let mut bytes = climb_buffer_bytes::Bytes::new((), Some(Shifted([3, 4])));
+    assert!(matches!(bytes.mirror(1), Err(climb_buffer_bytes::Capacity)));
+    assert_eq!(bytes.read(1).unwrap(), [3]);
 }
 
 /// A cancelled obsolete-mirror retirement must retain the old view and its charge.

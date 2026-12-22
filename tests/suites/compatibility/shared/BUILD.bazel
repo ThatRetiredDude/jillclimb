@@ -9,6 +9,8 @@ host_library(
         "aliases.resume.js",
         "cases/check_children.js",
         "cases/check_wake.js",
+        "cases/mirror_grants.js",
+        "cases/pair_private.js",
         "cases/function_key.js",
         "cases/function_key_resume.js",
         "cases/growth_a.raw.js",

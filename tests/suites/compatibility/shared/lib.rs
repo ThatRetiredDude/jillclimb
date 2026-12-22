@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use climb_buffer_bytes::{Publication, publication, transfer};
-use climb_mirror::memory_id;
+use climb_mirror::{memory_id, retire};
 use jillclimb::bytecode::{Instruction, Target};
 use jillclimb::{
     CacheReader, CacheRecord, CapturedCheckpoint, Checkpoint, CompileOptions, ExtensionHost,
@@ -60,6 +60,10 @@ const PUBLISH: ExtensionId = ExtensionId::new(5);
 const FACTORY_KEY: HostFunctionKey = HostFunctionKey(20);
 const FACTORY: ExtensionId = ExtensionId::new(6);
 const RESUMED: ExtensionId = ExtensionId::new(7);
+const EXTEND: ExtensionId = ExtensionId::new(8);
+const RETIRE: ExtensionId = ExtensionId::new(9);
+const SAME_VIEW: ExtensionId = ExtensionId::new(10);
+const PRIVATE: MemoryId = memory_id(0).unwrap();
 const GET_CONTEXT: u32 = u32::MAX;
 const GET_TARGET: u32 = 0;
 const OWNERS: [MemoryId; 2] = [memory_id(7).unwrap(), memory_id(11).unwrap()];
@@ -128,7 +132,7 @@ impl ExtensionHost for Services<'_> {
     };
 
     fn native_service(&self, id: ExtensionId) -> bool {
-        id == FACTORY || id == RESUMED
+        id == FACTORY || id == RESUMED || id == SAME_VIEW
     }
 
     async fn extension(
@@ -167,7 +171,7 @@ impl ExtensionHost for Services<'_> {
         if service == PROTECT {
             transfer(
                 call.bound_mirror(0, false, 4).unwrap(),
-                memory_id(0).unwrap(),
+                PRIVATE,
                 MirrorTransfer::Initialize(&[42, 0, 0, 0]),
             )
             .unwrap();
@@ -203,6 +207,22 @@ impl ExtensionHost for Services<'_> {
             return Ok(Some(HostResult::Return(Immediate::Number(f64::from(
                 bytes[3],
             )))));
+        }
+        if service == SAME_VIEW {
+            let view = call.mirror_id(0).unwrap();
+            let mut native = call.native().unwrap();
+            let absent = native.arguments().len();
+            assert!(matches!(native.mirror_id(absent), Err(Fault::InvalidState)));
+            let same = Value::Boolean(native.mirror_id(0).unwrap() == view);
+            return Ok(Some(native.finish(NativeResult::Return(same))));
+        }
+        if service == EXTEND {
+            return Ok(Some(call.alias_mirror(Some(0), 1, OWNERS[0])));
+        }
+        if service == RETIRE {
+            let view = call.mirror_id(0).unwrap();
+            let result = retire(PRIVATE, view, |permission| call.detach_bound(0, permission));
+            return Ok(Some(result.unwrap()));
         }
         assert_eq!(service, ALIAS);
         let previous = (call.arguments().len() == 2).then_some(1);
@@ -446,6 +466,52 @@ pub fn restore_mirrors(checkpoint: &Checkpoint, data: &[u8]) {
         ))
         .unwrap();
         assert_eq!(run(branch.execute(&probe)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Compare a restored memory owner's grants with those of the live realm.
+///
+/// # Panics
+/// Fails if either realm loses its shared prefix or refuses private retirement.
+pub fn check_mirror_grants() {
+    let host = Services::default();
+    let policy = Policy::permissive();
+    let live = Realm::new(&host, &policy);
+    for (name, arity, service) in [
+        ("alias", 1, ALIAS),
+        ("initialize", 2, INITIALIZE),
+        ("protect", 1, PROTECT),
+    ] {
+        run(live.install(None, name, HostBinding::Function { arity, service })).unwrap();
+    }
+    for setup in [
+        include_str!("mirrors.raw.js"),
+        include_str!("cases/pair_private.js"),
+    ] {
+        assert_eq!(
+            run(live.execute(&script(setup))).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = live.snapshot(&mut out).unwrap();
+    let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+    let probe = script(include_str!("cases/mirror_grants.js"));
+    // Grant the host operations afresh in both branches.
+    for (state, realm) in [("live", live), ("restored", restored)] {
+        for (name, arity, service) in [
+            ("extend", 2, EXTEND),
+            ("sameView", 1, SAME_VIEW),
+            ("retire", 1, RETIRE),
+        ] {
+            run(realm.install(None, name, HostBinding::Function { arity, service })).unwrap();
+        }
+        let result = run(realm.execute(&probe));
+        assert!(
+            matches!(result, Ok(Value::Boolean(true))),
+            "{state} {result:?}"
+        );
     }
 }
 
