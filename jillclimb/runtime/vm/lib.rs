@@ -1130,6 +1130,37 @@ impl<'h, H: Runtime> Realm<'h, H> {
         Ok(Some(read(bytes, start..end)))
     }
 
+    /// Request a metered collection before a long idle period. Returns
+    /// false without tracing if there are ready jobs, a collection blocker,
+    /// no large heap buffer or insufficient scratch credit. A collection
+    /// can invalidate unretained handles even if neither buffer shrinks.
+    pub async fn collect_idle(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let e = &mut state.execution;
+        e.budget.check(self.host)?;
+        if e.jobs.ready() != 0
+            || !e.heap.as_deref().is_some_and(Heap::large_arena)
+            || !self.can_collect(&e.suspensions, &mut e.budget)?
+        {
+            return Ok(false);
+        }
+        let (mut stores, budget) = state.collector();
+        if let jillclimb_policy::Limit::Finite(limit) = budget.policy().limit(Resource::MemoryBytes)
+        {
+            let (_, _, scratch) = stores.size().map_err(Fault::widen)?;
+            if scratch > limit.saturating_sub(budget.used(Resource::MemoryBytes)) {
+                return Ok(false);
+            }
+        }
+        let mut output = Value::Undefined;
+        pin!(stores.automatic(self, Boundary::Idle(budget, &mut output), changes)).await?;
+        lease.publish().map_err(Stop::fault)?;
+        Ok(true)
+    }
+
     /// Inspect the head of the ready job queue without consuming it or
     /// running guest code. An import still needs its loader. This excludes
     /// dormant reactions, remote notifications and timers.
@@ -3788,7 +3819,7 @@ impl<H: Runtime> State<H> {
         let (mut stores, budget) = self.collector();
         let mut output = Value::Undefined;
         stores.collect(realm, &mut Boundary::Idle(budget, &mut output), changes)?;
-        Ok(())
+        stores.reset_threshold(budget)
     }
 }
 
@@ -3919,7 +3950,16 @@ impl<H: Runtime> Collector<'_, H> {
             Err(Fault::Cancelled) => return Err(boundary.budget().cancel().fault()),
             result => result?,
         };
-        pin!(boundary.budget().charge_fuel(realm.host, work)).await
+        pin!(boundary.budget().charge_fuel(realm.host, work)).await?;
+        // Keep spare capacity during a running turn. At idle, release
+        // scratch before admitting replacements and recomputing pressure.
+        if matches!(boundary, Boundary::Idle(..))
+            && let Some(heap) = self.heap.as_deref_mut()
+            && heap.large_arena()
+        {
+            pin!(heap.trim(realm.host, boundary.budget())).await?;
+        }
+        self.reset_threshold(boundary.budget())
     }
 
     fn collect(
@@ -3930,14 +3970,6 @@ impl<H: Runtime> Collector<'_, H> {
     ) -> Result<usize, Fault<H::Error>> {
         let (lengths, count, bytes) = self.size().map_err(Fault::widen)?;
         if self.empty(realm, count) {
-            *self.threshold = gc_limit(
-                self.heap.as_deref(),
-                self.integers,
-                self.environments,
-                self.collections,
-                boundary.budget(),
-            )
-            .map_err(Fault::widen)?;
             return Ok(0);
         }
         let (budget, mut active) = boundary.split();
@@ -3962,15 +3994,19 @@ impl<H: Runtime> Collector<'_, H> {
         guard.shrink(bytes)?;
         drop(guard);
         result.map_err(Fault::widen)?;
+        Ok(work)
+    }
+
+    fn reset_threshold(&mut self, budget: &Budget) -> Result<(), Fault<H::Error>> {
         *self.threshold = gc_limit(
             self.heap.as_deref(),
             self.integers,
             self.environments,
             self.collections,
-            boundary.budget(),
+            budget,
         )
         .map_err(Fault::widen)?;
-        Ok(work)
+        Ok(())
     }
 
     fn trace(

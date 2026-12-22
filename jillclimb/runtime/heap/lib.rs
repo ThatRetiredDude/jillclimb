@@ -65,6 +65,10 @@ pub use jillclimb_string_index::declared_units;
 pub const INTL_FALLBACK: &str = "IntlLegacyConstructedSymbol";
 
 pub const LAST_INDEX: &[u8; 9] = b"lastIndex";
+// Leave room to regrow and avoid replacing modest buffers.
+const MIN_TRIM_BYTES: usize = 1 << 20;
+const TRIM_RATIO: usize = 4;
+const TRIM_HEADROOM: usize = 2;
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 const STRING_CHUNK: usize = 256;
 
@@ -411,6 +415,63 @@ impl<H: HeapHost> Heap<H> {
         self.forget_empty_payer();
         guard.keep();
         drop(fresh);
+        budget.check(host)
+    }
+
+    /// Can either buffer meet the minimum saving for a trim?
+    pub const fn large_arena(&self) -> bool {
+        self.slots.capacity() >= MIN_TRIM_BYTES.div_ceil(size_of::<HeapSlot>())
+            || self.units.capacity() >= MIN_TRIM_BYTES.div_ceil(size_of::<u16>())
+    }
+
+    /// Retire excess capacity after compaction. Each swap is independent.
+    /// A tight peak budget can admit one replacement even if both won't fit.
+    pub async fn trim(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        if self.floor.is_some() || self.cursor.replacements != 0 || self.has_work() {
+            return Err(Fault::InvalidState);
+        }
+        self.check_payer(budget)?;
+        for arena in [Arena::Slots, Arena::Units] {
+            let (slots, units, old) = match arena {
+                Arena::Slots => {
+                    let count = self.slots.capacity();
+                    let Some(target) = trim_target::<HeapSlot>(count, self.cursor.slots, budget)
+                    else {
+                        continue;
+                    };
+                    (target, 0, byte_size(count, 0)?)
+                }
+                Arena::Units => {
+                    let count = self.units.capacity();
+                    let Some(target) = trim_target::<u16>(count, self.cursor.units, budget) else {
+                        continue;
+                    };
+                    (0, target, byte_size(0, count)?)
+                }
+            };
+            let mut guard = budget
+                .reserve_live(host, live::MemoryBytes, 0)
+                .map_err(Stop::fault)?;
+            let result = pin!(self.replacement(host, &mut guard, slots, units)).await;
+            let fresh = match result {
+                Ok(fresh) => fresh,
+                // Only the storage request can return a host error. Drop
+                // it before checking for cancellation during cleanup.
+                Err(Fault::Host(error)) => {
+                    drop(error);
+                    drop(guard);
+                    budget.check(host)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match arena {
+                Arena::Slots => guard.replace_storage(&mut self.slots, fresh.slots, old)?,
+                Arena::Units => guard.replace_storage(&mut self.units, fresh.units, old)?,
+            }
+            self.forget_empty_payer();
+            budget.check(host)?;
+        }
         budget.check(host)
     }
 
@@ -17999,6 +18060,11 @@ struct Replacement<H: HeapHost> {
     units: Bound<H::StringUnits, u16>,
 }
 
+enum Arena {
+    Slots,
+    Units,
+}
+
 /// A zero count retains that buffer. Only replaced buffers contribute
 /// to the old charge released after both replacements are ready.
 struct GrowthPlan {
@@ -18939,6 +19005,25 @@ fn check_bigint<E>(value: Value, external: &impl Fn(ObjectKind) -> Result<(), E>
         external(ObjectKind::BigInt(id))?;
     }
     Ok(())
+}
+
+fn trim_target<T>(capacity: usize, live: usize, budget: &Budget) -> Option<usize> {
+    if capacity <= live.saturating_mul(TRIM_RATIO) {
+        return None;
+    }
+    let target = live.checked_mul(TRIM_HEADROOM)?;
+    if capacity.checked_sub(target)?.checked_mul(size_of::<T>())? < MIN_TRIM_BYTES {
+        return None;
+    }
+    let peak = budget
+        .used(Resource::MemoryBytes)
+        .checked_add(target.checked_mul(size_of::<T>())?)?;
+    if let Limit::Finite(limit) = budget.policy().limit(Resource::MemoryBytes)
+        && peak > limit
+    {
+        return None;
+    }
+    Some(target)
 }
 
 fn byte_size<E>(slots: usize, units: usize) -> Result<usize, Fault<E>> {

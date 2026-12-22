@@ -16336,3 +16336,126 @@ fn restored_array_refill() {
     let spent = refill(&mut heap, &mut budget);
     assert_eq!(refill(&mut restored, &mut resumed), spent);
 }
+
+/// Admission counts the old and new buffer. A skipped slot swap does not
+/// prevent trimming UTF-16 and retrying later with the released credit.
+#[test]
+fn trim_peak() {
+    const WIDTH: usize = size_of::<HeapSlot>();
+    const SLOTS: usize = 1 << 15;
+    const UNITS: usize = 1 << 20;
+    const OLD: usize = SLOTS * WIDTH + UNITS * 2;
+    for (spare, refuse) in [
+        (0, false),
+        (8, false),
+        (2 * WIDTH, false),
+        (2 * WIDTH, true),
+    ] {
+        let host = Provider::default();
+        let mut policy = Policy::permissive();
+        policy.set(Resource::MemoryBytes, Limit::Finite(OLD + spare));
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, SLOTS, UNITS)).unwrap();
+        let name = heap.intern(&host, &mut budget, &[0xd800, 0]).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        if refuse {
+            *host.slots.lock().unwrap() = Request::Refuse;
+        }
+        finish(heap.trim(&host, &mut budget)).unwrap();
+        if spare == 0 {
+            assert_eq!(budget.used(Resource::MemoryBytes), OLD);
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+        } else {
+            if spare == 8 || refuse {
+                *host.slots.lock().unwrap() = Request::Ready;
+                assert_eq!(budget.used(Resource::MemoryBytes), SLOTS * WIDTH + 8);
+            }
+            finish(heap.trim(&host, &mut budget)).unwrap();
+            assert_eq!(budget.used(Resource::MemoryBytes), 2 * WIDTH + 8);
+            assert_eq!(budget.used(Resource::Fuel), fuel + 3);
+        }
+        assert_eq!(heap.string(name).unwrap(), [0xd800, 0]);
+    }
+}
+
+/// Malformed, abandoned and cancelled swaps keep the old charge
+/// and its handles. Only an admitted replacement can retire a buffer.
+#[test]
+fn trim_failure() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 1 << 15, 0)).unwrap();
+    let id = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let old = budget.used(Resource::MemoryBytes);
+    *host.slots.lock().unwrap() = Request::Short;
+    assert_eq!(finish(heap.trim(&host, &mut budget)), Err(Fault::Capacity));
+    *host.slots.lock().unwrap() = Request::Delay;
+    for cancel in [false, true] {
+        {
+            let mut task = pin!(heap.trim(&host, &mut budget));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(host.live.load(Relaxed), 2);
+            if cancel {
+                host.cancelled.store(true, Relaxed);
+                assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+            }
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), old);
+        assert_eq!(host.live.load(Relaxed), 1);
+        assert_eq!(heap.kind(id), Ok(ObjectKind::Ordinary));
+    }
+    assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+}
+
+/// Empty arenas can be retired without a new request. Keep small slack.
+#[test]
+fn trim_empty() {
+    const UNITS: usize = 1 << 19;
+    for count in [UNITS - 1, UNITS] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&Policy::permissive());
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 0, count)).unwrap();
+        *host.units.lock().unwrap() = Request::Refuse;
+        finish(heap.trim(&host, &mut budget)).unwrap();
+        let retained = usize::from(count < UNITS);
+        assert_eq!(budget.used(Resource::MemoryBytes), retained * count * 2);
+        assert_eq!(host.live.load(Relaxed), retained);
+    }
+}
+
+/// A fuel wait partway through a prefix copy keeps both buffers live.
+/// Cancelling refunds the replacement and preserves work already charged.
+#[test]
+fn trim_copy_wait() {
+    let host = Provider::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(256));
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let units = [0xd800; 257];
+    let name = {
+        let mut setup = budget.host_setup();
+        finish(heap.reserve(&host, setup.budget(), 1, 1 << 20)).unwrap();
+        heap.intern(&host, setup.budget(), &units).unwrap()
+    };
+    budget.start_execution();
+    let old = budget.used(Resource::MemoryBytes);
+    {
+        let mut task = pin!(heap.trim(&host, &mut budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.live.load(Relaxed), 3);
+        host.cancelled.store(true, Relaxed);
+        assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+    }
+    assert_eq!(host.live.load(Relaxed), 2);
+    assert_eq!(heap.string(name).unwrap(), units);
+    assert_eq!(budget.used(Resource::MemoryBytes), old);
+    assert_eq!(budget.used(Resource::Fuel), 256);
+}

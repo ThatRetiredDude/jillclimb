@@ -5,7 +5,7 @@
 use std::collections::TryReserveError;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
@@ -21,6 +21,12 @@ macro_rules! storage {
         type HeapSlots = Vec<$element>;
 
         async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+            if let Some(largest) = &self.grow_only
+                && count < largest.fetch_max(count, Relaxed)
+            {
+                self.refused.store(true, Relaxed);
+                return Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err());
+            }
             poll_fn(|_| {
                 if self.pause.load(Relaxed) {
                     Poll::Pending
@@ -44,6 +50,8 @@ static SETUP: RealmSetup = RealmSetup::new(None, &[]);
 #[derive(Default)]
 struct Services {
     pause: AtomicBool,
+    grow_only: Option<AtomicUsize>,
+    refused: AtomicBool,
     cancelled: AtomicBool,
     revoked: AtomicBool,
     call_limit: Option<usize>,
@@ -1701,5 +1709,34 @@ fn collection_preserves_spent_capability_progress() {
             "saved={save}"
         );
         assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// Refusing a smaller buffer after a native callback preserves the guest
+/// result or exception and leaves its single write visible to the next turn.
+#[test]
+fn refused_idle_trim() {
+    for throws in [false, true] {
+        let host = Services {
+            grow_only: Some(AtomicUsize::new(0)),
+            ..Services::default()
+        };
+        let realm = Realm::new(&host, &Policy::permissive());
+        let callee = eval_object(&realm, include_str!("cases/refuse_trim.js"));
+        let result = run(realm.call(
+            callee,
+            ValueHandle::Undefined,
+            &[ValueHandle::Boolean(throws)],
+        ));
+        assert!(host.refused.load(Relaxed));
+        if throws {
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Exception(ValueHandle::Number(16000.0)))
+            ));
+        } else {
+            assert_eq!(result.unwrap(), ValueHandle::Boolean(true));
+        }
+        check(&realm, include_str!("cases/trim_write.js"));
     }
 }

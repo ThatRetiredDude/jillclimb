@@ -27,6 +27,63 @@ fn bounded_script() {
     assert!(realm.used(Resource::MemoryBytes).unwrap() <= 2 * memory);
 }
 
+/// After a live peak the host can request GC once ready jobs drain.
+/// Both copies can settle the pending promise and regrow with identical fuel.
+#[test]
+fn temporary_rows() {
+    use jillclimb::{Limit, ValueHandle};
+
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, Limit::Finite(32 << 20));
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!("cases/temporary_rows.js"));
+    let wake = script(include_str!("cases/wake_rows.js"));
+    let realm = Realm::new(&Local, &policy);
+    let promise = run(realm.execute_owned_object(&setup)).unwrap().unwrap();
+    let before = realm.used(Resource::Fuel).unwrap();
+    assert!(!run(realm.collect_idle()).unwrap());
+    assert_eq!(realm.used(Resource::Fuel).unwrap(), before);
+    assert!(run(realm.run_next_job()).unwrap());
+    assert!(realm.used(Resource::MemoryBytes).unwrap() > 2 << 20);
+    let before = realm.used(Resource::Fuel).unwrap();
+    assert!(run(realm.collect_idle()).unwrap());
+    assert!(realm.used(Resource::Fuel).unwrap() > before);
+    let memory = realm.used(Resource::MemoryBytes).unwrap();
+    assert!(memory < 2 << 20, "{memory}");
+    let fuel = realm.used(Resource::Fuel).unwrap();
+    let mut output = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    let restored = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    let other = restored
+        .restored_object(checkpoint.object(promise.key()).unwrap())
+        .unwrap();
+    for (current, root) in [(&realm, &promise), (&restored, &other)] {
+        assert_eq!(current.used(Resource::MemoryBytes).unwrap(), memory);
+        assert_eq!(current.used(Resource::Fuel).unwrap(), fuel);
+        let result = || {
+            current
+                .promise_result(current.object_handle(root).unwrap())
+                .unwrap()
+        };
+        assert_eq!(result(), None);
+        run(current.execute(&wake)).unwrap();
+        while run(current.run_next_job()).unwrap() {}
+        assert_eq!(result(), Some(ValueHandle::Boolean(true)));
+    }
+    for resource in [Resource::MemoryBytes, Resource::Fuel] {
+        assert_eq!(
+            realm.used(resource).unwrap(),
+            restored.used(resource).unwrap()
+        );
+    }
+}
+
 /// Discard dead frames and dormant reactions. Keep private register
 /// references, queued jobs and the live suspended generator on restore.
 #[test]
