@@ -130,17 +130,31 @@ pub struct ParkedFrames<C, V, S> {
     slots: Metered<S>,
     rows: Rows,
     len: usize,
+    blocks: fn(&C) -> bool,
+    blockers: usize,
     slot: PhantomData<fn() -> Slot<C, V>>,
 }
 
 impl<C, V, S> ParkedFrames<C, V, S> {
     pub const fn new() -> Self {
+        Self::tracking(|_| false)
+    }
+
+    /// Classify a context when it enters or leaves the table. Failed
+    /// transfers must preserve both the frame and its blocker count.
+    pub const fn tracking(blocks: fn(&C) -> bool) -> Self {
         Self {
+            blocks,
+            blockers: 0,
             slots: Metered::empty(),
             rows: Rows::NONE,
             len: 0,
             slot: PhantomData,
         }
+    }
+
+    pub const fn blocked(&self) -> bool {
+        self.blockers != 0
     }
 
     pub const fn capacity(&self) -> usize {
@@ -162,28 +176,6 @@ where
     V: AsRef<[Value]>,
     S: AsRef<[Slot<C, V>]>,
 {
-    /// Check for a snapshot blocker without copying cursors, reading
-    /// register windows or charging the guest for the scan.
-    pub fn any_context<H>(
-        &self,
-        host: &H,
-        matches: impl Fn(&C) -> bool,
-    ) -> Result<bool, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
-        for (index, slot) in slots.iter().enumerate() {
-            if host.cancelled() {
-                return Err(Fault::Cancelled);
-            }
-            if matches(&slot.live(self.rows, index)?.context) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Snapshot access in deterministic table order.
     pub fn entry(&self, index: usize) -> Result<Saved<'_, C>, Fault<Infallible>> {
         self.laid_out(index).map(|(image, _)| image)
@@ -422,6 +414,10 @@ where
             context: saved.context,
             image,
         };
+        let blockers = self
+            .blockers
+            .checked_add(usize::from((self.blocks)(&entry.context)))
+            .ok_or(Fault::Overflow)?;
         let result = if let Some(capacity) = capacity {
             let slots = match pin!(Metered::extend(host, &mut memory, capacity, || {
                 host.suspension_provider().suspensions(capacity)
@@ -437,6 +433,7 @@ where
                 .map(|()| Metered::empty())
         };
         let retired = result.map_err(Fault::widen)?;
+        self.blockers = blockers;
         self.len = plan.len;
         memory.keep();
         Ok(retired)
@@ -582,12 +579,17 @@ where
         if entry.owner != owner {
             return Err(Fault::InvalidState);
         }
+        let blockers = self
+            .blockers
+            .checked_sub(usize::from((self.blocks)(&entry.context)))
+            .ok_or(Fault::InvalidState)?;
         let bytes = entry.retired_bytes(table_bytes)?;
         let done = transfer(entry, bytes)?;
         if let Some(slot) = moved {
             mem::swap(&mut slot.entry, &mut last.entry)
         }
         let image = last.entry.take().map(|entry| entry.image);
+        self.blockers = blockers;
         self.len = len;
         let slots = (len == 0).then(|| mem::replace(&mut self.slots, Metered::empty()));
         Ok(Removed { done, image, slots })
@@ -692,12 +694,16 @@ where
         }
         let table_bytes = size_of_val(slots);
         let mut len = 0usize;
+        let mut blockers = 0usize;
         for i in 0..self.len {
             gc.check_budget(budget)?;
             let id = u32::try_from(i).map_err(|_| Fault::Overflow)?;
             let slot = slots.get_mut(i).ok_or(Fault::Capacity)?;
             let frame = slot.live(rows, i)?;
             if gc.mapped(Space::Suspension, id)?.is_some() {
+                blockers = blockers
+                    .checked_add(usize::from((self.blocks)(&frame.context)))
+                    .ok_or(Fault::Overflow)?;
                 // The first pass withdrew the stamps. Move only the payload.
                 let entry = slot.entry.take();
                 slots.get_mut(len).ok_or(Fault::Capacity)?.entry = entry;
@@ -710,6 +716,7 @@ where
                 let frame = slot.entry.take();
                 if empty {
                     // Detach both owners before either host destructor runs.
+                    self.blockers = 0;
                     self.len = 0;
                     let table = mem::replace(&mut self.slots, Metered::empty());
                     drop((frame, table));
@@ -720,6 +727,7 @@ where
             }
         }
         self.rows = rows;
+        self.blockers = blockers;
         self.len = len;
         Ok(())
     }
@@ -792,6 +800,7 @@ where
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
         reader: &D,
+        blocks: fn(&C) -> bool,
         admit: impl Fn(
             &mut Decoder<'_, H, R>,
             &Self,
@@ -816,7 +825,7 @@ where
             mut frames,
         } = match Self::admit_table::<H, R, D::PreviousContext>(host, budget, input) {
             Ok(Some(table)) => table,
-            Ok(None) => return Ok(Self::new()),
+            Ok(None) => return Ok(Self::tracking(blocks)),
             Err(error) => return Err(error),
         };
         let (mut slots, mut memory) =
@@ -833,6 +842,8 @@ where
             return Err(error.widen().into());
         }
         let mut staged = Self {
+            blocks,
+            blockers: 0,
             slots,
             rows,
             len: 0,
@@ -925,7 +936,12 @@ where
             context,
             image: entry.image,
         };
+        let blockers = self
+            .blockers
+            .checked_add(usize::from((self.blocks)(&entry.context)))
+            .ok_or(Fault::Overflow)?;
         self.append(entry, poll).map_err(Fault::widen)?;
+        self.blockers = blockers;
         Ok(())
     }
 

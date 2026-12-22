@@ -2,9 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb::{CompileOptions, Policy, Realm, Resource, Value, compile};
+use jillclimb::{
+    CompileOptions, Goal, Limit, Policy, Realm, Resource, Value, ValueHandle, compile,
+};
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+const ROW_MEMORY: Limit = Limit::Finite(8 * 1024 * 1024);
 
 /// Reusing a fixed working set bounds memory even in one evaluation,
 /// while borrowed arguments and a partly built spread list retain their alias.
@@ -58,7 +62,7 @@ fn parked_frames_and_jobs() {
 /// suspended generator reachable through VM collection and snapshot restore.
 #[test]
 fn owned_bound_generator() {
-    use jillclimb::{ExecutionError, Fault, ValueHandle};
+    use jillclimb::{ExecutionError, Fault};
 
     let policy = Policy::permissive();
     let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
@@ -105,5 +109,112 @@ fn owned_bound_generator() {
     assert_eq!(
         realm.used(Resource::Fuel).unwrap(),
         copy.used(Resource::Fuel).unwrap()
+    );
+}
+
+/// A standalone module stays within the quota before returning or first
+/// suspending. Discarded code and scope slots precede the module's own.
+#[test]
+fn bounded_module() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, ROW_MEMORY);
+    let program = |text, goal| {
+        let options = CompileOptions {
+            goal,
+            strict: false,
+        };
+        run(compile(&Local, text, options, &policy)).unwrap()
+    };
+    for (text, asynchronous) in [
+        (include_str!("cases/module_turn.js"), false),
+        (include_str!("cases/await_module.js"), true),
+    ] {
+        let realm = Realm::new(&Local, &policy);
+        for setup in [
+            include_str!("cases/replace_rows.js"),
+            include_str!("cases/discarded_scope.js"),
+        ] {
+            run(realm.execute(&program(setup, Goal::Script))).unwrap();
+        }
+        let module = program(text, Goal::Module);
+        if asynchronous {
+            let promise = run(realm.execute_owned_object(&module)).unwrap().unwrap();
+            let result = || {
+                let handle = realm.object_handle(&promise).unwrap();
+                realm.promise_result(handle).unwrap()
+            };
+            assert_eq!(result(), None);
+            while run(realm.run_next_job()).unwrap() {}
+            assert_eq!(result(), Some(ValueHandle::Undefined));
+        } else {
+            assert_eq!(run(realm.execute(&module)).unwrap(), Value::Undefined);
+        }
+    }
+}
+
+/// An await job and a queued reaction each collect without advancing the
+/// queue, and settle the same module after a snapshot round trip.
+#[test]
+fn bounded_jobs() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, ROW_MEMORY);
+    let realm = Realm::new(&Local, &policy);
+    let program = |text, goal| {
+        let options = CompileOptions {
+            goal,
+            strict: false,
+        };
+        run(compile(&Local, text, options, &policy)).unwrap()
+    };
+    let setup = program(include_str!("cases/replace_rows.js"), Goal::Script);
+    run(realm.execute(&setup)).unwrap();
+    let module = program(include_str!("cases/job_turn.js"), Goal::Module);
+    let promise = run(realm.execute_owned_object(&module)).unwrap().unwrap();
+    let mut output = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    let restored = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    let other = restored
+        .restored_object(checkpoint.object(promise.key()).unwrap())
+        .unwrap();
+    for (current, root) in [(&realm, &promise), (&restored, &other)] {
+        let result = || {
+            let handle = current.object_handle(root).unwrap();
+            current.promise_result(handle).unwrap()
+        };
+        assert_eq!(result(), None);
+        while run(current.run_next_job()).unwrap() {}
+        assert_eq!(result(), Some(ValueHandle::Undefined));
+    }
+    assert_eq!(
+        realm.used(Resource::Fuel).unwrap(),
+        restored.used(Resource::Fuel).unwrap()
+    );
+}
+
+/// The host's rooted callee and its guest argument keep their identity
+/// while temporary handles expire during a single call.
+#[test]
+fn bounded_host_call() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, ROW_MEMORY);
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute(&script(include_str!("cases/discarded_scope.js")))).unwrap();
+    let method = run(realm.execute_owned_object(&script(include_str!("cases/replace_rows.js"))))
+        .unwrap()
+        .unwrap();
+    let borrowed = realm.object_handle(&method).unwrap();
+    let input = ValueHandle::Object(borrowed);
+    let result = run(realm.call_object(&method, input, &[input])).unwrap();
+    assert!(!realm.owns_object(borrowed));
+    assert_eq!(
+        result,
+        ValueHandle::Object(realm.object_handle(&method).unwrap())
     );
 }

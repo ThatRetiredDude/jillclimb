@@ -339,6 +339,31 @@ impl Native {
         }
     }
 
+    /// Only promise reaction jobs expose all native roots while a guest runs.
+    pub const fn is_reaction(&self) -> bool {
+        matches!(&self.0, NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Job(..),
+            resume: Some(Resume::Method(Method::Promise(next))),
+        }) if next.is_handler())
+    }
+
+    pub fn gc_reaction(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        let NativeFrame::Bound(Bound {
+            origin: NativeOrigin::Job(realm, dispatch),
+            resume: Some(Resume::Method(Method::Promise(next))),
+        }) = &mut self.0
+        else {
+            return Err(Fault::Unsupported);
+        };
+        next.gc_handler(gc)?;
+        *realm = RealmId::new(gc.index(jillclimb_gc::Space::Heap, realm.index())?);
+        let (JobDispatch::Continuation(source) | JobDispatch::Call(source)) = dispatch;
+        if let Some(source) = source {
+            source.gc(gc)?;
+        }
+        Ok(())
+    }
+
     /// Discard only continuations that have finished all observable work.
     /// Tail calls and admitted job calls can pass through bound functions and proxies.
     fn forwarding(&self) -> Option<(Option<Register>, Tail)> {

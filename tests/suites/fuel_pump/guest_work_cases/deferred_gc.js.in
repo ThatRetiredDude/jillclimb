@@ -1,0 +1,21 @@
+// Keep generator frames parked through the job and its final collection.
+function* parked() {{ yield 1; }}
+globalThis.kept = [];
+for (let i = 0; i < {parked}; ++i) {{
+  const iterator = parked();
+  iterator.next();
+  kept.push(iterator);
+}}
+await 0;
+let calls = 0;
+function helper() {{ ++calls; }}
+// This native constructor blocks collection until the executor returns.
+new Promise(resolve => {{
+  const ring = [];
+  for (let i = 0; i < 3000; ++i) ring[i & 7] = {{ x:i, y:i+1 }};
+  for (let i = 0; i < {helpers}; ++i) helper();
+  if (ring[7].x !== 2999) throw Error("lost row");
+  resolve();
+}});
+if (calls !== {helpers} || kept.length !== {parked}) throw Error("lost effect");
+write(calls);

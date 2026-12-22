@@ -45,6 +45,7 @@ interpreter_library(
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/function_source",
         "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/guest_realm",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/host_roots",

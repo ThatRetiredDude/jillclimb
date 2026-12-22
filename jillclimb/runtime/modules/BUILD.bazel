@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/runtime/cursor",
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/policy",

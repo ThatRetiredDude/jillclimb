@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/proxy_trap",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",

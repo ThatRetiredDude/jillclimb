@@ -436,7 +436,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         self.collection_blocker(&state.execution.suspensions)
     }
 
-    /// An executing guest owns cancellation seen during the scan, even
+    /// An executing guest owns cancellation seen during preflight, even
     /// when it prevents collection from starting.
     fn can_collect(
         &self,
@@ -463,7 +463,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if self.agent.as_ref().is_some_and(Agent::occupied) {
             return Ok(Some(SnapshotBlocker::ExternalWait));
         }
-        if suspensions.any_context(self.host, Activation::disposing)? {
+        if suspensions.blocked() {
             return Ok(Some(SnapshotBlocker::Disposal));
         }
         Ok(None)
@@ -1680,7 +1680,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
             } else {
                 result = pin!(self.drive(
                     &mut state.execution,
-                    ActiveGraph::Realm(&mut state.modules),
+                    // Even an unregistered graph retains instances in link scratch.
+                    ActiveGraph::Nested(state.modules.nested_jobs()),
                     Entry::Module(instance),
                     changes
                 ))
@@ -2425,7 +2426,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         &self,
         state: &mut Execution<H>,
         mut graph: ActiveGraph<'_, H>,
-        entry: Entry<'_>,
+        mut entry: Entry<'_>,
         changes: &Changes,
         mut trace: Option<&mut ExceptionTrace<'_>>,
     ) -> Result<Value, ExecutionError<H::Error>> {
@@ -2482,26 +2483,24 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     break fault;
                 }
             }
-            // The graph loader can hold private indices. Compact a running
-            // script only when its complete module table is available.
-            let mut can_collect = matches!(flow, Flow::Run) && root.is_some() && staged.is_empty();
-            if can_collect
-                && let Some(script) = root
-                && match stores.collection_due(stack.budget()) {
-                    Ok(due) => due,
-                    Err(fault) => break fault,
-                }
+            // A loader walk retains private indices outside the realm tables.
+            let mut can_collect = false;
+            if matches!(flow, Flow::Run)
+                && staged.is_empty()
+                && let ActiveGraph::Realm(modules) = &mut graph
             {
-                let ActiveGraph::Realm(modules) = &mut graph else {
-                    break Fault::InvalidState;
-                };
-                can_collect =
-                    match pin!(stores.collect_script(self, &mut stack, script, modules, changes))
-                        .await
+                can_collect = match stores.collection_due(stack.budget()) {
+                    Ok(false) => true,
+                    Ok(true) => match pin!(
+                        stores.collect_guest(self, &mut stack, &mut entry, modules, changes)
+                    )
+                    .await
                     {
                         Ok(collected) => collected,
                         Err(fault) => break fault,
-                    };
+                    },
+                    Err(fault) => break fault,
+                };
             }
             // Dispatch and suspension can pop the issuing frame. Transparent
             // native calls leave their defining caller on the stack.
@@ -3188,7 +3187,7 @@ impl<H: Runtime> State<H> {
                 environments: Environments::<H>::new(),
                 programs: Programs::new(),
                 jobs: OwnedJobs::new(),
-                suspensions: Suspensions::<H, Activation>::new(),
+                suspensions: Suspensions::<H, Activation>::tracking(Activation::disposing),
                 integers: BigInts::new(),
                 buffers: Buffers::new(),
                 collections: Collections::<H>::new(),
@@ -3798,44 +3797,54 @@ enum ActiveGraph<'a, H: Runtime> {
     Nested(Option<NestedJobs<'a>>),
 }
 
-enum Boundary<'a, 'b, H: Runtime> {
+enum Boundary<'a, 'b, 'c, H: Runtime> {
     Idle(&'a mut Budget, &'a mut Value),
-    Script(&'a mut Stack<'b, H, Activation>, &'a Program<&'a [u8]>),
+    Running(&'a mut Stack<'b, H, Activation>, &'a mut Entry<'c>),
 }
 
-impl<H: Runtime> Boundary<'_, '_, H> {
+impl<'c, H: Runtime> Boundary<'_, '_, 'c, H> {
     const fn budget(&mut self) -> &mut Budget {
         match self {
             Self::Idle(budget, _) => budget,
-            Self::Script(stack, _) => stack.budget(),
+            Self::Running(stack, _) => stack.budget(),
         }
     }
 
-    const fn split(&mut self) -> (&mut Budget, ActiveRoots<'_, H>) {
+    const fn split(&mut self) -> (&mut Budget, ActiveRoots<'_, 'c, H>) {
         match self {
             Self::Idle(budget, value) => (budget, ActiveRoots::Idle(value)),
-            Self::Script(stack, script) => {
+            Self::Running(stack, entry) => {
                 let (budget, frames) = stack.gc_frames();
-                (budget, ActiveRoots::Script(frames, script))
+                (budget, ActiveRoots::Running(frames, entry))
             }
         }
     }
 }
 
-enum ActiveRoots<'a, H: Runtime> {
+enum ActiveRoots<'a, 'c, H: Runtime> {
     Idle(&'a mut Value),
-    Script(StackRoots<'a, H, Activation>, &'a Program<&'a [u8]>),
+    Running(StackRoots<'a, H, Activation>, &'a mut Entry<'c>),
 }
 
-impl<H: Runtime> ActiveRoots<'_, H> {
+impl<H: Runtime> ActiveRoots<'_, '_, H> {
     fn trace(&mut self, programs: &Programs<H>, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
         match self {
             Self::Idle(value) => {
                 **value = gc.value(**value)?;
                 Ok(())
             }
-            Self::Script(stack, root) => {
-                jillclimb_activation_snapshot::gc_stack(stack, programs, Some(root), gc)
+            Self::Running(stack, entry) => {
+                let root = match entry {
+                    Entry::Script(program) => Some(*program),
+                    Entry::Module(instance) => {
+                        instance.gc(gc)?;
+                        None
+                    }
+                    // Setup has transferred these inputs to the stack. Finish
+                    // never reads the original call operands or adapter ID.
+                    Entry::Call(..) | Entry::Adapter(_) | Entry::Job => None,
+                };
+                jillclimb_activation_snapshot::gc_stack(stack, programs, root, gc)
             }
         }
     }
@@ -3890,7 +3899,7 @@ impl<H: Runtime> Collector<'_, H> {
     async fn automatic(
         &mut self,
         realm: &Realm<'_, H>,
-        mut boundary: Boundary<'_, '_, H>,
+        mut boundary: Boundary<'_, '_, '_, H>,
         changes: &Changes,
     ) -> Result<(), Fault<H::Error>> {
         let (_, count, bytes) = self.size().map_err(Fault::widen)?;
@@ -3916,7 +3925,7 @@ impl<H: Runtime> Collector<'_, H> {
     fn collect(
         &mut self,
         realm: &Realm<'_, H>,
-        boundary: &mut Boundary<'_, '_, H>,
+        boundary: &mut Boundary<'_, '_, '_, H>,
         changes: &Changes,
     ) -> Result<usize, Fault<H::Error>> {
         let (lengths, count, bytes) = self.size().map_err(Fault::widen)?;
@@ -3968,7 +3977,7 @@ impl<H: Runtime> Collector<'_, H> {
         &mut self,
         realm: &Realm<'_, H>,
         budget: &mut Budget,
-        active: &mut ActiveRoots<'_, H>,
+        active: &mut ActiveRoots<'_, '_, H>,
         gc: &mut Gc<'_, [(); 0]>,
         changes: &Changes,
     ) -> jillclimb_gc::Result {
@@ -4125,11 +4134,11 @@ impl<H: Runtime> Stores<'_, H> {
             >= *self.gc_threshold)
     }
 
-    async fn collect_script(
+    async fn collect_guest(
         &mut self,
         realm: &Realm<'_, H>,
         stack: &mut Stack<'_, H, Activation>,
-        script: &Program<&[u8]>,
+        entry: &mut Entry<'_>,
         modules: &mut Modules<H>,
         changes: &Changes,
     ) -> Result<bool, Fault<H::Error>> {
@@ -4139,7 +4148,10 @@ impl<H: Runtime> Stores<'_, H> {
             || self.heap.as_deref().is_some_and(Heap::has_work)
             || !realm.can_collect(self.suspensions, stack.budget())?
             || stack
-                .nearest(realm.host, |c| matches!(c, Activation::Native(_)))?
+                .nearest(
+                    realm.host,
+                    |c| matches!(c, Activation::Native(native) if !native.is_reaction()),
+                )?
                 .is_some()
         {
             return Ok(false);
@@ -4156,7 +4168,7 @@ impl<H: Runtime> Stores<'_, H> {
             modules,
             threshold: self.gc_threshold,
         };
-        pin!(collector.automatic(realm, Boundary::Script(stack, script), changes)).await?;
+        pin!(collector.automatic(realm, Boundary::Running(stack, entry), changes)).await?;
         Ok(true)
     }
 

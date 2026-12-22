@@ -148,6 +148,13 @@ impl Instance {
         })
     }
 
+    /// Module settlement still needs these coordinates after the last
+    /// guest frame returns or suspends.
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        self.code.0 = gc.index(jillclimb_gc::Space::Program, self.code.0)?;
+        self.scope.gc(gc)
+    }
+
     pub const fn code(self) -> CodeId {
         self.code
     }

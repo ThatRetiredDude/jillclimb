@@ -10321,6 +10321,14 @@ impl<T> PendingGetter<T> {
     }
 }
 
+impl PendingGetter<RealmId> {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.owner = HeapIdentity(gc.cursor_owner(self.owner.0)?);
+        self.state = RealmId::new(gc.index(Space::Heap, self.state.index())?);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ResourceOwner {
     arena: HeapIdentity,

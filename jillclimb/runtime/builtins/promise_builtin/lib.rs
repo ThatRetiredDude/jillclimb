@@ -38,6 +38,23 @@ impl Resume {
         matches!(self.next, Next::SettleElement)
     }
 
+    pub const fn is_handler(&self) -> bool {
+        matches!(self.next, Next::Handler(_))
+    }
+
+    /// A running reaction retains its issuing heap and any downstream
+    /// resolving functions until the guest returns or throws.
+    pub fn gc_handler(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        let Next::Handler(callbacks) = &mut self.next else {
+            return Err(Fault::Unsupported);
+        };
+        self.owner.gc(gc)?;
+        if let Some(pair) = callbacks {
+            pair.gc(gc)?;
+        }
+        Ok(())
+    }
+
     /// Await reactions have no user-supplied result capability.
     pub fn is_internal_handler<H>(&self, heap: &Heap<H>) -> Result<bool, Fault<H::Error>>
     where

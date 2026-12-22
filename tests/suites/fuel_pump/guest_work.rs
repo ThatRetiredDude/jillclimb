@@ -1294,3 +1294,88 @@ fn bounded_exception_frames() {
         assert!(!trace.truncated());
     }
 }
+
+// Extra helper calls in a deferred collection must not rescan unrelated parked frames.
+#[test]
+fn deferred_gc_after_await() {
+    fn exercise(parked: usize, helpers: usize, limit: Option<usize>) -> (usize, usize, usize) {
+        let host = Metered::default();
+        let mut policy = Policy::permissive();
+        let code = run(compile(
+            &host,
+            &format!(
+                include_str!("guest_work_cases/deferred_gc.js.in"),
+                parked = parked,
+                helpers = helpers
+            ),
+            CompileOptions {
+                goal: jillclimb::Goal::Module,
+                ..CompileOptions::default()
+            },
+            &policy,
+        ))
+        .unwrap();
+        if let Some(fuel) = limit {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+        }
+        let realm = Realm::new(&host, &policy);
+        run(realm.install(
+            None,
+            "write",
+            HostBinding::Function {
+                arity: 1,
+                service: WRITE,
+            },
+        ))
+        .unwrap();
+        let result = run(realm.execute_owned_object(&code)).unwrap().unwrap();
+        let initial = realm.used(Resource::Fuel).unwrap();
+        host.checks.store(0, Relaxed);
+        let mut pauses = 0;
+        while realm.has_ready_job().unwrap() {
+            let mut job = pin!(realm.run_next_job());
+            loop {
+                if let Poll::Ready(ready) = poll(job.as_mut()) {
+                    assert!(ready.unwrap());
+                    break;
+                }
+                let ticket = host.pump.request().unwrap();
+                let request = ticket.request();
+                assert_eq!(request.resource(), Resource::Fuel);
+                ticket.grant(request.minimum()).unwrap();
+                pauses += 1;
+            }
+        }
+        let checks = host.checks.load(Relaxed);
+        let spent = realm.used(Resource::Fuel).unwrap() - initial;
+        assert_eq!(
+            realm
+                .promise_result(realm.object_handle(&result).unwrap())
+                .unwrap(),
+            Some(ValueHandle::Undefined)
+        );
+        assert!(!realm.has_unhandled_rejection().unwrap());
+        assert_eq!(
+            *host.writes.lock().unwrap(),
+            [helpers.to_string().encode_utf16().collect::<Vec<_>>()]
+        );
+        assert_eq!(limit.is_some(), pauses > 0);
+        eprintln!("parked={parked} helpers={helpers} checks={checks} fuel={spent} pauses={pauses}");
+        (initial, spent, checks)
+    }
+    const PARKED: usize = 32;
+    let [flat, loaded] = [0, PARKED].map(|parked| {
+        let (_, f0, c0) = exercise(parked, 1, None);
+        let (start, f1, c1) = exercise(parked, 129, None);
+        if parked != 0 {
+            let (_, limited, _) = exercise(parked, 129, Some(start));
+            assert_eq!(limited, f1);
+        }
+        (f1 - f0, c1 - c0)
+    });
+    // Allow one extra pass across the parked frames, independent of calls.
+    assert!(
+        loaded.1 <= flat.1 + PARKED,
+        "flat {flat:?}, loaded {loaded:?}"
+    );
+}

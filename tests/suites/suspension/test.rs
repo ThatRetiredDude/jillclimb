@@ -408,7 +408,13 @@ fn failed_requests() {
                 for phase in 0..3 {
                     let host = Storage::default();
                     let mut budget = Budget::new(&policy);
-                    let mut store = Parked::new();
+                    // Only the frame being transferred blocks collection.
+                    let resuming = phase == 2;
+                    let mut store = Parked::tracking(if resuming {
+                        |&id| id == FIRST.index()
+                    } else {
+                        |&id| id == 3
+                    });
                     if phase != 0 {
                         run(store.restore(&host, &mut budget, image(FIRST))).unwrap()
                     }
@@ -418,22 +424,24 @@ fn failed_requests() {
                         Some((host.requests.load(SeqCst) + request, fail));
                     let bytes = stack.budget().used(Resource::MemoryBytes);
                     let parked = store.len();
-                    if phase == 2 {
+                    if resuming {
                         injected(&host, fail, store.resume(&host, &mut stack, FIRST));
                     } else {
                         injected(&host, fail, store.suspend(&host, &mut stack, SECOND));
                     }
                     assert_eq!(store.len(), parked);
+                    assert_eq!(store.blocked(), resuming);
                     assert_eq!(*stack.top().unwrap().context, 3);
                     assert_eq!(stack.budget().used(Resource::Frames), parked + 1);
                     assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
                     assert_eq!(host.state.live.load(SeqCst), bytes);
                     if !matches!(fail, Failure::Cancel) {
-                        if phase == 2 {
+                        if resuming {
                             run(store.resume(&host, &mut stack, FIRST)).unwrap()
                         } else {
                             run(store.suspend(&host, &mut stack, SECOND)).unwrap();
                         }
+                        assert_eq!(store.blocked(), !resuming);
                     }
                     drop(stack);
                     drop(store);
@@ -444,32 +452,24 @@ fn failed_requests() {
     }
 }
 
-/// Snapshot preflight borrows only the slot table and can stop between
-/// two parked frames without charging fuel or consuming either frame.
+/// Removing one blocker preserves the other, even when its row moves.
 #[test]
-fn inspect_parked_contexts() {
+fn parked_blockers() {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut store = Suspensions::<Storage, u32>::new();
+    let mut store = Parked::tracking(|_| true);
+    assert!(!store.blocked());
     for owner in [FIRST, SECOND] {
         run(store.restore(&host, &mut budget, image(owner))).unwrap();
     }
     let before = host.state.views.load(SeqCst);
-    assert!(
-        store
-            .any_context(&host, |&id| id == SECOND.index())
-            .unwrap()
-    );
-    assert_eq!(host.state.views.load(SeqCst), before + 1);
-    assert!(matches!(
-        store.any_context(&host, |_| {
-            host.state.cancelled.store(true, SeqCst);
-            false
-        }),
-        Err(Fault::Cancelled)
-    ));
-    assert_eq!(store.len(), 2);
+    assert!(store.blocked());
+    assert_eq!(host.state.views.load(SeqCst), before);
     assert_eq!(budget.used(Resource::Fuel), 0);
+    store.discard(&host, &mut budget, FIRST).unwrap();
+    assert!(store.blocked());
+    store.discard(&host, &mut budget, SECOND).unwrap();
+    assert!(!store.blocked());
 }
 
 /// Cancellation from any stable host slice view leaves the caller and
@@ -605,6 +605,7 @@ async fn decode(
         budget,
         input,
         &FrameCheck::Owner,
+        |&id| id == SECOND.index(),
         |input, _, saved| {
             input.check()?;
             let expected = image(saved.owner);
@@ -624,7 +625,7 @@ fn snapshot_table() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
-        let mut source = Parked::new();
+        let mut source = Parked::tracking(|&id| id == SECOND.index());
         let third = ObjectId::new(3);
         for id in [FIRST, SECOND, third] {
             run(source.restore(&host, &mut budget, image(id))).unwrap();
@@ -641,7 +642,9 @@ fn snapshot_table() {
         assert_eq!(packet(&host, &imported, &restored).0.0, saved.0);
         for (table, meter) in [(&mut source, &mut budget), (&mut restored, &mut imported)] {
             assert_eq!(table.entry(0).unwrap().owner, third);
+            assert!(table.blocked());
             table.discard(&host, meter, SECOND).unwrap();
+            assert!(!table.blocked());
             table.discard(&host, meter, third).unwrap();
         }
         for &resource in Resource::ALL {
@@ -949,6 +952,7 @@ fn variable_snapshot_windows() {
         &mut imported,
         &mut input,
         &FrameCheck::Plain,
+        |_| false,
         |_, _, saved| Ok(saved.context),
     ))
     .unwrap();
@@ -993,6 +997,7 @@ fn suspended_site_verification_is_transactional() {
                     &mut budget,
                     &mut input,
                     &FrameCheck::SecondWindow,
+                    |_| false,
                     |_, prefix, saved| {
                         assert_eq!(saved.owner, FIRST);
                         assert!(prefix.is_empty());
@@ -1037,6 +1042,7 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                     &mut budget,
                     &mut input,
                     &FrameCheck::PeakMemory(retained),
+                    |_| false,
                     |_, prefix, saved| {
                         if saved.owner == FIRST {
                             assert!(prefix.is_empty());
@@ -1160,6 +1166,7 @@ fn second_frame_preserves_first_error() {
                 &mut budget,
                 &mut input,
                 &FrameCheck::Owner,
+                |_| false,
                 |_, _, saved| {
                     assert_eq!(saved.owner, FIRST);
                     Ok(saved.context)
@@ -1781,6 +1788,39 @@ fn interrupted_relocation_retires_parked_frames() {
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
 }
 
+/// Only the surviving blocker counts after compaction moves it over a dead one.
+#[test]
+fn compaction_counts_surviving_blockers() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    const ORDINARY: ObjectId = ObjectId::new(3);
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut parked = Parked::tracking(|&id| id != ORDINARY.index());
+    for owner in [FIRST, SECOND, ORDINARY] {
+        run(parked.restore(&host, &mut budget, image(owner))).unwrap();
+    }
+    let mut scratch = [GcSlot::default(); 7];
+    let mut gc = Gc::new(&mut scratch, [4, 0, 0, 0, 0, 0, 0, 3], &|| false).unwrap();
+    let trace = parked.gc_trace(&mut gc, |_| None).unwrap();
+    gc.object(SECOND).unwrap();
+    gc.object(ORDINARY).unwrap();
+    while let Some((space, id)) = gc.pop().unwrap() {
+        if space == Space::Suspension {
+            trace.visit(id, &mut gc, |_, _| Ok(())).unwrap();
+        }
+    }
+    gc.plan().unwrap();
+    let survivor = gc.object(SECOND).unwrap();
+    trace
+        .compact(&mut gc, &mut budget, |_, _, _| Ok(()))
+        .unwrap();
+    assert_eq!(parked.len(), 2);
+    assert!(parked.blocked());
+    parked.discard(&host, &mut budget, survivor).unwrap();
+    assert!(!parked.blocked());
+}
+
 /// The last dead image and its table retire before a destructor can unwind
 /// or request a stop. Neither charge may outlive the parked storage.
 #[test]
@@ -1791,7 +1831,7 @@ fn collected_frames_commit_before_storage_retires() {
     for unwind in [false, true] {
         let host = Storage::default();
         let mut budget = Budget::new(&Policy::default());
-        let mut parked = Parked::new();
+        let mut parked = Parked::tracking(|_| true);
         run(parked.restore(&host, &mut budget, image(FIRST))).unwrap();
         let mut scratch = [GcSlot::default(); 3];
         let stop = || host.cancelled();
@@ -1811,6 +1851,7 @@ fn collected_frames_commit_before_storage_retires() {
             assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
         }
         assert!(parked.is_empty());
+        assert!(!parked.blocked());
         assert_eq!(budget.used(Resource::Frames), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(host.state.live.load(SeqCst), 0);

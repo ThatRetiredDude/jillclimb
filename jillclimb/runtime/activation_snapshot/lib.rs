@@ -157,9 +157,14 @@ where
         H: SuspensionAccess<Activation, StackError = <H as Host>::Error>,
         R: Reader,
     {
-        ParkedFrames::read_snapshot(host, budget, input, self, |input, _, saved| {
-            self.admit_values(input, saved)
-        })
+        ParkedFrames::read_snapshot(
+            host,
+            budget,
+            input,
+            self,
+            Activation::disposing,
+            |input, _, saved| self.admit_values(input, saved),
+        )
     }
 
     async fn read_frames<R>(
@@ -734,7 +739,7 @@ where
     })
 }
 
-/// Only collect at a guest instruction boundary with no native callers.
+/// Trace guest frames and reaction jobs at an instruction boundary.
 pub fn gc_stack<H>(
     stack: &mut jillclimb_frames::StackRoots<'_, H, Activation>,
     programs: &Programs<H>,
@@ -750,8 +755,14 @@ where
             gc.check()?;
             *value = gc.value(*value)?;
         }
-        let Activation::Guest(cursor) = context else {
-            return Err(Fault::Unsupported);
+        let cursor = match context {
+            Activation::Guest(cursor) => cursor,
+            Activation::Native(native) => {
+                if !regs.is_empty() {
+                    return Err(Fault::InvalidState);
+                }
+                return native.gc_reaction(gc);
+            }
         };
         let regs = if gc.marking() {
             Registers::Mark(regs)

@@ -1,0 +1,4 @@
+(() => {
+  const local = {};
+  return () => local;
+})();

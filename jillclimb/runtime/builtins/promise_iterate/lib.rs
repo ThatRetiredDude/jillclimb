@@ -43,6 +43,10 @@ impl Origin {
         heap.suspend_getter(heap.realm()).map(Self)
     }
 
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        self.0.gc(gc)
+    }
+
     pub fn enter<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
