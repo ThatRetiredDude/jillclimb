@@ -41,6 +41,7 @@ pub use jillclimb_extension::{
     PendingPromise, PromiseKeys, PropertyKeyHandle, RealmIntrinsic, RealmSetup, RetainedInput,
     ScriptEvaluation, SharedArgument, SharedRequest,
 };
+pub use jillclimb_extension::{DispatchMirror, MirrorKey, ServiceMirror};
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
 };

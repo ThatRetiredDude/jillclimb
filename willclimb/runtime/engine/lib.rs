@@ -658,6 +658,29 @@ mod handles {
         }
     }
 
+    /// A missing name permits fallback. A failed lookup never does.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ExportError {
+        Missing,
+        WrongKind,
+        Runtime(Error),
+    }
+
+    impl From<ExportError> for Error {
+        fn from(error: ExportError) -> Self {
+            match error {
+                ExportError::Missing | ExportError::WrongKind => Self::Argument,
+                ExportError::Runtime(error) => error,
+            }
+        }
+    }
+
+    /// Only absence can select another provider through optional lookup.
+    /// A present result must be handled before a grant is usable.
+    /// Forwarded exceptions must come from the store receiving the import.
+    /// A foreign exception fails the link with `Error::Argument`.
+    pub type ImportResolution<'link> = Option<Result<ImportGrant<'link>, Error>>;
+
     /// A host import decision bound to the issuing store.
     #[derive(Clone, Copy)]
     pub struct ImportGrant<'link> {
@@ -695,17 +718,21 @@ mod handles {
 
     impl<'a, H: Host> Store<'a, H> {
         /// Resolve a callable export without losing its store of origin.
-        pub fn entry(&self, instance: Instance, name: &str) -> Option<CallEntry> {
+        pub fn entry(&self, instance: Instance, name: &str) -> Result<CallEntry, ExportError> {
             self.named(instance, name, super::Extern::func)
         }
 
         /// Resolve a tag export without losing its store of origin.
-        pub fn tag_entry(&self, instance: Instance, name: &str) -> Option<TagEntry> {
+        pub fn tag_entry(&self, instance: Instance, name: &str) -> Result<TagEntry, ExportError> {
             self.named(instance, name, super::Extern::tag)
         }
 
         /// Resolve a memory export without losing its store of origin.
-        pub fn memory_entry(&self, instance: Instance, name: &str) -> Option<MemoryEntry> {
+        pub fn memory_entry(
+            &self,
+            instance: Instance,
+            name: &str,
+        ) -> Result<MemoryEntry, ExportError> {
             self.named(instance, name, super::Extern::memory)
         }
 
@@ -725,12 +752,20 @@ mod handles {
         }
 
         /// Resolve a global export without losing its store of origin.
-        pub fn global_entry(&self, instance: Instance, name: &str) -> Option<GlobalEntry> {
+        pub fn global_entry(
+            &self,
+            instance: Instance,
+            name: &str,
+        ) -> Result<GlobalEntry, ExportError> {
             self.named(instance, name, super::Extern::global)
         }
 
         /// Resolve a table export without losing its store of origin.
-        pub fn table_entry(&self, instance: Instance, name: &str) -> Option<TableEntry> {
+        pub fn table_entry(
+            &self,
+            instance: Instance,
+            name: &str,
+        ) -> Result<TableEntry, ExportError> {
             self.named(instance, name, super::Extern::table)
         }
 
@@ -739,9 +774,9 @@ mod handles {
             instance: Instance,
             name: &str,
             kind: impl FnOnce(super::Extern) -> Option<A>,
-        ) -> Option<Entry<A>> {
-            let address = kind(self.export(instance, name)?)?;
-            Some(Entry {
+        ) -> Result<Entry<A>, ExportError> {
+            let address = kind(self.export(instance, name)?).ok_or(ExportError::WrongKind)?;
+            Ok(Entry {
                 store: instance.store,
                 address,
             })
@@ -756,37 +791,42 @@ mod handles {
 
         /// Grant one named export. The grant can be cached across links
         /// in this store. Restore requires a new grant in the new store.
-        pub fn grant_export(&self, instance: Instance, name: &str) -> Option<ImportGrant<'static>> {
-            self.issue_grant(Source::Granted(Binding::Store(
-                self.export(instance, name)?,
-            )))
+        pub fn grant_export(&self, instance: Instance, name: &str) -> ImportResolution<'static> {
+            let export = self
+                .resolve_export(instance, Selector::Name(name))
+                .transpose()?;
+            Some(
+                export
+                    .and_then(|address| self.issue_grant(Source::Granted(Binding::Store(address)))),
+            )
         }
 
         /// Grant a global, including one created without a named export.
-        pub fn grant_global(&self, entry: GlobalEntry) -> Option<ImportGrant<'static>> {
-            let address = self.select(entry).ok()?;
-            self.issue_grant(Source::Granted(Binding::Store(super::Extern::Global(
-                address,
-            ))))
+        pub fn grant_global(&self, entry: GlobalEntry) -> ImportResolution<'static> {
+            Some(self.select(entry).and_then(|address| {
+                self.issue_grant(Source::Granted(Binding::Store(super::Extern::Global(
+                    address,
+                ))))
+            }))
         }
 
         /// Grant a new host function under the import's declared type.
-        pub fn grant_host(&self, key: u32) -> Option<ImportGrant<'_>> {
-            self.issue_grant(Source::Granted(Binding::Host(key)))
+        pub fn grant_host(&self, key: u32) -> ImportResolution<'_> {
+            Some(self.issue_grant(Source::Granted(Binding::Host(key))))
         }
 
         /// Reuse a host function, including one staged earlier in this link.
         /// Linking requires both the authorized host key and a compatible type.
         /// The borrow keeps provisional grants from outliving a failed link.
-        pub fn grant_host_alias(&self, address: FuncAddr, key: u32) -> Option<ImportGrant<'_>> {
-            self.issue_grant(Source::HostAlias(address, key))
+        pub fn grant_host_alias(&self, address: FuncAddr, key: u32) -> ImportResolution<'_> {
+            Some(self.issue_grant(Source::HostAlias(address, key)))
         }
 
-        fn issue_grant(&self, binding: Source) -> Option<ImportGrant<'static>> {
-            self.task.check().ok()?;
-            Some(ImportGrant {
+        fn issue_grant(&self, binding: Source) -> Result<ImportGrant<'static>, Error> {
+            self.task.check()?;
+            Ok(ImportGrant {
                 scope: core::marker::PhantomData,
-                store: self.identity?,
+                store: self.identity.ok_or(Error::Exhaustion)?,
                 binding,
             })
         }
@@ -805,20 +845,23 @@ mod handles {
             })
         }
 
-        pub fn export(&self, instance: Instance, name: &str) -> Option<Extern> {
-            self.resolve_export(instance, Selector::Name(name)).ok()
+        pub fn export(&self, instance: Instance, name: &str) -> Result<Extern, ExportError> {
+            self.resolve_export(instance, Selector::Name(name))
+                .map_err(ExportError::Runtime)?
+                .ok_or(ExportError::Missing)
         }
 
         /// Preserve a failed host loan or cancellation across the adapter boundary.
         pub fn export_at(&self, instance: Instance, index: usize) -> Result<Extern, Error> {
-            self.resolve_export(instance, Selector::Index(index))
+            self.resolve_export(instance, Selector::Index(index))?
+                .ok_or(Error::Argument)
         }
 
         fn resolve_export(
             &self,
             instance: Instance,
             selector: Selector<'_>,
-        ) -> Result<Extern, Error> {
+        ) -> Result<Option<Extern>, Error> {
             // Import resolution may inspect earlier published exports during
             // registration, before the provisional row is ready for reentry.
             if self.identity != Some(instance.store) || instance.index >= self.published {
@@ -831,18 +874,31 @@ mod handles {
             let row = row?;
             let view = &row.view;
             let export = match selector {
-                Selector::Name(name) => view.exports.iter().find(|e| view.name(e.name) == Ok(name)),
+                Selector::Name(name) => {
+                    let mut found = None;
+                    for export in view.exports {
+                        if view.name(export.name)? == name {
+                            found = Some(export);
+                            break;
+                        }
+                    }
+                    found
+                }
                 Selector::Index(index) => view.exports.get(index),
             };
-            let item = export.ok_or(Error::Argument)?.item;
+            let Some(export) = export else {
+                self.task.check()?;
+                return Ok(None);
+            };
+            let item = export.item;
             let addr = self.addresses.get(&self.task, row.slot(item)?)?;
-            Ok(match item {
+            Ok(Some(match item {
                 Item::Func(_) => Extern::Func(FuncAddr(addr)),
                 Item::Global(_) => Extern::Global(GlobalAddr(addr)),
                 Item::Memory(_) => Extern::Memory(MemoryAddr(addr)),
                 Item::Table(_) => Extern::Table(TableAddr(addr)),
                 Item::Tag(_) => Extern::Tag(TagId(addr)),
-            })
+            }))
         }
     }
 
@@ -996,7 +1052,7 @@ mod linear {
         grow, transfer,
     };
     use climb_buffer_bytes::{Pairing, Publication};
-    use climb_mirror::{MemoryId, MirrorId, MirrorTransfer};
+    use climb_mirror::{MemoryId, MirrorId, MirrorPayer, MirrorTransfer};
     use willclimb_memory::Modified;
     use willclimb_snapshot::MirrorBinding;
     use willclimb_snapshot::{InitialEpoch, Input, SnapshotError, SnapshotReader};
@@ -1166,13 +1222,21 @@ mod linear {
             task: &BlockAccess<'b, '_, H>,
             i: usize,
         ) -> Result<&'b mut Memory<'a, H>, Error> {
-            let owner = self.owner;
+            self.edit_paired(task, (), i)
+        }
+
+        fn edit_paired<'b>(
+            &'b mut self,
+            task: &BlockAccess<'b, '_, H>,
+            peer: impl MirrorPayer,
+            i: usize,
+        ) -> Result<&'b mut Memory<'a, H>, Error> {
             let row = self
                 .rows
-                .blocks(task)?
+                .paired_rows(task, peer)?
                 .get_mut(i)
                 .ok_or(Error::InvalidState)?;
-            row.check(i, owner)?;
+            row.check(i, self.owner)?;
             Ok(row)
         }
         pub(super) fn writes<'b>(
@@ -1302,6 +1366,14 @@ mod linear {
     }
 
     impl<'a, 's, H: Host> BridgeMemory<'a, 's, H> {
+        const fn transfer_error(error: climb_buffer_bytes::TransferError) -> Error {
+            match error {
+                climb_buffer_bytes::TransferError::Stopped => Error::Cancelled,
+                climb_buffer_bytes::TransferError::Peer => Error::Argument,
+                climb_buffer_bytes::TransferError::Capacity => Error::InvalidState,
+            }
+        }
+
         pub fn new(
             store: &'a mut super::Store<'s, H>,
             entry: super::MemoryEntry,
@@ -1358,9 +1430,23 @@ mod linear {
             Ok(retirement)
         }
 
+        /// Measure the view that would back a copy before charging for its bytes.
+        pub fn extent(&self, mut peer: impl MirrorPayer) -> Result<(usize, bool), Error> {
+            self.store.check()?;
+            let task = &self.store.task;
+            let row = task.inspect(&mut peer, || self.store.memories.at(self.address.address()))?;
+            let bytes = row.bytes.read_paired(task, peer)?;
+            Ok((bytes.len(), row.bounds().shared()))
+        }
+
+        pub async fn charge(&mut self, len: usize, peer: impl MirrorPayer) -> Result<(), Error> {
+            self.store.check()?;
+            self.store.task.charge_paired(len, peer).await
+        }
+
         fn publish(
             self,
-            mirror: climb_buffer_bytes::BoundMirror<'_, impl Copy>,
+            mirror: climb_buffer_bytes::BoundMirror<'_, impl Copy, impl MirrorPayer>,
         ) -> Result<(), Error> {
             let Self { store, address } = self;
             let i = address.address();
@@ -1380,21 +1466,23 @@ mod linear {
                 Ok(())
             };
             match climb_buffer_bytes::publication(mirror, address).ok_or(Error::Argument)? {
-                Publication::Clean(receipt) => {
-                    let memory = store.memory_row(i)?;
+                Publication::Clean(mut receipt) => {
+                    let memory = store
+                        .task
+                        .inspect(receipt.payer(), || store.memories.at(i))?;
                     admit(memory)?;
-                    let bytes = memory.read(&store.task)?;
+                    let bytes = memory.bytes.read_paired(&store.task, receipt.payer())?;
                     receipt.confirm(bytes.get(..len).ok_or(Error::InvalidState)?)
                 }
-                Publication::Dirty(write) => {
+                Publication::Dirty(mut write) => {
                     let task = store.task.blocks();
-                    let memory = store.memories.edit(&task, i)?;
+                    let memory = store.memories.edit_paired(&task, write.payer(), i)?;
                     admit(memory)?;
-                    let bytes = memory.bytes.write(&task)?;
+                    let bytes = memory.bytes.write_paired(&task, write.payer())?;
                     write.copy_to(bytes.get_mut(..len).ok_or(Error::InvalidState)?)
                 }
             }
-            .map_err(|_| Error::InvalidState)
+            .map_err(Self::transfer_error)
         }
 
         /// Transfer with the sole mirror of this store address. Only a
@@ -1402,7 +1490,7 @@ mod linear {
         /// Return the range refreshed in the mirror, empty for publication.
         pub fn sync_bound(
             self,
-            mirror: climb_buffer_bytes::BoundMirror<'_, impl Copy>,
+            mut mirror: climb_buffer_bytes::BoundMirror<'_, impl Copy, impl MirrorPayer>,
             direction: SyncDirection,
         ) -> Result<core::ops::Range<usize>, Error> {
             self.store.check()?;
@@ -1412,13 +1500,14 @@ mod linear {
             }
             let Self { store, address } = self;
             let i = address.address();
+            let shared = mirror.shared();
+            let len = mirror.byte_length();
+            let id = mirror.id();
             let task = store.task.blocks();
-            let memory = store.memories.edit(&task, i)?;
-            if mirror.shared() != memory.bounds().shared() {
+            let memory = store.memories.edit_paired(&task, mirror.payer(), i)?;
+            if shared != memory.bounds().shared() {
                 return Err(Error::Argument);
             }
-            let id = mirror.id();
-            let len = mirror.byte_length();
             let full = memory.bytes.count();
             let next = MirrorBinding {
                 id,
@@ -1427,9 +1516,10 @@ mod linear {
             };
             let pending = memory.modified.range();
             let visible = pending.start.min(len)..pending.end.min(len);
+            let mut read = || memory.bytes.read_paired(task.payer(), mirror.payer());
             let (binding, action) = match memory.peer.binding() {
                 None if id.is_original() && len == full => {
-                    (next, MirrorTransfer::Initialize(memory.read(task.payer())?))
+                    (next, MirrorTransfer::Initialize(read()?))
                 }
                 Some(m)
                     if memory.bounds().shared()
@@ -1439,7 +1529,7 @@ mod linear {
                 {
                     // The newly visible suffix may contain writes made while
                     // the previous view exposed only a prefix.
-                    let source = memory.read(task.payer())?;
+                    let source = read()?;
                     let action = if pending.is_empty() || pending.start >= m.len {
                         MirrorTransfer::Extend {
                             suffix: source.get(m.len..).ok_or(Error::InvalidState)?,
@@ -1459,10 +1549,7 @@ mod linear {
                         && (m.epoch == memory.epoch || memory.bounds().shared()) =>
                 {
                     let action = MirrorTransfer::Refresh {
-                        source: memory
-                            .read(task.payer())?
-                            .get(..len)
-                            .ok_or(Error::InvalidState)?,
+                        source: read()?.get(..len).ok_or(Error::InvalidState)?,
                         modified: visible,
                     };
                     (m, action)
@@ -1470,12 +1557,8 @@ mod linear {
                 _ => return Err(Error::Argument),
             };
             let peer = Peer::bound(binding)?;
-            let refreshed = climb_buffer_bytes::transfer(mirror, address, action).map_err(
-                |error| match error {
-                    climb_buffer_bytes::TransferError::Peer => Error::Argument,
-                    climb_buffer_bytes::TransferError::Capacity => Error::InvalidState,
-                },
-            )?;
+            let refreshed = climb_buffer_bytes::transfer(mirror, address, action)
+                .map_err(Self::transfer_error)?;
             memory.peer = peer;
             memory.modified = Modified::default();
             Ok(refreshed)
@@ -2257,12 +2340,20 @@ mod links {
             }
             for (ordinal, import) in willclimb_types::indexed(v.imports) {
                 store.task.check()?;
-                let external =
-                    resolve(store, ordinal, v.name(import.module)?, v.name(import.name)?)?;
+                let resolved =
+                    resolve(store, ordinal, v.name(import.module)?, v.name(import.name)?);
                 store.task.check()?;
-                let link = match external {
-                    Some(source) => store.bind_source(owner, import.item, source).await?,
-                    None => ImportLink::Rejected,
+                // A recoverable resolver fault must retire the provisional
+                // instance and earlier grants before the store can reopen.
+                let link = match resolved {
+                    Ok(Some(source)) => store.bind_source(owner, import.item, source).await?,
+                    Ok(None) => ImportLink::Rejected,
+                    Err(error) => {
+                        if matches!(super::Reentry::after(&resolved), super::Reentry::Ready) {
+                            self.reject()?;
+                        }
+                        return Err(error);
+                    }
                 };
                 match link {
                     ImportLink::Bound => {}
@@ -4612,11 +4703,12 @@ use self::links::{Accepted, Identity};
 use self::tree::{Children, Edge};
 
 pub use climb_buffer_bytes::HostMirror as Mirror;
-pub use climb_mirror::{MemoryId, MirrorId, MirrorTransfer};
+pub use climb_mirror::{MemoryId, MirrorId, MirrorPayer, MirrorTransfer};
 
 pub use self::handles::{
-    BridgeExports, BridgePayer, CallEntry, GlobalEntry, ImportGrant, Instance, MemoryEntry,
-    TableEntry, TagEntry, bridge_global, bridge_memory, bridge_table, bridge_tag,
+    BridgeExports, BridgePayer, CallEntry, ExportError, GlobalEntry, ImportGrant, ImportResolution,
+    Instance, MemoryEntry, TableEntry, TagEntry, bridge_global, bridge_memory, bridge_table,
+    bridge_tag,
 };
 pub use self::linear::BridgeMemory;
 pub use self::tags::{BridgePayload, bridge_exception_value, bridge_payload};
@@ -4919,6 +5011,30 @@ enum Reentry {
     Ready,
     Abandon,
     Stopped,
+}
+
+impl Reentry {
+    const fn after<T>(result: &Result<T, Error>) -> Self {
+        match result {
+            Ok(_)
+            | Err(
+                Error::Trap(_)
+                | Error::Exception(_)
+                | Error::Exhaustion
+                | Error::Unlinkable
+                | Error::Argument,
+            ) => Self::Ready,
+            Err(
+                Error::Cancelled
+                | Error::Limit(_)
+                | Error::Host(_)
+                | Error::Allocation
+                | Error::Overflow
+                | Error::InvalidState
+                | Error::Pump(_),
+            ) => Self::Stopped,
+        }
+    }
 }
 
 /// The store retains instances, objects and exceptions until dropped.
@@ -6816,7 +6932,7 @@ impl<'a, H: Host> Store<'a, H> {
     pub fn instantiate(
         &mut self,
         module: &'a Module<H>,
-        resolve: impl for<'s> FnMut(&'s Self, &str, &str) -> Option<ImportGrant<'s>> + Send,
+        resolve: impl for<'s> FnMut(&'s Self, &str, &str) -> ImportResolution<'s> + Send,
     ) -> impl Future<Output = Result<Instance, Error>> + Send {
         async move {
             self.check()?;
@@ -6833,7 +6949,7 @@ impl<'a, H: Host> Store<'a, H> {
     pub async fn begin_instantiate(
         &mut self,
         module: &'a Module<H>,
-        resolve: impl for<'s> FnMut(&'s Self, &str, &str) -> Option<ImportGrant<'s>> + Send,
+        resolve: impl for<'s> FnMut(&'s Self, &str, &str) -> ImportResolution<'s> + Send,
     ) -> Result<Step, Error> {
         self.check()?;
         pin!(self.admit(module)?.link(resolve, HostCalls::Suspend)).await
@@ -6952,25 +7068,7 @@ impl<'a, H: Host> Store<'a, H> {
         if result.is_err() {
             self.reset()?;
         }
-        self.reentry = match &result {
-            Ok(_)
-            | Err(
-                Error::Trap(_)
-                | Error::Exception(_)
-                | Error::Exhaustion
-                | Error::Unlinkable
-                | Error::Argument,
-            ) => Reentry::Ready,
-            Err(
-                Error::Cancelled
-                | Error::Limit(_)
-                | Error::Host(_)
-                | Error::Allocation
-                | Error::Overflow
-                | Error::InvalidState
-                | Error::Pump(_),
-            ) => Reentry::Stopped,
-        };
+        self.reentry = Reentry::after(&result);
         result
     }
     // A module owns a nonempty, immutable binary. Its address only
@@ -9278,7 +9376,7 @@ impl<'s, 'a, H: Host> Admission<'s, 'a, H> {
     /// Instantiate after preflight, yielding imported calls from the start function.
     pub async fn begin_instantiate(
         self,
-        resolve: impl for<'r> FnMut(&'r Store<'a, H>, &str, &str) -> Option<ImportGrant<'r>> + Send,
+        resolve: impl for<'r> FnMut(&'r Store<'a, H>, &str, &str) -> ImportResolution<'r> + Send,
     ) -> Result<Step, Error> {
         self.store.check()?;
         pin!(self.link(resolve, HostCalls::Suspend)).await
@@ -9286,12 +9384,16 @@ impl<'s, 'a, H: Host> Admission<'s, 'a, H> {
 
     async fn link(
         self,
-        mut resolve: impl for<'r> FnMut(&'r Store<'a, H>, &str, &str) -> Option<ImportGrant<'r>> + Send,
+        mut resolve: impl for<'r> FnMut(&'r Store<'a, H>, &str, &str) -> ImportResolution<'r> + Send,
         calls: HostCalls,
     ) -> Result<Step, Error> {
         pin!(self.link_sources(
             move |store, _, namespace, name| {
-                Ok(resolve(store, namespace, name)
+                let grant = resolve(store, namespace, name).transpose();
+                if let Err(Error::Exception(exception)) = grant {
+                    willclimb_task::issuer(store.identity, exception)?;
+                }
+                Ok(grant?
                     .and_then(|grant| store.granted(grant))
                     .map(ImportSource::External))
             },

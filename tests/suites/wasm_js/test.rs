@@ -817,6 +817,63 @@ fn memory_transfer_work() {
     }
 }
 
+/// A Wasm storage view must latch a JavaScript stop before the next view clears it.
+#[test]
+fn transfer_observes_dispatch_stop() {
+    use jillclimb::{ExecutionError, Fault};
+    use std::sync::Arc;
+
+    const PAGE: usize = 65_536;
+    let policy = conformance_policy();
+    let bytes = wat(&format!(
+        include_str!("cases/memory_transfer_work.wat.in"),
+        mode = ""
+    ));
+    let setup = program(&format!(
+        include_str!("cases/memory_transfer_work.js.in"),
+        bytes = bytes
+    ));
+    let expose = program(include_str!("cases/memory_transfer_work_2.js"));
+    let publish = program(include_str!("cases/memory_transfer_work_3.js"));
+    let interrupted = |refresh: Option<usize>| {
+        let wasm = Wasm::default();
+        let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+        let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+        run(realm.execute(&setup)).unwrap();
+
+        let signal = Arc::clone(&host.cancelled);
+        let guest = if let Some(skip) = refresh {
+            wasm.local.faults().cancel_read = Some((PAGE, skip, signal));
+            &expose
+        } else {
+            run(realm.execute(&expose)).unwrap();
+            wasm.local.faults().cancel_write = Some((PAGE, signal));
+            &publish
+        };
+        wasm.local.faults().resume_read = Some(Arc::clone(&host.cancelled));
+        wasm.local.faults().resume_write = Some(Arc::clone(&host.cancelled));
+        let result = run(realm.execute(guest));
+        let faults = wasm.local.faults();
+        if faults.cancel_read.is_some() || faults.cancel_write.is_some() {
+            result.unwrap();
+            return false;
+        }
+        assert!(
+            matches!(result, Err(ExecutionError::Fault(Fault::Cancelled))),
+            "refresh {refresh:?} returned {result:?}"
+        );
+        true
+    };
+    assert!(interrupted(None));
+    // Include the page reads that authorize its length and charge.
+    for skip in 0.. {
+        if !interrupted(Some(skip)) {
+            assert_ne!(skip, 0);
+            break;
+        }
+    }
+}
+
 /// Each exposed memory accumulates its own writes. Bulk operations, unaligned
 /// scalar and lane stores before a trap must survive the next transition.
 #[test]

@@ -824,6 +824,30 @@ impl<'h, H: Runtime> Realm<'h, H> {
             .ok_or_else(|| Fault::InvalidState.into())
     }
 
+    /// Explicitly grant a fixed private mirror to a service. Restore
+    /// preserves bytes and protection but requires fresh host authorization.
+    /// Select the object and service from authenticated host metadata.
+    pub fn authorize_mirror(
+        &self,
+        object: ObjectHandle,
+        service: ExtensionId,
+    ) -> Result<jillclimb_extension::MirrorKey, ExecutionError<H::Error>> {
+        let mut lease = WriteLease::new(self).ok_or(ExecutionError::Busy)?;
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        let object = self.local_object(object)?;
+        let execution = &mut state.execution;
+        let key = jillclimb_extension::authorize_mirror(
+            self.host,
+            &mut execution.budget,
+            execution.heap.as_deref().ok_or(Fault::InvalidState)?,
+            &mut execution.buffers,
+            object,
+            service,
+        )?;
+        lease.publish().map_err(Stop::fault)?;
+        Ok(key)
+    }
+
     /// Explicitly bind a host function or revoke all its aliases with
     /// `None`. Revocation applies to this instance. Snapshots retain the key
     /// and require fresh authorization. Never take

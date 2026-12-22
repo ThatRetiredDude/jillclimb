@@ -8,10 +8,11 @@ pub use willclimb_cache::{
     CacheError, CacheImage, CacheLayout, MODULE_VERSION, export_cache, import_cache,
 };
 pub use willclimb_engine::{
-    Admission, BridgePayer, CallEntry, Callback, CallbackError, CollectedImports, GlobalEntry,
-    Growth, ImportBuilder, ImportGrant, Instance, MemoryEntry, MemoryId, Mirror, MirrorId,
-    MirrorTransfer, ModuleRejection, Notification, Operand, Reply, Retention, SignatureEntry, Step,
-    Store, StoreImport, Suspension, SyncDirection, TableEntry, TagEntry, TypeEntry, Wake,
+    Admission, BridgePayer, CallEntry, Callback, CallbackError, CollectedImports, ExportError,
+    GlobalEntry, Growth, ImportBuilder, ImportGrant, ImportResolution, Instance, MemoryEntry,
+    MemoryId, Mirror, MirrorId, MirrorTransfer, ModuleRejection, Notification, Operand, Reply,
+    Retention, SignatureEntry, Step, Store, StoreImport, Suspension, SyncDirection, TableEntry,
+    TagEntry, TypeEntry, Wake,
 };
 pub use willclimb_module as module;
 pub use willclimb_module::{Error as ParseError, Limits, Module};

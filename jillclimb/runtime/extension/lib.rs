@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use jillclimb_bigint_store::{BigIntHost, BigInts, PendingIntegers};
 use jillclimb_buffers::{
     BindError, BoundMirror, BoundRetirement, BufferHost, BufferId, Buffers, LocalWrite, MemoryId,
-    MirrorId, SharedId, SharedPrefix,
+    MirrorId, MirrorRequest, SharedId, SharedPrefix,
 };
 use jillclimb_call::{Arguments, ErrorKind, Source};
 use jillclimb_coerce::PropertyName;
@@ -677,6 +677,60 @@ impl PromiseKeys {
     }
 }
 
+/// Authority to reopen or detach one fixed private buffer. This key is
+/// issued only after a successful transfer and cannot survive realm restore.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MirrorKey {
+    owner: ExtensionOwner,
+    service: ExtensionId,
+    view: MirrorId,
+}
+
+/// The admitted mirror keeps its originating dispatch until publication.
+pub type DispatchMirror<'a> = BoundMirror<'a, MirrorPayer<'a>>;
+
+pub struct MirrorPayer<'a>(Publication<'a>);
+
+impl climb_mirror::MirrorPayer for MirrorPayer<'_> {
+    fn stopped(&mut self) -> bool {
+        self.0.poll().is_err()
+    }
+}
+
+/// A plain service can switch backing slices. Both directions always copy
+/// all visible bytes. Dropping the loan cannot issue a new detach key.
+pub struct ServiceMirror<'a> {
+    loan: jillclimb_buffers::Mirror<'a>,
+    publication: Publication<'a>,
+    key: MirrorKey,
+}
+
+impl ServiceMirror<'_> {
+    pub fn read(self, target: &mut [u8]) -> Result<MirrorKey, Fault<Infallible>> {
+        self.transfer(MirrorTransfer::Read(target))
+    }
+
+    pub fn write(self, source: &[u8]) -> Result<MirrorKey, Fault<Infallible>> {
+        self.transfer(MirrorTransfer::Write(source))
+    }
+
+    fn transfer(mut self, direction: MirrorTransfer<'_>) -> Result<MirrorKey, Fault<Infallible>> {
+        // The host may have suspended or cancelled since it acquired the loan.
+        self.publication.poll()?;
+        match direction {
+            MirrorTransfer::Read(target) => self.loan.copy_to(target),
+            MirrorTransfer::Write(source) => self.loan.write(source),
+        }
+        .map_err(|_| Fault::Capacity)?;
+        Ok(self.key)
+    }
+}
+
+enum MirrorTransfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
 /// Scoped access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
 ///
@@ -1108,9 +1162,10 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
 
     /// Ask core to detach this service's mirror after host cleanup succeeds.
     /// Only the active call retains the argument index.
-    pub const fn detach_mirror(self, index: usize) -> HostResult<'a, H> {
+    pub fn detach_mirror(self, index: usize, key: MirrorKey) -> HostResult<'a, H> {
+        let authorized = self.owner() == Some(key.owner) && self.service == key.service;
         HostResult::DetachMirror(MirrorRetirement(
-            Retirement::Local(self.shared, index),
+            Retirement::Local(self.shared, index, authorized.then_some(key.view)),
             self.budget,
         ))
     }
@@ -1121,11 +1176,11 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         obsolete: jillclimb_buffers::ObsoleteMirror<'view>,
     ) -> Result<climb_mirror::PreparedRetirement<'view, HostResult<'a, H>>, Fault<H::Error>> {
         climb_mirror::prepare(obsolete, move |obsolete| {
-            let id = self.shared.buffer(index)?;
-            let loan = self
-                .shared
-                .buffers
-                .retirement(self.shared.host, id, obsolete)?;
+            let id = self.shared.buffer_id(self.budget, index)?;
+            let loan =
+                self.shared
+                    .buffers
+                    .retirement(self.shared.host, self.budget, id, obsolete)?;
             *self.pending = Some(Pending::Retire);
             Ok(HostResult::DetachMirror(MirrorRetirement(
                 Retirement::Bound(loan),
@@ -1134,8 +1189,9 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         })
     }
 
-    pub fn mirror_id(&self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
-        self.shared.buffers.mirror_id(self.shared.buffer(index)?)
+    pub fn mirror_id(&mut self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
+        let id = self.shared.buffer_id(self.budget, index)?;
+        mirror_view(self.shared.host, self.budget, self.shared.buffers, id)
     }
 
     pub fn bound_mirror(
@@ -1143,24 +1199,45 @@ impl<'a, H: ExtensionHost> HostCall<'a, H> {
         index: usize,
         shared: bool,
         len: usize,
-    ) -> Result<BoundMirror<'_>, Fault<H::Error>> {
-        let id = self.shared.buffer(index)?;
-        let mirror = self.shared.buffers.bound_mirror(id, shared, len)?;
-        if self.shared.host.cancelled() {
-            return Err(Fault::Cancelled);
-        }
-        Ok(mirror)
+    ) -> Result<DispatchMirror<'_>, Fault<H::Error>> {
+        let id = self.shared.buffer_id(self.budget, index)?;
+        let request = MirrorRequest::view(shared, len);
+        let loan =
+            self.shared
+                .buffers
+                .extension_mirror(self.shared.host, self.budget, id, request)?;
+        native_mirror(loan, Publication::new(self.shared.host, self.budget))
     }
 
-    /// Transfer bytes for a trusted extension that owns a fixed buffer.
-    /// Only realm-local storage may participate, including aliased prefixes.
+    /// First transfer requires an ordinary fixed buffer and an identified
+    /// realm. Reopening a protected buffer requires its exact service key.
     pub fn mirror(
         &mut self,
         index: usize,
-        shared: bool,
+        previous: Option<MirrorKey>,
         len: usize,
-    ) -> Result<jillclimb_buffers::Mirror<'_>, Fault<H::Error>> {
-        self.shared.mirror(index, shared, len)
+    ) -> Result<ServiceMirror<'_>, Fault<H::Error>> {
+        let id = self.shared.buffer_id(self.budget, index)?;
+        let owner = self.owner();
+        let request = MirrorRequest::Private(len);
+        let loan =
+            self.shared
+                .buffers
+                .extension_mirror(self.shared.host, self.budget, id, request)?;
+        let key = MirrorKey {
+            owner: owner.ok_or(Fault::MissingCapability(Capability::Extension))?,
+            service: self.service,
+            view: loan.id(),
+        };
+        if previous != loan.host_only().then_some(key) {
+            return Err(Fault::InvalidState);
+        }
+        let loan = jillclimb_buffers::unbound(loan).ok_or(Fault::InvalidState)?;
+        Ok(ServiceMirror {
+            loan,
+            publication: Publication::new(self.shared.host, self.budget),
+            key,
+        })
     }
 
     /// Writes require an explicitly supplied, mutable, local `ArrayBuffer`.
@@ -2339,28 +2416,19 @@ impl<'a, H: ExtensionHost> NativeCall<'a, H> {
         Ok(bounds.ok().and_then(|r| bytes.get(r)))
     }
 
-    fn buffer_id(&self, index: usize) -> Result<BufferId, Fault<H::Error>> {
-        let Some(&Value::Object(object)) = self.args.get(index) else {
-            return Err(Fault::InvalidState);
-        };
-        self.buffer_object(object)
-    }
-
-    fn buffer_object(&self, object: ObjectId) -> Result<BufferId, Fault<H::Error>> {
-        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(id)
+    fn buffer_id(&mut self, object: ObjectId) -> Result<BufferId, Fault<H::Error>> {
+        buffer_id(self.host, self.budget, self.heap, object)
     }
 
     /// Return the storage identity and current argument identity without
     /// invoking guest code. Shared prefixes retain the original owner.
-    pub fn mirror_id(&self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
-        self.buffers.mirror_id(self.buffer_id(index)?)
+    pub fn mirror_id(&mut self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
+        self.mirror_id_by_id(object_argument(self.args, index)?)
     }
 
-    pub fn mirror_id_by_id(&self, object: ObjectId) -> Result<MirrorId, Fault<H::Error>> {
-        self.buffers.mirror_id(self.buffer_object(object)?)
+    pub fn mirror_id_by_id(&mut self, object: ObjectId) -> Result<MirrorId, Fault<H::Error>> {
+        let id = self.buffer_id(object)?;
+        mirror_view(self.host, self.budget, self.buffers, id)
     }
 
     /// Keep the mirror's checked birth identities through the transfer.
@@ -2369,12 +2437,19 @@ impl<'a, H: ExtensionHost> NativeCall<'a, H> {
         object: ObjectId,
         shared: bool,
         len: usize,
-    ) -> Result<BoundMirror<'_>, Fault<H::Error>> {
+    ) -> Result<DispatchMirror<'_>, Fault<H::Error>> {
         self.before_write()?;
-        let id = self.buffer_object(object)?;
-        let mirror = self.buffers.bound_mirror(id, shared, len)?;
-        self.budget.check(self.host)?;
-        Ok(mirror)
+        let id = self.buffer_id(object)?;
+        let request = MirrorRequest::view(shared, len);
+        let loan = self
+            .buffers
+            .extension_mirror(self.host, self.budget, id, request)?;
+        native_mirror(loan, Publication::new(self.host, self.budget))
+    }
+
+    /// Retain this dispatch while the peer supplies storage or fuel.
+    pub const fn mirror_payer(&mut self) -> MirrorPayer<'_> {
+        MirrorPayer(Publication::new(self.host, self.budget))
     }
 
     /// The peer authorizes only this exact obsolete memory and buffer.
@@ -2385,9 +2460,9 @@ impl<'a, H: ExtensionHost> NativeCall<'a, H> {
     ) -> Result<climb_mirror::PreparedRetirement<'v, ()>, Fault<H::Error>> {
         self.before_write()?;
         climb_mirror::prepare(obsolete, |obsolete| {
-            let id = self.buffer_object(object)?;
+            let id = self.buffer_id(object)?;
             self.buffers
-                .retirement(self.host, id, obsolete)?
+                .retirement(self.host, self.budget, id, obsolete)?
                 .commit(self.budget)
         })
     }
@@ -2430,7 +2505,7 @@ impl<'a, H: ExtensionHost> NativeCall<'a, H> {
     ) -> Result<(), OutputError> {
         let result = (|| {
             self.before_write()?;
-            let id = self.buffer_object(object)?;
+            let id = self.buffer_id(object)?;
             let end = index.checked_add(1).ok_or(Fault::Overflow)?;
             let bytes = self
                 .buffers
@@ -2463,10 +2538,10 @@ impl<'a, H: ExtensionHost> NativeCall<'a, H> {
     ) -> Result<ObjectId, OutputError> {
         self.begin_output().await?;
         let result = pin!(async {
-            let next = self.buffer_object(next.0)?;
+            let next = self.buffer_id(next.0)?;
 
             let previous = match previous {
-                Some(object) => Some(SharedPrefix::Mirror(self.buffer_object(object)?, memory)),
+                Some(object) => Some(SharedPrefix::Mirror(self.buffer_id(object)?, memory)),
                 None => None,
             };
             self.buffers
@@ -2726,17 +2801,17 @@ struct SharedCall<'a, H: HeapHost + BufferHost> {
 }
 
 impl<'a, H: HeapHost + BufferHost> SharedCall<'a, H> {
-    fn buffer(&self, index: usize) -> Result<BufferId, Fault<H::Error>> {
-        self.buffer_object(index).map(|(_, id)| id)
+    fn buffer_id(&self, budget: &mut Budget, index: usize) -> Result<BufferId, Fault<H::Error>> {
+        self.buffer_object(budget, index).map(|(_, id)| id)
     }
 
-    fn buffer_object(&self, index: usize) -> Result<(ObjectId, BufferId), Fault<H::Error>> {
-        let Some(&Value::Object(object)) = self.args.get(index) else {
-            return Err(Fault::InvalidState);
-        };
-        let ObjectKind::ArrayBuffer(id) = self.heap().kind(object)? else {
-            return Err(Fault::InvalidState);
-        };
+    fn buffer_object(
+        &self,
+        budget: &mut Budget,
+        index: usize,
+    ) -> Result<(ObjectId, BufferId), Fault<H::Error>> {
+        let object = object_argument(self.args, index)?;
+        let id = buffer_id(self.host, budget, self.heap(), object)?;
         Ok((object, id))
     }
 
@@ -2819,28 +2894,6 @@ impl<'a, H: HeapHost + BufferHost> SharedCall<'a, H> {
 
     const fn detach_argument(self) -> BufferDetachment<'a> {
         BufferDetachment(self.args, self.invocation)
-    }
-
-    /// Transfer bytes for a trusted extension that owns a fixed buffer.
-    /// Only realm-local storage may participate, including aliased prefixes.
-    fn mirror(
-        &mut self,
-        index: usize,
-        shared: bool,
-        len: usize,
-    ) -> Result<jillclimb_buffers::Mirror<'_>, Fault<H::Error>> {
-        let Some(&Value::Object(object)) = self.args.get(index) else {
-            return Err(Fault::InvalidState);
-        };
-        let ObjectKind::ArrayBuffer(id) = self.heap().kind(object)? else {
-            return Err(Fault::InvalidState);
-        };
-        let mirror = self.buffers.mirror(id, shared, len)?;
-        // A backing store can cancel the call while lending its write view.
-        if self.host.cancelled() {
-            return Err(Fault::Cancelled);
-        }
-        Ok(mirror)
     }
 
     /// Writes require an explicitly supplied, mutable, local `ArrayBuffer`.
@@ -2952,7 +3005,7 @@ impl From<Committed> for Value {
 }
 
 enum Retirement<'a, H: HeapHost + BufferHost> {
-    Local(SharedCall<'a, H>, usize),
+    Local(SharedCall<'a, H>, usize, Option<MirrorId>),
     Bound(BoundRetirement<'a, H>),
 }
 
@@ -3782,15 +3835,93 @@ where
     }
 }
 
+fn object_argument<E>(args: &[Value], index: usize) -> Result<ObjectId, Fault<E>> {
+    let Some(&Value::Object(object)) = args.get(index) else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(object)
+}
+
+/// A refused heap loan can stop the dispatch even if its error is handled.
+fn buffer_id<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+) -> Result<BufferId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let kind = heap.kind(object);
+    budget.check(host)?;
+    let ObjectKind::ArrayBuffer(id) = kind? else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(id)
+}
+
+fn mirror_view<H>(
+    host: &H,
+    budget: &mut Budget,
+    buffers: &Buffers<H>,
+    id: BufferId,
+) -> Result<MirrorId, Fault<H::Error>>
+where
+    H: BufferHost,
+{
+    let view = buffers.mirror_id(id);
+    budget.check(host)?;
+    view
+}
+
+/// The host explicitly grants an existing private mirror to this service.
+/// Never infer authorization from a guest index or saved state.
+pub fn authorize_mirror<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    buffers: &mut Buffers<H>,
+    object: ObjectId,
+    service: ExtensionId,
+) -> Result<MirrorKey, Fault<H::Error>>
+where
+    H: ExtensionHost,
+{
+    heap.funded(budget)?;
+    heap.check_buffers(buffers)?;
+    let owner = heap.extension_owner().ok_or(Fault::InvalidState)?;
+    let id = buffer_id(host, budget, heap, object)?;
+    Ok(MirrorKey {
+        owner,
+        service,
+        view: buffers
+            .extension_mirror(host, budget, id, MirrorRequest::Reauthorize)?
+            .id(),
+    })
+}
+
+/// Native publication cannot borrow a plain service's protected block.
+const fn native_mirror<'a, E>(
+    loan: BoundMirror<'a>,
+    publication: Publication<'a>,
+) -> Result<DispatchMirror<'a>, Fault<E>> {
+    if loan.host_only() {
+        return Err(Fault::InvalidState);
+    }
+    Ok(loan.with_payer(MirrorPayer(publication)))
+}
+
 fn detach_mirror<H>(request: MirrorRetirement<'_, H>) -> Result<(), Fault<H::Error>>
 where
     H: HeapHost + BufferHost,
 {
     let budget = request.1;
     match request.0 {
-        Retirement::Local(call, index) => {
-            let id = call.buffer(index)?;
-            call.buffers.detach_mirror(call.host, budget, id)
+        Retirement::Local(call, index, view) => {
+            let view = view.ok_or(Fault::InvalidState)?;
+            let id = call.buffer_id(budget, index)?;
+            call.buffers.detach_mirror(call.host, budget, id, view)
         }
         Retirement::Bound(loan) => loan.commit(budget),
     }
@@ -3809,12 +3940,12 @@ where
     } = request;
     let previous = match previous {
         None => None,
-        Some(SharedPrefix::Local(i)) => Some(SharedPrefix::Local(call.buffer(i)?)),
+        Some(SharedPrefix::Local(i)) => Some(SharedPrefix::Local(call.buffer_id(budget, i)?)),
         Some(SharedPrefix::Mirror(i, memory)) => {
-            Some(SharedPrefix::Mirror(call.buffer(i)?, memory))
+            Some(SharedPrefix::Mirror(call.buffer_id(budget, i)?, memory))
         }
     };
-    let (object, next) = call.buffer_object(next)?;
+    let (object, next) = call.buffer_object(budget, next)?;
     call.buffers
         .bind_prefix(call.host, budget, previous, next)
         .await?;

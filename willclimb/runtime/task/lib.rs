@@ -86,6 +86,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use climb_credit::{Limit, Policy, PumpError, Refillable, Request, Resource, checked_poll};
 use climb_identity::{Identity, Issuer, Stamp};
+use climb_mirror::MirrorPayer;
 use willclimb_storage::{Allocation, AppendError, Buffer, Storage, VacantSuffix};
 use willclimb_types::HeapType;
 use willclimb_value::{EqRef, ExceptionId, FuncAddr, I31, Reference, Trap, Value, WrappedId};
@@ -942,38 +943,34 @@ impl<'h, H: Host> Task<'h, H> {
             Err(Error::Argument)
         }
     }
-    async fn admit(&mut self, kind: Refillable, total: usize) -> Result<(), Error> {
-        self.check()?;
-        let resource = kind.resource();
-        while let Limit::Finite(n) = self.policy.limit(resource) {
-            let Some(request) = Request::shortfall(kind, n, total) else {
-                break;
-            };
-            let grant = {
-                let mut future = pin!(self.host.refill(request));
-                poll_fn(|cx| {
-                    checked_poll(
-                        || self.check(),
-                        || future.as_mut().poll(cx).map_err(Error::Pump),
-                    )
-                })
-                .await
-            };
-            self.check()?;
-            let amount = grant?;
-            self.policy
-                .set(resource, Limit::Finite(add(n, amount.get())?));
-        }
-        Ok(())
+    fn admit<P>(
+        &mut self,
+        kind: Refillable,
+        total: usize,
+        peer: P,
+    ) -> impl Future<Output = Result<P, Error>>
+    where
+        P: MirrorPayer,
+    {
+        Admission { task: self, peer }.admit(kind, total)
     }
-    pub async fn charge(&mut self, amount: usize) -> Result<(), Error> {
+
+    pub fn charge(&mut self, amount: usize) -> impl Future<Output = Result<(), Error>> + Send {
+        self.charge_paired(amount, ())
+    }
+
+    pub async fn charge_paired(
+        &mut self,
+        amount: usize,
+        mut peer: impl MirrorPayer,
+    ) -> Result<(), Error> {
         let total = add(self.fuel, amount)?;
         if !matches!(self.phase, Phase::Executing) {
             self.bound(Resource::VerifyWork, total)?;
         } else if self.policy.limit(Resource::Fuel) < Limit::Finite(total) {
-            self.admit(Refillable::Fuel, total).await?;
+            peer = self.admit(Refillable::Fuel, total, peer).await?;
         }
-        self.check()?;
+        self.check_pair(&mut peer)?;
         self.fuel = total;
         Ok(())
     }
@@ -984,7 +981,7 @@ impl<'h, H: Host> Task<'h, H> {
         if peak != 0 {
             match self.phase {
                 Phase::Executing => {
-                    self.admit(Refillable::MemoryBytes, add(self.memory, peak)?)
+                    self.admit(Refillable::MemoryBytes, add(self.memory, peak)?, ())
                         .await?
                 }
                 Phase::Verifying { memory, .. } => {
@@ -1023,20 +1020,46 @@ impl<'h, H: Host> Task<'h, H> {
         Ok(next.max(current.saturating_mul(2)))
     }
 
+    fn check_pair(&self, peer: &mut impl MirrorPayer) -> Result<(), Error> {
+        let local = self.check();
+        let stopped = peer.stopped();
+        local?;
+        if stopped {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Observe both payers even when the host refuses a view.
+    pub fn inspect<T, P>(
+        &self,
+        mut peer: P,
+        view: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error>
+    where
+        P: MirrorPayer,
+    {
+        self.check_pair(&mut peer)?;
+        let result = view();
+        self.check_pair(&mut peer)?;
+        result
+    }
+
     /// Read and write are separate host calls. A stop on the shared
     /// view must prevent a second call even when both views would match.
     fn write_extent<'a, T>(
         &self,
         buffer: &'a mut H::Buffer<T>,
         len: usize,
+        peer: impl MirrorPayer,
     ) -> Result<&'a mut [T], Error>
     where
         T: Send + Sync,
     {
-        self.check()?;
-        let lend =
-            willclimb_storage::prepare_write(buffer, len..=len).ok_or(Error::InvalidState)?;
-        self.check()?;
+        let lend = self.inspect(peer, || {
+            willclimb_storage::prepare_write(buffer, len..=len).ok_or(Error::InvalidState)
+        })?;
         lend().ok_or(Error::InvalidState)
     }
 
@@ -1055,7 +1078,7 @@ impl<'h, H: Host> Task<'h, H> {
     ) -> Result<(Reservation<'_>, &mut Phase, &'h H), Error> {
         let total = add(self.memory, bytes)?;
         match self.phase {
-            Phase::Executing => self.admit(Refillable::MemoryBytes, total).await?,
+            Phase::Executing => self.admit(Refillable::MemoryBytes, total, ()).await?,
             Phase::DamagedStorage => return Err(Error::InvalidState),
             Phase::Verifying { memory, .. } if total <= memory => self.check()?,
             Phase::Verifying { .. } | Phase::ExceededSavedExtent => {
@@ -1085,6 +1108,45 @@ impl<'h, H: Host> BlockAccess<'_, 'h, H> {
 
     pub fn charge(self, work: usize) -> impl Future<Output = Result<(), Error>> + Send {
         self.0.charge(work)
+    }
+}
+
+// Own the peer during a refill. A single-engine task pays with () and
+// carries no peer pointer through its suspended parser frames.
+struct Admission<'a, 'h, H, P> {
+    task: &'a mut Task<'h, H>,
+    peer: P,
+}
+
+impl<H: Host, P: MirrorPayer> Admission<'_, '_, H, P> {
+    fn check(&mut self) -> Result<(), Error> {
+        self.task.check_pair(&mut self.peer)
+    }
+
+    async fn admit(mut self, kind: Refillable, total: usize) -> Result<P, Error> {
+        self.check()?;
+        let resource = kind.resource();
+        while let Limit::Finite(n) = self.task.policy.limit(resource) {
+            let Some(request) = Request::shortfall(kind, n, total) else {
+                break;
+            };
+            let grant = {
+                let mut future = pin!(self.task.host.refill(request));
+                poll_fn(|cx| {
+                    checked_poll(
+                        || self.check(),
+                        || future.as_mut().poll(cx).map_err(Error::Pump),
+                    )
+                })
+                .await
+            };
+            self.check()?;
+            let amount = grant?;
+            self.task
+                .policy
+                .set(resource, Limit::Finite(add(n, amount.get())?));
+        }
+        Ok(self.peer)
     }
 }
 
@@ -1215,10 +1277,18 @@ impl<H: Host, T: Send + Sync> List<H, T> {
         Ok(rows)
     }
     fn write_checked(&mut self, task: &Task<'_, H>) -> Result<&mut [T], Error> {
+        self.write_extent(task, ())
+    }
+
+    fn write_extent(
+        &mut self,
+        task: &Task<'_, H>,
+        peer: impl MirrorPayer,
+    ) -> Result<&mut [T], Error> {
         if self.len > self.capacity() {
             return Err(Error::InvalidState);
         }
-        task.write_extent(&mut self.buffer, self.len)
+        task.write_extent(&mut self.buffer, self.len, peer)
     }
 
     pub const fn capacity(&self) -> usize {
@@ -1243,19 +1313,27 @@ impl<H: Host, T: Send + Sync> List<H, T> {
     /// Admit the loan against the task backing this directory. A later
     /// operation on a nested allocation still needs its own paid access.
     pub fn write<'b>(&'b mut self, task: &'b Task<'_, H>) -> Result<&'b mut [T], Error> {
-        self.lend(task)
+        self.lend(task, ())
     }
 
     /// Keep the payer borrowed while nested blocks grow or wait for fuel.
     pub fn blocks<'b>(&'b mut self, task: &BlockAccess<'b, '_, H>) -> Result<&'b mut [T], Error> {
-        self.lend(task.payer())
+        self.paired_rows(task, ())
     }
 
-    fn lend(&mut self, task: &Task<'_, H>) -> Result<&mut [T], Error> {
+    pub fn paired_rows<'b>(
+        &'b mut self,
+        task: &BlockAccess<'b, '_, H>,
+        peer: impl MirrorPayer,
+    ) -> Result<&'b mut [T], Error> {
+        self.lend(task.payer(), peer)
+    }
+
+    fn lend(&mut self, task: &Task<'_, H>, mut peer: impl MirrorPayer) -> Result<&mut [T], Error> {
         self.check_owner(task)?;
-        let rows = self.write_checked(task)?;
-        task.check()?;
-        Ok(rows)
+        let result = self.write_extent(task, &mut peer);
+        task.check_pair(&mut peer)?;
+        result
     }
 
     pub fn edit<'b>(&'b mut self, task: &'b Task<'_, H>, i: usize) -> Result<&'b mut T, Error> {
@@ -1483,17 +1561,8 @@ impl<H: Host, T: Send + Sync> Append<'_, '_, H, T> {
 
     fn acknowledge(&mut self, next: usize, result: Result<(), Allocation>) -> Result<(), Error> {
         let list = &mut *self.list;
-        // The extent read may clear a writer stop. Still acknowledge the
-        // suffix before returning it so rollback can repair displaced rows.
-        let written = self.task.check();
-        let expected = if result.is_ok() { next } else { list.len };
-        if list.buffer.as_ref().len() != expected {
-            return Err(Error::InvalidState);
-        }
-        result?;
-        list.len = next;
-        written?;
-        self.task.check()
+        willclimb_storage::AppendReceipt::inspect(&list.buffer, result, self.task.check())
+            .acknowledge(&mut list.len, next, || self.task.check())
     }
 
     fn rollback(&mut self, start: usize) -> Result<(), Error> {
@@ -4626,21 +4695,25 @@ impl<H: Host, T: Copy + Send + Sync, A: Copy> Block<H, T, A> {
     /// Validate the precise view returned to the caller. A shorter slice
     /// cannot represent the charged extent in a snapshot.
     pub fn read<'b>(&'b self, task: &'b Task<'_, H>) -> Result<&'b [T], Error> {
-        self.lend(task)
+        self.read_paired(task, ())
     }
 
     /// A disjoint copy can retain its source while the same payer funds the transfer.
     pub fn source<'b>(&'b self, access: &BlockAccess<'b, '_, H>) -> Result<&'b [T], Error> {
-        self.lend(access.payer())
+        self.lend(access.payer(), ())
     }
 
-    fn lend(&self, task: &Task<'_, H>) -> Result<&[T], Error> {
+    pub fn read_paired<'b>(
+        &'b self,
+        task: &'b Task<'_, H>,
+        peer: impl MirrorPayer,
+    ) -> Result<&'b [T], Error> {
+        self.lend(task, peer)
+    }
+
+    fn lend(&self, task: &Task<'_, H>, peer: impl MirrorPayer) -> Result<&[T], Error> {
         self.paid.check_owner(task.account)?;
-        task.check()?;
-        let items = self.prefix()?;
-        // A host can cancel while supplying the immutable view.
-        task.check()?;
-        Ok(items)
+        task.inspect(peer, || self.prefix())
     }
 
     /// The suffix writer has already initialized the new cells. Verify
@@ -4670,12 +4743,20 @@ impl<H: Host, T: Copy + Send + Sync, A: Copy> Block<H, T, A> {
     }
 
     pub fn write<'b>(&'b mut self, access: &BlockAccess<'b, '_, H>) -> Result<&'b mut [T], Error> {
+        self.write_paired(access, ())
+    }
+
+    pub fn write_paired<'b>(
+        &'b mut self,
+        access: &BlockAccess<'b, '_, H>,
+        mut peer: impl MirrorPayer,
+    ) -> Result<&'b mut [T], Error> {
         let task = &access.0;
         self.paid.check_owner(task.account)?;
         let len = self.count();
-        let cells = task.write_extent(&mut self.buffer, len)?;
-        task.check()?;
-        Ok(cells)
+        let result = task.write_extent(&mut self.buffer, len, &mut peer);
+        task.check_pair(&mut peer)?;
+        result
     }
 
     pub const fn count(&self) -> usize {

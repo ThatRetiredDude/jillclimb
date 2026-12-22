@@ -304,6 +304,15 @@ fn mirror_key_cannot_be_released() {
     );
 }
 
+/// An argument position cannot authorize a protected detach.
+#[test]
+fn owner_key() {
+    check(
+        include_str!("clients_cases/owner_key.pass.rs"),
+        include_str!("clients_cases/owner_key.fail.rs"),
+    );
+}
+
 /// A record can represent a callable brand but cannot carry its service.
 #[test]
 fn record_excludes_service() {

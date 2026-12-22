@@ -23,6 +23,9 @@ const ECHO: u32 = 23;
 const THROW: u32 = 24;
 const WIDGET_SERVICE: ExtensionId = ExtensionId::new(NATIVE + ECHO);
 const CREATE: u32 = 42;
+const MIRROR_OWNER: u32 = 9;
+const MIRROR_OTHER: u32 = 18;
+const MIRROR_DETACH: u32 = 19;
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
@@ -42,12 +45,24 @@ enum Delivery {
     SkipResume,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum MirrorAction {
+    #[default]
+    Hold,
+    Read,
+    Retire,
+    RetireSaved,
+    RetireOther,
+}
+
 #[derive(Default)]
 struct Services {
+    mirror_action: MirrorAction,
     delivery: Delivery,
     offset: i32,
     receiver: Mutex<Option<Value>>,
     root: Mutex<Option<jillclimb::RootKey>>,
+    mirror: Mutex<Option<jillclimb::MirrorKey>>,
     requests: AtomicUsize,
     waiting: AtomicBool,
     allow_scripts: AtomicBool,
@@ -73,6 +88,11 @@ impl Host for Services {
 jillclimb_host::implement_storage!(Services; scripts);
 
 impl ExtensionHost for Services {
+    const OWNERS: Option<&'static jillclimb::ExtensionOwners> = {
+        static OWNERS: jillclimb::ExtensionOwners = jillclimb::ExtensionOwners::new();
+        Some(&OWNERS)
+    };
+
     fn native_service(&self, service: ExtensionId) -> bool {
         (NATIVE + 9..=NATIVE + THROW).contains(&service.index())
     }
@@ -321,11 +341,78 @@ impl ExtensionHost for Services {
             ),
             (5, _) => Some(call.detach_array_buffer()),
             (7, _) => Some(call.evaluate_script()),
-            (9, _) => {
+            (MIRROR_OTHER, _) => {
                 let mut call = call;
-                call.mirror(0, false, 1).unwrap().write(&[7]).unwrap();
-                let _ = call.detach_mirror(0);
-                Some(HostResult::Return(Immediate::Undefined))
+                let key = *host.mirror.lock().unwrap();
+                let refused = matches!(call.mirror(0, None, 1), Err(Fault::InvalidState))
+                    && matches!(call.mirror(0, key, 1), Err(Fault::InvalidState))
+                    && matches!(call.bound_mirror(0, false, 1), Err(Fault::InvalidState));
+                Some(HostResult::Return(Immediate::Boolean(refused)))
+            }
+            (MIRROR_DETACH, _) => {
+                let key = host.mirror.lock().unwrap().unwrap();
+                Some(call.detach_mirror(0, key))
+            }
+            (MIRROR_OWNER, _) => {
+                let mut call = call;
+                let previous = *host.mirror.lock().unwrap();
+                if let Some(key) = previous {
+                    match host.mirror_action {
+                        MirrorAction::RetireSaved => {
+                            *host.mirror.lock().unwrap() = None;
+                            return Ok(Some(call.detach_mirror(0, key)));
+                        }
+                        MirrorAction::RetireOther => {
+                            let other = call.mirror(1, None, 1).unwrap().write(&[9]).unwrap();
+                            assert!(key != other);
+                            return Ok(Some(call.detach_mirror(1, key)));
+                        }
+                        _ => {}
+                    }
+                }
+                if previous.is_none() {
+                    // Incomplete transfers cannot claim a buffer.
+                    let loan = call.mirror(0, None, 1).unwrap();
+                    assert!(matches!(loan.write(&[]), Err(Fault::Capacity)));
+                    let loan = call.mirror(0, None, 1).unwrap();
+                    assert!(matches!(loan.read(&mut []), Err(Fault::Capacity)));
+                }
+                let loan = match call.mirror(0, previous, 1) {
+                    Ok(loan) => loan,
+                    Err(Fault::InvalidState) => {
+                        return Ok(Some(HostResult::Return(Immediate::Boolean(false))));
+                    }
+                    Err(error) => panic!("unexpected mirror refusal: {error:?}"),
+                };
+                let key = loan.write(&[7]).unwrap();
+                *host.mirror.lock().unwrap() = Some(key);
+                if host.mirror_action == MirrorAction::Read {
+                    let mut dest = [0];
+                    call.mirror(0, Some(key), 1)
+                        .unwrap()
+                        .read(&mut dest)
+                        .unwrap();
+                    if previous.is_some() {
+                        // Equal lengths and the same service cannot authorize a different block.
+                        let other = call.mirror(1, None, 1).unwrap().write(&[9]).unwrap();
+                        assert!(matches!(
+                            call.mirror(1, Some(key), 1),
+                            Err(Fault::InvalidState)
+                        ));
+                        let mut bytes = [0];
+                        call.mirror(1, Some(other), 1)
+                            .unwrap()
+                            .read(&mut bytes)
+                            .unwrap();
+                        assert_eq!(bytes, [9]);
+                    }
+                    Some(HostResult::Return(Immediate::Boolean(dest == [7])))
+                } else if host.mirror_action == MirrorAction::Retire && previous.is_some() {
+                    Some(call.detach_mirror(0, key))
+                } else {
+                    let _ = call.detach_mirror(0, key);
+                    Some(HostResult::Return(Immediate::Undefined))
+                }
             }
             (10, _) => {
                 let _ = call.alias_local_shared(Some(0), 1);
@@ -1541,6 +1628,154 @@ fn inspection_slot_collisions() {
         run(left.call(f, ValueHandle::Undefined, &[])),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
+}
+
+/// Only the issuing service may reopen or detach a protected mirror.
+/// Every untracked destination must receive the entire visible buffer.
+#[test]
+fn mirror_ownership() {
+    let policy = Policy::permissive();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/mirror_ownership.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let outcomes = [
+        (MIRROR_OTHER, MirrorAction::Hold),
+        (MIRROR_DETACH, MirrorAction::Hold),
+        (MIRROR_OWNER, MirrorAction::Read),
+        (MIRROR_OWNER, MirrorAction::RetireOther),
+    ]
+    .map(|(probe, mirror_action)| {
+        let host = Services {
+            mirror_action,
+            ..Services::default()
+        };
+        let realm = Realm::new(&host, &policy);
+        for (name, service) in [("retire", MIRROR_OWNER), ("probe", probe)] {
+            let binding = HostBinding::Function {
+                arity: 1,
+                service: ExtensionId::new(service),
+            };
+            run(realm.install(None, name, binding)).unwrap();
+        }
+        let result = run(realm.execute(&program));
+        if probe == MIRROR_DETACH || mirror_action == MirrorAction::RetireOther {
+            matches!(result, Err(ExecutionError::Fault(Fault::InvalidState)))
+        } else {
+            matches!(result, Ok(Value::Boolean(true)))
+        }
+    });
+    assert_eq!(outcomes, [true; 4]);
+}
+
+/// Restoring a protected block preserves its contents without reviving a service key.
+#[test]
+fn restored_mirror_requires_authorization() {
+    let host = Services {
+        mirror_action: MirrorAction::Retire,
+        ..Services::default()
+    };
+    let policy = Policy::permissive();
+    let realm = Realm::new(&host, &policy);
+    let service = ExtensionId::new(MIRROR_OWNER);
+    let binding = HostBinding::Function { arity: 1, service };
+    run(realm.install(None, "retire", binding)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/restore_mirror.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let block = run(realm.execute_object(&program)).unwrap().unwrap();
+    let root = realm.retain_object(block).unwrap();
+    let previous = host.mirror.lock().unwrap().unwrap();
+    let mut data = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut data).unwrap();
+    let copy = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut data.input(),
+    ))
+    .unwrap();
+    let saved = checkpoint.object(root.key()).unwrap();
+    let restored = copy.restored_object(saved).unwrap();
+    let live = copy.object_handle(&restored).unwrap();
+    let spent = copy.used(Resource::Fuel).unwrap();
+    assert!(matches!(
+        copy.authorize_mirror(block, service),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let key = copy.authorize_mirror(live, service).unwrap();
+    assert!(key != previous);
+    assert_eq!(copy.used(Resource::Fuel).unwrap(), spent);
+    let check = run(compile(
+        &Local,
+        include_str!("cases/restore_mirror_resume.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let reopen = run(copy.install(None, "reopen", binding)).unwrap();
+    let live = copy.object_handle(&restored).unwrap();
+    assert_eq!(
+        run(copy.call(reopen, ValueHandle::Undefined, &[ValueHandle::Object(live)])).unwrap(),
+        ValueHandle::Boolean(false)
+    );
+    *host.mirror.lock().unwrap() = Some(key);
+    assert_eq!(run(copy.execute(&check)).unwrap(), Value::Boolean(true));
+}
+
+/// Reinstalling a saved service cannot carry detach rights into the restored realm.
+#[test]
+fn detach_key_belongs_to_its_realm() {
+    let policy = Policy::permissive();
+    let host = Services {
+        mirror_action: MirrorAction::RetireSaved,
+        ..Services::default()
+    };
+    let realm = Realm::new(&host, &policy);
+    let service = ExtensionId::new(MIRROR_OWNER);
+    let binding = HostBinding::Function { arity: 1, service };
+    let function = run(realm.install(None, "retire", binding)).unwrap();
+    assert!(matches!(
+        realm.authorize_mirror(function, service),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let compile_case =
+        |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let ordinary = compile_case(include_str!("cases/foreign_buffer_detach.js"));
+    let buffer = run(realm.execute_object(&ordinary)).unwrap().unwrap();
+    assert!(matches!(
+        realm.authorize_mirror(buffer, service),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    let create = compile_case(include_str!("cases/restore_mirror.js"));
+    assert!(run(realm.execute_object(&create)).unwrap().is_some());
+    let key = host.mirror.lock().unwrap().unwrap();
+    let mut data = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut data).unwrap();
+    let copy = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut data.input(),
+    ))
+    .unwrap();
+    let reopen = compile_case(include_str!("cases/restore_mirror_resume.js"));
+    run(copy.install(None, "reopen", binding)).unwrap();
+    assert!(matches!(
+        run(copy.execute(&reopen)),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    // The callback consumed the key. Its original realm still owns the block.
+    assert!(host.mirror.lock().unwrap().replace(key).is_none());
+    run(realm.install(None, "reopen", binding)).unwrap();
+    assert_eq!(run(realm.execute(&reopen)).unwrap(), Value::Boolean(true));
 }
 
 /// An abandoned mirror request preserves its key through the next call.

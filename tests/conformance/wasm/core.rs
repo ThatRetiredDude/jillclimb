@@ -108,10 +108,7 @@ impl<'a> Script<'a> {
             .instances
             .get(module.map_or("", |id| id.name()))
             .ok_or(Error::Argument)?;
-        let entry = self
-            .store
-            .global_entry(*instance, name)
-            .ok_or(Error::Argument)?;
+        let entry = self.store.global_entry(*instance, name)?;
         self.store
             .global(entry)
             .map(|v| v.map_ref(willclimb::HostRef::raw))
@@ -122,10 +119,7 @@ impl<'a> Script<'a> {
             .instances
             .get(call.module.map_or("", |id| id.name()))
             .ok_or(Error::Argument)?;
-        let export = self
-            .store
-            .entry(*instance, call.name)
-            .ok_or(Error::Argument)?;
+        let export = self.store.entry(*instance, call.name)?;
         let args = call.args.iter().map(argument).collect::<Vec<_>>();
         Ok(run(self.store.invoke(export, &args))?
             .raw()

@@ -37,8 +37,8 @@ fn refused_callback_grant() {
     let mut store = Store::new(&host, Policy::default());
     let first = run(store.instantiate(&module, |s, _, _| s.grant_host(17))).unwrap();
     let second = run(store.instantiate(&module, |s, _, _| s.grant_host(23))).unwrap();
-    let refused = store.grant_export(first, "host").unwrap();
-    let accepted = store.grant_export(second, "host").unwrap();
+    let refused = store.grant_export(first, "host").unwrap().unwrap();
+    let accepted = store.grant_export(second, "host").unwrap().unwrap();
 
     let mut imports = run(store.imports(&module)).unwrap();
     host.faults().next = Some(Damage::HideAppend);
@@ -189,7 +189,10 @@ fn reentry() {
     // The host cannot obtain a throwable handle for a missing guest exception.
     let missing = willclimb::ExceptionId(usize::MAX);
     assert_eq!(s.restored_exception(missing), Err(Error::Argument));
-    assert!(s.tag_entry(i, "callback").is_none());
+    assert_eq!(
+        s.tag_entry(i, "callback"),
+        Err(willclimb::ExportError::WrongKind)
+    );
     let err = run(s.begin_invoke(s.entry(i, "throw").unwrap(), &[])).unwrap_err();
     let Error::Exception(id) = err else {
         panic!("unexpected trap")
@@ -1044,6 +1047,34 @@ fn hidden_label() {
     assert_eq!(run(store.invoke(entry, &[])), Err(Error::InvalidState));
 }
 
+/// A resolver may forward a guest exception only to the store that issued it.
+#[test]
+fn forwarded_link_exception() {
+    let host = Local::default();
+    let provider = parse(&host, &wat(MODULE), Limits::default()).unwrap();
+    let bytes = wat(include_str!("cases/exchanged_callbacks.wat"));
+    let consumer = parse(&host, &bytes, Limits::default()).unwrap();
+    let throwing_store = || {
+        let mut store = Store::new(&host, Policy::default());
+        let instance = run(store.instantiate(&provider, |s, _, _| s.grant_host(1))).unwrap();
+        let entry = store.entry(instance, "throw").unwrap();
+        let error = run(store.begin_invoke(entry, &[])).unwrap_err();
+        assert!(matches!(error, Error::Exception(_)));
+        (store, error)
+    };
+    let (_, foreign) = throwing_store();
+    let (mut store, local) = throwing_store();
+    for (error, expected) in [(local, local), (foreign, Error::Argument)] {
+        let result = run(store.instantiate(&consumer, |s, _, name| match name {
+            "a" => s.grant_host(1),
+            _ => Some(Err(error)),
+        }));
+        assert_eq!(result, Err(expected));
+    }
+    let retry = run(store.instantiate(&consumer, |s, _, _| s.grant_host(1))).unwrap();
+    assert_eq!(store.instance(1), Ok(retry));
+}
+
 /// Even an authentic callback reply must not throw another store's exception.
 #[test]
 fn foreign_exception_leaves_the_callback_pending() {
@@ -1136,7 +1167,10 @@ fn foreign_tag_cannot_issue_local_exception() {
 
     let mut other = Store::new(&host, Policy::default());
     let id = run(other.instantiate(&private, |s, _, _| s.grant_host(1))).unwrap();
-    assert!(other.tag_entry(id, "tag").is_none());
+    assert_eq!(
+        other.tag_entry(id, "tag"),
+        Err(willclimb::ExportError::Missing)
+    );
     let f = other.entry(id, "catch").unwrap();
     let pending = run(other.begin_invoke(f, &[])).unwrap();
     let before = (other.spent(), other.live());
@@ -1886,19 +1920,104 @@ fn export_stop() {
         stop(extent);
         assert_eq!(store.export_at(i, 0), Err(Error::Cancelled));
         // A second attempt cannot reopen storage while the host is stopped.
-        assert!(store.grant_host(0).is_none());
+        assert!(matches!(store.grant_host(0), Some(Err(Error::Cancelled))));
         assert_eq!(store.export_at(i, 0), Err(Error::Cancelled));
         assert!(host.cancelled.swap(false, SeqCst));
         stop(extent);
-        assert!(store.entry(i, "f").is_none());
+        assert_eq!(
+            store.entry(i, "f"),
+            Err(willclimb::ExportError::Runtime(Error::Cancelled))
+        );
         assert!(host.cancelled.swap(false, SeqCst));
         host.faults().short_once = Some(extent);
         assert_eq!(store.export_at(i, 0), Err(Error::InvalidState));
+        stop(extent);
+        assert!(matches!(
+            store.grant_export(i, "f"),
+            Some(Err(Error::Cancelled))
+        ));
+        assert!(host.cancelled.swap(false, SeqCst));
+        host.faults().short_once = Some(extent);
+        assert!(matches!(
+            store.grant_export(i, "f"),
+            Some(Err(Error::InvalidState))
+        ));
+        assert!(matches!(store.grant_export(i, "f"), Some(Ok(_))));
         assert_eq!(store.export_at(i, 0), Ok(expected));
-        assert_eq!(store.export(i, "f"), Some(expected));
+        assert_eq!(store.export(i, "f"), Ok(expected));
     }
+    assert_eq!(
+        store.entry(i, "absent"),
+        Err(willclimb::ExportError::Missing)
+    );
+    assert_eq!(
+        store.export(i, "absent"),
+        Err(willclimb::ExportError::Missing)
+    );
+    assert_eq!(
+        store.memory_entry(i, "f"),
+        Err(willclimb::ExportError::WrongKind)
+    );
+    stop(1);
+    assert_eq!(
+        store.export(i, "f"),
+        Err(willclimb::ExportError::Runtime(Error::Cancelled))
+    );
+    assert!(host.cancelled.swap(false, SeqCst));
+    assert_eq!(
+        Error::from(willclimb::ExportError::Missing),
+        Error::Argument
+    );
+    assert_eq!(
+        Error::from(willclimb::ExportError::WrongKind),
+        Error::Argument
+    );
+    assert_eq!(
+        Error::from(willclimb::ExportError::Runtime(Error::Cancelled)),
+        Error::Cancelled
+    );
     assert_eq!(store.export_at(i, 1), Err(Error::Argument));
     assert_eq!((store.spent(), store.live()), before);
+}
+
+/// Only an absent name can select a cached fallback during linking.
+#[test]
+fn cancelled_import_is_present() {
+    let host = Local::default();
+    let provider = parse(
+        &host,
+        &wat(include_str!("cases/export_stop.wat")),
+        Limits::default(),
+    )
+    .unwrap();
+    let consumer = parse(
+        &host,
+        &wat(include_str!("cases/optional_import.wat")),
+        Limits::default(),
+    )
+    .unwrap();
+    for stop in [false, true] {
+        let mut store = Store::new(&host, Policy::default());
+        let instance = run(store.instantiate(&provider, |_, _, _| None)).unwrap();
+        let fallback = store.grant_export(instance, "f");
+        let mut selected = false;
+        let linked = run(store.instantiate(&consumer, |store, _, name| {
+            host.cancelled.store(stop, SeqCst);
+            let candidate = store.grant_export(instance, if stop { name } else { "absent" });
+            host.cancelled.store(false, SeqCst);
+            candidate.or_else(|| {
+                selected = true;
+                fallback
+            })
+        }));
+        if stop {
+            assert_eq!(linked, Err(Error::Cancelled));
+            assert!(!selected);
+        } else {
+            linked.unwrap();
+            assert!(selected);
+        }
+    }
 }
 
 /// The frame and label borrows must each observe cancellation before

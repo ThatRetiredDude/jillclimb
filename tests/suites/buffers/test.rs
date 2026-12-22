@@ -38,6 +38,7 @@ struct TestHost {
     exchanged: Arc<Mutex<Option<BufferSlot<Storage<u8>>>>>,
     cancel_after: Arc<Mutex<Option<usize>>>,
     cancel_on_write: Arc<AtomicBool>,
+    pulse: Arc<Mutex<Option<(Service, Loan)>>>,
 }
 
 impl TestHost {
@@ -69,6 +70,8 @@ impl TestHost {
         data.resize_with(count, init);
         self.live.fetch_add(size_of::<T>() * count, Relaxed);
         Ok(Storage {
+            service,
+            pulse: Arc::clone(&self.pulse),
             data,
             exchanged: None,
             cancel_after: Arc::clone(&self.cancel_after),
@@ -148,9 +151,11 @@ impl BufferHost for TestHost {
 }
 
 struct Storage<T> {
+    service: Service,
     data: Vec<T>,
     cancel_after: Arc<Mutex<Option<usize>>>,
     cancel_on_write: Arc<AtomicBool>,
+    pulse: Arc<Mutex<Option<(Service, Loan)>>>,
     swap_slots: Option<Arc<AtomicUsize>>,
     exchanged: Option<Arc<Mutex<Option<T>>>>,
     shorten: Arc<AtomicBool>,
@@ -159,6 +164,12 @@ struct Storage<T> {
 }
 
 impl<T> Storage<T> {
+    fn on_loan(&self, view: Loan) {
+        if let Some(target) = *self.pulse.lock().unwrap() {
+            *self.cancel_after.lock().unwrap() = (target == (self.service, view)).then_some(0);
+        }
+    }
+
     fn exposed(&self) -> usize {
         self.data.len() - usize::from(self.shorten.load(Relaxed))
     }
@@ -166,12 +177,14 @@ impl<T> Storage<T> {
 
 impl<T> AsRef<[T]> for Storage<T> {
     fn as_ref(&self) -> &[T] {
+        self.on_loan(Loan::Read);
         &self.data[..self.exposed()]
     }
 }
 
 impl<T> AsMut<[T]> for Storage<T> {
     fn as_mut(&mut self) -> &mut [T] {
+        self.on_loan(Loan::Write);
         if let Some(index) = &self.swap_slots {
             if self.cancel_on_write.swap(false, Relaxed) {
                 *self.cancel_after.lock().unwrap() = Some(0);
@@ -206,6 +219,12 @@ impl<T> Drop for Storage<T> {
 enum Service {
     Slots,
     Bytes,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Loan {
+    Read,
+    Write,
 }
 
 #[derive(Clone, Copy)]
@@ -1617,7 +1636,7 @@ fn protect_after_mirror_admission() {
 /// successful mirror path releases storage, exactly once.
 #[test]
 fn mirror_detach_is_atomic() {
-    for cancel in [true, false] {
+    for (cancel, pulse) in [(true, false), (false, true), (false, false)] {
         let host = TestHost::default();
         let mut budget = Budget::new(&Policy::default());
         let mut buffers = Buffers::new();
@@ -1626,15 +1645,17 @@ fn mirror_detach_is_atomic() {
             .unwrap()
             .commit()
             .unwrap();
+        let key = buffers.mirror_id(id).unwrap();
         assert_eq!(
-            buffers.detach_mirror(&host, &mut budget, id),
+            buffers.detach_mirror(&host, &mut budget, id, key),
             Err(Fault::InvalidState)
         );
         buffers.mirror(id, false, 1).unwrap().write(&[7]).unwrap();
-        if cancel {
-            *host.cancel_after.lock().unwrap() = Some(0);
+        if cancel || pulse {
+            *host.cancel_after.lock().unwrap() = cancel.then_some(0);
+            *host.pulse.lock().unwrap() = pulse.then_some((Service::Slots, Loan::Read));
             assert_eq!(
-                buffers.detach_mirror(&host, &mut budget, id),
+                buffers.detach_mirror(&host, &mut budget, id, key),
                 Err(Fault::Cancelled)
             );
             host.check(&budget, SLOT + 1);
@@ -1646,7 +1667,7 @@ fn mirror_detach_is_atomic() {
         }
         let mut empty = Budget::new(&Policy::default());
         assert_eq!(
-            buffers.detach_mirror(&host, &mut empty, id),
+            buffers.detach_mirror(&host, &mut empty, id, key),
             Err(Fault::InvalidState)
         );
         host.check(&budget, SLOT + 1);
@@ -1658,13 +1679,60 @@ fn mirror_detach_is_atomic() {
             buffers.detach(&host, &mut budget, id),
             Err(Fault::InvalidState)
         );
-        buffers.detach_mirror(&host, &mut budget, id).unwrap();
+        buffers.detach_mirror(&host, &mut budget, id, key).unwrap();
         host.check(&budget, SLOT);
         assert!(buffers.get(id).unwrap().0.is_detached());
         assert_eq!(
-            buffers.detach_mirror(&host, &mut budget, id),
+            buffers.detach_mirror(&host, &mut budget, id, key),
             Err(Fault::InvalidState)
         );
+    }
+}
+
+/// No later loan can clear a stop or authorize unavailable backing bytes.
+#[test]
+fn service_mirror_requires_each_loan() {
+    for target in [
+        (Service::Slots, Loan::Read),
+        (Service::Slots, Loan::Write),
+        (Service::Bytes, Loan::Read),
+        (Service::Bytes, Loan::Write),
+    ] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut buffers = Buffers::new();
+        let shape = Buffer::new(1, None).unwrap();
+        let id = finish(buffers.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        buffers.mirror(id, false, 1).unwrap().write(&[7]).unwrap();
+        let view = buffers.mirror_id(id).unwrap();
+        let mut admit = || {
+            buffers
+                .extension_mirror(
+                    &host,
+                    &mut budget,
+                    id,
+                    jillclimb_buffers::MirrorRequest::Reauthorize,
+                )
+                .map(|loan| loan.id())
+        };
+        host.shorten_bytes.store(true, Relaxed);
+        assert!(matches!(admit(), Err(Fault::Capacity)));
+        host.shorten_bytes.store(false, Relaxed);
+        assert!(admit() == Ok(view));
+
+        *host.pulse.lock().unwrap() = Some(target);
+        assert!(matches!(admit(), Err(Fault::Cancelled)));
+        *host.pulse.lock().unwrap() = None;
+        *host.cancel_after.lock().unwrap() = None;
+        assert!(matches!(admit(), Err(Fault::Cancelled)));
+        assert_eq!(
+            buffers.get(id).unwrap(),
+            (shape.protected().unwrap(), &[7][..])
+        );
+        host.check(&budget, SLOT + 1);
     }
 }
 
@@ -1804,6 +1872,7 @@ fn cancel_during_detach() {
             .unwrap()
             .commit()
             .unwrap();
+        let key = buffers.mirror_id(id).unwrap();
         buffers.get_mut(&host, &mut budget, id).unwrap().1[0] = 7;
         if mirror {
             buffers
@@ -1815,7 +1884,7 @@ fn cancel_during_detach() {
         let before = buffers.get(id).unwrap().0;
         host.cancel_on_write.store(true, Relaxed);
         let result = if mirror {
-            buffers.detach_mirror(&host, &mut budget, id)
+            buffers.detach_mirror(&host, &mut budget, id, key)
         } else {
             buffers.detach(&host, &mut budget, id)
         };
@@ -2272,23 +2341,65 @@ fn bound_retirement_keeps_the_admitted_slot() {
     // Admission failure, dropping a loan and a foreign payer preserve the block.
     host.shorten.store(true, Relaxed);
     assert!(matches!(
-        buffers.retirement(&host, id, obsolete()),
+        buffers.retirement(&host, &mut payer, id, obsolete()),
         Err(Fault::Capacity)
     ));
     host.shorten.store(false, Relaxed);
-    let _ = buffers.retirement(&host, id, obsolete()).unwrap();
+    let _ = buffers
+        .retirement(&host, &mut payer, id, obsolete())
+        .unwrap();
     let mut other = Budget::new(&Policy::default());
-    let loan = buffers.retirement(&host, id, obsolete()).unwrap();
+    let loan = buffers
+        .retirement(&host, &mut payer, id, obsolete())
+        .unwrap();
     assert_eq!(loan.commit(&mut other), Err(Fault::InvalidState));
     assert_eq!(payer.used(Resource::MemoryBytes), charge);
     assert_eq!(buffers.get(id).unwrap().1, &[42]);
 
-    let loan = buffers.retirement(&host, id, obsolete()).unwrap();
+    let loan = buffers
+        .retirement(&host, &mut payer, id, obsolete())
+        .unwrap();
     host.shorten.store(true, Relaxed);
     loan.commit(&mut payer).unwrap();
     host.shorten.store(false, Relaxed);
     assert_eq!(payer.used(Resource::MemoryBytes), charge - 1);
     assert!(buffers.shape(&host, id).unwrap().is_detached());
+}
+
+/// A cancelled obsolete-mirror retirement must retain the old view and its charge.
+#[test]
+fn cancelled_retirement_retains_native_mirror() {
+    let host = TestHost::default();
+    let mut payer = Budget::new(&Policy::default());
+    let memory = climb_mirror::memory_id(0).unwrap();
+    let mut buffers = Buffers::new();
+    let shape = Buffer::new(1, None).unwrap();
+    let id = finish(buffers.prepare(&host, &mut payer, shape))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let loan = buffers.bound_mirror(id, false, 1).unwrap();
+    let view = loan.id();
+    climb_buffer_bytes::transfer(
+        loan,
+        memory,
+        jillclimb_buffers::MirrorTransfer::Initialize(&[11]),
+    )
+    .unwrap();
+
+    *host.pulse.lock().unwrap() = Some((Service::Slots, Loan::Read));
+    let result = buffers
+        .retirement(&host, &mut payer, id, climb_mirror::obsolete(memory, &view))
+        .and_then(|loan| loan.commit(&mut payer));
+    *host.pulse.lock().unwrap() = None;
+    assert_eq!(
+        (result, buffers.get(id).unwrap()),
+        (
+            Err(Fault::Cancelled),
+            (shape.protected().unwrap(), &[11][..])
+        )
+    );
+    host.check(&payer, SLOT + 1);
 }
 
 /// A host that cancels while lending backing storage cannot expose writes
@@ -2374,13 +2485,23 @@ fn retirement_after_compaction() {
         assert!(store.mirror_id(mapped).unwrap() == current);
         assert!(store.bound_mirror(mapped, false, 1).unwrap().id() == current);
         assert!(matches!(
-            store.retirement(provider, mapped, climb_mirror::obsolete(memory, &obsolete)),
+            store.retirement(
+                provider,
+                budget,
+                mapped,
+                climb_mirror::obsolete(memory, &obsolete)
+            ),
             Err(Fault::InvalidState)
         ));
         assert_eq!(store.get(mapped).unwrap().1, &[42]);
         provider.check(budget, 2 * SLOT + 1);
         store
-            .retirement(provider, mapped, climb_mirror::obsolete(memory, &current))
+            .retirement(
+                provider,
+                budget,
+                mapped,
+                climb_mirror::obsolete(memory, &current),
+            )
             .unwrap()
             .commit(budget)
             .unwrap();
@@ -2422,7 +2543,12 @@ fn foreign_row_cannot_retire_a_mirror() {
         Err(Fault::InvalidState)
     ));
     assert!(matches!(
-        right.retirement(&host, other, climb_mirror::obsolete(memory, &peer)),
+        right.retirement(
+            &host,
+            &mut payer,
+            other,
+            climb_mirror::obsolete(memory, &peer)
+        ),
         Err(Fault::InvalidState)
     ));
     assert!(matches!(right.get(other), Err(Fault::InvalidState)));
@@ -2433,7 +2559,12 @@ fn foreign_row_cannot_retire_a_mirror() {
     assert_eq!(left.get(id).unwrap().1, &[11]);
     assert_eq!(right.get(other).unwrap().1, &[22]);
     right
-        .retirement(&host, other, climb_mirror::obsolete(memory, &peer))
+        .retirement(
+            &host,
+            &mut payer,
+            other,
+            climb_mirror::obsolete(memory, &peer),
+        )
         .unwrap()
         .commit(&mut payer)
         .unwrap();

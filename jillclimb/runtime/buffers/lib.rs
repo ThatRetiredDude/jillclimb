@@ -27,7 +27,7 @@ use jillclimb_snapshot::{
 };
 use jillclimb_typed_array::{Buffer, Transfer};
 
-pub use climb_buffer_bytes::LocalWrite;
+pub use climb_buffer_bytes::{LocalWrite, unbound};
 pub use climb_mirror::{MemoryId, MirrorId, MirrorTransfer, ObsoleteMirror};
 pub use jillclimb_shared_memory::{
     BindError, BindingError, Resized, SharedBlocks, SharedError, SharedId, SharedMemory,
@@ -764,10 +764,19 @@ impl<H: BufferHost> Buffers<H> {
         host: &H,
         budget: &mut Budget,
         id: BufferId,
+        expected: MirrorId,
     ) -> Result<(), Fault<H::Error>> {
-        budget.check(host)?;
-        self.check_payer(budget)?;
-        let entry = self.entry_mut(id)?;
+        let row = self
+            .slots
+            .write_funded(host, budget)?
+            .get_mut(id.slot(self.count)?)
+            .ok_or(Fault::Capacity)?;
+        if row.mirror_id(row)? != expected {
+            return Err(Fault::InvalidState);
+        }
+        let Slot::Local(entry) = row.edit(id, self.bank)? else {
+            return Err(Fault::InvalidState);
+        };
         if entry.memory.is_some() {
             return Err(Fault::InvalidState);
         }
@@ -778,13 +787,14 @@ impl<H: BufferHost> Buffers<H> {
     pub fn retirement<'a>(
         &'a mut self,
         host: &'a H,
+        budget: &mut Budget,
         id: BufferId,
         obsolete: ObsoleteMirror<'_>,
     ) -> Result<BoundRetirement<'a, H>, Fault<H::Error>> {
         let payer = self.slots.payer().ok_or(Fault::InvalidState)?;
         let row = self
             .slots
-            .write()?
+            .write_funded(host, budget)?
             .get_mut(id.slot(self.count)?)
             .ok_or(Fault::Capacity)?;
         let view = row.mirror_id(row)?;
@@ -840,20 +850,61 @@ impl<H: BufferHost> Buffers<H> {
         shared: bool,
         len: usize,
     ) -> Result<BoundMirror<'_>, Fault<H::Error>> {
-        let slots = self.slots.write()?;
-        let (owner, identity) = Self::mirror_identity(slots, self.bank, self.count, id)?;
+        Self::lend_mirror(
+            self.slots.write()?,
+            self.bank,
+            self.count,
+            id,
+            MirrorRequest::view(shared, len),
+            || Ok(()),
+        )
+    }
+
+    /// Latch each stop before borrowing another host view.
+    pub fn extension_mirror(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        request: MirrorRequest,
+    ) -> Result<BoundMirror<'_>, Fault<H::Error>> {
+        Self::lend_mirror(
+            self.slots.write_funded(host, budget)?,
+            self.bank,
+            self.count,
+            id,
+            request,
+            || budget.check(host),
+        )
+    }
+
+    fn lend_mirror(
+        slots: &mut [BufferSlot<H::BufferBytes>],
+        bank: Option<Bank>,
+        count: usize,
+        id: BufferId,
+        request: MirrorRequest,
+        poll: impl FnMut() -> Result<(), Fault<H::Error>>,
+    ) -> Result<BoundMirror<'_>, Fault<H::Error>> {
+        let (owner, identity) = Self::mirror_identity(slots, bank, count, id)?;
         match slots
-            .get_mut(owner.slot(self.count)?)
+            .get_mut(owner.slot(count)?)
             .ok_or(Fault::Capacity)?
-            .edit(owner, self.bank)?
+            .edit(owner, bank)?
         {
             Slot::Local(entry) => {
-                if shared || entry.shape.byte_length() != len {
+                let len = entry.shape.byte_length();
+                let host_only = entry.shape.is_protected() && entry.memory.is_none();
+                let matches = match request {
+                    MirrorRequest::Private(expected) => expected == len,
+                    MirrorRequest::Reauthorize => host_only,
+                    MirrorRequest::Shared(_) => false,
+                };
+                if !matches {
                     return Err(Fault::InvalidState);
                 }
                 let shape = entry.shape.protected().map_err(|_| Fault::InvalidState)?;
-                let mirror = entry.data.mirror(len).map_err(|_| Fault::Capacity)?;
-                let host_only = entry.shape.is_protected() && entry.memory.is_none();
+                let mirror = entry.data.mirror_checked(len, Fault::Capacity, poll)?;
                 Ok(climb_buffer_bytes::private_mirror(
                     identity,
                     host_only,
@@ -862,7 +913,8 @@ impl<H: BufferHost> Buffers<H> {
                 ))
             }
             Slot::Fixed(base) => {
-                if !shared || id != base.last || base.length != len {
+                let len = base.length;
+                if id != base.last || request != MirrorRequest::Shared(len) {
                     return Err(Fault::InvalidState);
                 }
                 // Mutable access through any older prefix invalidates this flag.
@@ -870,8 +922,7 @@ impl<H: BufferHost> Buffers<H> {
                     identity,
                     &mut base.memory,
                     base.data
-                        .mirror(len)
-                        .map_err(|_| Fault::Capacity)?
+                        .mirror_checked(len, Fault::Capacity, poll)?
                         .stage(None),
                 ))
             }
@@ -2073,7 +2124,25 @@ pub enum SharedPrefix<T> {
 }
 
 /// A staged buffer shape, detach key and dirty flag travel with the bytes.
-pub type BoundMirror<'a> = climb_buffer_bytes::BoundMirror<'a, Buffer>;
+pub type BoundMirror<'a, P = ()> = climb_buffer_bytes::BoundMirror<'a, Buffer, P>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MirrorRequest {
+    Private(usize),
+    Shared(usize),
+    /// Check the full length from the existing protected service row.
+    Reauthorize,
+}
+
+impl MirrorRequest {
+    pub const fn view(shared: bool, len: usize) -> Self {
+        if shared {
+            Self::Shared(len)
+        } else {
+            Self::Private(len)
+        }
+    }
+}
 
 struct Fixed<B, M = MemoryId, K = Bank> {
     bank: K,

@@ -1051,6 +1051,72 @@ fn refusal_preserves_wrapped_references() {
     );
 }
 
+/// A refused wrapper vacancy cannot hide a stop or change an exported global.
+#[test]
+fn stopped_refusal_of_wrapper() {
+    use std::sync::Arc;
+
+    use jillclimb_wasm_host::{AppendStop, wat};
+    use willclimb::{HostRef, I31, Limits, Store, Value};
+
+    let host = Local::default();
+    let bytes = wat(include_str!(
+        "cases/refusal_preserves_wrapped_references.wat"
+    ));
+    let module = willclimb::parse(&host, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let global = store.global_entry(instance, "g").unwrap();
+    let read = store.entry(instance, "read").unwrap();
+    let wrap = |n| HostRef::i31(I31::from_i32(n));
+    let first = run(store.wrap_extern(wrap(19))).unwrap();
+    run(store.global_set(global, Value::Ref(first.reference()))).unwrap();
+
+    for transient in [true, false] {
+        host.faults().resume_read = transient.then(|| Arc::clone(&host.cancelled));
+        host.faults().refuse_after = Some(0);
+        host.faults().cancel_append = Some((0, AppendStop::Vacancy, Arc::clone(&host.cancelled)));
+        assert_eq!(run(store.wrap_extern(wrap(29))), Err(Error::Cancelled));
+        host.faults().resume_read = None;
+        assert_eq!(host.cancelled.swap(false, SeqCst), !transient);
+        assert_eq!(
+            run(store.invoke(read, &[])).unwrap().raw(),
+            [Value::I32(19)]
+        );
+    }
+    let next = run(store.wrap_extern(wrap(29))).unwrap();
+    run(store.global_set(global, Value::Ref(next.reference()))).unwrap();
+    assert_eq!(
+        run(store.invoke(read, &[])).unwrap().raw(),
+        [Value::I32(29)]
+    );
+}
+
+/// Compilation must also preserve a stop when a refused loan leaves storage intact.
+#[test]
+fn stopped_refusal_of_module_storage() {
+    use std::sync::Arc;
+
+    use jillclimb_wasm_host::{AppendStop, wat};
+
+    let host = Local::default();
+    let bytes = wat(include_str!(
+        "cases/refusal_preserves_wrapped_references.wat"
+    ));
+    let parse = || willclimb::parse(&host, &bytes, willclimb::Limits::default());
+    host.faults().refuse_after = Some(0);
+    assert_eq!(parse().err(), Some(ParseError::Allocation));
+    for transient in [true, false] {
+        host.faults().resume_read = transient.then(|| Arc::clone(&host.cancelled));
+        host.faults().refuse_after = Some(0);
+        host.faults().cancel_append = Some((0, AppendStop::Vacancy, Arc::clone(&host.cancelled)));
+        assert_eq!(parse().err(), Some(ParseError::Cancelled));
+        host.faults().resume_read = None;
+        assert_eq!(host.cancelled.swap(false, SeqCst), !transient);
+        parse().unwrap();
+    }
+}
+
 /// An interrupted first operand fill retains its charge and accepts a retry.
 #[cfg(panic = "unwind")]
 #[test]

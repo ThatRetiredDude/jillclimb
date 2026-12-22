@@ -35,6 +35,10 @@ static PAIR_UNLOCK: std::sync::Barrier = std::sync::Barrier::new(2);
 const WRITE_BUFFER: u32 = 10;
 const CANCEL_WRITE: u32 = 11;
 const CANCEL_MIRROR: u32 = 12;
+const TRANSIENT_MIRROR: u32 = 152;
+const TRANSIENT_BOUND_MIRROR: u32 = 153;
+const READ_MIRROR: u32 = 154;
+const WRITE_MIRROR: u32 = 155;
 const KEEP_REFUSE: u32 = 13;
 const KEEP_PENDING: u32 = 14;
 const KEEP_CANCEL: u32 = 15;
@@ -517,8 +521,61 @@ impl ExtensionHost for TestHost<'_> {
                     if let Ok(Some(bytes)) = call.prepare_write(0) {
                         bytes.into_mut().fill(42);
                     }
-                } else if let Ok(mirror) = call.mirror(0, false, 1) {
+                } else if let Ok(mirror) = call.mirror(0, None, 1) {
                     mirror.write(&[42]).unwrap();
+                }
+                Ok(Some(call.return_receiver()))
+            }
+            TRANSIENT_MIRROR | TRANSIENT_BOUND_MIRROR => {
+                let mut call = call;
+                host.cancel_on_lend.store(true, Relaxed);
+                let result = if id.index() == TRANSIENT_BOUND_MIRROR {
+                    call.bound_mirror(0, false, 1).map(drop)
+                } else {
+                    call.mirror(0, None, 1).map(drop)
+                };
+                assert!(matches!(result, Err(Fault::Cancelled)));
+                assert!(host.cancel.swap(false, Relaxed));
+                Ok(Some(call.return_receiver()))
+            }
+            READ_MIRROR | WRITE_MIRROR => {
+                let mut call = call;
+                let len = call.bytes(0).unwrap().unwrap().len();
+                let reopen = call.arguments()[1] == Value::Boolean(true);
+                let cancel = call.arguments()[2] == Value::Boolean(true);
+                let short = call.arguments()[3] == Value::Boolean(true);
+                let size = if short { 0 } else { len };
+                let previous = reopen.then(|| {
+                    call.mirror(0, None, len)
+                        .unwrap()
+                        .write(&[31][..len])
+                        .unwrap()
+                });
+                let mirror = call.mirror(0, previous, len).unwrap();
+                let mut target = [71];
+                host.cancel.store(cancel, Relaxed);
+                let result = if id.index() == READ_MIRROR {
+                    mirror.read(&mut target[..size])
+                } else {
+                    mirror.write(&[97][..size])
+                };
+                host.cancel.store(false, Relaxed);
+                if cancel {
+                    assert!(matches!(result, Err(Fault::Cancelled)));
+                } else if short {
+                    assert!(matches!(result, Err(Fault::Capacity)));
+                    // Refusal leaves the original authority intact.
+                    call.mirror(0, previous, len).unwrap();
+                } else {
+                    let key = result.unwrap();
+                    if let Some(previous) = previous {
+                        assert!(key == previous);
+                    }
+                }
+                if id.index() == READ_MIRROR && !cancel && size != 0 {
+                    assert_eq!(target, [if reopen { 31 } else { 0 }]);
+                } else {
+                    assert_eq!(target, [71]);
                 }
                 Ok(Some(call.return_receiver()))
             }
@@ -2162,6 +2219,18 @@ fn cancelled_extension_cannot_acquire_mirror() {
     cancelled_write(CANCEL_MIRROR);
 }
 
+/// Handling a refused mirror loan cannot clear the active task's cancellation.
+#[test]
+fn transient_mirror_cancellation() {
+    cancelled_write(TRANSIENT_MIRROR);
+}
+
+/// A bound mirror must retain cancellation after the host signal clears.
+#[test]
+fn transient_bound_mirror_cancellation() {
+    cancelled_write(TRANSIENT_BOUND_MIRROR);
+}
+
 fn cancelled_write(service: u32) {
     let mut collections = Collections::<Services>::new();
     let host = Services::default();
@@ -2179,19 +2248,103 @@ fn cancelled_write(service: u32) {
         new_target: None,
     };
     let live = budget.used(Resource::MemoryBytes);
-    let result = ready(invoke(
-        &host,
-        &mut budget,
-        &mut heap,
-        stores(&mut BigInts::new(), &mut buffers, &mut collections),
-        Target::Start(callee),
-        call,
-    ));
-    assert!(matches!(result, Err(Fault::Cancelled)));
+    // A fresh dispatch must repeat the stop without reentering the service.
+    for _ in 0..2 {
+        let result = ready(invoke(
+            &host,
+            &mut budget,
+            &mut heap,
+            stores(&mut BigInts::new(), &mut buffers, &mut collections),
+            Target::Start(callee),
+            call,
+        ));
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(host.calls.load(Relaxed), 1);
+    }
     let id = buffers.id_at(0).unwrap();
     let (after, bytes) = buffers.get(id).unwrap();
     assert_eq!((after, bytes), (shape, [0].as_slice()));
     assert_eq!(budget.used(Resource::MemoryBytes), live);
+}
+
+/// Cancellation after lending must prevent a read, protection and key issuance.
+#[test]
+fn mirror_read_checks_cancellation_at_transfer() {
+    check_mirror_transfer(READ_MIRROR);
+}
+
+/// Cancellation after lending must prevent a write, protection and key issuance.
+#[test]
+fn mirror_write_checks_cancellation_at_transfer() {
+    check_mirror_transfer(WRITE_MIRROR);
+}
+
+fn check_mirror_transfer(service: u32) {
+    use jillclimb_extension::ExtensionOwners;
+    static OWNERS: ExtensionOwners = ExtensionOwners::new();
+
+    for cancel in [false, true] {
+        for (len, reopen, short) in [
+            (1, false, false),
+            (1, true, false),
+            (0, false, false),
+            (0, true, false),
+            (1, false, true),
+            (1, true, true),
+        ] {
+            let host = Services::default();
+            let mut budget = Budget::new(&Policy::permissive());
+            let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+            heap.identify(&OWNERS).unwrap();
+            let mut buffers = Buffers::new();
+            let mut collections = Collections::<Services>::new();
+            let shape = jillclimb_typed_array::Buffer::new(len, None).unwrap();
+            let prepared = ready(buffers.prepare(&host, &mut budget, shape)).unwrap();
+            let object = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+            let callee = install_service(&host, &mut budget, &mut heap, service);
+            let values = [
+                Value::Object(object),
+                Value::Boolean(reopen),
+                Value::Boolean(cancel),
+                Value::Boolean(short),
+            ];
+            let call = HostFrame {
+                receiver: Value::Undefined,
+                args: ArgumentSlots::borrow(&values).unwrap(),
+                new_target: None,
+            };
+            let live = budget.used(Resource::MemoryBytes);
+            let mut dispatch = || {
+                ready(invoke(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    stores(&mut BigInts::new(), &mut buffers, &mut collections),
+                    Target::Start(callee),
+                    call,
+                ))
+            };
+            if cancel {
+                assert!(matches!(dispatch(), Err(Fault::Cancelled)));
+                // Clearing the signal in the callback cannot allow another dispatch.
+                assert!(matches!(dispatch(), Err(Fault::Cancelled)));
+            } else {
+                dispatch().unwrap();
+            }
+            assert_eq!(host.calls.load(Relaxed), 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), live);
+            let (shape, bytes) = buffers.get(buffers.id_at(0).unwrap()).unwrap();
+            let complete = !cancel && !short;
+            assert_eq!(shape.is_protected(), reopen || complete);
+            let initial = if reopen { 31 } else { 0 };
+            let value = if service == WRITE_MIRROR && complete {
+                97
+            } else {
+                initial
+            };
+            assert_eq!(bytes, &[value][..len]);
+        }
+    }
 }
 
 // Input admission must bind both stores before charging for the receiver.

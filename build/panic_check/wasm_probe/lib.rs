@@ -20,7 +20,7 @@ type Call = fn(
 ) -> Poll<Result<&'static [wasm::HostValue], wasm::HostError>>;
 type Module = wasm::Module<Callbacks>;
 type Store<'a> = wasm::Store<'a, Callbacks>;
-type Resolve = for<'s> fn(&'s Store<'_>, &str, &str) -> Option<wasm::ImportGrant<'s>>;
+type Resolve = for<'s> fn(&'s Store<'_>, &str, &str) -> wasm::ImportResolution<'s>;
 type Authorize = fn(wasm::Instance, &str, &str, u32) -> Option<u32>;
 
 pub struct Callbacks {

@@ -549,8 +549,7 @@ where
     if generation == next {
         return Ok(NativeResult::Return(call.own_data(record, "buffer").await?));
     }
-    let len = store.memory(mem)?.len();
-    let shared = store.memory_type(mem)?.shared();
+    let (len, shared) = BridgeMemory::new(store, mem)?.extent(call.mirror_payer())?;
     // Growth can succeed even when the JS getter must throw a range error.
     if len > J::ADDRESSABLE_BYTES {
         return Err(Failure::Range);

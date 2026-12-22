@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use jillclimb::{BoundMirror, ExtensionHost, NativeCall, ObjectId};
+use jillclimb::{DispatchMirror, ExtensionHost, NativeCall, ObjectId};
 use willclimb::{Error, Host, MemoryEntry, Store, SyncDirection};
 
 /// One charge covers a single transfer between these peers. The store
@@ -10,7 +10,7 @@ use willclimb::{Error, Host, MemoryEntry, Store, SyncDirection};
 #[must_use]
 pub struct Transfer<'a, 's, H: Host> {
     memory: willclimb_engine::BridgeMemory<'a, 's, H>,
-    mirror: BoundMirror<'a>,
+    mirror: DispatchMirror<'a>,
     direction: SyncDirection,
 }
 
@@ -26,10 +26,10 @@ impl<'a, 's, H: Host> Transfer<'a, 's, H> {
     where
         J: ExtensionHost,
     {
-        let shared = store.memory_type(memory)?.shared();
+        let mut memory = willclimb_engine::BridgeMemory::new(store, memory)?;
         // Only shared growth can leave a live prefix. No record length
         // authorizes work beyond the current memory.
-        let full = store.memory(memory)?.len();
+        let (full, shared) = memory.extent(call.mirror_payer())?;
         if len > full || (!shared && len != full) {
             return Err(Error::Argument);
         }
@@ -39,18 +39,16 @@ impl<'a, 's, H: Host> Transfer<'a, 's, H> {
             .bound_mirror_by_id(buffer, shared, len)
             .map_err(|_| Error::InvalidState)?
             .byte_length();
-        store
-            .charge(u64::try_from(len).map_err(|_| Error::Overflow)?)
-            .await?;
+        memory.charge(len, call.mirror_payer()).await?;
         // Either host can cancel or change its view while fuel is pending.
-        if len > store.memory(memory)?.len() {
+        if len > memory.extent(call.mirror_payer())?.0 {
             return Err(Error::InvalidState);
         }
         let mirror = call
             .bound_mirror_by_id(buffer, shared, len)
             .map_err(|_| Error::InvalidState)?;
         Ok(Self {
-            memory: willclimb_engine::BridgeMemory::new(store, memory)?,
+            memory,
             mirror,
             direction,
         })

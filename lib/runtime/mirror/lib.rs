@@ -6,6 +6,24 @@ use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
+/// Observe and retain a stop in the runtime that lent the mirror.
+pub trait MirrorPayer: Send {
+    fn stopped(&mut self) -> bool;
+}
+
+impl<P: MirrorPayer + ?Sized> MirrorPayer for &mut P {
+    fn stopped(&mut self) -> bool {
+        P::stopped(*self)
+    }
+}
+
+/// Standalone host storage has no originating dispatch.
+impl MirrorPayer for () {
+    fn stopped(&mut self) -> bool {
+        false
+    }
+}
+
 /// Store address of the native memory, independent of imports and exports.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MemoryId(NonZeroUsize);

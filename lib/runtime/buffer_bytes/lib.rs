@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use climb_mirror::{MemoryId, MirrorId, MirrorTransfer};
+use climb_mirror::{MemoryId, MirrorId, MirrorPayer, MirrorTransfer};
 
 // Preserve the clean flag and layout of realm-local buffer rows.
 const CLEAN: NonZeroU32 = NonZeroU32::MIN;
@@ -77,16 +77,30 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, K> Bytes<B, K> {
     }
 
     pub fn mirror(&mut self, len: usize) -> Result<Mirror<'_>, Capacity> {
-        // A host may change its write view after allocation. Compare
-        // against the current read view, then keep this exclusive slice
-        // until the bytes and the acknowledgment have both been written.
-        let start = self.read(len)?.as_ptr();
+        self.mirror_checked(len, Capacity, || Ok(()))
+    }
+
+    /// A writable loan can clear a stop raised by the readable loan.
+    /// Keep the checked slice until both bytes and acknowledgment are written.
+    pub fn mirror_checked<E>(
+        &mut self,
+        len: usize,
+        capacity: E,
+        mut poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Mirror<'_>, E> {
+        let read = self.read(len);
+        poll()?;
+        let Ok(bytes) = read else {
+            return Err(capacity);
+        };
+        let start = bytes.as_ptr();
         let local = match &mut self.data {
             Some(data) => data.as_mut(),
             None => &mut [],
         };
+        poll()?;
         if local.len() != len || (len != 0 && local.as_ptr() != start) {
-            return Err(Capacity);
+            return Err(capacity);
         }
         Ok(Mirror {
             local,
@@ -99,14 +113,39 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, K> Bytes<B, K> {
 /// One admission retains the view's identity and the owner's dirty flag.
 /// Dropping it cannot acknowledge pending writes or acquire a detach key.
 #[must_use]
-pub struct BoundMirror<'a, S> {
+pub struct BoundMirror<'a, S, P = ()> {
+    payer: P,
     id: MirrorId,
     access: Access,
     memory: &'a mut Option<MemoryId>,
     mirror: Mirror<'a, S>,
 }
 
-impl<S: Copy> BoundMirror<'_, S> {
+impl<'a, S: Copy> BoundMirror<'a, S> {
+    /// Attach a payer only once. Every publication must retain it.
+    pub const fn with_payer<P>(self, payer: P) -> BoundMirror<'a, S, P> {
+        let Self {
+            id,
+            access,
+            memory,
+            mirror,
+            payer: (),
+        } = self;
+        BoundMirror {
+            id,
+            access,
+            memory,
+            mirror,
+            payer,
+        }
+    }
+}
+
+impl<S: Copy, P: MirrorPayer> BoundMirror<'_, S, P> {
+    pub fn payer(&mut self) -> impl MirrorPayer {
+        &mut self.payer
+    }
+
     pub const fn id(&self) -> MirrorId {
         self.id
     }
@@ -115,24 +154,34 @@ impl<S: Copy> BoundMirror<'_, S> {
         self.mirror.byte_length()
     }
 
+    /// A protected private buffer has already issued a plain service key.
+    pub const fn host_only(&self) -> bool {
+        matches!(self.access, Access::HostOnly)
+    }
+
     pub const fn shared(&self) -> bool {
         matches!(self.access, Access::Shared)
     }
 }
 
 #[must_use]
-pub enum Publication<'a, S> {
-    Clean(Acknowledgment<'a, S>),
-    Dirty(Writeback<'a, S>),
+pub enum Publication<'a, S, P = ()> {
+    Clean(Acknowledgment<'a, S, P>),
+    Dirty(Writeback<'a, S, P>),
 }
 
 /// A clean mirror can acknowledge a readable native prefix without editing it.
-pub struct Acknowledgment<'a, S>(Mirror<'a, S>);
+pub struct Acknowledgment<'a, S, P = ()>(Mirror<'a, S>, P);
 
-impl<S: Copy> Acknowledgment<'_, S> {
-    pub const fn confirm(self, source: &[u8]) -> Result<(), Capacity> {
+impl<S: Copy, P: MirrorPayer> Acknowledgment<'_, S, P> {
+    pub fn payer(&mut self) -> impl MirrorPayer {
+        &mut self.1
+    }
+
+    pub fn confirm(mut self, source: &[u8]) -> Result<(), TransferError> {
+        admit(&mut self.1)?;
         if source.len() != self.0.byte_length() {
-            return Err(Capacity);
+            return Err(TransferError::Capacity);
         }
         self.0.acknowledge();
         Ok(())
@@ -140,11 +189,16 @@ impl<S: Copy> Acknowledgment<'_, S> {
 }
 
 /// Dropping a pending write without a matching loan leaves it dirty.
-pub struct Writeback<'a, S>(Mirror<'a, S>);
+pub struct Writeback<'a, S, P = ()>(Mirror<'a, S>, P);
 
-impl<S: Copy> Writeback<'_, S> {
-    pub const fn copy_to(self, target: &mut [u8]) -> Result<(), Capacity> {
-        self.0.read(target)
+impl<S: Copy, P: MirrorPayer> Writeback<'_, S, P> {
+    pub fn payer(&mut self) -> impl MirrorPayer {
+        &mut self.1
+    }
+
+    pub fn copy_to(mut self, target: &mut [u8]) -> Result<(), TransferError> {
+        admit(&mut self.1)?;
+        self.0.read(target).map_err(|_| TransferError::Capacity)
     }
 }
 
@@ -154,8 +208,9 @@ enum Access {
     Shared,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum TransferError {
+    Stopped,
     Peer,
     Capacity,
 }
@@ -220,11 +275,22 @@ impl<S: Copy> Mirror<'_, S> {
         self.mirrored.is_none()
     }
 
+    /// Preserve native edits to a tracked peer when local bytes are clean.
     pub const fn read(self, external: &mut [u8]) -> Result<(), Capacity> {
+        let dirty = self.needs_read();
+        self.publish_to(external, dirty)
+    }
+
+    /// A prior acknowledgment cannot establish an untracked slice's contents.
+    pub const fn copy_to(self, external: &mut [u8]) -> Result<(), Capacity> {
+        self.publish_to(external, true)
+    }
+
+    const fn publish_to(self, external: &mut [u8], copy: bool) -> Result<(), Capacity> {
         if external.len() != self.local.len() {
             return Err(Capacity);
         }
-        if self.needs_read() {
+        if copy {
             external.copy_from_slice(self.local);
         }
         self.acknowledge();
@@ -352,6 +418,7 @@ pub const fn private_mirror<'a, S>(
         },
         memory,
         mirror,
+        payer: (),
     }
 }
 
@@ -365,12 +432,24 @@ pub const fn shared_mirror<'a, S>(
         access: Access::Shared,
         memory,
         mirror,
+        payer: (),
+    }
+}
+
+fn admit(payer: &mut impl MirrorPayer) -> Result<(), TransferError> {
+    if payer.stopped() {
+        Err(TransferError::Stopped)
+    } else {
+        Ok(())
     }
 }
 
 /// Only the interpreters can issue a publication loan. Check the
 /// receiving peer before requesting any native write access.
-pub fn publication<S>(bound: BoundMirror<'_, S>, memory: MemoryId) -> Option<Publication<'_, S>>
+pub fn publication<S, P>(
+    bound: BoundMirror<'_, S, P>,
+    memory: MemoryId,
+) -> Option<Publication<'_, S, P>>
 where
     S: Copy,
 {
@@ -378,20 +457,25 @@ where
         return None;
     }
     if bound.mirror.needs_read() {
-        Some(Publication::Dirty(Writeback(bound.mirror)))
+        Some(Publication::Dirty(Writeback(bound.mirror, bound.payer)))
     } else {
-        Some(Publication::Clean(Acknowledgment(bound.mirror)))
+        Some(Publication::Clean(Acknowledgment(
+            bound.mirror,
+            bound.payer,
+        )))
     }
 }
 
-pub fn transfer<S>(
-    bound: BoundMirror<'_, S>,
+pub fn transfer<S, P>(
+    mut bound: BoundMirror<'_, S, P>,
     memory: MemoryId,
     action: MirrorTransfer<'_>,
 ) -> Result<Range<usize>, TransferError>
 where
     S: Copy,
+    P: MirrorPayer,
 {
+    admit(&mut bound.payer)?;
     match action {
         MirrorTransfer::Initialize(source)
             if !matches!(bound.access, Access::HostOnly) && bound.memory.is_none() =>

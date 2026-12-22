@@ -13,6 +13,7 @@ interpreter_library(
     deps = [
         "//lib/runtime/credit",
         "//lib/runtime/identity",
+        "//lib/runtime/mirror",
         "//willclimb/module/types",
         "//willclimb/runtime/value",
         "//willclimb/storage",

@@ -250,3 +250,12 @@ fn registry_publication() {
         include_str!("admission_test_cases/registry_publication_write.fail.rs"),
     );
 }
+
+/// A named grant cannot be consumed as optional without handling lookup failure.
+#[test]
+fn fallible_lookup() {
+    check(
+        include_str!("admission_test_cases/fallible_lookup.pass.rs"),
+        include_str!("admission_test_cases/fallible_lookup.fail.rs"),
+    );
+}

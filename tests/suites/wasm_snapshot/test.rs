@@ -593,7 +593,7 @@ fn truncated_link_base() {
     host.faults().short_once = Some(SLOTS);
     let result = run(store.instantiate(&rejected, |_, _, _| None));
     assert_eq!(host.faults().short_once.take(), None);
-    assert_eq!(store.export(i, "g"), Some(g));
+    assert_eq!(store.export(i, "g"), Ok(g));
     assert_eq!(result, Err(Error::InvalidState));
     assert_eq!((store.spent(), store.live()), before);
     assert_eq!(
@@ -603,8 +603,11 @@ fn truncated_link_base() {
     // A truncated view still fits "first". Require the installed extent
     // on the precise read that would issue its address.
     host.faults().short_once = Some(SLOTS);
-    assert_eq!(store.export(i, "first"), None);
-    assert!(store.export(i, "first").is_some());
+    assert_eq!(
+        store.export(i, "first"),
+        Err(willclimb::ExportError::Runtime(Error::InvalidState))
+    );
+    store.export(i, "first").unwrap();
     let (saved, stream) = snapshot(&store);
     let copy = run(Store::restore(
         &host,
@@ -616,7 +619,7 @@ fn truncated_link_base() {
     ))
     .unwrap();
     let i = copy.instance(i.index()).unwrap();
-    assert_eq!(copy.export(i, "g"), Some(g));
+    assert_eq!(copy.export(i, "g"), Ok(g));
     assert_eq!(
         copy.global(copy.global_entry(i, "g").unwrap()),
         Ok(Value::I32(42))
@@ -806,18 +809,21 @@ fn restore_imports() {
     ))
     .unwrap();
     assert_eq!(authorized, 1);
-    assert_eq!(clone.export(a, "tag"), None);
+    assert_eq!(
+        clone.export(a, "tag"),
+        Err(willclimb::ExportError::Runtime(Error::Argument))
+    );
     // A callback can remember the row even when it rejects authorization.
     let refused = refused.unwrap();
     assert_eq!(refused.index(), a.index());
-    assert!(clone.grant_export(refused, "effect").is_none());
+    assert!(matches!(
+        clone.grant_export(refused, "effect"),
+        Some(Err(Error::Argument))
+    ));
     let original_b = b;
     let a = clone.instance(a.index()).unwrap();
     let b = clone.instance(b.index()).unwrap();
-    assert_eq!(
-        clone.export(b, "tag"),
-        Some(clone.export(a, "tag").unwrap())
-    );
+    assert_eq!(clone.export(b, "tag"), Ok(clone.export(a, "tag").unwrap()));
     assert_eq!(clone.spent(), store.spent());
     assert_eq!(clone.live(), store.live());
     assert_eq!(host.calls.load(SeqCst), 1);
@@ -998,7 +1004,7 @@ fn rejected_global_definition() {
     );
     assert_eq!(host.faults().capture, 0);
 
-    let function = store.grant_export(provider, "f").unwrap();
+    let function = store.grant_export(provider, "f").unwrap().unwrap();
     let mut imports = run(store.imports(&target)).unwrap();
     imports.immutable(HostValue::I32(23)).unwrap();
     imports.external(function).unwrap();
@@ -1036,7 +1042,7 @@ fn refused_collected_grant() {
         let mut store = Store::new(&host, Policy::default());
         let [first, second] = [17, 23].map(|n| {
             let global = run(store.new_global(&source, HostValue::I32(n))).unwrap();
-            store.grant_global(global).unwrap()
+            store.grant_global(global).unwrap().unwrap()
         });
         let mut imports = run(store.imports(&target)).unwrap();
         if retry {
@@ -5146,11 +5152,7 @@ fn global_shape_cannot_change() {
 #[test]
 fn rejected_import_keeps_last_function() {
     const FUNCTIONS: usize = 7;
-    fn link<'s>(
-        s: &'s Store<'_, Local>,
-        _: &str,
-        name: &str,
-    ) -> Option<willclimb::ImportGrant<'s>> {
+    fn link<'s>(s: &'s Store<'_, Local>, _: &str, name: &str) -> willclimb::ImportResolution<'s> {
         s.grant_host((name == "ok").then_some(1)?)
     }
     let host = Local::default();
@@ -5402,7 +5404,7 @@ fn reject_foreign_instance_during_link() {
     let foreign = run(second.instantiate(&consumer, |s, _, name| s.grant_export(granted, name)));
     assert_eq!(
         foreign.map(|id| call(&mut second, id, "f", &[])),
-        Err(Error::Unlinkable)
+        Err(Error::Argument)
     );
     // The peer address selects the unexported body returning 99 here.
     let address = first.export(granted, "f").unwrap().func().unwrap();
@@ -5536,9 +5538,12 @@ fn reject_reordered_instances() {
         let addr = store.global_entry(id, "g").unwrap();
         store.global(addr)
     });
-    assert_eq!(value, Err(Error::Unlinkable));
+    assert_eq!(value, Err(Error::InvalidState));
     assert_eq!(store.export_at(first, 0), Err(Error::InvalidState));
-    assert!(store.export(second, "g").is_none());
+    assert_eq!(
+        store.export(second, "g"),
+        Err(willclimb::ExportError::Runtime(Error::InvalidState))
+    );
     assert!(matches!(store.sources(), Err(Error::InvalidState)));
     assert_eq!(
         store.snapshot(&mut Stream::default()),
@@ -6355,9 +6360,12 @@ fn host_global_grant() {
     let first = run(left.new_global(&source, Value::I32(7))).unwrap();
     let second = run(right.new_global(&source, Value::I32(8))).unwrap();
     assert_eq!(first.address(), second.address());
-    assert!(right.grant_global(first).is_none());
+    assert!(matches!(
+        right.grant_global(first),
+        Some(Err(Error::Argument))
+    ));
     let linked = run(right.instantiate(&consumer, |s, _, _| s.grant_global(second))).unwrap();
-    assert_eq!(right.global_entry(linked, "g"), Some(second));
+    assert_eq!(right.global_entry(linked, "g"), Ok(second));
 
     // Host creation may override the initializer even for immutable globals.
     let (checkpoint, stream) = snapshot(&right);
@@ -6687,8 +6695,14 @@ fn displaced_link_address() {
     }))
     .unwrap();
     assert_eq!(host.faults().next, None);
-    assert!(store.global_entry(id, "public").is_none());
-    assert!(store.grant_export(id, "public").is_none());
+    assert_eq!(
+        store.global_entry(id, "public"),
+        Err(willclimb::ExportError::Runtime(Error::InvalidState))
+    );
+    assert!(matches!(
+        store.grant_export(id, "public"),
+        Some(Err(Error::InvalidState))
+    ));
     assert_eq!(store.global(entry), Ok(Value::I32(17)));
     assert_eq!(
         store.snapshot(&mut Stream::default()),
@@ -6746,7 +6760,10 @@ fn reject_old_link_address() {
     }))
     .unwrap();
     assert_eq!(host.faults().next, None);
-    assert!(store.global_entry(client, "alias").is_none());
+    assert_eq!(
+        store.global_entry(client, "alias"),
+        Err(willclimb::ExportError::Runtime(Error::InvalidState))
+    );
     assert_eq!(
         store.snapshot(&mut Stream::default()),
         Err(Error::InvalidState.into())

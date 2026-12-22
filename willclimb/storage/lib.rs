@@ -207,6 +207,45 @@ pub enum AppendError {
     Allocation,
 }
 
+/// Keep the first stop even if a subsequent host view clears it. The
+/// acknowledged extent still determines which suffix needs rollback.
+#[must_use]
+pub struct AppendReceipt<E> {
+    actual: usize,
+    result: Result<(), Allocation>,
+    pending: Result<(), E>,
+}
+
+impl<E: From<AppendError>> AppendReceipt<E> {
+    pub fn inspect<T>(
+        buffer: &impl Buffer<T>,
+        result: Result<(), Allocation>,
+        pending: Result<(), E>,
+    ) -> Self {
+        Self {
+            actual: buffer.as_ref().len(),
+            result,
+            pending,
+        }
+    }
+
+    pub fn acknowledge(
+        self,
+        length: &mut usize,
+        next: usize,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let expected = if self.result.is_ok() { next } else { *length };
+        if self.actual != expected {
+            return Err(AppendError::Extent.into());
+        }
+        *length = expected;
+        self.pending?;
+        check()?;
+        self.result.map_err(|_| AppendError::Allocation.into())
+    }
+}
+
 /// Publish one initialized element within already metered capacity.
 /// Calling a single-use writer does not prove the host extended its view.
 pub fn append<T>(buffer: &mut impl Buffer<T>, capacity: usize, item: T) -> Result<(), AppendError> {
@@ -259,22 +298,14 @@ where
         }
         Err(error) => Err(error),
     };
-    // Reading the new extent may clear a stop raised by the writer.
-    let pending = check();
-    let expected = if result.is_ok() { next } else { before };
-    let actual = buffer.as_ref().len();
-    if actual != expected {
-        if actual > before {
-            buffer.truncate(before);
-        }
-        return Err(AppendError::Extent.into());
-    }
-    result.map_err(|_| E::from(AppendError::Allocation))?;
-    if let Err(stop) = pending.and_then(|()| check()) {
+    let receipt = AppendReceipt::inspect(buffer, result, check());
+    let actual = receipt.actual;
+    let mut length = before;
+    let outcome = receipt.acknowledge(&mut length, next, check);
+    if outcome.is_err() && actual > before {
         buffer.truncate(before);
-        return Err(stop);
     }
-    Ok(())
+    outcome
 }
 
 /// A host may implement the two view traits independently. Compare them
