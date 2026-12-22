@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use jillclimb_events::{Mode, Phase};
@@ -50,13 +51,22 @@ fn phase_totals() {
 fn bus_events() {
     let path = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap()).join("bus");
     std::fs::write(&path, PROFILE).unwrap();
-    assert!(Mode::Bus.read(Phase::Compile, &path).is_err());
+    assert_eq!(
+        Mode::Bus.read(Phase::Compile, &path).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
     let profile = PROFILE.replace("events: Ir", "events: Ir Ge");
     std::fs::write(&path, &profile).unwrap();
     assert_eq!(Mode::Bus.read(Phase::Compile, &path).unwrap(), [1024, 0]);
     std::fs::write(&path, profile.replace("1024", "1024 37")).unwrap();
     assert_eq!(Mode::Bus.read(Phase::Compile, &path).unwrap(), [1024, 37]);
-    assert!(Mode::Instructions.read(Phase::Compile, &path).is_err());
+    assert_eq!(
+        Mode::Instructions
+            .read(Phase::Compile, &path)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
 }
 
 /// Missing collection, truncated dumps and mismatched profiles cannot look fast.
