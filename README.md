@@ -47,3 +47,6 @@ share these properties.
 jillclimb is licensed under the [Apache License 2.0](LICENSE). See
 [NOTICE](NOTICE) for the inventory of vendored code and data, their
 attributions, and the license files in each `vendor/` directory.
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-M1 -->
